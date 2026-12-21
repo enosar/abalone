@@ -29,15 +29,21 @@ fn assemble_statement(stmt: &IrStatement, dialect: ShellDialect) -> Result<Strin
         IrStatement::Case(ir_case) => assemble_case(ir_case, dialect),
         IrStatement::Function(func) => assemble_function(func, dialect),
         IrStatement::Arithmetic(expr) => match dialect {
-            ShellDialect::Sh => Err(AbaloneError::Assembly(
-                "`(( ... ))` arithmetic command is not supported in POSIX sh".to_string(),
-            )),
+            ShellDialect::Sh | ShellDialect::Dash | ShellDialect::Ash | ShellDialect::Fish => {
+                Err(AbaloneError::Assembly(format!(
+                    "`(( ... ))` arithmetic command is not supported in {}",
+                    dialect
+                )))
+            }
             ShellDialect::Bash | ShellDialect::Zsh => Ok(format!("(( {expr} ))")),
         },
         IrStatement::ExtendedTest(words) => match dialect {
-            ShellDialect::Sh => Err(AbaloneError::Assembly(
-                "`[[ ... ]]` extended test is not supported in POSIX sh".to_string(),
-            )),
+            ShellDialect::Sh | ShellDialect::Dash | ShellDialect::Ash | ShellDialect::Fish => {
+                Err(AbaloneError::Assembly(format!(
+                    "`[[ ... ]]` extended test is not supported in {}",
+                    dialect
+                )))
+            }
             ShellDialect::Bash | ShellDialect::Zsh => {
                 let mut rendered = Vec::with_capacity(words.len());
                 for w in words {
@@ -234,17 +240,24 @@ fn redirect_op(kind: RedirectKind, dialect: ShellDialect) -> Result<&'static str
         RedirectKind::DupIn => Ok("<&"),
         RedirectKind::DupOut => Ok(">&"),
         RedirectKind::StdoutStderrTruncate => match dialect {
-            ShellDialect::Sh => Ok(">"),
+            ShellDialect::Sh | ShellDialect::Dash | ShellDialect::Ash | ShellDialect::Fish => {
+                Ok(">")
+            }
             ShellDialect::Bash | ShellDialect::Zsh => Ok("&>"),
         },
         RedirectKind::StdoutStderrAppend => match dialect {
-            ShellDialect::Sh => Ok(">>"),
+            ShellDialect::Sh | ShellDialect::Dash | ShellDialect::Ash | ShellDialect::Fish => {
+                Ok(">>")
+            }
             ShellDialect::Bash | ShellDialect::Zsh => Ok("&>>"),
         },
         RedirectKind::HereString => match dialect {
-            ShellDialect::Sh => Err(AbaloneError::Assembly(
-                "here-string `<<<` is not supported in POSIX sh".to_string(),
-            )),
+            ShellDialect::Sh | ShellDialect::Dash | ShellDialect::Ash | ShellDialect::Fish => {
+                Err(AbaloneError::Assembly(format!(
+                    "here-string `<<<` is not supported in {}",
+                    dialect
+                )))
+            }
             ShellDialect::Bash | ShellDialect::Zsh => Ok("<<<"),
         },
         RedirectKind::HereDoc => Ok("<<"),
@@ -293,10 +306,11 @@ pub fn escape_word(word: &IrWord, dialect: ShellDialect) -> Result<String, Abalo
                 out.push_str(&format!("$({inner})"));
             }
             IrWordPart::ProcessSub { is_output, program } => {
-                if dialect == ShellDialect::Sh {
-                    return Err(AbaloneError::Assembly(
-                        "process substitution is not supported in POSIX sh".to_string(),
-                    ));
+                if !dialect.supports_bash_extensions() {
+                    return Err(AbaloneError::Assembly(format!(
+                        "process substitution is not supported in {}",
+                        dialect
+                    )));
                 }
                 let inner = assemble_program(program, dialect)?;
                 let prefix = if *is_output { ">" } else { "<" };

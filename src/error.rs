@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::ir::SourceSpan;
+
 /// Top-level error type for the abalone pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AbaloneError {
@@ -61,6 +63,7 @@ impl From<ParseError> for AbaloneError {
 pub struct ParseError {
     pub message: String,
     pub position: Option<usize>,
+    pub span: Option<SourceSpan>,
 }
 
 impl ParseError {
@@ -69,16 +72,31 @@ impl ParseError {
         Self {
             message: message.into(),
             position,
+            span: None,
+        }
+    }
+
+    /// Create a new shell parse error with an exact [`SourceSpan`].
+    pub fn with_span(message: impl Into<String>, span: SourceSpan) -> Self {
+        Self {
+            message: message.into(),
+            position: Some(span.start),
+            span: Some(span),
         }
     }
 }
 
 impl fmt::Display for ParseError {
-    // Format ParseError with its optional byte position.
+    // Format ParseError with its optional source span or byte position.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.position {
-            Some(pos) => write!(f, "{} (at byte {})", self.message, pos),
-            None => write!(f, "{}", self.message),
+        match (&self.span, self.position) {
+            (Some(s), _) => write!(
+                f,
+                "{} (at line {}, col {}, bytes {}..{})",
+                self.message, s.line, s.column, s.start, s.end
+            ),
+            (None, Some(pos)) => write!(f, "{} (at byte {})", self.message, pos),
+            (None, None) => write!(f, "{}", self.message),
         }
     }
 }

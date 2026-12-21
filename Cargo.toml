@@ -7,3 +7,6 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 cedar-policy = "4.16.0"
+libc = "0.2.192"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
