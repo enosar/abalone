@@ -1,0 +1,25 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+*.profraw
+*.profdata
+
+# Lean 4 / Lake
+/lean/.lake/
+/lean/build/
+.elan/
+
+# Editors & OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment & Logs
+.env
+.env.*
+*.log
