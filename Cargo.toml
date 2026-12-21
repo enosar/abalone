@@ -1,0 +1,9 @@
+[package]
+name = "abalone"
+version = "0.1.0-alpha.1"
+edition = "2021"
+description = "Alpha library to parse shell commands into IR, validate against a permissions script, and assemble escaped sh/zsh/bash commands."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+cedar-policy = "4.16.0"

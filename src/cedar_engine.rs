@@ -1,0 +1,813 @@
+use std::str::FromStr;
+
+use cedar_policy::{
+    Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request, RestrictedExpression,
+    Schema,
+};
+
+use crate::error::{AbaloneError, ValidationViolation};
+use crate::intent::{CommandIntent, Effect, IntentProgram};
+use crate::ir::{IrListOp, IrPipelineElement, IrProgram, IrStatement, IrWord, ShellDialect};
+use crate::scorer::RiskScore;
+
+/// Cedar-based validation specification for an [`crate::Abalone`] instance.
+#[derive(Debug, Clone)]
+pub struct ValidationSpec {
+    /// Cedar policy set text (e.g. `permit(...) when { ... };` / `forbid(...);`).
+    pub policy_src: String,
+    /// Optional Cedar schema text.
+    pub schema_src: Option<String>,
+    /// Optional Cedar entities JSON.
+    pub entities_json: Option<String>,
+    /// Cedar principal EntityUid string (defaults to `Abalone::Principal::"harness"`).
+    pub principal: String,
+    /// Optional maximum allowed risk score (`0..=99`).
+    pub max_risk_score: Option<u8>,
+    /// When `true`, `Abalone::Action::"syntax"` also requires an explicit `permit`
+    /// policy (otherwise `forbid` policies on `Action::"syntax"` still block syntax,
+    /// while `execute`-only policies continue to work).
+    pub require_syntax_permit: bool,
+}
+
+impl ValidationSpec {
+    /// Create a [`ValidationSpec`] from a Cedar policy source string.
+    #[must_use]
+    pub fn from_policy(policy_src: impl Into<String>) -> Self {
+        Self {
+            policy_src: policy_src.into(),
+            schema_src: None,
+            entities_json: None,
+            principal: r#"Abalone::Principal::"harness""#.to_string(),
+            max_risk_score: None,
+            require_syntax_permit: false,
+        }
+    }
+
+    /// Set a maximum allowed risk score (`0..=99`) on this spec.
+    #[must_use]
+    pub fn with_max_risk_score(mut self, max: u8) -> Self {
+        self.max_risk_score = Some(max.min(99));
+        self
+    }
+
+    /// Require an explicit `permit` policy for `Abalone::Action::"syntax"`.
+    #[must_use]
+    pub fn with_require_syntax_permit(mut self, require: bool) -> Self {
+        self.require_syntax_permit = require;
+        self
+    }
+
+    /// Override the Cedar principal EntityUid string.
+    #[must_use]
+    pub fn with_principal(mut self, principal: impl Into<String>) -> Self {
+        self.principal = principal.into();
+        self
+    }
+
+    /// Attach a Cedar schema to validate policies and entities.
+    #[must_use]
+    pub fn with_schema(mut self, schema_src: impl Into<String>) -> Self {
+        self.schema_src = Some(schema_src.into());
+        self
+    }
+
+    /// Attach Cedar entities JSON to the evaluation store.
+    #[must_use]
+    pub fn with_entities_json(mut self, entities_json: impl Into<String>) -> Self {
+        self.entities_json = Some(entities_json.into());
+        self
+    }
+}
+
+pub(crate) struct CedarValidator {
+    policy_set: PolicySet,
+    schema: Option<Schema>,
+    entities: Entities,
+    principal: EntityUid,
+    authorizer: Authorizer,
+    max_risk_score: Option<u8>,
+    require_syntax_permit: bool,
+}
+
+impl CedarValidator {
+    /// Compile a [`ValidationSpec`] into a Cedar policy set, schema, and entity store.
+    pub fn new(spec: &ValidationSpec) -> Result<Self, AbaloneError> {
+        let policy_set = PolicySet::from_str(&spec.policy_src)
+            .map_err(|e| AbaloneError::CedarSpec(format!("invalid Cedar policy: {e}")))?;
+
+        let schema = match &spec.schema_src {
+            Some(src) => Some(
+                Schema::from_cedarschema_str(src)
+                    .map_err(|e| AbaloneError::CedarSpec(format!("invalid Cedar schema: {e}")))?
+                    .0,
+            ),
+            None => None,
+        };
+
+        let entities = match &spec.entities_json {
+            Some(json) => Entities::from_json_str(json, schema.as_ref()).map_err(|e| {
+                AbaloneError::CedarSpec(format!("invalid Cedar entities JSON: {e}"))
+            })?,
+            None => Entities::empty(),
+        };
+
+        let principal = EntityUid::from_str(&spec.principal).map_err(|e| {
+            AbaloneError::CedarSpec(format!("invalid principal `{}`: {e}", spec.principal))
+        })?;
+
+        Ok(Self {
+            policy_set,
+            schema,
+            entities,
+            principal,
+            authorizer: Authorizer::new(),
+            max_risk_score: spec.max_risk_score,
+            require_syntax_permit: spec.require_syntax_permit,
+        })
+    }
+
+    /// Return the configured maximum risk score threshold, if any.
+    pub fn max_risk_score(&self) -> Option<u8> {
+        self.max_risk_score
+    }
+
+    /// Evaluate Cedar `Action::"execute"` for a single lowered [`CommandIntent`].
+    pub(crate) fn evaluate_single_command(
+        &self,
+        intent: &CommandIntent,
+        intent_prog: &IntentProgram,
+        risk: &RiskScore,
+    ) -> Result<(), ValidationViolation> {
+        let action_execute =
+            EntityUid::from_str(r#"Abalone::Action::"execute""#).expect("valid static action uid");
+
+        let escaped_prog = intent.program.replace('\\', "\\\\").replace('"', "\\\"");
+        let resource_str = format!(r#"Abalone::Command::"{escaped_prog}""#);
+        let resource = EntityUid::from_str(&resource_str).map_err(|e| {
+            ValidationViolation::new(
+                "cedar_resource",
+                format!("invalid command entity `{}`: {e}", intent.program),
+            )
+        })?;
+
+        let context = build_command_context(intent, intent_prog, risk)
+            .map_err(|e| ValidationViolation::new("cedar_context", e))?;
+
+        let request = Request::new(
+            self.principal.clone(),
+            action_execute,
+            resource,
+            context,
+            self.schema.as_ref(),
+        )
+        .map_err(|e| {
+            ValidationViolation::new(
+                "cedar_request",
+                format!("failed to construct Cedar request: {e}"),
+            )
+        })?;
+
+        let response = self
+            .authorizer
+            .is_authorized(&request, &self.policy_set, &self.entities);
+
+        if response.decision() != Decision::Allow {
+            let reasons: Vec<String> = response
+                .diagnostics()
+                .reason()
+                .map(|id| id.to_string())
+                .collect();
+            let errors: Vec<String> = response
+                .diagnostics()
+                .errors()
+                .map(|e| e.to_string())
+                .collect();
+
+            let detail = if !errors.is_empty() {
+                format!(
+                    "command `{}` (intent: {}) denied by Cedar (errors: {})",
+                    intent.program,
+                    intent.kind.as_str(),
+                    errors.join("; ")
+                )
+            } else if !reasons.is_empty() {
+                format!(
+                    "command `{}` (intent: {}) denied by Cedar policy {}",
+                    intent.program,
+                    intent.kind.as_str(),
+                    reasons.join(", ")
+                )
+            } else {
+                format!(
+                    "command `{}` (intent: {}) denied (no matching permit policy)",
+                    intent.program,
+                    intent.kind.as_str()
+                )
+            };
+
+            return Err(ValidationViolation::new("cedar_deny", detail));
+        }
+
+        Ok(())
+    }
+
+    /// Evaluate Cedar `Action::"syntax"` on Layer 1 Syntax IR and return any violations.
+    pub(crate) fn evaluate_syntax_only(
+        &self,
+        syntax_ir: &IrProgram,
+        dialect: ShellDialect,
+    ) -> Vec<ValidationViolation> {
+        let mut violations = Vec::new();
+        self.evaluate_syntax(syntax_ir, dialect, &mut violations);
+        violations
+    }
+
+    /// Evaluate Cedar against both Layer 1 Syntax IR and every command in Layer 2 Intent IR.
+    pub fn evaluate(
+        &self,
+        syntax_ir: &IrProgram,
+        intent_prog: &IntentProgram,
+        risk: &RiskScore,
+    ) -> Result<(), Vec<ValidationViolation>> {
+        let mut violations = Vec::new();
+
+        // Layer 1: Evaluate Cedar against core shell Syntax IR (`Action::"syntax"`).
+        self.evaluate_syntax(syntax_ir, intent_prog.dialect, &mut violations);
+
+        let action_execute =
+            EntityUid::from_str(r#"Abalone::Action::"execute""#).expect("valid static action uid");
+
+        for intent in &intent_prog.intents {
+            let escaped_prog = intent.program.replace('\\', "\\\\").replace('"', "\\\"");
+            let resource_str = format!(r#"Abalone::Command::"{escaped_prog}""#);
+            let resource = match EntityUid::from_str(&resource_str) {
+                Ok(uid) => uid,
+                Err(e) => {
+                    violations.push(ValidationViolation::new(
+                        "cedar_resource",
+                        format!("invalid command entity `{}`: {e}", intent.program),
+                    ));
+                    continue;
+                }
+            };
+
+            let context = match build_command_context(intent, intent_prog, risk) {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    violations.push(ValidationViolation::new("cedar_context", e));
+                    continue;
+                }
+            };
+
+            let request = match Request::new(
+                self.principal.clone(),
+                action_execute.clone(),
+                resource,
+                context,
+                self.schema.as_ref(),
+            ) {
+                Ok(req) => req,
+                Err(e) => {
+                    violations.push(ValidationViolation::new(
+                        "cedar_request",
+                        format!("failed to construct Cedar request: {e}"),
+                    ));
+                    continue;
+                }
+            };
+
+            let response =
+                self.authorizer
+                    .is_authorized(&request, &self.policy_set, &self.entities);
+
+            if response.decision() != Decision::Allow {
+                let reasons: Vec<String> = response
+                    .diagnostics()
+                    .reason()
+                    .map(|id| id.to_string())
+                    .collect();
+                let errors: Vec<String> = response
+                    .diagnostics()
+                    .errors()
+                    .map(|e| e.to_string())
+                    .collect();
+
+                let detail = if !errors.is_empty() {
+                    format!(
+                        "command `{}` (intent: {}) denied by Cedar (errors: {})",
+                        intent.program,
+                        intent.kind.as_str(),
+                        errors.join("; ")
+                    )
+                } else if !reasons.is_empty() {
+                    format!(
+                        "command `{}` (intent: {}) denied by Cedar policy {}",
+                        intent.program,
+                        intent.kind.as_str(),
+                        reasons.join(", ")
+                    )
+                } else {
+                    format!(
+                        "command `{}` (intent: {}) denied (no matching permit policy)",
+                        intent.program,
+                        intent.kind.as_str()
+                    )
+                };
+
+                violations.push(ValidationViolation::new("cedar_deny", detail));
+            }
+        }
+
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations)
+        }
+    }
+}
+
+// Build the Cedar Context record for a Layer 2 `CommandIntent` execute request.
+fn build_command_context(
+    intent: &CommandIntent,
+    prog: &IntentProgram,
+    risk: &RiskScore,
+) -> Result<Context, String> {
+    let flags_expr = RestrictedExpression::new_set(
+        intent
+            .flags
+            .iter()
+            .map(|f| RestrictedExpression::new_string(f.clone())),
+    );
+    let args_expr = RestrictedExpression::new_set(
+        intent
+            .positional_args
+            .iter()
+            .map(|a| RestrictedExpression::new_string(a.clone())),
+    );
+    let vars_expr = RestrictedExpression::new_set(
+        intent
+            .variables_used
+            .iter()
+            .map(|v| RestrictedExpression::new_string(v.clone())),
+    );
+    let env_expr = RestrictedExpression::new_set(
+        intent
+            .env_keys
+            .iter()
+            .map(|k| RestrictedExpression::new_string(k.clone())),
+    );
+    let redirect_targets_expr = RestrictedExpression::new_set(
+        intent
+            .redirects
+            .iter()
+            .map(|r| RestrictedExpression::new_string(r.target.clone())),
+    );
+    let effects_expr = RestrictedExpression::new_set(
+        intent
+            .effect_categories()
+            .into_iter()
+            .map(|c| RestrictedExpression::new_string(c.to_string())),
+    );
+    let affected_paths_expr = RestrictedExpression::new_set(
+        intent
+            .affected_paths()
+            .into_iter()
+            .map(RestrictedExpression::new_string),
+    );
+    let affected_ports_expr = RestrictedExpression::new_set(
+        intent
+            .affected_ports()
+            .into_iter()
+            .map(|p| RestrictedExpression::new_long(i64::from(p))),
+    );
+    let network_targets_expr = RestrictedExpression::new_set(
+        intent
+            .network_targets()
+            .into_iter()
+            .map(RestrictedExpression::new_string),
+    );
+    let has_file_write = intent
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::FileWrite { .. }));
+    let has_file_delete = intent
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::FileDelete { .. }));
+
+    let pairs = vec![
+        (
+            "dialect".to_string(),
+            RestrictedExpression::new_string(prog.dialect.as_str().to_string()),
+        ),
+        (
+            "program".to_string(),
+            RestrictedExpression::new_string(intent.program.clone()),
+        ),
+        (
+            "intent".to_string(),
+            RestrictedExpression::new_string(intent.kind.as_str().to_string()),
+        ),
+        (
+            "family".to_string(),
+            RestrictedExpression::new_string(intent.family.as_str().to_string()),
+        ),
+        ("effects".to_string(), effects_expr),
+        ("affected_paths".to_string(), affected_paths_expr),
+        ("affected_ports".to_string(), affected_ports_expr),
+        ("network_targets".to_string(), network_targets_expr),
+        (
+            "has_network".to_string(),
+            RestrictedExpression::new_bool(intent.has_network_effect()),
+        ),
+        (
+            "has_port_bind".to_string(),
+            RestrictedExpression::new_bool(intent.has_port_bind()),
+        ),
+        (
+            "has_file_write".to_string(),
+            RestrictedExpression::new_bool(has_file_write),
+        ),
+        (
+            "has_file_delete".to_string(),
+            RestrictedExpression::new_bool(has_file_delete),
+        ),
+        ("flags".to_string(), flags_expr),
+        ("args".to_string(), args_expr),
+        (
+            "arg_count".to_string(),
+            RestrictedExpression::new_long(intent.positional_args.len() as i64),
+        ),
+        ("variables".to_string(), vars_expr),
+        ("env_keys".to_string(), env_expr),
+        ("redirect_targets".to_string(), redirect_targets_expr),
+        (
+            "has_pipe".to_string(),
+            RestrictedExpression::new_bool(intent.in_pipeline || prog.has_pipes),
+        ),
+        (
+            "has_conditional".to_string(),
+            RestrictedExpression::new_bool(intent.in_conditional || prog.has_conditionals),
+        ),
+        (
+            "has_redirect".to_string(),
+            RestrictedExpression::new_bool(!intent.redirects.is_empty()),
+        ),
+        (
+            "has_write_redirect".to_string(),
+            RestrictedExpression::new_bool(intent.redirects.iter().any(|r| r.is_write)),
+        ),
+        (
+            "has_variable".to_string(),
+            RestrictedExpression::new_bool(!intent.variables_used.is_empty()),
+        ),
+        (
+            "has_command_sub".to_string(),
+            RestrictedExpression::new_bool(intent.has_command_sub),
+        ),
+        (
+            "in_subshell".to_string(),
+            RestrictedExpression::new_bool(intent.in_subshell),
+        ),
+        (
+            "in_background".to_string(),
+            RestrictedExpression::new_bool(intent.in_background),
+        ),
+        (
+            "risk_score".to_string(),
+            RestrictedExpression::new_long(i64::from(risk.score())),
+        ),
+    ];
+
+    Context::from_pairs(pairs).map_err(|e| format!("context error: {e}"))
+}
+
+#[derive(Default)]
+struct SyntaxFeatures {
+    has_pipe: bool,
+    has_and_or: bool,
+    has_if: bool,
+    has_loop: bool,
+    has_case: bool,
+    has_function: bool,
+    has_arithmetic: bool,
+    has_extended_test: bool,
+    has_subshell: bool,
+    has_brace_group: bool,
+    has_background: bool,
+    has_negation: bool,
+    has_variable: bool,
+    has_command_sub: bool,
+    has_process_sub: bool,
+    has_redirect: bool,
+    has_heredoc: bool,
+}
+
+impl SyntaxFeatures {
+    // Extract Layer 1 syntax feature flags from an `IrProgram`.
+    fn from_program(prog: &IrProgram) -> Self {
+        let mut f = Self::default();
+        f.visit_program(prog);
+        f
+    }
+
+    // Walk all statements in a program to collect syntax features.
+    fn visit_program(&mut self, prog: &IrProgram) {
+        for s in &prog.statements {
+            self.visit_statement(s);
+        }
+    }
+
+    // Walk a single IR statement and record its structural syntax features.
+    fn visit_statement(&mut self, stmt: &IrStatement) {
+        match stmt {
+            IrStatement::List(list) => {
+                self.visit_pipeline(&list.first);
+                for (op, pl) in &list.rest {
+                    match op {
+                        IrListOp::And | IrListOp::Or => self.has_and_or = true,
+                        IrListOp::Background => self.has_background = true,
+                        IrListOp::Seq => {}
+                    }
+                    self.visit_pipeline(pl);
+                }
+            }
+            IrStatement::If(ir_if) => {
+                self.has_if = true;
+                for (c, b) in &ir_if.branches {
+                    self.visit_program(c);
+                    self.visit_program(b);
+                }
+                if let Some(e) = &ir_if.else_branch {
+                    self.visit_program(e);
+                }
+            }
+            IrStatement::For(ir_for) => {
+                self.has_loop = true;
+                if let Some(items) = &ir_for.items {
+                    for w in items {
+                        self.visit_word(w);
+                    }
+                }
+                self.visit_program(&ir_for.body);
+            }
+            IrStatement::While(lp) | IrStatement::Until(lp) => {
+                self.has_loop = true;
+                self.visit_program(&lp.condition);
+                self.visit_program(&lp.body);
+            }
+            IrStatement::Case(ir_case) => {
+                self.has_case = true;
+                self.visit_word(&ir_case.word);
+                for arm in &ir_case.arms {
+                    self.visit_program(&arm.body);
+                }
+            }
+            IrStatement::Function(func) => {
+                self.has_function = true;
+                self.visit_statement(&func.body);
+            }
+            IrStatement::Arithmetic(_) => {
+                self.has_arithmetic = true;
+            }
+            IrStatement::ExtendedTest(words) => {
+                self.has_extended_test = true;
+                for w in words {
+                    self.visit_word(w);
+                }
+            }
+            IrStatement::Subshell(p) => {
+                self.has_subshell = true;
+                self.visit_program(p);
+            }
+            IrStatement::BraceGroup(p) => {
+                self.has_brace_group = true;
+                self.visit_program(p);
+            }
+        }
+    }
+
+    // Walk a pipeline and record pipe, negation, and redirect features.
+    fn visit_pipeline(&mut self, pl: &crate::ir::IrPipeline) {
+        if pl.negated {
+            self.has_negation = true;
+        }
+        if pl.elements.len() > 1 {
+            self.has_pipe = true;
+        }
+        for elem in &pl.elements {
+            match elem {
+                IrPipelineElement::Command(cmd) => {
+                    if !cmd.redirects.is_empty() {
+                        self.has_redirect = true;
+                    }
+                    if let Some(prog) = &cmd.program {
+                        self.visit_word(prog);
+                    }
+                    for a in &cmd.args {
+                        self.visit_word(a);
+                    }
+                    for e in &cmd.env_assignments {
+                        self.visit_word(&e.value);
+                    }
+                    for r in &cmd.redirects {
+                        if matches!(
+                            r.kind,
+                            crate::ir::RedirectKind::HereDoc
+                                | crate::ir::RedirectKind::HereDocStrip
+                        ) {
+                            self.has_heredoc = true;
+                        }
+                        self.visit_word(&r.target);
+                    }
+                }
+                IrPipelineElement::Compound { stmt, redirects } => {
+                    if !redirects.is_empty() {
+                        self.has_redirect = true;
+                    }
+                    for r in redirects {
+                        if matches!(
+                            r.kind,
+                            crate::ir::RedirectKind::HereDoc
+                                | crate::ir::RedirectKind::HereDocStrip
+                        ) {
+                            self.has_heredoc = true;
+                        }
+                        self.visit_word(&r.target);
+                    }
+                    self.visit_statement(stmt);
+                }
+            }
+        }
+    }
+
+    // Inspect a word for variable, substitution, and arithmetic features.
+    fn visit_word(&mut self, w: &IrWord) {
+        if w.has_variable() {
+            self.has_variable = true;
+        }
+        if w.has_command_sub() {
+            self.has_command_sub = true;
+        }
+        if w.parts
+            .iter()
+            .any(|p| matches!(p, crate::ir::IrWordPart::ProcessSub { .. }))
+        {
+            self.has_process_sub = true;
+        }
+        if w.parts
+            .iter()
+            .any(|p| matches!(p, crate::ir::IrWordPart::Arithmetic(_)))
+        {
+            self.has_arithmetic = true;
+        }
+    }
+}
+
+impl CedarValidator {
+    // Evaluate Cedar `Action::"syntax"` against Layer 1 SyntaxFeatures.
+    fn evaluate_syntax(
+        &self,
+        syntax_ir: &IrProgram,
+        dialect: ShellDialect,
+        violations: &mut Vec<ValidationViolation>,
+    ) {
+        let features = SyntaxFeatures::from_program(syntax_ir);
+        let action_syntax =
+            EntityUid::from_str(r#"Abalone::Action::"syntax""#).expect("valid static action uid");
+        let resource = EntityUid::from_str(&format!(r#"Abalone::Shell::"{}""#, dialect.as_str()))
+            .expect("valid static shell uid");
+
+        let pairs = vec![
+            (
+                "dialect".to_string(),
+                RestrictedExpression::new_string(dialect.as_str().to_string()),
+            ),
+            (
+                "statement_count".to_string(),
+                RestrictedExpression::new_long(syntax_ir.statements.len() as i64),
+            ),
+            (
+                "has_pipe".to_string(),
+                RestrictedExpression::new_bool(features.has_pipe),
+            ),
+            (
+                "has_and_or".to_string(),
+                RestrictedExpression::new_bool(features.has_and_or),
+            ),
+            (
+                "has_if".to_string(),
+                RestrictedExpression::new_bool(features.has_if),
+            ),
+            (
+                "has_loop".to_string(),
+                RestrictedExpression::new_bool(features.has_loop),
+            ),
+            (
+                "has_case".to_string(),
+                RestrictedExpression::new_bool(features.has_case),
+            ),
+            (
+                "has_function".to_string(),
+                RestrictedExpression::new_bool(features.has_function),
+            ),
+            (
+                "has_arithmetic".to_string(),
+                RestrictedExpression::new_bool(features.has_arithmetic),
+            ),
+            (
+                "has_extended_test".to_string(),
+                RestrictedExpression::new_bool(features.has_extended_test),
+            ),
+            (
+                "has_process_sub".to_string(),
+                RestrictedExpression::new_bool(features.has_process_sub),
+            ),
+            (
+                "has_heredoc".to_string(),
+                RestrictedExpression::new_bool(features.has_heredoc),
+            ),
+            (
+                "has_subshell".to_string(),
+                RestrictedExpression::new_bool(features.has_subshell),
+            ),
+            (
+                "has_brace_group".to_string(),
+                RestrictedExpression::new_bool(features.has_brace_group),
+            ),
+            (
+                "has_background".to_string(),
+                RestrictedExpression::new_bool(features.has_background),
+            ),
+            (
+                "has_negation".to_string(),
+                RestrictedExpression::new_bool(features.has_negation),
+            ),
+            (
+                "has_variable".to_string(),
+                RestrictedExpression::new_bool(features.has_variable),
+            ),
+            (
+                "has_command_sub".to_string(),
+                RestrictedExpression::new_bool(features.has_command_sub),
+            ),
+            (
+                "has_redirect".to_string(),
+                RestrictedExpression::new_bool(features.has_redirect),
+            ),
+        ];
+
+        let context = match Context::from_pairs(pairs) {
+            Ok(c) => c,
+            Err(e) => {
+                violations.push(ValidationViolation::new(
+                    "cedar_syntax_context",
+                    format!("syntax context error: {e}"),
+                ));
+                return;
+            }
+        };
+
+        let request = match Request::new(
+            self.principal.clone(),
+            action_syntax,
+            resource,
+            context,
+            self.schema.as_ref(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                violations.push(ValidationViolation::new(
+                    "cedar_syntax_request",
+                    format!("syntax request error: {e}"),
+                ));
+                return;
+            }
+        };
+
+        let response = self
+            .authorizer
+            .is_authorized(&request, &self.policy_set, &self.entities);
+
+        if response.decision() != Decision::Allow {
+            let reasons: Vec<String> = response
+                .diagnostics()
+                .reason()
+                .map(|id| id.to_string())
+                .collect();
+            // Always fail if an explicit forbid policy matched, or if require_syntax_permit is true.
+            if !reasons.is_empty() || self.require_syntax_permit {
+                let detail = if !reasons.is_empty() {
+                    format!(
+                        "shell syntax blocked by Cedar policy {}",
+                        reasons.join(", ")
+                    )
+                } else {
+                    "shell syntax denied (no matching permit policy for Action::\"syntax\")"
+                        .to_string()
+                };
+                violations.push(ValidationViolation::new("cedar_syntax_deny", detail));
+            }
+        }
+    }
+}
