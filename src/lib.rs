@@ -11,17 +11,35 @@
 //! 4. Validates Layer 2 Intent IR against a Cedar policy specification ([`ValidationSpec`]).
 //! 5. Assembles a dialect-escaped approved command ([`ApprovedCommand`]).
 
+pub mod agent;
+pub mod auth;
 pub mod catalog;
 pub mod cedar_engine;
+pub mod contracts;
 pub mod coreutils;
+pub mod digest;
 pub mod error;
 pub mod escape;
 pub mod intent;
 pub mod ir;
 pub mod parser;
+pub mod planner;
+pub mod registry;
+pub mod remote;
+pub mod runtime;
 pub mod scorer;
 
+pub use agent::{
+    AgentError, AgentExecutionResponse, AgentSession, ArtifactStore, OutputFilter, OutputLimits,
+    Summarizer,
+};
+pub use auth::{AuthorizationReceipt, ExecutionIdentity, PlanAuthorizer, ABALONE_CEDAR_SCHEMA};
 pub use cedar_engine::ValidationSpec;
+pub use contracts::{
+    evaluate_preconditions, verify_execution, ArtifactRef, AssertionResult, ContractRule,
+    ExecutionEvidence, ObservedEffect, OperationContract, OutcomeStatus, Postcondition,
+    PreExecutionSnapshot, Precondition, RetryClassification,
+};
 pub use coreutils::{classify_command, CommandProfile, CoreutilFamily};
 pub use error::{AbaloneError, ParseError, ValidationViolation};
 pub use escape::{assemble_program, escape_word};
@@ -29,11 +47,26 @@ pub use intent::{
     lower_to_intent, CommandIntent, Effect, IntentKind, IntentProgram, RedirectIntent,
 };
 pub use ir::{
-    EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction, IrIf, IrList, IrListOp, IrLoop,
-    IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrStatement, IrWord, IrWordPart,
-    RedirectKind, ShellDialect, VarExpansion, VarModifier,
+    DynamicExpression, DynamicKind, EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction,
+    IrIf, IrList, IrListOp, IrLoop, IrPipeline, IrPipelineElement, IrProgram, IrRedirect,
+    IrStatement, IrWord, IrWordPart, RedirectKind, ShellDialect, SourceSpan, VarExpansion,
+    VarModifier, IR_VERSION,
 };
 pub use parser::parse_script;
+pub use planner::{
+    build_execution_plan, Capability, ExecutableIdentity, ExecutionPlan, PlannedCommand,
+    PlannedPipeline, PlannedRedirect, PlannedStep, PlannerConfig, StaticAnalysis,
+};
+pub use registry::{
+    ArgType, CanonicalOp, EffectKind, ExitCodeMeaning, FlagSpec, IdempotencyClass, OperandRole,
+    OperandSpec, PlatformHint, PlatformOs, ResolvedCommandSemantics, UtilityImpl, UtilityRegistry,
+    UtilitySpec, REGISTRY_VERSION,
+};
+pub use remote::{
+    serialize_plan_for_remote, GuaranteeLevel, RemoteGuaranteeReport, RemoteTarget,
+    RemoteTransport, RequiredGuarantees, SerializedRemoteCommand, SshTransport,
+};
+pub use runtime::{execute_plan, RawExecutionResult, RuntimeConfig, RuntimeLimits};
 pub use scorer::{score_intent_program, RiskFactor, RiskLevel, RiskScore};
 
 use cedar_engine::CedarValidator;

@@ -39,9 +39,22 @@ enum Token {
 ///   process substitutions (`<(...)`, `>(...)`), and ANSI-C quotes (`$'...'`)
 /// - Redirections (`<`, `>`, `>>`, `2>`, `2>&1`, `&>`, `&>>`, `<<<`, `<<`, `<<-`)
 pub fn parse_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, ParseError> {
-    let tokens = tokenize(input, dialect)?;
+    if dialect == ShellDialect::Fish {
+        return parse_fish_script(input);
+    }
+    let tokens = tokenize(input, dialect).map_err(|mut e| {
+        if e.span.is_none() {
+            if let Some(pos) = e.position {
+                e.span = Some(crate::ir::SourceSpan::from_offsets(input, pos, pos));
+            }
+        }
+        e
+    })?;
     if tokens.is_empty() {
-        return Err(ParseError::new("empty shell script", Some(0)));
+        return Err(ParseError::with_span(
+            "empty shell script",
+            crate::ir::SourceSpan::from_offsets(input, 0, 0),
+        ));
     }
     let mut parser = Parser {
         tokens: &tokens,
@@ -56,7 +69,10 @@ pub fn parse_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, Par
         ));
     }
     if prog.statements.is_empty() {
-        return Err(ParseError::new("no executable statements found", Some(0)));
+        return Err(ParseError::with_span(
+            "no executable statements found",
+            crate::ir::SourceSpan::from_offsets(input, 0, input.len()),
+        ));
     }
     Ok(prog)
 }
@@ -290,9 +306,12 @@ impl<'a> Parser<'a> {
 
     // Parse a `function <name> [()] { ... }` declaration (bash/zsh).
     fn parse_function_keyword(&mut self) -> Result<IrStatement, ParseError> {
-        if self.dialect == ShellDialect::Sh {
+        if !self.dialect.supports_bash_extensions() {
             return Err(ParseError::new(
-                "`function` keyword is not supported in POSIX sh (use `name() { ... }`)",
+                format!(
+                    "`function` keyword is not supported in {} (use `name() {{ ... }}`)",
+                    self.dialect
+                ),
                 None,
             ));
         }
@@ -676,7 +695,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                         tokens.push(Token::DoubleSemi);
                         i += 2;
                     }
-                } else if bytes.get(i + 1) == Some(&b'&') && dialect != ShellDialect::Sh {
+                } else if bytes.get(i + 1) == Some(&b'&') && dialect.supports_bash_extensions() {
                     tokens.push(Token::DoubleSemi);
                     i += 2;
                 } else {
@@ -693,7 +712,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 if bytes.get(i + 1) == Some(&b'|') {
                     tokens.push(Token::OrIf);
                     i += 2;
-                } else if bytes.get(i + 1) == Some(&b'&') && dialect != ShellDialect::Sh {
+                } else if bytes.get(i + 1) == Some(&b'&') && dialect.supports_bash_extensions() {
                     tokens.push(Token::PipeBoth);
                     i += 2;
                 } else {
@@ -705,7 +724,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 if bytes.get(i + 1) == Some(&b'&') {
                     tokens.push(Token::AndIf);
                     i += 2;
-                } else if bytes.get(i + 1) == Some(&b'>') && dialect != ShellDialect::Sh {
+                } else if bytes.get(i + 1) == Some(&b'>') && dialect.supports_bash_extensions() {
                     if bytes.get(i + 2) == Some(&b'>') {
                         tokens.push(Token::Redirect {
                             fd: None,
@@ -725,7 +744,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 }
             }
             b'(' => {
-                if bytes.get(i + 1) == Some(&b'(') && dialect != ShellDialect::Sh {
+                if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() {
                     let (expr, next_i) = read_arith_cmd(input, i + 2)?;
                     tokens.push(Token::ArithCmd(expr));
                     i = next_i;
@@ -739,12 +758,21 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 i += 1;
             }
             b'[' if bytes.get(i + 1) == Some(&b'[')
-                && dialect != ShellDialect::Sh
+                && dialect.supports_bash_extensions()
                 && matches!(bytes.get(i + 2), Some(b' ' | b'\t' | b'\n')) =>
             {
                 let (words, next_i) = read_extended_test(input, i + 2, dialect)?;
                 tokens.push(Token::ExtendedTest(words));
                 i = next_i;
+            }
+            b'[' if bytes.get(i + 1) == Some(&b'[')
+                && !dialect.supports_bash_extensions()
+                && matches!(bytes.get(i + 2), Some(b' ' | b'\t' | b'\n')) =>
+            {
+                return Err(ParseError::new(
+                    format!("`[[ ... ]]` extended test is not supported in {dialect}"),
+                    Some(i),
+                ));
             }
             b'!' => {
                 if matches!(bytes.get(i + 1), None | Some(b' ' | b'\t' | b'\n' | b';')) {
@@ -756,12 +784,12 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     i = next_i;
                 }
             }
-            b'<' if bytes.get(i + 1) == Some(&b'(') && dialect != ShellDialect::Sh => {
+            b'<' if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() => {
                 let (word, next_i) = read_word(input, i, dialect)?;
                 tokens.push(Token::Word(word));
                 i = next_i;
             }
-            b'>' if bytes.get(i + 1) == Some(&b'(') && dialect != ShellDialect::Sh => {
+            b'>' if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() => {
                 let (word, next_i) = read_word(input, i, dialect)?;
                 tokens.push(Token::Word(word));
                 i = next_i;
@@ -922,7 +950,7 @@ fn read_redirect_op(
         b'<' => {
             if bytes.get(i + 1) == Some(&b'<')
                 && bytes.get(i + 2) == Some(&b'<')
-                && dialect != ShellDialect::Sh
+                && dialect.supports_bash_extensions()
             {
                 Ok((RedirectKind::HereString, i + 3))
             } else if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'-') {
@@ -962,7 +990,9 @@ fn read_word(
         let b = bytes[i];
         match b {
             b'\0' => return Err(ParseError::new("NUL byte is not allowed", Some(i))),
-            b'<' | b'>' if bytes.get(i + 1) == Some(&b'(') && dialect != ShellDialect::Sh => {
+            b'<' | b'>'
+                if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() =>
+            {
                 flush_lit(&mut lit, &mut parts);
                 let is_output = b == b'>';
                 let (inner, next_i) = read_paren_sub(input, i + 2)?;
@@ -1273,4 +1303,74 @@ fn read_backtick(
     let inner = &input[start..j];
     let sub_prog = parse_script(inner, dialect)?;
     Ok((IrWordPart::CommandSub(Box::new(sub_prog)), j + 1))
+}
+
+/// Frontend parser for the Fish shell dialect (`ShellDialect::Fish`).
+///
+/// Supports simple commands, pipelines (`|`), `and`/`or`/`;` command lists,
+/// redirections (`<`, `>`, `>>`), single/double quotes, and `$VAR` expansions.
+/// Rejects POSIX/Bash-only syntax (`&&`, `||`, `$(...)`, backticks, `(( ... ))`,
+/// `[[ ... ]]`, here-docs) with actionable diagnostics.
+fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
+    if input.contains('\0') {
+        return Err(ParseError::with_span(
+            "NUL byte is not allowed",
+            crate::ir::SourceSpan::from_offsets(input, 0, 1),
+        ));
+    }
+    if let Some(pos) = input.find("&&") {
+        return Err(ParseError::with_span(
+            "`&&` is not supported in Fish; use `; and` instead",
+            crate::ir::SourceSpan::from_offsets(input, pos, pos + 2),
+        ));
+    }
+    if let Some(pos) = input.find("||") {
+        return Err(ParseError::with_span(
+            "`||` is not supported in Fish; use `; or` instead",
+            crate::ir::SourceSpan::from_offsets(input, pos, pos + 2),
+        ));
+    }
+    if let Some(pos) = input.find("$(") {
+        return Err(ParseError::with_span(
+            "`$(...)` is not supported in Fish; use `(...)` command substitution",
+            crate::ir::SourceSpan::from_offsets(input, pos, pos + 2),
+        ));
+    }
+    if let Some(pos) = input.find('`') {
+        return Err(ParseError::with_span(
+            "backtick command substitution is not supported in Fish",
+            crate::ir::SourceSpan::from_offsets(input, pos, pos + 1),
+        ));
+    }
+    if let Some(pos) = input.find("<<") {
+        return Err(ParseError::with_span(
+            "here-documents are not supported in Fish",
+            crate::ir::SourceSpan::from_offsets(input, pos, pos + 2),
+        ));
+    }
+
+    // Reuse the POSIX tokenizer in strict mode for basic words, pipes, `;`, and `<`/`>`/`>>`.
+    let tokens = tokenize(input, ShellDialect::Sh)?;
+    if tokens.is_empty() {
+        return Err(ParseError::with_span(
+            "empty fish script",
+            crate::ir::SourceSpan::from_offsets(input, 0, 0),
+        ));
+    }
+    let mut parser = Parser {
+        tokens: &tokens,
+        pos: 0,
+        dialect: ShellDialect::Sh,
+    };
+    let prog = parser.parse_program(&[])?;
+    if parser.pos < parser.tokens.len() {
+        return Err(ParseError::new(
+            format!(
+                "unexpected token `{:?}` in fish script",
+                parser.tokens[parser.pos]
+            ),
+            None,
+        ));
+    }
+    Ok(prog)
 }

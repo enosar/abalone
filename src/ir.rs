@@ -1,23 +1,75 @@
 use std::fmt;
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
+/// Current version of the Abalone Intermediate Representation schema.
+pub const IR_VERSION: u32 = 2;
+
+/// Source location span (byte offsets and 1-based line/column) in the original shell input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SourceSpan {
+    pub start: usize,
+    pub end: usize,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl SourceSpan {
+    /// Compute a [`SourceSpan`] from byte offsets in `input`.
+    #[must_use]
+    pub fn from_offsets(input: &str, start: usize, end: usize) -> Self {
+        let clamped_start = start.min(input.len());
+        let clamped_end = end.min(input.len()).max(clamped_start);
+        let prefix = &input[..clamped_start];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+        let last_nl = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let column = (clamped_start - last_nl) as u32 + 1;
+        Self {
+            start: clamped_start,
+            end: clamped_end,
+            line,
+            column,
+        }
+    }
+}
+
 /// Target shell dialect for parsing, validation, and command assembly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShellDialect {
     Sh,
     Bash,
     Zsh,
+    Dash,
+    Ash,
+    Fish,
 }
 
 impl ShellDialect {
-    /// Return the canonical shell dialect name (`"sh"`, `"bash"`, or `"zsh"`).
+    /// Return the canonical shell dialect name.
     #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             ShellDialect::Sh => "sh",
             ShellDialect::Bash => "bash",
             ShellDialect::Zsh => "zsh",
+            ShellDialect::Dash => "dash",
+            ShellDialect::Ash => "ash",
+            ShellDialect::Fish => "fish",
         }
+    }
+
+    /// Returns `true` if this dialect uses POSIX-compatible shell syntax.
+    #[must_use]
+    pub fn is_posix_compatible(&self) -> bool {
+        !matches!(self, ShellDialect::Fish)
+    }
+
+    /// Returns `true` if this dialect supports Bash/Zsh extensions
+    /// (`[[ ... ]]`, `(( ... ))`, `<<<`, `&>`, `|&`, `<(...)`, `function` keyword).
+    #[must_use]
+    pub fn supports_bash_extensions(&self) -> bool {
+        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
     }
 }
 
@@ -31,25 +83,73 @@ impl fmt::Display for ShellDialect {
 impl FromStr for ShellDialect {
     type Err = String;
 
-    // Parse a shell dialect string (`"sh"`, `"bash"`, or `"zsh"`).
+    // Parse a shell dialect string.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "sh" => Ok(ShellDialect::Sh),
             "bash" => Ok(ShellDialect::Bash),
             "zsh" => Ok(ShellDialect::Zsh),
+            "dash" => Ok(ShellDialect::Dash),
+            "ash" => Ok(ShellDialect::Ash),
+            "fish" => Ok(ShellDialect::Fish),
             _ => Err(format!("unsupported shell dialect: `{s}`")),
         }
     }
 }
 
+/// Classification of dynamic or unresolved expressions in the IR.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DynamicKind {
+    VariableExpansion { name: String, has_modifier: bool },
+    ArithmeticExpansion { expr: String },
+    CommandSubstitution,
+    ProcessSubstitution { is_output: bool },
+}
+
+/// A tracked dynamic or unresolved expression with its location/role.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DynamicExpression {
+    pub kind: DynamicKind,
+    pub role: String,
+    pub quoted: bool,
+}
+
 /// Top-level IR representation of a parsed shell script or command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrProgram {
     pub statements: Vec<IrStatement>,
 }
 
+impl IrProgram {
+    /// Deterministic canonical JSON serialization of the IR.
+    #[must_use]
+    pub fn canonical_serialize(&self) -> String {
+        serde_json::to_string(self).expect("IrProgram serialization is infallible")
+    }
+
+    /// Deserialize an [`IrProgram`] from canonical JSON.
+    pub fn from_canonical_json(json: &str) -> Result<Self, crate::error::AbaloneError> {
+        serde_json::from_str(json).map_err(|e| {
+            crate::error::AbaloneError::Parse(crate::error::ParseError::new(
+                format!("invalid canonical IR JSON: {e}"),
+                None,
+            ))
+        })
+    }
+
+    /// Collect all dynamic / unresolved expressions across all statements in this program.
+    #[must_use]
+    pub fn collect_dynamic_expressions(&self) -> Vec<DynamicExpression> {
+        let mut out = Vec::new();
+        for stmt in &self.statements {
+            stmt.collect_dynamic(&mut out);
+        }
+        out
+    }
+}
+
 /// A statement in the shell IR.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IrStatement {
     /// A list of pipelines joined by `&&`, `||`, `;`, or `&`.
     List(IrList),
@@ -76,7 +176,7 @@ pub enum IrStatement {
 }
 
 /// A `for` loop (`for var in words...; do body; done`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrFor {
     pub var: String,
     pub items: Option<Vec<IrWord>>,
@@ -84,40 +184,40 @@ pub struct IrFor {
 }
 
 /// A `while` or `until` loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrLoop {
     pub condition: IrProgram,
     pub body: IrProgram,
 }
 
 /// A `case` statement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrCase {
     pub word: IrWord,
     pub arms: Vec<IrCaseArm>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrCaseArm {
     pub patterns: Vec<IrWord>,
     pub body: IrProgram,
 }
 
 /// A shell function definition.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrFunction {
     pub name: String,
     pub body: Box<IrStatement>,
 }
 
 /// A list of pipelines connected by list operators (`&&`, `||`, `;`, `&`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrList {
     pub first: IrPipeline,
     pub rest: Vec<(IrListOp, IrPipeline)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IrListOp {
     Seq,
     And,
@@ -126,21 +226,21 @@ pub enum IrListOp {
 }
 
 /// Conditional `if` statement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrIf {
     pub branches: Vec<(IrProgram, IrProgram)>,
     pub else_branch: Option<IrProgram>,
 }
 
 /// A pipeline of commands (`[!] cmd1 | cmd2 | ...`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrPipeline {
     pub negated: bool,
     pub elements: Vec<IrPipelineElement>,
 }
 
 /// An element within a pipeline: either a simple command or a compound statement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IrPipelineElement {
     Command(IrCommand),
     Compound {
@@ -150,7 +250,7 @@ pub enum IrPipelineElement {
 }
 
 /// A single command invocation with optional environment assignments and redirects.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrCommand {
     pub env_assignments: Vec<EnvAssignment>,
     pub program: Option<IrWord>,
@@ -186,14 +286,14 @@ impl IrCommand {
 }
 
 /// A `KEY=VALUE` prefix assignment on a command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvAssignment {
     pub key: String,
     pub value: IrWord,
 }
 
 /// A structured word composed of literal, quoted, variable, and substitution parts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrWord {
     pub parts: Vec<IrWordPart>,
 }
@@ -224,9 +324,22 @@ impl IrWord {
     pub fn has_command_sub(&self) -> bool {
         self.parts.iter().any(|p| p.has_command_sub())
     }
+
+    /// Returns `true` if this word is completely static (no variables, arithmetic, or substitutions).
+    #[must_use]
+    pub fn is_fully_static(&self) -> bool {
+        self.parts.iter().all(|p| p.is_static())
+    }
+
+    /// Collect dynamic expressions contained in this word under `role`.
+    pub fn collect_dynamic(&self, role: &str, out: &mut Vec<DynamicExpression>) {
+        for part in &self.parts {
+            part.collect_dynamic(role, false, out);
+        }
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IrWordPart {
     Literal(String),
     SingleQuoted(String),
@@ -286,17 +399,184 @@ impl IrWordPart {
             _ => false,
         }
     }
+
+    /// Returns `true` if this word part is completely static.
+    #[must_use]
+    pub fn is_static(&self) -> bool {
+        match self {
+            IrWordPart::Literal(_) | IrWordPart::SingleQuoted(_) | IrWordPart::AnsiCQuoted(_) => {
+                true
+            }
+            IrWordPart::DoubleQuoted(parts) => parts.iter().all(|p| p.is_static()),
+            IrWordPart::Variable(_)
+            | IrWordPart::Arithmetic(_)
+            | IrWordPart::CommandSub(_)
+            | IrWordPart::ProcessSub { .. } => false,
+        }
+    }
+
+    fn collect_dynamic(&self, role: &str, quoted: bool, out: &mut Vec<DynamicExpression>) {
+        match self {
+            IrWordPart::Literal(_) | IrWordPart::SingleQuoted(_) | IrWordPart::AnsiCQuoted(_) => {}
+            IrWordPart::DoubleQuoted(parts) => {
+                for p in parts {
+                    p.collect_dynamic(role, true, out);
+                }
+            }
+            IrWordPart::Variable(v) => {
+                out.push(DynamicExpression {
+                    kind: DynamicKind::VariableExpansion {
+                        name: v.name.clone(),
+                        has_modifier: v.modifier.is_some(),
+                    },
+                    role: role.to_string(),
+                    quoted,
+                });
+            }
+            IrWordPart::Arithmetic(expr) => {
+                out.push(DynamicExpression {
+                    kind: DynamicKind::ArithmeticExpansion { expr: expr.clone() },
+                    role: role.to_string(),
+                    quoted,
+                });
+            }
+            IrWordPart::CommandSub(prog) => {
+                out.push(DynamicExpression {
+                    kind: DynamicKind::CommandSubstitution,
+                    role: role.to_string(),
+                    quoted,
+                });
+                for stmt in &prog.statements {
+                    stmt.collect_dynamic(out);
+                }
+            }
+            IrWordPart::ProcessSub { is_output, program } => {
+                out.push(DynamicExpression {
+                    kind: DynamicKind::ProcessSubstitution {
+                        is_output: *is_output,
+                    },
+                    role: role.to_string(),
+                    quoted,
+                });
+                for stmt in &program.statements {
+                    stmt.collect_dynamic(out);
+                }
+            }
+        }
+    }
+}
+
+impl IrStatement {
+    fn collect_dynamic(&self, out: &mut Vec<DynamicExpression>) {
+        match self {
+            IrStatement::List(list) => {
+                list.first.collect_dynamic(out);
+                for (_, pl) in &list.rest {
+                    pl.collect_dynamic(out);
+                }
+            }
+            IrStatement::If(ir_if) => {
+                for (cond, body) in &ir_if.branches {
+                    for s in &cond.statements {
+                        s.collect_dynamic(out);
+                    }
+                    for s in &body.statements {
+                        s.collect_dynamic(out);
+                    }
+                }
+                if let Some(el) = &ir_if.else_branch {
+                    for s in &el.statements {
+                        s.collect_dynamic(out);
+                    }
+                }
+            }
+            IrStatement::For(ir_for) => {
+                if let Some(items) = &ir_for.items {
+                    for item in items {
+                        item.collect_dynamic("for_item", out);
+                    }
+                }
+                for s in &ir_for.body.statements {
+                    s.collect_dynamic(out);
+                }
+            }
+            IrStatement::While(lp) | IrStatement::Until(lp) => {
+                for s in &lp.condition.statements {
+                    s.collect_dynamic(out);
+                }
+                for s in &lp.body.statements {
+                    s.collect_dynamic(out);
+                }
+            }
+            IrStatement::Case(ir_case) => {
+                ir_case.word.collect_dynamic("case_word", out);
+                for arm in &ir_case.arms {
+                    for p in &arm.patterns {
+                        p.collect_dynamic("case_pattern", out);
+                    }
+                    for s in &arm.body.statements {
+                        s.collect_dynamic(out);
+                    }
+                }
+            }
+            IrStatement::Function(f) => f.body.collect_dynamic(out),
+            IrStatement::Arithmetic(expr) => out.push(DynamicExpression {
+                kind: DynamicKind::ArithmeticExpansion { expr: expr.clone() },
+                role: "arithmetic_cmd".to_string(),
+                quoted: false,
+            }),
+            IrStatement::ExtendedTest(words) => {
+                for w in words {
+                    w.collect_dynamic("extended_test", out);
+                }
+            }
+            IrStatement::Subshell(prog) | IrStatement::BraceGroup(prog) => {
+                for s in &prog.statements {
+                    s.collect_dynamic(out);
+                }
+            }
+        }
+    }
+}
+
+impl IrPipeline {
+    fn collect_dynamic(&self, out: &mut Vec<DynamicExpression>) {
+        for el in &self.elements {
+            match el {
+                IrPipelineElement::Command(cmd) => {
+                    for env in &cmd.env_assignments {
+                        env.value.collect_dynamic("env_assignment", out);
+                    }
+                    if let Some(prog) = &cmd.program {
+                        prog.collect_dynamic("program", out);
+                    }
+                    for arg in &cmd.args {
+                        arg.collect_dynamic("arg", out);
+                    }
+                    for redir in &cmd.redirects {
+                        redir.target.collect_dynamic("redirect_target", out);
+                    }
+                }
+                IrPipelineElement::Compound { stmt, redirects } => {
+                    stmt.collect_dynamic(out);
+                    for redir in redirects {
+                        redir.target.collect_dynamic("redirect_target", out);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A variable or parameter expansion (`$VAR`, `${VAR:-default}`, `$?`, etc.).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VarExpansion {
     pub name: String,
     pub braced: bool,
     pub modifier: Option<VarModifier>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VarModifier {
     Default(Vec<IrWordPart>),
     Assign(Vec<IrWordPart>),
@@ -305,7 +585,7 @@ pub enum VarModifier {
 }
 
 /// I/O redirection attached to a command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrRedirect {
     pub fd: Option<u32>,
     pub kind: RedirectKind,
@@ -313,7 +593,7 @@ pub struct IrRedirect {
     pub here_doc_body: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RedirectKind {
     Stdin,
     StdoutTruncate,

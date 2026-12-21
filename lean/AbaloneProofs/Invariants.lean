@@ -63,4 +63,40 @@ theorem multi_command_pipeline_requires_allow_pipe (p : PermissionPolicy) (pl : 
   simp [validatePipeline, hLen] at hValid
   exact hValid.1
 
+/-- Execution plan with digest binding and authorization receipt. -/
+structure ExecutionPlan where
+  digest : String
+  deriving Repr, DecidableEq
+
+structure AuthorizationReceipt where
+  planDigest : String
+  allowed    : Bool
+  deriving Repr, DecidableEq
+
+def verifyReceipt (plan : ExecutionPlan) (receipt : AuthorizationReceipt) : Bool :=
+  receipt.allowed && (receipt.planDigest == plan.digest)
+
+/-- Requirement 5 (Execution Fidelity): A modified plan cannot verify against an old receipt. -/
+theorem modified_plan_rejected (p1 p2 : ExecutionPlan) (r : AuthorizationReceipt)
+    (hBound : r.planDigest = p1.digest) (hNeq : p1.digest ≠ p2.digest) :
+    verifyReceipt p2 r = false := by
+  simp [verifyReceipt, hBound, beq_false_of_ne hNeq]
+
+/-- Requirement 6 (Verification): Mandatory postconditions cannot be weakened by agent rules. -/
+structure ContractRule where
+  mandatory : Bool
+  passed    : Bool
+  deriving Repr, DecidableEq
+
+def allMandatoryPassed (rules : List ContractRule) : Bool :=
+  rules.all (fun r => !r.mandatory || r.passed)
+
+theorem appending_agent_rule_preserves_mandatory_check
+    (mandatoryRules : List ContractRule) (agentRule : ContractRule)
+    (hFail : allMandatoryPassed mandatoryRules = false) :
+    allMandatoryPassed (mandatoryRules ++ [agentRule]) = false := by
+  simp only [allMandatoryPassed, List.all_append, Bool.and_eq_false_iff]
+  left
+  exact hFail
+
 end AbaloneProofs

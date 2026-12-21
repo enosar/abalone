@@ -1,6 +1,8 @@
+use serde::{Deserialize, Serialize};
+
 /// Classification of a command across GNU coreutils, BSD coreutils, shell builtins,
 /// and general external commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CoreutilFamily {
     /// Present in both GNU and BSD coreutils / POSIX base utilities.
     SharedCoreutils,
