@@ -34,7 +34,7 @@ impl SourceSpan {
     }
 }
 
-/// Target shell dialect for parsing, validation, and command assembly.
+/// Target shell dialect for parsing, validation, and safety analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShellDialect {
     Sh,

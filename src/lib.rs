@@ -8,41 +8,23 @@
 //! 2. Lowers Syntax IR into **Layer 2 Intent IR** ([`IntentProgram`]), classifying GNU/BSD
 //!    coreutils, flags, redirections, variables, conditionals, and pipes.
 //! 3. Scores command risk on a deterministic `0..=99` scale ([`RiskScore`]).
-//! 4. Validates Layer 2 Intent IR against a Cedar policy specification ([`ValidationSpec`]).
-//! 5. Assembles a dialect-escaped approved command ([`ApprovedCommand`]).
+//! 4. Validates syntax and Intent IR against a Cedar policy specification ([`ValidationSpec`]).
+//!
+//! It is a static safety checker only: it determines whether a command is safe to execute
+//! and does not generate, escape, assemble, or execute shell commands.
 
-pub mod agent;
-pub mod auth;
 pub mod catalog;
 pub mod cedar_engine;
-pub mod contracts;
 pub mod coreutils;
-pub mod digest;
 pub mod error;
-pub mod escape;
 pub mod intent;
 pub mod ir;
 pub mod parser;
-pub mod planner;
-pub mod registry;
-pub mod remote;
-pub mod runtime;
 pub mod scorer;
 
-pub use agent::{
-    AgentError, AgentExecutionResponse, AgentSession, ArtifactStore, OutputFilter, OutputLimits,
-    Summarizer,
-};
-pub use auth::{AuthorizationReceipt, ExecutionIdentity, PlanAuthorizer, ABALONE_CEDAR_SCHEMA};
 pub use cedar_engine::ValidationSpec;
-pub use contracts::{
-    evaluate_preconditions, verify_execution, ArtifactRef, AssertionResult, ContractRule,
-    ExecutionEvidence, ObservedEffect, OperationContract, OutcomeStatus, Postcondition,
-    PreExecutionSnapshot, Precondition, RetryClassification,
-};
 pub use coreutils::{classify_command, CommandProfile, CoreutilFamily};
 pub use error::{AbaloneError, ParseError, ValidationViolation};
-pub use escape::{assemble_program, escape_word};
 pub use intent::{
     lower_to_intent, CommandIntent, Effect, IntentKind, IntentProgram, RedirectIntent,
 };
@@ -53,20 +35,6 @@ pub use ir::{
     VarModifier, IR_VERSION,
 };
 pub use parser::parse_script;
-pub use planner::{
-    build_execution_plan, Capability, ExecutableIdentity, ExecutionPlan, PlannedCommand,
-    PlannedPipeline, PlannedRedirect, PlannedStep, PlannerConfig, StaticAnalysis,
-};
-pub use registry::{
-    ArgType, CanonicalOp, EffectKind, ExitCodeMeaning, FlagSpec, IdempotencyClass, OperandRole,
-    OperandSpec, PlatformHint, PlatformOs, ResolvedCommandSemantics, UtilityImpl, UtilityRegistry,
-    UtilitySpec, REGISTRY_VERSION,
-};
-pub use remote::{
-    serialize_plan_for_remote, GuaranteeLevel, RemoteGuaranteeReport, RemoteTarget,
-    RemoteTransport, RequiredGuarantees, SerializedRemoteCommand, SshTransport,
-};
-pub use runtime::{execute_plan, RawExecutionResult, RuntimeConfig, RuntimeLimits};
 pub use scorer::{score_intent_program, RiskFactor, RiskLevel, RiskScore};
 
 use cedar_engine::CedarValidator;
@@ -78,15 +46,6 @@ pub struct CheckResult {
     pub risk: RiskScore,
     pub intent_ir: IntentProgram,
     pub violations: Vec<ValidationViolation>,
-}
-
-/// An approved, dialect-escaped command produced by [`Abalone::generate_safe_command`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovedCommand {
-    pub command: String,
-    pub dialect: ShellDialect,
-    pub risk: RiskScore,
-    pub intent_ir: IntentProgram,
 }
 
 /// Per-command evaluation showing what actions/effects a command will take and
@@ -118,7 +77,7 @@ pub struct ScriptEvaluation {
     pub intent_ir: IntentProgram,
 }
 
-/// A configurable, multi-instance Cedar-backed shell validation and assembly engine.
+/// A configurable, multi-instance Cedar-backed shell safety-check engine.
 pub struct Abalone {
     validator: CedarValidator,
 }
@@ -242,39 +201,6 @@ impl Abalone {
             commands,
             all_actions,
             syntax_violations,
-            intent_ir,
-        })
-    }
-
-    /// Parse, validate against Cedar + risk threshold, and assemble a safe escaped
-    /// command for `dialect`.
-    pub fn generate_safe_command(
-        &self,
-        script: &str,
-        dialect: ShellDialect,
-    ) -> Result<ApprovedCommand, AbaloneError> {
-        let syntax_ir = parse_script(script, dialect)?;
-        let intent_ir = lower_to_intent(&syntax_ir, dialect);
-        let risk = score_intent_program(&intent_ir);
-
-        self.validator
-            .evaluate(&syntax_ir, &intent_ir, &risk)
-            .map_err(AbaloneError::Validation)?;
-
-        if let Some(max) = self.validator.max_risk_score() {
-            if risk.score() > max {
-                return Err(AbaloneError::RiskThresholdExceeded {
-                    score: risk.score(),
-                    max_allowed: max,
-                });
-            }
-        }
-
-        let command = assemble_program(&syntax_ir, dialect)?;
-        Ok(ApprovedCommand {
-            command,
-            dialect,
-            risk,
             intent_ir,
         })
     }

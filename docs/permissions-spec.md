@@ -2,6 +2,16 @@
 
 `abalone` uses [Cedar](https://www.cedarpolicy.com/) via `ValidationSpec` (`src/cedar_engine.rs`) to evaluate Layer 2 **Intent IR** (`IntentProgram`).
 
+The Cedar check plus the optional maximum risk threshold is the library's combined safety decision: `Abalone::check` returns `allowed = true` only when no syntax, execute, or risk-threshold violations are present. `abalone` does not generate or execute commands.
+
+## Configuration Notes
+
+- `ValidationSpec` defaults to no Cedar schema and empty entities; `with_schema` and `with_entities_json` opt in. The schema is used for entity loading and request construction, not policy-set type validation; policy/schema consistency is the caller's responsibility.
+- `Action::"execute"` is default-deny: each lowered `CommandIntent` is allowed only when Cedar returns `Allow` (a matching `permit` and no matching `forbid`).
+- `Action::"syntax"` is forbid-only by default: matching `forbid` policies deny syntax, while an explicit syntax `permit` is required only when `ValidationSpec::with_require_syntax_permit(true)` is set.
+- `Abalone::score` returns only the risk score; Cedar authorization and risk-threshold enforcement happen in `Abalone::check` and `Abalone::evaluate`.
+- Cedar authorizer error-skipping semantics apply, accepted parser constructs may not be fully modeled, and intent lowering may not emit a separate execute intent for every shell construct. See [Security Model](security-model.md) for the resulting limitations.
+
 ## Cedar Request Model
 
 For each `CommandIntent` in `IntentProgram`:

@@ -64,7 +64,10 @@ impl ValidationSpec {
         self
     }
 
-    /// Attach a Cedar schema to validate policies and entities.
+    /// Attach a Cedar schema used for entity loading and request construction.
+    ///
+    /// The policy set is parsed without Cedar policy type validation against
+    /// this schema; policy/schema consistency is the caller's responsibility.
     #[must_use]
     pub fn with_schema(mut self, schema_src: impl Into<String>) -> Self {
         self.schema_src = Some(schema_src.into());

@@ -1,6 +1,6 @@
 use abalone::{
-    lower_to_intent, parse_script, Abalone, AbaloneError, CoreutilFamily, IntentKind, ShellDialect,
-    ValidationSpec,
+    lower_to_intent, parse_script, Abalone, CoreutilFamily, IntentKind, IrProgram, ShellDialect,
+    ValidationSpec, IR_VERSION,
 };
 
 #[test]
@@ -111,14 +111,14 @@ fn parses_conditionals_variables_pipes_and_redirections() {
     "#;
 
     let engine = Abalone::from_cedar_policy(policy).expect("valid cedar");
-    let approved = engine
-        .generate_safe_command(script, ShellDialect::Zsh)
-        .expect("should approve and assemble");
+    let result = engine
+        .check(script, ShellDialect::Zsh)
+        .expect("should check");
 
-    assert!(approved.intent_ir.has_conditionals);
-    assert!(approved.intent_ir.has_pipes);
-    assert!(approved.command.starts_with("if "));
-    assert!(approved.command.contains("grep -i 'hello world' > out.log"));
+    assert!(result.allowed);
+    assert!(result.violations.is_empty());
+    assert!(result.intent_ir.has_conditionals);
+    assert!(result.intent_ir.has_pipes);
 }
 
 #[test]
@@ -146,10 +146,40 @@ fn risk_scoring_bounded_0_to_99_and_enforces_threshold() {
         high.score()
     );
 
-    let err = engine
-        .generate_safe_command("sudo rm -rf /tmp/x", ShellDialect::Bash)
-        .unwrap_err();
-    assert!(matches!(err, AbaloneError::RiskThresholdExceeded { .. }));
+    let denied = engine
+        .check("sudo rm -rf /tmp/x", ShellDialect::Bash)
+        .unwrap();
+    assert!(!denied.allowed);
+    assert!(denied.violations.iter().any(|v| v.rule == "risk_threshold"));
+}
+
+#[test]
+fn acceptance_read_only_policy_checks_command_safety() {
+    let policy = r#"
+        permit(
+            principal,
+            action == Abalone::Action::"execute",
+            resource
+        ) when {
+            ["read_files", "text_output", "system_inspect"].contains(context.intent)
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy).with_max_risk_score(49))
+        .expect("valid spec");
+
+    let allowed = engine
+        .check("ls -la | grep Cargo", ShellDialect::Bash)
+        .unwrap();
+    assert!(allowed.allowed);
+    assert!(allowed.violations.is_empty());
+
+    let delete = engine.check("rm -rf /tmp/x", ShellDialect::Bash).unwrap();
+    assert!(!delete.allowed);
+    assert!(!delete.violations.is_empty());
+
+    let write = engine.check("touch foo.txt", ShellDialect::Sh).unwrap();
+    assert!(!write.allowed);
+    assert!(!write.violations.is_empty());
 }
 
 #[test]
@@ -339,14 +369,6 @@ EOF
     assert!(eval.commands.iter().any(|c| c.program == "diff"));
     assert!(eval.commands.iter().any(|c| c.program == "sort"));
 
-    let approved = permissive
-        .generate_safe_command(script, ShellDialect::Zsh)
-        .unwrap();
-    assert!(approved.command.contains("for f in a.txt b.txt; do"));
-    assert!(approved.command.contains("case \"$MODE\" in"));
-    assert!(approved.command.contains("my_fn() {"));
-    assert!(approved.command.contains("<(sort left.txt)"));
-
     // Verify Cedar Action::"syntax" can block loops, process_sub, and heredocs
     let block_syntax = Abalone::from_cedar_policy(
         r#"
@@ -360,4 +382,72 @@ EOF
     let denied = block_syntax.evaluate(script, ShellDialect::Bash).unwrap();
     assert!(!denied.allowed);
     assert!(!denied.syntax_violations.is_empty());
+}
+
+#[test]
+fn dialects_and_canonical_ir_round_trip() {
+    assert_eq!(IR_VERSION, 2);
+
+    // Strict POSIX dialects reject bash extensions
+    for d in [ShellDialect::Sh, ShellDialect::Dash, ShellDialect::Ash] {
+        assert!(parse_script("[[ -f foo ]]", d).is_err());
+        assert!(parse_script("cat <<< hello", d).is_err());
+        assert!(parse_script("echo hello | cat", d).is_ok());
+    }
+
+    // Fish rejects POSIX && and $(...) with actionable span errors
+    let fish_err = parse_script("echo hi && ls", ShellDialect::Fish).unwrap_err();
+    assert!(fish_err.span.is_some());
+    assert!(fish_err.message.contains("Fish"));
+    assert!(parse_script("echo hi | cat", ShellDialect::Fish).is_ok());
+
+    // Property-style round-trip: parse -> canonical_serialize -> from_canonical_json
+    let samples = [
+        "echo 'hello world'",
+        "ls -la /tmp | grep foo",
+        "cat input.txt > out.txt && wc -l out.txt",
+        "FOO=bar env",
+    ];
+    for s in samples {
+        let ir = parse_script(s, ShellDialect::Sh).unwrap();
+        let json1 = ir.canonical_serialize();
+        let ir2 = IrProgram::from_canonical_json(&json1).unwrap();
+        assert_eq!(ir, ir2);
+        assert_eq!(json1, ir2.canonical_serialize());
+    }
+}
+
+#[test]
+fn parser_and_checker_never_panic_on_arbitrary_ascii() {
+    let permissive = Abalone::from_cedar_policy(
+        r#"permit(principal, action == Abalone::Action::"execute", resource);"#,
+    )
+    .unwrap();
+
+    let mut seed: u64 = 0x5eed_cafe_1234_5678;
+    let mut next_u8 = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as u8
+    };
+
+    for _ in 0..200 {
+        let len = (next_u8() % 48) as usize + 1;
+        let mut s = String::with_capacity(len);
+        for _ in 0..len {
+            let b = (next_u8() % 95) + 32;
+            s.push(b as char);
+        }
+        for dialect in [
+            ShellDialect::Sh,
+            ShellDialect::Bash,
+            ShellDialect::Zsh,
+            ShellDialect::Dash,
+            ShellDialect::Ash,
+            ShellDialect::Fish,
+        ] {
+            // Neither parsing nor checking may panic on arbitrary ASCII input.
+            let _ = parse_script(&s, dialect);
+            let _ = permissive.check(&s, dialect);
+        }
+    }
 }
