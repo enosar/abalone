@@ -441,13 +441,17 @@ pub(super) fn effects_from_intents(
         .unwrap_or(name);
     let mut effects = Vec::new();
     let mut net_targets = Vec::new();
+    let mut net_targets_seen = HashSet::new();
     let mut net_domains = Vec::new();
+    let mut net_domains_seen = HashSet::new();
     let mut net_ip_addresses = Vec::new();
+    let mut net_ip_addresses_seen = HashSet::new();
     let mut net_ports = Vec::new();
     let mut net_ports_seen = HashSet::new();
     let mut net_bind_ports = Vec::new();
     let mut net_bind_ports_seen = HashSet::new();
     let mut net_operations = Vec::new();
+    let mut net_operations_seen = HashSet::new();
     let mut net_outbound = false;
     let mut net_listen = false;
 
@@ -490,27 +494,27 @@ pub(super) fn effects_from_intents(
                 ports,
             } => {
                 for target in targets {
-                    push_unique(&mut net_targets, target.clone());
+                    push_unique_string(&mut net_targets, &mut net_targets_seen, target);
                 }
                 for domain in domains {
-                    push_unique(&mut net_domains, domain.clone());
+                    push_unique_string(&mut net_domains, &mut net_domains_seen, domain);
                 }
                 for ip in ip_addresses {
-                    push_unique(&mut net_ip_addresses, ip.clone());
+                    push_unique_string(&mut net_ip_addresses, &mut net_ip_addresses_seen, ip);
                 }
                 for &port in ports {
                     if net_ports_seen.insert(port) {
                         net_ports.push(port);
                     }
                 }
-                push_unique(
-                    &mut net_operations,
-                    if matches!(intent, IntentKind::NetworkSend { .. }) {
-                        NetworkOperation::Send
-                    } else {
-                        NetworkOperation::Receive
-                    },
-                );
+                let operation = if matches!(intent, IntentKind::NetworkSend { .. }) {
+                    NetworkOperation::Send
+                } else {
+                    NetworkOperation::Receive
+                };
+                if net_operations_seen.insert(operation) {
+                    net_operations.push(operation);
+                }
                 net_outbound = true;
             }
             IntentKind::DnsResolve {
@@ -519,19 +523,21 @@ pub(super) fn effects_from_intents(
                 ports,
             } => {
                 for domain in domains {
-                    push_unique(&mut net_domains, domain.clone());
-                    push_unique(&mut net_targets, domain.clone());
+                    push_unique_string(&mut net_domains, &mut net_domains_seen, domain);
+                    push_unique_string(&mut net_targets, &mut net_targets_seen, domain);
                 }
                 for ip in ip_addresses {
-                    push_unique(&mut net_ip_addresses, ip.clone());
-                    push_unique(&mut net_targets, ip.clone());
+                    push_unique_string(&mut net_ip_addresses, &mut net_ip_addresses_seen, ip);
+                    push_unique_string(&mut net_targets, &mut net_targets_seen, ip);
                 }
                 for &port in ports {
                     if net_ports_seen.insert(port) {
                         net_ports.push(port);
                     }
                 }
-                push_unique(&mut net_operations, NetworkOperation::Resolve);
+                if net_operations_seen.insert(NetworkOperation::Resolve) {
+                    net_operations.push(NetworkOperation::Resolve);
+                }
                 net_outbound = true;
             }
             IntentKind::NetworkListen { ports } => {
@@ -540,7 +546,9 @@ pub(super) fn effects_from_intents(
                         net_bind_ports.push(port);
                     }
                 }
-                push_unique(&mut net_operations, NetworkOperation::Listen);
+                if net_operations_seen.insert(NetworkOperation::Listen) {
+                    net_operations.push(NetworkOperation::Listen);
+                }
                 net_listen = true;
             }
             IntentKind::ProcessControl { targets, signal } => {
@@ -634,6 +642,14 @@ pub(super) fn effects_from_intents(
 
     let _ = flags;
     effects
+}
+
+fn push_unique_string(values: &mut Vec<String>, seen: &mut HashSet<String>, value: &str) {
+    if !seen.contains(value) {
+        let owned = value.to_string();
+        seen.insert(owned.clone());
+        values.push(owned);
+    }
 }
 
 #[cfg(test)]
@@ -738,5 +754,85 @@ mod tests {
             assert!(cmd.affected_paths().is_empty(), "{script}");
             assert_eq!(cmd.redirects[0].kind, RedirectKind::DupOut, "{script}");
         }
+    }
+
+    #[test]
+    fn network_effects_preserve_order_and_deduplicate_many_destinations() {
+        let mut intents = Vec::new();
+        let mut expected_targets = Vec::new();
+        let mut expected_domains = Vec::new();
+        let mut expected_ips = Vec::new();
+
+        for index in 0..64 {
+            let target = format!("https://host{index}.example/path");
+            let domain = format!("host{index}.example");
+            let ip = format!("10.0.1.{index}");
+            intents.push(IntentKind::NetworkSend {
+                targets: vec![target.clone(), target.clone()],
+                domains: vec![domain.clone(), domain.clone()],
+                ip_addresses: vec![ip.clone(), ip.clone()],
+                ports: vec![443, 443],
+            });
+            expected_targets.push(target);
+            expected_domains.push(domain.clone());
+            expected_ips.push(ip.clone());
+            if index % 4 == 0 {
+                intents.push(IntentKind::NetworkReceive {
+                    targets: vec!["https://host0.example/path".to_string()],
+                    domains: vec!["host0.example".to_string()],
+                    ip_addresses: vec!["10.0.1.0".to_string()],
+                    ports: vec![443],
+                });
+            }
+            if index % 5 == 0 {
+                intents.push(IntentKind::DnsResolve {
+                    domains: vec![domain.clone(), domain],
+                    ip_addresses: vec![ip.clone(), ip],
+                    ports: vec![53, 53],
+                });
+                expected_targets.push(format!("host{index}.example"));
+                expected_targets.push(format!("10.0.1.{index}"));
+            }
+        }
+        intents.push(IntentKind::NetworkListen {
+            ports: vec![8443, 8443],
+        });
+
+        let effects = effects_from_intents("curl", None, false, &intents, &[], &[], &[]);
+        let Effect::Network {
+            targets,
+            domains,
+            ip_addresses,
+            ports,
+            operations,
+            outbound,
+            listen,
+        } = effects
+            .iter()
+            .find(|effect| matches!(effect, Effect::Network { .. }))
+            .expect("expected network effect")
+        else {
+            unreachable!();
+        };
+        assert_eq!(effects.len(), 2);
+        assert_eq!(targets, &expected_targets);
+        assert_eq!(domains, &expected_domains);
+        assert_eq!(ip_addresses, &expected_ips);
+        assert_eq!(ports, &vec![443, 53]);
+        assert_eq!(
+            operations,
+            &vec![
+                NetworkOperation::Send,
+                NetworkOperation::Receive,
+                NetworkOperation::Resolve,
+                NetworkOperation::Listen,
+            ]
+        );
+        assert!(*outbound);
+        assert!(*listen);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::PortBind { ports } if ports.as_slice() == [8443]
+        )));
     }
 }

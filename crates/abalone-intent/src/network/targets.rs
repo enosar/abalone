@@ -1,4 +1,5 @@
 //! Network target parsing, classification, and target collection.
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::str::FromStr;
 
@@ -219,6 +220,9 @@ pub(super) struct TargetCollector {
     pub(super) domains: Vec<String>,
     pub(super) ip_addresses: Vec<String>,
     pub(super) ports: Vec<u16>,
+    targets_seen: HashSet<String>,
+    domains_seen: HashSet<String>,
+    ip_addresses_seen: HashSet<String>,
 }
 
 impl TargetCollector {
@@ -228,21 +232,32 @@ impl TargetCollector {
             domains: Vec::new(),
             ip_addresses: Vec::new(),
             ports: Vec::new(),
+            targets_seen: HashSet::new(),
+            domains_seen: HashSet::new(),
+            ip_addresses_seen: HashSet::new(),
         }
     }
 
     pub(super) fn add_host(&mut self, host: &str) {
         if let Some((kind, value)) = classify_host(host) {
             match kind {
-                NetworkTargetKind::IpAddress => push_unique(&mut self.ip_addresses, value),
-                NetworkTargetKind::Domain => push_unique(&mut self.domains, value),
+                NetworkTargetKind::IpAddress => {
+                    push_unique_host(&mut self.ip_addresses, &mut self.ip_addresses_seen, value);
+                }
+                NetworkTargetKind::Domain => {
+                    push_unique_host(&mut self.domains, &mut self.domains_seen, value);
+                }
                 _ => {}
             }
         }
     }
 
     pub(super) fn add_target(&mut self, raw: &str) {
-        push_unique(&mut self.targets, raw.to_string());
+        if !self.targets_seen.contains(raw) {
+            let value = raw.to_string();
+            self.targets_seen.insert(value.clone());
+            self.targets.push(value);
+        }
     }
 
     pub(super) fn add_url(&mut self, raw: &str) {
@@ -304,5 +319,57 @@ impl TargetCollector {
                 self.add_host(authority);
             }
         }
+    }
+}
+
+fn push_unique_host(values: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
+    // `network/mod.rs` still appends normalized hosts directly in its DNS path,
+    // so reconcile the membership set whenever the vector grew externally.
+    if values.len() != seen.len() {
+        seen.extend(values.iter().cloned());
+    }
+    if !seen.contains(&value) {
+        seen.insert(value.clone());
+        values.push(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_collector_preserves_order_and_deduplicates_many_hosts() {
+        let mut collector = TargetCollector::new();
+        let mut expected_targets = Vec::new();
+        let mut expected_domains = Vec::new();
+        let mut expected_ips = Vec::new();
+
+        for index in 0..64 {
+            let target = format!("https://host{index}.example/resource");
+            let domain = format!("host{index}.example");
+            let ip = format!("10.0.0.{index}");
+
+            collector.add_target(&target);
+            collector.add_host(&format!("Host{index}.Example."));
+            collector.add_host(&ip);
+
+            collector.add_target(&target);
+            collector.add_host(&domain);
+            collector.add_host(&ip);
+
+            expected_targets.push(target);
+            expected_domains.push(domain);
+            expected_ips.push(ip);
+        }
+
+        // Simulate the direct normalized-host append in `network/mod.rs`.
+        collector.domains.push("external.example".to_string());
+        collector.add_host("EXTERNAL.example");
+        expected_domains.push("external.example".to_string());
+
+        assert_eq!(collector.targets, expected_targets);
+        assert_eq!(collector.domains, expected_domains);
+        assert_eq!(collector.ip_addresses, expected_ips);
     }
 }

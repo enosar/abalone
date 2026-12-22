@@ -5085,3 +5085,132 @@ fn review16_round18_fix_rows() {
     );
     assert!(!all_actions.contains("alice"), "{all_actions}");
 }
+
+#[test]
+fn review16_round19_fix_rows() {
+    // SSH config comments containing '=' do not split keyword/value.
+    for script in [
+        "ssh -o 'HostName actual.example # route=prod' alias",
+        "ssh -o 'HostName=actual.example # route=prod' alias",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"actual.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(!domains.iter().any(|d| d.contains("route")), "{domains:?}");
+    }
+    let forward_comment = lower(
+        "ssh -o 'LocalForward 8080 db.example:5432 # route=internal' bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &forward_comment.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"db.example".to_string()), "{domains:?}");
+    assert!(
+        domains.contains(&"bastion.example".to_string()),
+        "{domains:?}"
+    );
+    let ports = cmd.affected_ports();
+    assert!(ports.contains(&8080), "{ports:?}");
+    assert!(ports.contains(&5432), "{ports:?}");
+    assert!(ports.contains(&22), "{ports:?}");
+
+    // Curl expanded connect-to preserves statically known backend fields.
+    for script in [
+        "curl --expand-connect-to '{{h:url}}:443:backend.example:8443' https://front.example/",
+        "curl --expand-connect-to='{{h:url}}:443:backend.example:8443' https://front.example/",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"backend.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        let ports = cmd.affected_ports();
+        assert!(ports.contains(&8443), "{script}: {ports:?}");
+        assert!(ports.contains(&443), "{script}: {ports:?}");
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+    }
+
+    // Aria2c -l log alias writes file, separated and attached.
+    for script in [
+        "aria2c -l aria.log https://files.example/file",
+        "aria2c -laria.log https://files.example/file",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.affected_paths().contains(&"aria.log".to_string()),
+            "{script}"
+        );
+        assert!(cmd.has_file_write());
+    }
+    let aria_stdout = lower("aria2c -l - https://files.example/file", ShellDialect::Sh);
+    assert!(!aria_stdout.intents[0]
+        .affected_paths()
+        .contains(&"-".to_string()));
+
+    // Curl remote-name state is snapshotted per URL.
+    let remote_first = lower(
+        "curl --remote-name-all https://files.example/first --no-remote-name-all https://files.example/second",
+        ShellDialect::Sh,
+    );
+    let paths = remote_first.intents[0].affected_paths();
+    assert!(paths.contains(&"first".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"second".to_string()), "{paths:?}");
+    let remote_second = lower(
+        "curl --no-remote-name-all https://files.example/first --remote-name-all https://files.example/second",
+        ShellDialect::Sh,
+    );
+    let paths = remote_second.intents[0].affected_paths();
+    assert!(paths.contains(&"second".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"first".to_string()), "{paths:?}");
+
+    // Curl short cluster terminates at ':' and ignores trailing characters.
+    let cluster = lower(
+        "curl https://a.example/a -s:o- -O https://b.example/b",
+        ShellDialect::Sh,
+    );
+    let cmd = &cluster.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(paths.contains(&"b".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"o-".to_string()), "{paths:?}");
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"a.example".to_string()), "{domains:?}");
+    assert!(domains.contains(&"b.example".to_string()), "{domains:?}");
+
+    // Curl --output-dir applies to URL-list remote-name writes.
+    let url_list = lower(
+        "curl --output-dir downloads --url @urls.txt",
+        ShellDialect::Sh,
+    );
+    let cmd = &url_list.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(
+        cmd.affected_paths().contains(&"downloads/.".to_string()),
+        "{:?}",
+        cmd.affected_paths()
+    );
+
+    // HTTPie sole uppercase positional is a destination, not a method.
+    let http_upper = lower("http LOCALHOST", ShellDialect::Sh);
+    let domains = http_upper.intents[0].network_domains();
+    assert!(domains.contains(&"localhost".to_string()), "{domains:?}");
+    let http_method = lower("http GET LOCALHOST", ShellDialect::Sh);
+    let domains = http_method.intents[0].network_domains();
+    assert!(domains.contains(&"localhost".to_string()), "{domains:?}");
+    let http_post = lower("http POST https://files.example/", ShellDialect::Sh);
+    let domains = http_post.intents[0].network_domains();
+    assert!(
+        domains.contains(&"files.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(!domains.contains(&"post".to_string()), "{domains:?}");
+}

@@ -523,6 +523,8 @@ fn is_curl_url_list_operand(value: &str) -> bool {
 
 /// Split a curl short-option cluster at `:` transfer separators, stopping at
 /// value-taking options because the rest of the argument is their value.
+/// A `:` separator ends the cluster immediately; any remaining characters are
+/// ignored and never consume the following argument.
 struct CurlShortClusterParts<'a> {
     rest: &'a str,
 }
@@ -542,7 +544,7 @@ impl<'a> CurlShortClusterParts<'a> {
         for (index, ch) in self.rest.char_indices() {
             if ch == ':' {
                 let chunk = &self.rest[..index];
-                self.rest = &self.rest[index + 1..];
+                self.rest = "";
                 return Some((chunk, true));
             }
             if crate::network::short_option_takes_arg("curl", ch) {
@@ -563,12 +565,18 @@ enum CurlOutput {
     Null,
 }
 
+struct CurlUrl {
+    value: String,
+    remote_all: bool,
+}
+
 #[derive(Default)]
 struct CurlSegment {
-    urls: Vec<String>,
+    urls: Vec<CurlUrl>,
     outputs: Vec<CurlOutput>,
     output_dir: Option<String>,
     remote_all: bool,
+    url_list_write: bool,
     write_out: Option<String>,
     write_out_unresolved: bool,
 }
@@ -586,7 +594,10 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
         if arg == "--" {
             for value in &raw_args[i + 1..] {
                 if !value.is_empty() {
-                    current.urls.push(value.clone());
+                    current.urls.push(CurlUrl {
+                        value: value.clone(),
+                        remote_all: current.remote_all,
+                    });
                 }
             }
             break;
@@ -616,9 +627,12 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     if let Some(value) = value {
                         let resolved = resolve_curl_value(value, expanded, &variables);
                         if is_curl_url_list_operand(&resolved.value) {
-                            push_download_target(&mut auxiliary, ".", false);
+                            current.url_list_write = true;
                         } else if !resolved.value.is_empty() {
-                            current.urls.push(resolved.value);
+                            current.urls.push(CurlUrl {
+                                value: resolved.value,
+                                remote_all: current.remote_all,
+                            });
                         }
                     }
                     i += consumed;
@@ -787,13 +801,17 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             continue;
         }
         if !arg.is_empty() {
-            current.urls.push(arg.clone());
+            current.urls.push(CurlUrl {
+                value: arg.clone(),
+                remote_all: current.remote_all,
+            });
         }
         i += 1;
     }
     if !current.urls.is_empty()
         || !current.outputs.is_empty()
         || current.remote_all
+        || current.url_list_write
         || current.write_out.is_some()
     {
         segments.push(current);
@@ -1668,8 +1686,19 @@ pub(super) fn download_output_target_details(
     match name {
         "curl" => {
             let (segments, auxiliary) = scan_curl_segments(raw_args);
-            targets.extend(auxiliary);
             let mut path_budget = JoinedPathBudget::default();
+            for segment in &segments {
+                if segment.url_list_write {
+                    push_joined_output(
+                        ".",
+                        segment.output_dir.as_deref(),
+                        false,
+                        &mut path_budget,
+                        &mut targets,
+                    );
+                }
+            }
+            targets.extend(auxiliary);
             for segment in segments {
                 let output_dir = segment.output_dir.as_deref();
                 for output in &segment.outputs {
@@ -1682,11 +1711,10 @@ pub(super) fn download_output_target_details(
                         Some(CurlOutput::File(_)) => false,
                         Some(CurlOutput::RemoteName) => true,
                         Some(CurlOutput::Null) => false,
-                        None if segment.remote_all => true,
-                        None => false,
+                        None => url.remote_all,
                     };
                     if derived_from_url {
-                        let file = derive_download_target_name(url);
+                        let file = derive_download_target_name(&url.value);
                         push_joined_output(&file, output_dir, true, &mut path_budget, &mut targets);
                     }
                 }
@@ -1759,7 +1787,7 @@ pub(super) fn download_output_target_details(
                 name,
                 raw_args,
                 &["--log", "--save-session", "--save-cookies"],
-                &[],
+                &['l'],
                 &[],
                 &[],
                 &[],
@@ -4916,5 +4944,209 @@ mod tests {
                 append: false,
             }]
         );
+    }
+
+    #[test]
+    fn curl_remote_name_state_snapshots_per_url() {
+        for (items, expected) in [
+            (
+                &[
+                    "--remote-name-all",
+                    "https://files.example/report",
+                    "--no-remote-name-all",
+                    "https://files.example/other",
+                ][..],
+                vec!["report"],
+            ),
+            (
+                &[
+                    "--no-remote-name-all",
+                    "https://files.example/report",
+                    "--remote-name-all",
+                    "https://files.example/other",
+                ][..],
+                vec!["other"],
+            ),
+            (
+                &[
+                    "https://files.example/report",
+                    "--remote-name-all",
+                    "https://files.example/other",
+                ][..],
+                vec!["other"],
+            ),
+            (
+                &[
+                    "--remote-name-all",
+                    "https://files.example/first",
+                    "--next",
+                    "https://files.example/second",
+                ][..],
+                vec!["first"],
+            ),
+            (
+                &[
+                    "--remote-name-all",
+                    "https://files.example/first",
+                    "--no-remote-name-all",
+                    "https://files.example/second",
+                    "--next",
+                    "--remote-name-all",
+                    "https://files.example/third",
+                ][..],
+                vec!["first", "third"],
+            ),
+        ] {
+            let raw = args(items);
+            let details = download_output_target_details("curl", &raw);
+            let paths: Vec<String> = details.iter().map(|target| target.path.clone()).collect();
+            let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
+            assert_eq!(paths, expected, "{items:?}");
+
+            let script = format!("curl {}", items.join(" "));
+            let lowered = lower(&script);
+            assert_eq!(lowered.intents[0].affected_paths(), expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn curl_cluster_colon_ignores_remaining_characters() {
+        let raw = args(&["https://a.example/a", "-s:o-", "-O", "https://b.example/b"]);
+        assert_eq!(
+            download_output_target_details("curl", &raw),
+            vec![DownloadOutputTarget {
+                path: "b".to_string(),
+                append: false,
+            }]
+        );
+        let lowered = lower("curl https://a.example/a -s:o- -O https://b.example/b");
+        let paths = lowered.intents[0].affected_paths();
+        assert_eq!(paths, vec!["b".to_string()]);
+        assert!(!paths.contains(&"o-".to_string()));
+        assert!(!paths.contains(&".".to_string()));
+
+        let before = args(&["https://files.example/a", "-sO:", "https://files.example/b"]);
+        assert_eq!(
+            download_output_target_details("curl", &before),
+            vec![DownloadOutputTarget {
+                path: "a".to_string(),
+                append: false,
+            }]
+        );
+
+        let attached_write_out = args(&["-w%output{a:b}", "https://files.example/report"]);
+        assert_eq!(
+            download_output_target_details("curl", &attached_write_out),
+            vec![DownloadOutputTarget {
+                path: "a:b".to_string(),
+                append: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn curl_url_list_write_joins_output_dir() {
+        for (items, expected) in [
+            (
+                &["--output-dir", "downloads", "--url", "@urls.txt"][..],
+                "downloads/.",
+            ),
+            (
+                &["--output-dir", "downloads/", "--url=@urls.txt"][..],
+                "downloads/.",
+            ),
+            (
+                &["--url", "@-", "--output-dir", "downloads"][..],
+                "downloads/.",
+            ),
+            (&["--output-dir", "/", "--url", "@urls.txt"][..], "/."),
+        ] {
+            let raw = args(items);
+            assert_eq!(
+                download_output_target_details("curl", &raw),
+                vec![DownloadOutputTarget {
+                    path: expected.to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+            let script = format!("curl {}", items.join(" "));
+            let lowered = lower(&script);
+            let paths = lowered.intents[0].affected_paths();
+            assert_eq!(paths, vec![expected.to_string()], "{script}");
+            assert!(!paths.contains(&".".to_string()), "{script}");
+        }
+
+        let huge = "d".repeat(CURL_JOINED_PATH_MAX_BYTES + 1);
+        let bounded = download_output_target_details(
+            "curl",
+            &args(&["--output-dir", huge.as_str(), "--url", "@urls.txt"]),
+        );
+        assert_eq!(
+            bounded,
+            vec![DownloadOutputTarget {
+                path: ".".to_string(),
+                append: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn aria2c_short_log_alias_records_auxiliary_write() {
+        for items in [
+            &["--log", "aria.log", "https://files.example/report"][..],
+            &["-l", "aria.log", "https://files.example/report"][..],
+            &["-laria.log", "https://files.example/report"][..],
+            &[
+                "-l",
+                "aria.log",
+                "--log",
+                "aria.log",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--log",
+                "aria.log",
+                "-laria.log",
+                "https://files.example/report",
+            ][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("aria2c", &args(items)),
+                vec![
+                    DownloadOutputTarget {
+                        path: "aria.log".to_string(),
+                        append: false,
+                    },
+                    DownloadOutputTarget {
+                        path: "report".to_string(),
+                        append: false,
+                    },
+                ],
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &["-l", "-", "https://files.example/report"][..],
+            &["-l-", "https://files.example/report"][..],
+            &["--log", "-", "https://files.example/report"][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("aria2c", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "report".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        let lowered = lower("aria2c -l aria.log https://files.example/report");
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&"aria.log".to_string()), "{paths:?}");
+        let stdout = lower("aria2c -l - https://files.example/report");
+        let paths = stdout.intents[0].affected_paths();
+        assert!(!paths.contains(&"-".to_string()), "{paths:?}");
     }
 }

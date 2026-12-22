@@ -261,10 +261,11 @@ impl CommandIntent {
     #[must_use]
     pub fn network_targets(&self) -> Vec<String> {
         let mut targets = Vec::new();
+        let mut seen = HashSet::new();
         for eff in &self.effects {
             if let Effect::Network { targets: ts, .. } = eff {
                 for t in ts {
-                    if !targets.contains(t) {
+                    if seen.insert(t.as_str()) {
                         targets.push(t.clone());
                     }
                 }
@@ -277,10 +278,11 @@ impl CommandIntent {
     #[must_use]
     pub fn network_domains(&self) -> Vec<String> {
         let mut domains = Vec::new();
+        let mut seen = HashSet::new();
         for eff in &self.effects {
             if let Effect::Network { domains: ds, .. } = eff {
                 for d in ds {
-                    if !domains.contains(d) {
+                    if seen.insert(d.as_str()) {
                         domains.push(d.clone());
                     }
                 }
@@ -293,6 +295,7 @@ impl CommandIntent {
     #[must_use]
     pub fn network_ip_addresses(&self) -> Vec<String> {
         let mut ips = Vec::new();
+        let mut seen = HashSet::new();
         for eff in &self.effects {
             if let Effect::Network {
                 ip_addresses: addrs,
@@ -300,7 +303,7 @@ impl CommandIntent {
             } = eff
             {
                 for addr in addrs {
-                    if !ips.contains(addr) {
+                    if seen.insert(addr.as_str()) {
                         ips.push(addr.clone());
                     }
                 }
@@ -313,6 +316,7 @@ impl CommandIntent {
     #[must_use]
     pub fn network_operations(&self) -> Vec<NetworkOperation> {
         let mut ops = Vec::new();
+        let mut seen = HashSet::new();
         for eff in &self.effects {
             if let Effect::Network {
                 operations: eff_ops,
@@ -320,7 +324,7 @@ impl CommandIntent {
             } = eff
             {
                 for &op in eff_ops {
-                    if !ops.contains(&op) {
+                    if seen.insert(op) {
                         ops.push(op);
                     }
                 }
@@ -400,5 +404,78 @@ impl CommandIntent {
             ));
         }
         actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network_command(effects: Vec<Effect>) -> CommandIntent {
+        CommandIntent {
+            program: "curl".to_string(),
+            family: CoreutilFamily::External,
+            intents: Vec::new(),
+            flavor: EnvironmentFlavor::Auto,
+            delegated_program: None,
+            effects,
+            flags: Vec::new(),
+            positional_args: Vec::new(),
+            env_keys: Vec::new(),
+            redirects: Vec::new(),
+            variables_used: Vec::new(),
+            has_command_sub: false,
+            in_pipeline: false,
+            in_conditional: false,
+            in_subshell: false,
+            in_background: false,
+        }
+    }
+
+    #[test]
+    fn network_accessors_preserve_order_and_deduplicate_across_effects() {
+        let mut effects = Vec::new();
+        let mut expected_targets = Vec::new();
+        let mut expected_domains = Vec::new();
+        let mut expected_ips = Vec::new();
+
+        for index in 0..64 {
+            let target = format!("https://host{index}.example/");
+            let domain = format!("host{index}.example");
+            let ip = format!("10.0.2.{index}");
+            effects.push(Effect::Network {
+                targets: vec![target.clone(), target.clone()],
+                domains: vec![domain.clone(), domain.clone()],
+                ip_addresses: vec![ip.clone(), ip.clone()],
+                ports: vec![443, 443],
+                operations: vec![NetworkOperation::Send, NetworkOperation::Send],
+                outbound: true,
+                listen: false,
+            });
+            expected_targets.push(target);
+            expected_domains.push(domain);
+            expected_ips.push(ip);
+            if index % 8 == 0 {
+                effects.push(Effect::Network {
+                    targets: vec!["https://host0.example/".to_string()],
+                    domains: vec!["host0.example".to_string()],
+                    ip_addresses: vec!["10.0.2.0".to_string()],
+                    ports: vec![443],
+                    operations: vec![NetworkOperation::Resolve, NetworkOperation::Send],
+                    outbound: true,
+                    listen: false,
+                });
+            }
+        }
+
+        let command = network_command(effects);
+        assert_eq!(command.network_targets(), expected_targets);
+        assert_eq!(command.network_domains(), expected_domains);
+        assert_eq!(command.network_ip_addresses(), expected_ips);
+        assert_eq!(
+            command.network_operations(),
+            vec![NetworkOperation::Send, NetworkOperation::Resolve]
+        );
+        assert_eq!(command.affected_ports(), vec![443]);
     }
 }

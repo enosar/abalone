@@ -373,6 +373,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--ftp-user",
             "--ftp-passwd",
             "--checksum",
+            "-l",
             "--log",
             "--save-session",
             "--load-cookies",
@@ -524,7 +525,7 @@ pub(crate) fn short_option_takes_arg(name: &str, ch: char) -> bool {
                 | 'B'
                 | 'i'
         ),
-        "aria2c" => matches!(ch, 'o' | 'd' | 'i' | 's' | 'x' | 'j'),
+        "aria2c" => matches!(ch, 'o' | 'd' | 'i' | 's' | 'x' | 'j' | 'l'),
         "ssh" | "mosh" => matches!(
             ch,
             'p' | 'i'
@@ -1278,32 +1279,24 @@ fn cluster_takes_next(name: &str, arg: &str) -> bool {
     false
 }
 
-/// Walk a curl short-option cluster, calling `on_separator` for each `:`
-/// transfer separator encountered before any value-taking option consumes the
-/// remainder of the argument. Returns whether the final cluster segment
-/// consumes the following argument as its option value.
+/// Walk a curl short-option cluster, calling `on_separator` when a `:`
+/// transfer separator is encountered before any value-taking option consumes
+/// the remainder of the argument. Curl stops parsing the cluster at that
+/// separator, ignoring any remaining characters and consuming no next
+/// argument. Returns whether the cluster consumes the following argument as
+/// its option value.
 fn walk_curl_short_cluster(arg: &str, on_separator: &mut dyn FnMut()) -> bool {
-    let mut rest = arg.strip_prefix('-').unwrap_or(arg);
-    loop {
-        if rest.is_empty() {
+    let rest = arg.strip_prefix('-').unwrap_or(arg);
+    for (index, ch) in rest.char_indices() {
+        if ch == ':' {
+            on_separator();
             return false;
         }
-        let mut split = None;
-        for (index, ch) in rest.char_indices() {
-            if ch == ':' {
-                split = Some(index);
-                break;
-            }
-            if short_option_takes_arg("curl", ch) {
-                return rest[index + ch.len_utf8()..].is_empty();
-            }
+        if short_option_takes_arg("curl", ch) {
+            return rest[index + ch.len_utf8()..].is_empty();
         }
-        let Some(index) = split else {
-            return false;
-        };
-        on_separator();
-        rest = &rest[index + 1..];
     }
+    false
 }
 
 fn protocol_default_port(protocol: &str) -> Option<u16> {
@@ -1598,7 +1591,6 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
         value_flags_for(name)
     };
     let mut out = Vec::new();
-    let mut skip_http_method = is_http_tool(name);
     let mut i = 0;
     while i < raw_args.len() {
         let raw_arg = &raw_args[i];
@@ -1610,13 +1602,7 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
             raw_arg.as_str()
         };
         if arg == "--" {
-            let mut values = raw_args[i + 1..].iter();
-            if let Some(first) = values.next() {
-                if !(skip_http_method && is_http_method_token(first)) {
-                    out.push(first.as_str());
-                }
-            }
-            for value in values {
+            for value in &raw_args[i + 1..] {
                 out.push(value.as_str());
             }
             break;
@@ -1633,15 +1619,11 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
             i += if takes_next { 2 } else { 1 };
             continue;
         }
-        if skip_http_method {
-            skip_http_method = false;
-            if is_http_method_token(raw_arg) {
-                i += 1;
-                continue;
-            }
-        }
         out.push(raw_arg.as_str());
         i += 1;
+    }
+    if is_http_tool(name) && out.len() > 1 && is_http_method_token(out[0]) {
+        out.remove(0);
     }
     out
 }
@@ -1794,6 +1776,107 @@ pub(super) fn scheme_default_port(name: &str, raw_args: &[String]) -> Option<u16
     }
 }
 
+fn split_curl_connect_to_fields(spec: &str) -> Vec<&str> {
+    let bytes = spec.as_bytes();
+    let mut fields = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                brace_depth += 1;
+                index += 2;
+                continue;
+            }
+            b'}' if bytes.get(index + 1) == Some(&b'}') && brace_depth > 0 => {
+                brace_depth -= 1;
+                index += 2;
+                continue;
+            }
+            b'[' if brace_depth == 0 => bracket_depth += 1,
+            b']' if brace_depth == 0 => bracket_depth = bracket_depth.saturating_sub(1),
+            b':' if brace_depth == 0 && bracket_depth == 0 => {
+                fields.push(&spec[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    fields.push(&spec[start..]);
+    fields
+}
+
+fn static_connect_to_host(field: &str) -> Option<String> {
+    let field = field.trim();
+    if field.is_empty() {
+        return None;
+    }
+    let (host_part, _) = authority_host_part(field);
+    if host_part.contains("{{") || host_part.contains("}}") {
+        return None;
+    }
+    let host = strip_host_brackets(host_part)?;
+    super::targets::classify_host(host).map(|_| host.to_string())
+}
+
+fn static_connect_to_port(field: &str) -> Option<u16> {
+    let field = field.trim();
+    if field.is_empty() || field.contains("{{") || field.contains("}}") {
+        return None;
+    }
+    field.parse::<u16>().ok()
+}
+
+fn format_connect_to_host(host: Option<&str>) -> String {
+    match host {
+        Some(host) if host.contains(':') => format!("[{host}]"),
+        Some(host) => host.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Recover independently known fields from an unresolved `--connect-to`
+/// expansion (`host:port:connect-to-host:connect-to-port`). Statically known
+/// backend host/port fields are preserved in a normalized spec alongside the
+/// generic unresolved marker endpoint so neither evidence is lost. Placeholder
+/// text (including unresolved userinfo or credentials) is never copied into
+/// the recovered specs.
+fn curl_connect_to_specs(resolved: &CurlExpansion, source: &str) -> Vec<String> {
+    if !resolved.unresolved {
+        return vec![resolved.value.clone()];
+    }
+    let mut specs = Vec::new();
+    let parsed = [resolved.value.as_str(), source]
+        .into_iter()
+        .find_map(|value| {
+            let fields = split_curl_connect_to_fields(value);
+            (fields.len() == 4).then(|| {
+                (
+                    static_connect_to_host(fields[0]),
+                    static_connect_to_port(fields[1]),
+                    static_connect_to_host(fields[2]),
+                    static_connect_to_port(fields[3]),
+                )
+            })
+        });
+    if let Some((host1, port1, host2, port2)) = parsed {
+        if host1.is_some() || port1.is_some() || host2.is_some() || port2.is_some() {
+            specs.push(format!(
+                "{}:{}:{}:{}",
+                format_connect_to_host(host1.as_deref()),
+                port1.map(|port| port.to_string()).unwrap_or_default(),
+                format_connect_to_host(host2.as_deref()),
+                port2.map(|port| port.to_string()).unwrap_or_default(),
+            ));
+        }
+    }
+    specs.push("unknown.invalid:443:unknown.invalid:443".to_string());
+    specs
+}
+
 pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Vec<String>) {
     let value_flags = value_flags_for("curl");
     let mut resolves = Vec::new();
@@ -1822,11 +1905,7 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
         }
         if let Some(value) = arg.strip_prefix("--connect-to=") {
             let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-            if resolved.unresolved {
-                connect_tos.push("unknown.invalid:443:unknown.invalid:443".to_string());
-            } else {
-                connect_tos.push(resolved.value);
-            }
+            connect_tos.extend(curl_connect_to_specs(&resolved, value));
             i += 1;
             continue;
         }
@@ -1839,10 +1918,8 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
                     } else {
                         resolves.push(resolved.value);
                     }
-                } else if resolved.unresolved {
-                    connect_tos.push("unknown.invalid:443:unknown.invalid:443".to_string());
                 } else {
-                    connect_tos.push(resolved.value);
+                    connect_tos.extend(curl_connect_to_specs(&resolved, value));
                 }
             }
             i += 2;
@@ -3566,6 +3643,220 @@ mod tests {
                 "{gateway}: {:?}",
                 analysis.targets
             );
+        }
+    }
+
+    #[test]
+    fn curl_expand_connect_to_unresolved_preserves_known_backend_fields() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for raw in [
+            args(&[
+                "--expand-connect-to",
+                "{{h:url}}:443:backend.example:8443",
+                "https://front.example",
+            ]),
+            args(&[
+                "--expand-connect-to={{h:url}}:443:backend.example:8443",
+                "https://front.example",
+            ]),
+        ] {
+            let (_, connect_tos) = curl_connection_overrides(&raw);
+            assert!(
+                connect_tos
+                    .iter()
+                    .any(|spec| { spec.contains("backend.example") && spec.ends_with(":8443") }),
+                "{raw:?}: {connect_tos:?}"
+            );
+            assert!(
+                connect_tos
+                    .iter()
+                    .any(|spec| spec.contains("unknown.invalid")),
+                "{raw:?}: {connect_tos:?}"
+            );
+            assert!(
+                connect_tos.iter().all(|spec| !spec.contains("h:url")),
+                "{raw:?}: {connect_tos:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"backend.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.contains(&"backend.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+        }
+
+        let port_only = args(&[
+            "--expand-connect-to",
+            "front.example:443:{{h:url}}:8443",
+            "https://front.example",
+        ]);
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &port_only,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.ports.contains(&8443), "{:?}", analysis.ports);
+        assert!(analysis.domains.contains(&"unknown.invalid".to_string()));
+        assert!(analysis
+            .domains
+            .iter()
+            .all(|domain| !domain.contains("h:url")));
+
+        let credentialed = args(&[
+            "--expand-connect-to",
+            "front.example:443:{{u:url}}@backend.example:8443",
+            "https://front.example",
+        ]);
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &credentialed,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.domains.contains(&"backend.example".to_string()));
+        assert!(analysis.ports.contains(&8443));
+        assert!(analysis.domains.contains(&"unknown.invalid".to_string()));
+        assert!(analysis
+            .domains
+            .iter()
+            .all(|domain| !domain.contains("u:url")));
+        assert!(analysis
+            .targets
+            .iter()
+            .all(|target| !target.contains("u:url")));
+    }
+
+    #[test]
+    fn curl_cluster_colon_ignores_trailing_characters() {
+        let mut separators = 0usize;
+        assert!(!walk_curl_short_cluster("-s:o-", &mut || {
+            separators += 1;
+        }));
+        assert_eq!(separators, 1);
+        assert!(!walk_curl_short_cluster("-s:o:", &mut || {
+            separators += 1;
+        }));
+        assert_eq!(separators, 2);
+        assert!(!walk_curl_short_cluster("-sO:", &mut || {
+            separators += 1;
+        }));
+        assert_eq!(separators, 3);
+        assert!(!walk_curl_short_cluster("-w:", &mut || {
+            separators += 1;
+        }));
+        assert_eq!(separators, 3);
+        assert!(walk_curl_short_cluster("-w", &mut || {
+            separators += 1;
+        }));
+        assert_eq!(separators, 3);
+
+        let raw = args(&[
+            "--proto-default",
+            "https",
+            "first.example/a",
+            "-s:o-",
+            "second.example/b",
+        ]);
+        assert_eq!(
+            curl_positional_destination_values(&raw),
+            vec![
+                ("first.example/a".to_string(), Some(443)),
+                ("second.example/b".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn aria2c_short_log_alias_takes_value() {
+        assert!(short_option_takes_arg("aria2c", 'l'));
+        assert!(value_flags_for("aria2c").contains(&"-l"));
+        let raw = args(&["-l", "aria.log", "https://files.example/report"]);
+        let candidates = candidate_target_args("aria2c", &raw);
+        assert_eq!(candidates, vec!["https://files.example/report"]);
+        let inline = args(&["-laria.log", "https://files.example/report"]);
+        let candidates = candidate_target_args("aria2c", &inline);
+        assert_eq!(candidates, vec!["https://files.example/report"]);
+    }
+
+    #[test]
+    fn httpie_sole_uppercase_operand_is_a_destination() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for name in ["http", "https", "xh"] {
+            for raw in [
+                args(&["LOCALHOST"]),
+                args(&["--", "LOCALHOST"]),
+                args(&["GET", "LOCALHOST"]),
+                args(&["--", "GET", "LOCALHOST"]),
+            ] {
+                let analysis =
+                    analyze_network(name, &[], &[], &raw, &[NetworkOperation::Send], None);
+                assert_eq!(
+                    analysis.domains,
+                    vec!["localhost".to_string()],
+                    "{name}: {raw:?}"
+                );
+                assert!(
+                    analysis
+                        .targets
+                        .iter()
+                        .any(|target| target.eq_ignore_ascii_case("LOCALHOST")),
+                    "{name}: {raw:?}: {:?}",
+                    analysis.targets
+                );
+                assert!(
+                    analysis
+                        .targets
+                        .iter()
+                        .all(|target| !target.eq_ignore_ascii_case("GET")),
+                    "{name}: {raw:?}: {:?}",
+                    analysis.targets
+                );
+            }
+
+            let post = analyze_network(
+                name,
+                &[],
+                &[],
+                &args(&["POST", "https://files.example/report"]),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(
+                post.domains,
+                vec!["files.example".to_string()],
+                "{name}: POST"
+            );
+            assert!(post
+                .targets
+                .contains(&"https://files.example/report".to_string()));
+            assert!(post
+                .targets
+                .iter()
+                .all(|target| !target.eq_ignore_ascii_case("POST")));
         }
     }
 }

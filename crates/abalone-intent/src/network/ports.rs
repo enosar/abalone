@@ -1026,24 +1026,17 @@ fn tokenize_ssh_config_value(value: &str) -> Vec<String> {
 }
 
 fn split_ssh_option(spec: &str) -> Option<(&str, Vec<String>)> {
-    let spec = spec.trim();
-    if let Some((key, value)) = spec.split_once('=') {
-        let key = key.trim();
-        if key.is_empty() {
-            return None;
-        }
-        let tokens = tokenize_ssh_config_value(value.trim());
-        if tokens.is_empty() || tokens.iter().all(|token| token.is_empty()) {
-            return None;
-        }
-        return Some((key, tokens));
-    }
-    let split_at = spec.find(char::is_whitespace)?;
-    let key = spec[..split_at].trim();
-    if key.is_empty() {
+    let spec = spec.trim_start();
+    let key_end = spec
+        .find(|ch: char| ch.is_whitespace() || ch == '=')
+        .unwrap_or(spec.len());
+    let key = &spec[..key_end];
+    if key.is_empty() || key.starts_with('#') {
         return None;
     }
-    let tokens = tokenize_ssh_config_value(spec[split_at..].trim());
+    let rest = spec[key_end..].trim_start();
+    let value = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    let tokens = tokenize_ssh_config_value(value);
     if tokens.is_empty() || tokens.iter().all(|token| token.is_empty()) {
         return None;
     }
@@ -1625,5 +1618,85 @@ mod tests {
             ssh_forward_ports(&quoted_forward),
             (vec![8080], vec![5432], vec!["db.example".to_string()])
         );
+    }
+
+    #[test]
+    fn ssh_config_equals_in_comments_does_not_split_keyword() {
+        for spec in [
+            "HostName=actual.example # route=prod",
+            "HostName actual.example # route=prod",
+            "HostName = actual.example # route=prod",
+            "HostName =actual.example # route=prod",
+        ] {
+            assert_eq!(
+                ssh_option_value(spec, "hostname"),
+                Some("actual.example".to_string()),
+                "{spec}"
+            );
+            let raw = args(&["-o", spec, "alias"]);
+            assert_eq!(ssh_config_hostnames(&raw), vec!["actual.example"], "{spec}");
+            assert_eq!(ssh_transport_port(&raw), 22, "{spec}");
+        }
+        assert_eq!(
+            ssh_option_value(
+                "HostName=\"actual.example#literal\" # route=prod",
+                "hostname"
+            ),
+            Some("actual.example#literal".to_string())
+        );
+        assert_eq!(
+            ssh_option_value("HostName actual.example#literal # route=prod", "hostname"),
+            Some("actual.example#literal".to_string())
+        );
+        assert_eq!(ssh_option_value("HostName # route=prod", "hostname"), None);
+        assert_eq!(ssh_option_port("Port=2222 # route=prod"), Some(2222));
+        assert_eq!(ssh_option_port("Port 2222 # route=prod"), Some(2222));
+        assert_eq!(ssh_option_port("Port = 2222 # route=prod"), Some(2222));
+    }
+
+    #[test]
+    fn ssh_config_equals_in_comments_preserves_forwarding() {
+        for spec in [
+            "LocalForward 8080 db.example:5432 # route=internal",
+            "LocalForward=8080 db.example:5432 # route=internal",
+            "LocalForward = 8080 db.example:5432 # route=internal",
+        ] {
+            assert!(ssh_option_is_forward(spec), "{spec}");
+            let raw = args(&["-o", spec, "bastion.example"]);
+            assert_eq!(
+                ssh_forward_ports(&raw),
+                (vec![8080], vec![5432], vec!["db.example".to_string()]),
+                "{spec}"
+            );
+            assert_eq!(ssh_transport_port(&raw), 22, "{spec}");
+        }
+        for spec in [
+            "RemoteForward 9000 localhost:22 # route=internal",
+            "RemoteForward=9000 localhost:22 # route=internal",
+            "RemoteForward = 9000 localhost:22 # route=internal",
+        ] {
+            assert!(ssh_option_is_forward(spec), "{spec}");
+            let raw = args(&["-o", spec, "bastion.example"]);
+            assert_eq!(
+                ssh_forward_ports(&raw),
+                (vec![9000], vec![22], vec!["localhost".to_string()]),
+                "{spec}"
+            );
+            assert_eq!(ssh_transport_port(&raw), 22, "{spec}");
+        }
+        for spec in [
+            "DynamicForward 1080 # route=internal",
+            "DynamicForward=1080 # route=internal",
+            "DynamicForward = 1080 # route=internal",
+        ] {
+            assert!(ssh_option_is_forward(spec), "{spec}");
+            let raw = args(&["-o", spec, "bastion.example"]);
+            assert_eq!(
+                ssh_forward_ports(&raw),
+                (vec![1080], vec![], vec![]),
+                "{spec}"
+            );
+            assert_eq!(ssh_transport_port(&raw), 22, "{spec}");
+        }
     }
 }
