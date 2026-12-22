@@ -1421,6 +1421,19 @@ fn strip_vault_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn cargo_short_cluster_value_next(arg: &str) -> bool {
+    if !arg.starts_with('-') || arg.starts_with("--") || arg.len() <= 1 {
+        return false;
+    }
+    let short = &arg[1..];
+    for (offset, ch) in short.char_indices() {
+        if matches!(ch, 'Z' | 'C') {
+            return offset + ch.len_utf8() >= short.len();
+        }
+    }
+    false
+}
+
 fn cargo_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
     let mut index = 0usize;
     while index < raw_args.len() {
@@ -1436,10 +1449,11 @@ fn cargo_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
         }
         if arg.starts_with('-') && arg != "-" {
             let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-            if matches!(
+            if (matches!(
                 flag,
                 "-C" | "-Z" | "--manifest-path" | "--config" | "--color"
-            ) && !arg.contains('=')
+            ) && !arg.contains('='))
+                || cargo_short_cluster_value_next(arg)
             {
                 index += 2;
             } else {
@@ -1493,6 +1507,16 @@ fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
                     "--registry" | "--config" | "--manifest-path" | "--color" | "-Z" | "-C"
                 ) && !arg.contains('=')
                 {
+                    filtered.push(arg.clone());
+                    if let Some(value) = raw_args.get(index + 1) {
+                        filtered.push(value.clone());
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    continue;
+                }
+                if cargo_short_cluster_value_next(arg) {
                     filtered.push(arg.clone());
                     if let Some(value) = raw_args.get(index + 1) {
                         filtered.push(value.clone());

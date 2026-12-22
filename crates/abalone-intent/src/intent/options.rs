@@ -115,11 +115,38 @@ pub(super) fn rewrite_output_targets(
                     .any(|arg| arg == "--fix" || arg.starts_with("--fix="))
             {
                 let mut added = false;
-                for target in positional {
-                    if !target.starts_with('-') || target == "-" {
-                        push_unique_string(&mut targets, &mut targets_seen, target);
-                        added = true;
+                let mut i = 0usize;
+                while i < raw_args.len() {
+                    let arg = &raw_args[i];
+                    if arg == "--" {
+                        for target in &raw_args[i + 1..] {
+                            push_unique_string(&mut targets, &mut targets_seen, target);
+                            added = true;
+                        }
+                        break;
                     }
+                    let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+                    if matches!(
+                        flag,
+                        "--sarif-file"
+                            | "--config-file"
+                            | "-c"
+                            | "--exclude"
+                            | "-x"
+                            | "--profile"
+                            | "-p"
+                            | "--project-dir"
+                    ) {
+                        i += if arg.contains('=') { 1 } else { 2 };
+                        continue;
+                    }
+                    if arg.starts_with('-') && arg != "-" {
+                        i += 1;
+                        continue;
+                    }
+                    push_unique_string(&mut targets, &mut targets_seen, arg);
+                    added = true;
+                    i += 1;
                 }
                 if !added {
                     push_unique_string(&mut targets, &mut targets_seen, ".");
@@ -178,18 +205,32 @@ pub(super) fn rewrite_output_targets(
                     if !value.is_empty() && (literal_dash || value != "-") {
                         push_unique_string(&mut targets, &mut targets_seen, value);
                     }
-                } else if short_output && arg == "-o" {
-                    if let Some(value) = raw_args.get(i + 1) {
-                        if value != "-" {
-                            push_unique_string(&mut targets, &mut targets_seen, value);
+                } else if short_output
+                    && arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg.len() > 1
+                {
+                    let cluster = &arg[1..];
+                    if let Some(position) = cluster.find('o') {
+                        let rest = &cluster[position + 1..];
+                        let value = if let Some(value) = rest.strip_prefix('=') {
+                            Some(value)
+                        } else if !rest.is_empty() {
+                            Some(rest)
+                        } else {
+                            raw_args.get(i + 1).map(String::as_str)
+                        };
+                        if let Some(value) = value {
+                            if !value.is_empty() && value != "-" {
+                                push_unique_string(&mut targets, &mut targets_seen, value);
+                            }
                         }
-                    }
-                    i += 2;
-                    continue;
-                } else if short_output && arg.starts_with("-o") && arg.len() > 2 {
-                    let value = &arg[2..];
-                    if value != "-" {
-                        push_unique_string(&mut targets, &mut targets_seen, value);
+                        i += if rest.is_empty() && !arg.ends_with('=') {
+                            2
+                        } else {
+                            1
+                        };
+                        continue;
                     }
                 }
                 i += 1;

@@ -8568,6 +8568,7 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
         "vault kv put secret/creds 'password=pa$$@TOKENMARKER'",
         "cargo login TOKENMARKER",
         "cargo login --registry private TOKENMARKER",
+        "cargo +nightly -vZ unstable-options login TOKENMARKER",
         "cargo publish --token TOKENMARKER",
         "pnpm config set //registry.npmjs.org/:_authToken TOKENMARKER",
     ] {
@@ -8654,6 +8655,8 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
     for (script, target) in [
         ("ansible-lint --fix playbook.yml", "playbook.yml"),
         ("ansible-lint --fix", "."),
+        ("ansible-lint --fix --sarif-file report.sarif", "."),
+        ("bandit -qo report.json src.py", "report.json"),
         (
             "ansible-lint --sarif-file report.sarif playbook.yml",
             "report.sarif",
