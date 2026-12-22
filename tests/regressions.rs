@@ -6532,4 +6532,82 @@ fn review16_round28_fix_rows() {
         "{domains:?}"
     );
     assert!(!domains.iter().any(|d| d.contains("extra")));
+    assert!(!domains.contains(&"b.example".to_string()), "{domains:?}");
+    assert!(!malformed_connect.intents[0].affected_ports().contains(&2));
+}
+
+#[test]
+fn review16_round29_fix_rows() {
+    // Apostrophes inside double-quoted parameter modifiers stay literal.
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh, ShellDialect::Sh] {
+        assert!(parse_script("echo \"${v:-don't}\"", dialect).is_ok());
+        assert!(parse_script("echo \"${v:-a'b}\"", dialect).is_ok());
+    }
+
+    // Multipart comma-separated files and header attributes emit reads.
+    let multi_form = lower(
+        "curl -F 'files=@first.txt,second.txt' https://example.org",
+        ShellDialect::Sh,
+    );
+    let reads = intent_reads(&multi_form.intents[0]);
+    assert!(reads.contains(&"first.txt".to_string()), "{reads:?}");
+    assert!(reads.contains(&"second.txt".to_string()), "{reads:?}");
+    assert!(!reads
+        .iter()
+        .any(|target| target.contains("first.txt,second.txt")));
+    let header_attr = lower(
+        "curl -F 'submit=OK;headers=@headers.txt' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&header_attr.intents[0]).contains(&"headers.txt".to_string()));
+
+    // Expanded variable assignment resolves file source; env defaults conditional.
+    let expanded_var = lower(
+        "curl --variable spec=body@report.txt --expand-variable '{{spec}}' --expand-data-raw '{{body}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&expanded_var.intents[0]).contains(&"report.txt".to_string()));
+    let env_default = lower(
+        "curl --variable '%BODY@report.txt' --expand-data-raw '{{BODY}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&env_default.intents[0]).contains(&"report.txt".to_string()));
+    let env_plain = lower(
+        "curl --variable '%BODY' --expand-data-raw '{{BODY}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(!intent_reads(&env_plain.intents[0]).contains(&"report.txt".to_string()));
+
+    // Header file indirection emits reads; literals and stdin excluded.
+    for (script, expected) in [
+        ("curl -H @headers.txt https://example.org", "headers.txt"),
+        (
+            "curl --header @headers.txt https://example.org",
+            "headers.txt",
+        ),
+        (
+            "curl --proxy-header @proxy.txt https://example.org",
+            "proxy.txt",
+        ),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(
+            intent_reads(&lowered.intents[0]).contains(&expected.to_string()),
+            "{script}: {:?}",
+            intent_reads(&lowered.intents[0])
+        );
+    }
+    for script in [
+        "curl -H 'X-Test: literal' https://example.org",
+        "curl -H @- https://example.org",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let reads = intent_reads(&lowered.intents[0]);
+        assert!(
+            !reads
+                .iter()
+                .any(|target| target == "-" || target.contains("X-Test")),
+            "{script}: {reads:?}"
+        );
+    }
 }

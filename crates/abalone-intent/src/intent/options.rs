@@ -324,30 +324,29 @@ impl CurlVariables {
     }
 
     /// Return the named file read by a `name@file` variable assignment.
-    /// Literal `name=value` assignments, environment imports, and stdin
-    /// (`name@-`) do not read a named file.
+    /// A leading `%` marks an environment fallback: the default file is read
+    /// when the variable is unset, so record it conservatively. Expanded
+    /// assignments are resolved as a whole before finding the separator.
+    /// Literal `name=value` assignments, environment imports without a default,
+    /// and stdin (`name@-`) do not read a named file.
     fn file_source(&self, assignment: &str, expanded: bool) -> Option<String> {
-        if assignment.starts_with('%') {
-            return None;
+        if !expanded {
+            let path = curl_variable_file_path(assignment)?;
+            return Some(path.to_string());
         }
-        let name_end = curl_variable_name_end(assignment);
-        if name_end == 0 {
-            return None;
-        }
-        let raw_path = assignment[name_end..].strip_prefix('@')?;
-        let path = if expanded {
-            let expansion = self.resolve(raw_path);
-            if expansion.unresolved {
+        let resolved = self.resolve(assignment);
+        if let Some(path) = curl_variable_file_path(&resolved.value) {
+            if resolved.unresolved && path.contains("{{") {
                 return Some(".".to_string());
             }
-            expansion.value
-        } else {
-            raw_path.to_string()
-        };
-        if path.is_empty() || path == "-" {
-            return None;
+            return Some(path.to_string());
         }
-        Some(path)
+        if resolved.unresolved && curl_variable_file_path(assignment).is_some() {
+            // Expansion overflow can collapse the resolved assignment before
+            // its separator; retain the conservative file read.
+            return Some(".".to_string());
+        }
+        None
     }
 
     fn resolve(&self, input: &str) -> CurlExpansion {
@@ -482,6 +481,16 @@ fn curl_variable_assignment_name(assignment: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+fn curl_variable_file_path(assignment: &str) -> Option<&str> {
+    let assignment = assignment.strip_prefix('%').unwrap_or(assignment);
+    let name_end = curl_variable_name_end(assignment);
+    if name_end == 0 {
+        return None;
+    }
+    let path = assignment[name_end..].strip_prefix('@')?;
+    (!path.is_empty() && path != "-").then_some(path)
+}
+
 fn curl_variable_ranged_base(name: &str) -> Option<&str> {
     let open = name.find('[')?;
     let base = &name[..open];
@@ -593,20 +602,110 @@ fn curl_url_query_read_path(value: &str) -> Option<&str> {
     (!path.is_empty() && path != "-").then_some(path)
 }
 
-fn curl_form_read_path(value: &str) -> Option<&str> {
-    let (_, content) = value.split_once('=')?;
-    let rest = content
-        .strip_prefix('@')
-        .or_else(|| content.strip_prefix('<'))?;
-    let path = rest.split(';').next().unwrap_or(rest);
-    (!path.is_empty() && path != "-").then_some(path)
+fn curl_form_split_top_level(text: &str, delimiter: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        if !quoted && ch == delimiter {
+            parts.push(&text[start..index]);
+            start = index + ch.len_utf8();
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Strip curl form double quotes and backslash escapes from a filename or
+/// attribute value.
+fn curl_form_unquote(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\\', '"']) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else if ch != '"' {
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn push_curl_form_reads(value: &str, reads: &mut Vec<String>) {
+    let Some((_, content)) = value.split_once('=') else {
+        return;
+    };
+    let mut parts = curl_form_split_top_level(content, ';').into_iter();
+    let Some(first) = parts.next() else {
+        return;
+    };
+    if let Some(rest) = first.strip_prefix('@') {
+        for item in curl_form_split_top_level(rest, ',') {
+            let path = curl_form_unquote(item.trim());
+            push_curl_read_path(reads, path.as_ref());
+        }
+    } else if let Some(rest) = first.strip_prefix('<') {
+        let path = curl_form_unquote(rest.trim());
+        push_curl_read_path(reads, path.as_ref());
+    }
+    for attribute in parts {
+        let Some((name, raw_value)) = attribute.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("headers") {
+            continue;
+        }
+        let value = curl_form_unquote(raw_value.trim());
+        if let Some(path) = value.strip_prefix('@') {
+            push_curl_read_path(reads, path);
+        }
+    }
 }
 
 fn curl_form_unresolved_may_read(value: &str) -> bool {
     let Some((_, content)) = value.split_once('=') else {
         return true;
     };
-    content.starts_with('@') || content.starts_with('<') || content.starts_with("{{")
+    let parts = curl_form_split_top_level(content, ';');
+    let Some(first) = parts.first() else {
+        return true;
+    };
+    if first.starts_with('@') || first.starts_with('<') || first.starts_with("{{") {
+        return true;
+    }
+    for attribute in parts.iter().skip(1) {
+        let Some((name, raw_value)) = attribute.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("headers") {
+            continue;
+        }
+        let value = curl_form_unquote(raw_value.trim());
+        if value.starts_with('@') || value.starts_with("{{") {
+            return true;
+        }
+    }
+    false
 }
 
 fn curl_unresolved_could_start_with_at(value: &str) -> bool {
@@ -623,6 +722,12 @@ fn push_curl_file_read(reads: &mut Vec<String>, value: &str) {
     // `-T -` and `-T .` (nonblocking stdin) do not read a named file.
     if value != "." {
         push_curl_read_path(reads, value);
+    }
+}
+
+fn push_curl_header_read(reads: &mut Vec<String>, value: &str) {
+    if let Some(path) = value.strip_prefix('@') {
+        push_curl_read_path(reads, path);
     }
 }
 
@@ -897,11 +1002,27 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                                     if curl_form_unresolved_may_read(&resolved.value) {
                                         push_curl_read_path(&mut current.reads, ".");
                                     }
-                                } else if let Some(path) = curl_form_read_path(&resolved.value) {
-                                    push_curl_read_path(&mut current.reads, path);
+                                } else {
+                                    push_curl_form_reads(&resolved.value, &mut current.reads);
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                    i += consumed;
+                    continue;
+                }
+                "header" | "proxy-header" => {
+                    let (value, consumed) = long_option_operand(raw_args, i, inline_value);
+                    if let Some(value) = value {
+                        let resolved = resolve_curl_value(value, expanded, &variables);
+                        if resolved.unresolved {
+                            if curl_unresolved_could_start_with_at(&resolved.value) {
+                                // The expansion may become an `@file` header list.
+                                push_curl_read_path(&mut current.reads, ".");
+                            }
+                        } else {
+                            push_curl_header_read(&mut current.reads, &resolved.value);
                         }
                     }
                     i += consumed;
@@ -968,7 +1089,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                         current.outputs.push(CurlOutput::RemoteName);
                         continue;
                     }
-                    if ch == 'T' || ch == 'd' || ch == 'F' {
+                    if ch == 'T' || ch == 'd' || ch == 'F' || ch == 'H' {
                         let rest: String = chars.collect();
                         let value = if rest.is_empty() {
                             consumes_next = true;
@@ -984,11 +1105,8 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                                         current.reads.push(path.to_string());
                                     }
                                 }
-                                'F' => {
-                                    if let Some(path) = curl_form_read_path(&value) {
-                                        push_curl_read_path(&mut current.reads, path);
-                                    }
-                                }
+                                'F' => push_curl_form_reads(&value, &mut current.reads),
+                                'H' => push_curl_header_read(&mut current.reads, &value),
                                 _ => {}
                             }
                         }
@@ -6471,6 +6589,305 @@ mod tests {
         let literal = lower(
             "curl --url-query field=@query.txt --form-string field=@upload.txt https://files.example/",
         );
+        assert!(
+            literal.intents[0].affected_paths().is_empty(),
+            "{:?}",
+            literal.intents[0].affected_paths()
+        );
+    }
+
+    #[test]
+    fn curl_form_operands_parse_quoted_lists_and_header_files() {
+        for (items, expected) in [
+            (
+                &["-F", "files=@first.txt,second.txt"][..],
+                &["first.txt", "second.txt"][..],
+            ),
+            (
+                &["--form", "files=@first.txt,second.txt"][..],
+                &["first.txt", "second.txt"][..],
+            ),
+            (
+                &["-Ffiles=@first.txt,second.txt"][..],
+                &["first.txt", "second.txt"][..],
+            ),
+            (
+                &[
+                    "--variable",
+                    "a=first.txt",
+                    "--variable",
+                    "b=second.txt",
+                    "--expand-form",
+                    "files=@{{a}},{{b}}",
+                ][..],
+                &["first.txt", "second.txt"][..],
+            ),
+            (
+                &["--form", "files=@\"first;part.txt\""][..],
+                &["first;part.txt"][..],
+            ),
+            (
+                &["--form", "files=@\"first,part.txt\",second.txt"][..],
+                &["first,part.txt", "second.txt"][..],
+            ),
+            (
+                &["--form", "submit=OK;headers=@headers.txt"][..],
+                &["headers.txt"][..],
+            ),
+            (
+                &[
+                    "-F",
+                    "field=@report.txt;filename=other.txt;type=text/plain;headers=@headers.txt",
+                ][..],
+                &["report.txt", "headers.txt"][..],
+            ),
+            (
+                &["--form", "field=<\"content;part.txt\";type=text/plain"][..],
+                &["content;part.txt"][..],
+            ),
+            (
+                &["-F", "files=@first.txt,-,second.txt"][..],
+                &["first.txt", "second.txt"][..],
+            ),
+        ] {
+            assert_eq!(
+                curl_input_read_paths(&args(items)),
+                expected
+                    .iter()
+                    .map(|path| (*path).to_string())
+                    .collect::<Vec<_>>(),
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &["--form-string", "submit=OK;headers=@headers.txt"][..],
+            &["--expand-form-string", "files=@first.txt,second.txt"][..],
+            &["--form", "submit=OK;headers=@-"][..],
+            &[
+                "--form",
+                "submit=OK;filename=@notfile.txt;type=@nottype.txt",
+            ][..],
+            &["--form", "field=literal@report.txt"][..],
+            &["-F", "files=@-"][..],
+            &["-F", "field=<-"][..],
+            &["--form", "field=@"][..],
+            &["--form", "field=@;type=text/plain"][..],
+        ] {
+            assert!(
+                curl_input_read_paths(&args(items)).is_empty(),
+                "{items:?}: {:?}",
+                curl_input_read_paths(&args(items))
+            );
+        }
+
+        let lowered = lower(
+            "curl -F 'files=@first.txt,second.txt' -F 'submit=OK;headers=@headers.txt' https://files.example/",
+        );
+        let command = &lowered.intents[0];
+        for expected in ["first.txt", "second.txt", "headers.txt"] {
+            assert!(
+                command.affected_paths().contains(&expected.to_string()),
+                "{expected}: {:?}",
+                command.affected_paths()
+            );
+            assert!(
+                command.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileRead { paths } if paths.contains(&expected.to_string())
+                )),
+                "{expected}: {:?}",
+                command.effects
+            );
+        }
+    }
+
+    #[test]
+    fn curl_expanded_and_environment_default_variable_sources_emit_reads() {
+        for (items, expected) in [
+            (
+                &[
+                    "--variable",
+                    "spec=body@report.txt",
+                    "--expand-variable",
+                    "{{spec}}",
+                    "--expand-data-raw",
+                    "{{body}}",
+                ][..],
+                &["report.txt"][..],
+            ),
+            (
+                &[
+                    "--variable",
+                    "spec=body@report.txt",
+                    "--expand-variable={{spec}}",
+                ][..],
+                &["report.txt"][..],
+            ),
+            (&["--variable", "%BODY@report.txt"][..], &["report.txt"][..]),
+            (
+                &[
+                    "--variable",
+                    "spec=%BODY@report.txt",
+                    "--expand-variable",
+                    "{{spec}}",
+                ][..],
+                &["report.txt"][..],
+            ),
+            (
+                &[
+                    "--variable",
+                    "%BODY@report.txt",
+                    "--expand-variable",
+                    "%BODY@report.txt",
+                ][..],
+                &["report.txt"][..],
+            ),
+        ] {
+            assert_eq!(
+                curl_input_read_paths(&args(items)),
+                expected
+                    .iter()
+                    .map(|path| (*path).to_string())
+                    .collect::<Vec<_>>(),
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &["--variable", "spec=body@-", "--expand-variable", "{{spec}}"][..],
+            &[
+                "--variable",
+                "spec=literal",
+                "--expand-variable",
+                "{{spec}}",
+            ][..],
+            &[
+                "--variable",
+                "spec=body=literal",
+                "--expand-variable",
+                "{{spec}}",
+            ][..],
+            &[
+                "--variable",
+                "spec=body=@report.txt",
+                "--expand-variable",
+                "{{spec}}",
+            ][..],
+            &["--variable", "%BODY@-"][..],
+            &["--variable", "%BODY=literal"][..],
+            &["--variable", "%BODY"][..],
+            &["--expand-variable", "{{missing}}"][..],
+        ] {
+            assert!(
+                curl_input_read_paths(&args(items)).is_empty(),
+                "{items:?}: {:?}",
+                curl_input_read_paths(&args(items))
+            );
+        }
+
+        let lowered = lower(
+            "curl --variable spec=body@report.txt --expand-variable '{{spec}}' --expand-data-raw '{{body}}' https://files.example/",
+        );
+        assert_eq!(
+            lowered.intents[0].affected_paths(),
+            vec!["report.txt".to_string()]
+        );
+        assert!(lowered.intents[0].effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileRead { paths } if paths.contains(&"report.txt".to_string())
+        )));
+
+        let env_default = lower(
+            "curl --variable '%BODY@report.txt' --expand-data-raw '{{BODY}}' https://files.example/",
+        );
+        assert!(
+            env_default.intents[0]
+                .affected_paths()
+                .contains(&"report.txt".to_string()),
+            "{:?}",
+            env_default.intents[0].affected_paths()
+        );
+    }
+
+    #[test]
+    fn curl_header_file_operands_emit_reads() {
+        for (items, expected) in [
+            (&["--header", "@headers.txt"][..], "headers.txt"),
+            (&["--header=@headers.txt"][..], "headers.txt"),
+            (&["-H", "@headers.txt"][..], "headers.txt"),
+            (&["-H@headers.txt"][..], "headers.txt"),
+            (&["-sH", "@headers.txt"][..], "headers.txt"),
+            (&["-sH@headers.txt"][..], "headers.txt"),
+            (&["--proxy-header", "@proxy.txt"][..], "proxy.txt"),
+            (&["--proxy-header=@proxy.txt"][..], "proxy.txt"),
+            (&["--expand-header", "@headers.txt"][..], "headers.txt"),
+            (&["--expand-header=@headers.txt"][..], "headers.txt"),
+            (&["--expand-proxy-header", "@proxy.txt"][..], "proxy.txt"),
+            (
+                &["--variable", "h=headers.txt", "--expand-header", "@{{h}}"][..],
+                "headers.txt",
+            ),
+            (
+                &["--variable", "h=@headers.txt", "--expand-header", "{{h}}"][..],
+                "headers.txt",
+            ),
+        ] {
+            assert_eq!(
+                curl_input_read_paths(&args(items)),
+                vec![expected.to_string()],
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &["--header", "X-Test: value"][..],
+            &["--header", "X-Test: user@example.com"][..],
+            &["--header", "X@=literal"][..],
+            &["-H", "Accept: */*"][..],
+            &["-H", "@-"][..],
+            &["--proxy-header", "@-"][..],
+            &["--header", "@"][..],
+            &[
+                "--variable",
+                "h=headers.txt",
+                "--expand-header",
+                "X-Test: {{h}}",
+            ][..],
+            &["--expand-header", "literal"][..],
+        ] {
+            assert!(
+                curl_input_read_paths(&args(items)).is_empty(),
+                "{items:?}: {:?}",
+                curl_input_read_paths(&args(items))
+            );
+        }
+
+        // Unresolved expanded headers that could become `@file` fail closed.
+        assert_eq!(
+            curl_input_read_paths(&args(&["--expand-header", "@{{missing}}"])),
+            vec![".".to_string()]
+        );
+        assert_eq!(
+            curl_input_read_paths(&args(&["--expand-header", "{{missing}}"])),
+            vec![".".to_string()]
+        );
+
+        let lowered = lower(
+            "curl -H @headers.txt --proxy-header=@proxy.txt -sH@extra.txt https://files.example/",
+        );
+        let command = &lowered.intents[0];
+        for expected in ["headers.txt", "proxy.txt", "extra.txt"] {
+            assert!(
+                command.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileRead { paths } if paths.contains(&expected.to_string())
+                )),
+                "{expected}: {:?}",
+                command.effects
+            );
+        }
+        let literal = lower("curl -H 'X-Test: user@example.com' https://files.example/");
         assert!(
             literal.intents[0].affected_paths().is_empty(),
             "{:?}",

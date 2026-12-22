@@ -1352,7 +1352,7 @@ fn heredoc_delimiter_is_quoted(raw: &str, word: &IrWord) -> Result<bool, ParseEr
             b'$' => {
                 let look = skip_line_continuations(raw, i + 1)?;
                 if bytes.get(look) == Some(&b'{') {
-                    i = skip_braced_param(raw, look + 1);
+                    i = skip_braced_param(raw, look + 1, false)?;
                 } else {
                     i = look;
                 }
@@ -1370,14 +1370,23 @@ fn heredoc_delimiter_is_quoted(raw: &str, word: &IrWord) -> Result<bool, ParseEr
     Ok(false)
 }
 
-// Return the offset just past a balanced `${...}` expansion whose opening
-// brace is immediately before `start`, mirroring `read_dollar` brace scanning.
-fn skip_braced_param(raw: &str, start: usize) -> usize {
-    let bytes = raw.as_bytes();
+// Scan a `${...}` expansion whose opening brace is immediately before
+// `start`. Returns the offset just past the matching `}` (or the input end when
+// unbalanced) and whether the brace closed. Inside an enclosing double-quoted
+// expansion, single quotes are literal characters rather than quote delimiters;
+// double-quoted spans still protect braces while backslashes escape the next
+// byte in both contexts.
+fn scan_braced_param(
+    input: &str,
+    start: usize,
+    in_double_quotes: bool,
+) -> Result<(usize, bool), ParseError> {
+    let bytes = input.as_bytes();
     let mut i = start;
     let mut depth = 1usize;
     let mut quote = None::<u8>;
     while i < bytes.len() && depth > 0 {
+        charge_parse_work(1)?;
         let b = bytes[i];
         match quote {
             Some(b'\'') => {
@@ -1393,7 +1402,7 @@ fn skip_braced_param(raw: &str, start: usize) -> usize {
                 }
             }
             _ => match b {
-                b'\'' => quote = Some(b'\''),
+                b'\'' if !in_double_quotes => quote = Some(b'\''),
                 b'"' => quote = Some(b'"'),
                 b'\\' => i += 1,
                 b'{' => depth += 1,
@@ -1403,7 +1412,13 @@ fn skip_braced_param(raw: &str, start: usize) -> usize {
         }
         i += 1;
     }
-    i
+    Ok((i, depth == 0))
+}
+
+// Return the offset just past a balanced `${...}` expansion, mirroring
+// `read_dollar` brace scanning.
+fn skip_braced_param(raw: &str, start: usize, in_double_quotes: bool) -> Result<usize, ParseError> {
+    scan_braced_param(raw, start, in_double_quotes).map(|(end, _)| end)
 }
 
 // Perform shell quote removal on a here-document delimiter word. Delimiter
@@ -2144,6 +2159,7 @@ fn read_paren_sub(
                 let mut scan = j;
                 let word_part = loop {
                     while scan >= 2 && bytes[scan - 2] == b'\\' && bytes[scan - 1] == b'\n' {
+                        charge_parse_work(1)?;
                         scan -= 2;
                     }
                     if scan == 0 {
@@ -2151,7 +2167,10 @@ fn read_paren_sub(
                     }
                     match bytes[scan - 1] {
                         b'$' | b'<' | b'>' => break true,
-                        b'(' => scan -= 1,
+                        b'(' => {
+                            charge_parse_work(1)?;
+                            scan -= 1;
+                        }
                         _ => break false,
                     }
                 };
@@ -2555,37 +2574,8 @@ fn read_dollar(
         }
         Some(b'{') => {
             let start = look + 1;
-            let mut j = start;
-            let mut depth = 1usize;
-            let mut quote = None::<u8>;
-            while j < bytes.len() && depth > 0 {
-                charge_parse_work(1)?;
-                let b = bytes[j];
-                match quote {
-                    Some(b'\'') => {
-                        if b == b'\'' {
-                            quote = None;
-                        }
-                    }
-                    Some(b'"') => {
-                        if b == b'\\' {
-                            j += 1;
-                        } else if b == b'"' {
-                            quote = None;
-                        }
-                    }
-                    _ => match b {
-                        b'\'' => quote = Some(b'\''),
-                        b'"' => quote = Some(b'"'),
-                        b'\\' => j += 1,
-                        b'{' => depth += 1,
-                        b'}' => depth -= 1,
-                        _ => {}
-                    },
-                }
-                j += 1;
-            }
-            if depth != 0 {
+            let (j, closed) = scan_braced_param(input, start, in_double_quotes)?;
+            if !closed {
                 return Err(ParseError::new("unterminated `${...}`", Some(i)));
             }
             let body = &input[start..j - 1];
@@ -3869,6 +3859,66 @@ mod tests {
     }
 
     #[test]
+    fn double_quoted_braced_modifier_apostrophe_is_literal() {
+        for dialect in [ShellDialect::Bash, ShellDialect::Zsh, ShellDialect::Sh] {
+            for (script, expected_modifier) in [
+                ("echo \"${v:-don't}\"\n", "don't"),
+                ("echo \"${v:-a'b}\"\n", "a'b"),
+            ] {
+                let program = parse_script(script, dialect)
+                    .unwrap_or_else(|err| panic!("{dialect} should parse {script:?}: {err}"));
+                let command = first_command(&program);
+                assert_eq!(command.args.len(), 1, "{dialect}: {script:?}");
+                assert_eq!(
+                    collect_commands(&program),
+                    vec![vec!["echo".to_string(), "$v".to_string()]],
+                    "{dialect}: {script:?}"
+                );
+                let IrWordPart::DoubleQuoted(quoted_parts) = &command.args[0].parts[0] else {
+                    panic!(
+                        "expected double-quoted arg in {dialect}: {:?}",
+                        command.args[0].parts
+                    );
+                };
+                let IrWordPart::Variable(variable) = &quoted_parts[0] else {
+                    panic!("expected variable expansion in {dialect}: {quoted_parts:?}");
+                };
+                assert_eq!(variable.name, "v");
+                let Some(VarModifier::Default(parts)) = &variable.modifier else {
+                    panic!("expected default modifier in {dialect}: {variable:?}");
+                };
+                let modifier_text: String = parts
+                    .iter()
+                    .map(|part| match part {
+                        IrWordPart::Literal(text) => text.as_str(),
+                        other => panic!("expected literal modifier part, got {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(modifier_text, expected_modifier, "{dialect}: {script:?}");
+                assert!(program
+                    .collect_dynamic_expressions()
+                    .iter()
+                    .any(|expr| matches!(
+                        &expr.kind,
+                        DynamicKind::VariableExpansion { name, has_modifier }
+                            if name == "v" && *has_modifier
+                    )));
+            }
+        }
+
+        // Nested quotes outside double quotes and quoted braces still delimit
+        // expansion content without changing brace depth.
+        for (script, dialect) in [
+            ("echo ${v:-'}'}\n", ShellDialect::Bash),
+            ("echo \"${v:-\"}\"}\"\n", ShellDialect::Bash),
+            ("echo ${v:-'}'}\n", ShellDialect::Sh),
+        ] {
+            parse_script(script, dialect)
+                .unwrap_or_else(|err| panic!("{dialect} should parse {script:?}: {err}"));
+        }
+    }
+
+    #[test]
     fn escaped_leading_dash_preserves_quoted_part() {
         let redirect = first_redirect("echo ok >&\\-report");
         assert_eq!(redirect.kind, RedirectKind::DupOut);
@@ -3904,6 +3954,24 @@ mod tests {
         assert_eq!(redirect.kind, RedirectKind::HereDoc);
         assert_eq!(redirect.target.display_text(), "EOF");
         assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+    }
+
+    #[test]
+    fn paren_substitution_lookbehind_charges_work_budget() {
+        let mut consecutive = String::from("echo $(echo ");
+        consecutive.push_str(&"(".repeat(100_000));
+        let mut continued = String::from("echo $(echo ");
+        for _ in 0..100_000 {
+            continued.push_str("\\\n(");
+        }
+        for (label, script) in [("consecutive", &consecutive), ("continued", &continued)] {
+            let err = parse_script(script, ShellDialect::Bash)
+                .expect_err("unterminated paren substitution must reject within work budget");
+            assert!(
+                err.message.contains("work budget"),
+                "{label}: expected work budget rejection, got {err}"
+            );
+        }
     }
 
     #[test]
