@@ -30,11 +30,11 @@ The 100 commands added beyond the prior curated subset have explicit `CatalogInt
 | --- | --- | --- |
 | Cloud providers, deployment & automation (includes `aws-vault`) | 32 | `ArbitraryExec`, `NetworkSend`, `NetworkReceive` |
 | IaC scanners | 5 | `ReadFiles`, `NetworkSend`, `NetworkReceive` |
-| Secret manager (`ansible-vault`) | 1 | `ReadFiles`, `WriteFiles`; `encrypt_string` preserves `--vault-password-file`/`--output`, filters plaintext and network operands |
+| Secret manager (`ansible-vault`) | 1 | `ReadFiles`, `WriteFiles`; `encrypt_string`/subcommands preserve `--vault-password-file`/`--output` file targets; `encrypt_string` filters plaintext and network operands |
 | Vault CLI (`vault`) | 1 | `NetworkSend`, `NetworkReceive` |
-| Language runtimes, package managers, builders & test tools | 41 | `ArbitraryExec`, `ReadFiles`, `WriteFiles`, `ModifyFiles`, `NetworkSend`, `NetworkReceive`; `poetry config` sensitive operands filtered (including after global `-C`/`-P`/`--directory`/`--project` options) |
+| Language runtimes, package managers, builders & test tools | 41 | `ArbitraryExec`, `ReadFiles`, `WriteFiles`, `ModifyFiles`, `NetworkSend`, `NetworkReceive`; `poetry config`/`publish` sensitive operands filtered (including after global `-C`/`-P`/`--directory`/`--project` options) |
 | Version managers | 5 | `ArbitraryExec`, `ModifyFiles`, `NetworkSend`, `NetworkReceive` |
 | Formatters | 7 | `ReadFiles`, `ModifyFiles`, `WriteFiles` |
 | Dependency/security audit tools | 2 | `ReadFiles`, `NetworkSend`, `NetworkReceive` |
-| Compiler cache (`sccache`) | 1 | `ReadFiles`, `WriteFiles` |
-| Linters & type checkers | 5 | `ReadFiles` plus `WriteFiles` for explicit report destinations (`--output-file`, `--output`, `--cache-dir`, `--junit-xml`/mypy reports, `--out`, bandit `-o`); `pylint --init-hook` adds `ArbitraryExec`; checkov `-o` format is non-file |
+| Compiler cache (`sccache`) | 1 | `ArbitraryExec`, `ReadFiles`, `WriteFiles` |
+| Linters & type checkers | 5 | `ReadFiles` plus `WriteFiles` for explicit report destinations (`--output-file`, `--output`, `--cache-dir`, `--junit-xml`/mypy reports, `--out`, bandit `-o`; mypy `-` is a literal filename); `pylint --init-hook` adds `ArbitraryExec`; checkov `-o` format is non-file |

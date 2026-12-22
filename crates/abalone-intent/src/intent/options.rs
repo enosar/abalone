@@ -107,6 +107,7 @@ pub(super) fn rewrite_output_targets(
                 _ => &[],
             };
             let short_output = name == "bandit";
+            let literal_dash = name == "mypy";
             let mut i = 0usize;
             while i < raw_args.len() {
                 let arg = &raw_args[i];
@@ -115,7 +116,7 @@ pub(super) fn rewrite_output_targets(
                 }
                 if options.contains(&arg.as_str()) {
                     if let Some(value) = raw_args.get(i + 1) {
-                        if value != "-" {
+                        if literal_dash || value != "-" {
                             push_unique_string(&mut targets, &mut targets_seen, value);
                         }
                     }
@@ -126,7 +127,7 @@ pub(super) fn rewrite_output_targets(
                     arg.strip_prefix(option)
                         .and_then(|rest| rest.strip_prefix('='))
                 }) {
-                    if !value.is_empty() && value != "-" {
+                    if !value.is_empty() && (literal_dash || value != "-") {
                         push_unique_string(&mut targets, &mut targets_seen, value);
                     }
                 } else if short_output && arg == "-o" {

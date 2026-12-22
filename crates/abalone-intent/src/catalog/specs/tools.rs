@@ -108,7 +108,7 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
     entries!(35, &[CatalogIntent::ReadFiles, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
         "cargo-audit", "cargo-deny",
     ),
-    entries!(35, &[CatalogIntent::ReadFiles, CatalogIntent::WriteFiles], None, DANGER_NONE;
+    entries!(40, &[CatalogIntent::ArbitraryExec, CatalogIntent::ReadFiles, CatalogIntent::WriteFiles], None, DANGER_NONE;
         "sccache",
     ),
     entries!(35, &[CatalogIntent::ReadFiles], None, DANGER_NONE;

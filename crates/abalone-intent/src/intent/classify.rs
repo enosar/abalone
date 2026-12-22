@@ -1044,36 +1044,46 @@ fn ansible_vault_encrypt_string(raw_args: &[String]) -> bool {
     ansible_vault_subcommand(raw_args).as_deref() == Some("encrypt_string")
 }
 
-fn strip_ansible_vault_sensitive_operands(raw_args: &[String]) -> Vec<String> {
-    if !ansible_vault_encrypt_string(raw_args) {
-        return non_option_operands(raw_args);
+fn push_file_operand(filtered: &mut Vec<String>, value: &str) {
+    if !value.is_empty() && !value.starts_with('-') && !filtered.iter().any(|item| item == value) {
+        filtered.push(value.to_string());
     }
-    let mut filtered = Vec::new();
+}
+
+fn ansible_vault_file_option_operands(raw_args: &[String]) -> Vec<String> {
+    let mut files = Vec::new();
     let mut index = 0usize;
     while index < raw_args.len() {
         let arg = &raw_args[index];
         if arg == "--" {
             break;
         }
-        let takes_next = matches!(arg.as_str(), "--vault-password-file" | "--output");
-        if takes_next {
+        if matches!(arg.as_str(), "--output" | "--vault-password-file") {
             if let Some(value) = raw_args.get(index + 1) {
-                if !value.starts_with('-') {
-                    filtered.push(value.clone());
-                }
+                push_file_operand(&mut files, value);
             }
             index += 2;
             continue;
         }
         if let Some(value) = arg
-            .strip_prefix("--vault-password-file=")
-            .or_else(|| arg.strip_prefix("--output="))
+            .strip_prefix("--output=")
+            .or_else(|| arg.strip_prefix("--vault-password-file="))
         {
-            if !value.is_empty() && !value.starts_with('-') {
-                filtered.push(value.to_string());
-            }
+            push_file_operand(&mut files, value);
         }
         index += 1;
+    }
+    files
+}
+
+fn strip_ansible_vault_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let files = ansible_vault_file_option_operands(raw_args);
+    if ansible_vault_encrypt_string(raw_args) {
+        return files;
+    }
+    let mut filtered = non_option_operands(raw_args);
+    for file in files {
+        push_file_operand(&mut filtered, &file);
     }
     filtered
 }
@@ -1089,7 +1099,11 @@ fn poetry_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
         }
         if arg.starts_with('-') && arg != "-" {
             let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-            if matches!(flag, "-C" | "-P" | "--directory" | "--project") && !arg.contains('=') {
+            if matches!(
+                flag,
+                "-C" | "-P" | "--directory" | "--project" | "--password" | "--token"
+            ) && !arg.contains('=')
+            {
                 index += 2;
             } else {
                 index += 1;
@@ -1122,8 +1136,14 @@ fn strip_poetry_sensitive_operands(raw_args: &[String]) -> Vec<String> {
             index += 1;
             continue;
         }
-        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-        if matches!(flag, "-C" | "-P" | "--directory" | "--project") && !arg.contains('=') {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
+        if matches!(
+            flag,
+            "-C" | "-P" | "--directory" | "--project" | "--password" | "--token"
+        ) && !inline
+        {
             index += 2;
         } else {
             index += 1;

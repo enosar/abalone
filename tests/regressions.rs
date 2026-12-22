@@ -8291,20 +8291,23 @@ fn review60_ansible_vault_network_poetry_global_and_mypy_reports() {
         "{actions}"
     );
 
-    let poetry = lower(
+    for script in [
         "poetry -C project config pypi-token.pypi TOKENMARKER",
-        ShellDialect::Sh,
-    );
-    let cmd = &poetry.intents[0];
-    assert!(
-        cmd.affected_paths()
-            .iter()
-            .all(|path| !path.contains("TOKENMARKER")),
-        "{:?}",
-        cmd.affected_paths()
-    );
-    let actions = cmd.describe_actions().join(" ");
-    assert!(!actions.contains("TOKENMARKER"), "{actions}");
+        "poetry -P project config pypi-token.pypi TOKENMARKER",
+        "poetry publish --password TOKENMARKER",
+    ] {
+        let poetry = lower(script, ShellDialect::Sh);
+        let cmd = &poetry.intents[0];
+        assert!(
+            cmd.affected_paths()
+                .iter()
+                .all(|path| !path.contains("TOKENMARKER")),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains("TOKENMARKER"), "{script}: {actions}");
+    }
 
     let mypy = lower(
         "mypy --linecount-report reports --cobertura-xml-report cov.xml src.py",
@@ -8315,6 +8318,39 @@ fn review60_ansible_vault_network_poetry_global_and_mypy_reports() {
         cmd.intents.iter().any(|intent| matches!(
             intent,
             IntentKind::WriteFiles { targets, .. } if targets.contains(&"reports".to_string()) && targets.contains(&"cov.xml".to_string())
+        )),
+        "{:?}",
+        cmd.intents
+    );
+
+    // sccache wraps a compiler and therefore records arbitrary execution.
+    let sccache = lower("sccache gcc -c example.c", ShellDialect::Sh);
+    let cmd = &sccache.intents[0];
+    assert!(
+        cmd.intents
+            .iter()
+            .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
+        "{:?}",
+        cmd.intents
+    );
+
+    // Inline Ansible Vault output option is preserved.
+    let vault_out = lower(
+        "ansible-vault decrypt --output=plain.yml encrypted.yml",
+        ShellDialect::Sh,
+    );
+    let cmd = &vault_out.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(paths.contains(&"plain.yml".to_string()), "{paths:?}");
+    assert!(paths.contains(&"encrypted.yml".to_string()), "{paths:?}");
+
+    // mypy treats - as a literal JUnit report filename.
+    let mypy_dash = lower("mypy --junit-xml - src.py", ShellDialect::Sh);
+    let cmd = &mypy_dash.intents[0];
+    assert!(
+        cmd.intents.iter().any(|intent| matches!(
+            intent,
+            IntentKind::WriteFiles { targets, .. } if targets.contains(&"-".to_string())
         )),
         "{:?}",
         cmd.intents
