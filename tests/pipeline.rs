@@ -979,27 +979,85 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
         "busybox definitely-not-an-applet file.bin",
         ShellDialect::Sh,
     );
-    assert_eq!(
-        unknown_applet.intents[0].delegated_program.as_deref(),
-        Some("definitely-not-an-applet")
-    );
+    assert_eq!(unknown_applet.intents[0].delegated_program, None);
     assert!(unknown_applet.intents[0].has_unknown());
+    assert!(!unknown_applet.intents[0]
+        .tags()
+        .contains(CommandTag::Encoding));
+
+    // Unknown BusyBox applets do not inherit modeled catalog behavior for the same name.
+    let unknown_git = lower("busybox git status", ShellDialect::Sh);
+    assert!(unknown_git.intents[0].has_unknown());
+    assert!(!unknown_git.intents[0]
+        .tags()
+        .contains(CommandTag::VersionControl));
+    assert!(!unknown_git.intents[0]
+        .tags()
+        .contains(CommandTag::FileOperations));
+
+    // Repeated BusyBox dispatcher operands are consumed iteratively.
+    let repeated_busybox = lower("busybox busybox base64 file.bin", ShellDialect::Sh);
+    assert_eq!(
+        repeated_busybox.intents[0].delegated_program.as_deref(),
+        Some("base64")
+    );
+    assert!(repeated_busybox.intents[0]
+        .tags()
+        .contains(CommandTag::Encoding));
+    let nested_repeated_busybox = lower("env busybox busybox base64 file.bin", ShellDialect::Sh);
+    assert_eq!(
+        nested_repeated_busybox.intents[0]
+            .delegated_program
+            .as_deref(),
+        Some("base64")
+    );
+    assert!(nested_repeated_busybox.intents[0]
+        .tags()
+        .contains(CommandTag::SystemAdministration));
+    assert!(nested_repeated_busybox.intents[0]
+        .tags()
+        .contains(CommandTag::Encoding));
+
+    // Installer mode preserves the original flags and destination.
+    let installer = lower("busybox --install -s /opt/bin", ShellDialect::Sh);
+    assert_eq!(installer.intents[0].delegated_program, None);
+    assert!(installer.intents[0]
+        .flags
+        .contains(&"--install".to_string()));
+    assert!(installer.intents[0]
+        .positional_args
+        .contains(&"/opt/bin".to_string()));
 
     let qualified_echo = lower("/bin/echo hi", ShellDialect::Sh);
     assert_eq!(qualified_echo.intents[0].family, CoreutilFamily::External);
     assert!(!qualified_echo.intents[0]
         .tags()
         .contains(CommandTag::ShellBuiltins));
+    assert!(qualified_echo.intents[0]
+        .tags()
+        .contains(CommandTag::Utilities));
     let bash_print = lower("print hi", ShellDialect::Bash);
     assert_eq!(bash_print.intents[0].family, CoreutilFamily::External);
     assert!(!bash_print.intents[0]
         .tags()
         .contains(CommandTag::ShellBuiltins));
+    assert!(bash_print.intents[0].tags().contains(CommandTag::Utilities));
     let zsh_print = lower("print hi", ShellDialect::Zsh);
     assert_eq!(zsh_print.intents[0].family, CoreutilFamily::ShellBuiltin);
     assert!(zsh_print.intents[0]
         .tags()
         .contains(CommandTag::ShellBuiltins));
+    let bash_which = lower("which ls", ShellDialect::Bash);
+    assert_eq!(bash_which.intents[0].family, CoreutilFamily::External);
+    assert!(bash_which.intents[0].tags().contains(CommandTag::Utilities));
+    assert!(!bash_which.intents[0]
+        .tags()
+        .contains(CommandTag::ShellBuiltins));
+    let qualified_which = lower("/usr/bin/which ls", ShellDialect::Sh);
+    assert_eq!(qualified_which.intents[0].family, CoreutilFamily::External);
+    assert!(qualified_which.intents[0]
+        .tags()
+        .contains(CommandTag::Utilities));
 
     let policy = r#"
         permit(principal, action == Abalone::Action::"execute", resource);

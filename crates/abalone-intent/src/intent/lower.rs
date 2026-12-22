@@ -251,6 +251,7 @@ impl LowerCtx {
         }
         let mut delegated_program = None;
         let mut wrapper_programs = Vec::new();
+        let mut wrapper_unknown_applet = false;
         let mut wrapper_unresolved_runner = None;
         if cmd.program.is_some() && matches!(base_name.as_str(), "busybox" | "env") {
             if let Some(resolved) = resolve_wrappers(&base_name, &raw_args) {
@@ -268,6 +269,7 @@ impl LowerCtx {
                 }
                 delegated_program = resolved.delegated_program;
                 wrapper_programs = resolved.programs;
+                wrapper_unknown_applet = resolved.unknown_applet.is_some();
                 wrapper_unresolved_runner = resolved.unresolved_runner;
             }
         }
@@ -332,6 +334,17 @@ impl LowerCtx {
                 CoreutilFamily::ShellBuiltin,
                 EnvironmentFlavor::Auto,
             )
+        } else if wrapper_unknown_applet {
+            let entry = catalog::lookup_catalog_entry_with_flavor(&base_name, self.hints.flavor);
+            let family = entry
+                .as_ref()
+                .map(|e| e.family)
+                .unwrap_or(CoreutilFamily::External);
+            let flavor = entry
+                .as_ref()
+                .map(|e| e.flavor)
+                .unwrap_or(EnvironmentFlavor::Auto);
+            (vec![IntentKind::ExternalCommand], family, flavor)
         } else {
             let name = base_name.as_str();
             let entry = catalog::lookup_catalog_entry_with_flavor(name, self.hints.flavor);
@@ -394,6 +407,7 @@ impl LowerCtx {
         );
 
         let mut tags = CommandTagSet::EMPTY;
+        let mut cataloged = false;
         if cmd.program.is_some() {
             for tag_name in std::iter::once(base_name.as_str())
                 .chain(wrapper_programs.iter().map(String::as_str))
@@ -402,6 +416,7 @@ impl LowerCtx {
                 if let Some(entry) =
                     catalog::lookup_catalog_entry_with_flavor(tag_name, self.hints.flavor)
                 {
+                    cataloged = true;
                     let entry_tags =
                         if tag_name == base_name && family == CoreutilFamily::ShellBuiltin {
                             entry.tags
@@ -411,6 +426,9 @@ impl LowerCtx {
                     tags = tags.union(entry_tags);
                 }
             }
+        }
+        if cataloged && tags.is_empty() {
+            tags = CommandTagSet::from_tag(CommandTag::Utilities);
         }
 
         CommandIntent {

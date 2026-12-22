@@ -115,6 +115,7 @@ const FILESYSTEM: &[&str] = &[
     "mdconfig",
     "mdmfs",
     "mkdir",
+    "mkdosfs",
     "mkfifo",
     "mkfs",
     "mkfs.ext4",
@@ -232,8 +233,8 @@ const ARCHIVES_COMPRESSION: &[&str] = &[
 ];
 
 const ENCODING: &[&str] = &[
-    "age", "base32", "base64", "basenc", "gpg", "gpg2", "iconv", "makemime", "openssl", "uudecode",
-    "uuencode",
+    "age", "base32", "base64", "basenc", "bintrans", "gpg", "gpg2", "iconv", "makemime", "openssl",
+    "uudecode", "uuencode",
 ];
 
 const CRYPTOGRAPHY: &[&str] = &[
@@ -241,6 +242,7 @@ const CRYPTOGRAPHY: &[&str] = &[
     "certbot",
     "cfssl",
     "cryptpw",
+    "enigma",
     "gpg",
     "gpg2",
     "mkcert",
@@ -422,7 +424,7 @@ const UTILITIES: &[&str] = &[
     "ls", "man", "mkdir", "more", "mv", "ncal", "numfmt", "primes", "print", "printf", "pwd",
     "readlink", "realpath", "reset", "rm", "rmdir", "seq", "sleep", "so", "stdbuf", "stty", "tee",
     "test", "time", "timeout", "touch", "true", "tty", "uname", "users", "usleep", "vdir", "w",
-    "watch", "whatis", "whereis", "who", "whoami", "xargs", "yes",
+    "watch", "whatis", "whereis", "which", "who", "whoami", "xargs", "yes",
 ];
 
 const DNS: &[&str] = &["dig", "dog"];
@@ -668,6 +670,7 @@ const SYSTEM_ADMINISTRATION: &[&str] = &[
     "login",
     "logread",
     "losetup",
+    "mkdosfs",
     "mkfs",
     "mkfs.ext4",
     "mkfs.minix",

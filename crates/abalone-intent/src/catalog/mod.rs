@@ -385,6 +385,17 @@ mod tests {
                 "{manager} missing package_management"
             );
         }
+        assert!(lookup_catalog_entry("bintrans")
+            .unwrap()
+            .tags
+            .contains(CommandTag::Encoding));
+        assert!(lookup_catalog_entry("enigma")
+            .unwrap()
+            .tags
+            .contains(CommandTag::Cryptography));
+        let mkdosfs = lookup_catalog_entry("mkdosfs").unwrap();
+        assert!(mkdosfs.tags.contains(CommandTag::Filesystem));
+        assert!(mkdosfs.tags.contains(CommandTag::SystemAdministration));
     }
 
     #[test]

@@ -26,11 +26,13 @@ Tags are exposed in four places:
 - Every external command with an explicit catalog specification has curated
   primary-purpose tags; this is enforced by catalog tests.
 - `CommandIntent::tags()` returns the union of the wrapper chain and
-  `delegated_program` tags (for example `busybox uuencode`, `env busybox uuencode`,
-  and `env openssl`), so recognized wrappers cannot bypass a tag denylist for the
-  delegated tool. Unresolved `env -S`/ambiguous wrapper forms conservatively lower
-  to `ArbitraryExec` and may not carry delegated tags; deny unknown/arbitrary-exec
-  usage separately when needed.
+  `delegated_program` tags (for example `busybox uuencode`, `busybox busybox base64`,
+  `env busybox uuencode`, and `env openssl`), so recognized wrappers cannot bypass
+  a tag denylist for the delegated tool. Unrecognized BusyBox applets are treated as
+  unmodeled external commands (`ExternalCommand` + `Unknown`, no delegated catalog
+  tags), and `busybox --install ...` preserves its installer flags/destination.
+  Unresolved `env -S`/ambiguous wrapper forms conservatively lower to `ArbitraryExec`
+  and may not carry delegated tags; deny unknown/arbitrary-exec usage separately.
 - Commands outside the catalog have no tags and also emit `Effect::Unknown`
   (`context.has_unknown`). Deny unknown analysis separately when needed.
 

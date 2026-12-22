@@ -169,6 +169,11 @@ pub(super) fn parse_busybox_raw(raw_args: &[String]) -> Option<(String, usize)> 
             i += 1;
             break;
         }
+        if arg == "--install" || arg.starts_with("--install=") {
+            // Installer mode uses the remaining argument as an installation
+            // directory, not as an applet name; preserve the original invocation.
+            return None;
+        }
         if arg.starts_with('-') {
             i += 1;
             continue;
@@ -177,17 +182,18 @@ pub(super) fn parse_busybox_raw(raw_args: &[String]) -> Option<(String, usize)> 
     }
     let applet = raw_args.get(i)?;
     let base = applet.rsplit('/').next()?;
-    if base.is_empty() || base == "busybox" {
+    if base.is_empty() {
         return None;
     }
-    // Unknown applets are still delegated: classification falls back to an
-    // external command with policy-visible Unknown evidence instead of treating
-    // the invocation as an inert BusyBox status command.
+    // Repeated `busybox` operands are consumed iteratively and unknown applets
+    // are reported separately by resolve_wrappers for conservative treatment.
     Some((base.to_string(), i + 1))
 }
 
 pub(super) struct WrapperResolution {
     pub(super) delegated_program: Option<String>,
+    /// Unrecognized BusyBox applet operand, handled as an unmodeled external command.
+    pub(super) unknown_applet: Option<String>,
     /// Wrapper chain names in resolution order, including intermediates.
     pub(super) programs: Vec<String>,
     pub(super) flags: Vec<String>,
@@ -205,9 +211,21 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     let mut env_keys_seen: HashSet<String> = HashSet::new();
     let mut resolved = false;
     let mut unresolved_runner = None;
+    let mut unknown_applet = None;
     loop {
         if current_name == "busybox" {
             if let Some((applet, next)) = parse_busybox_raw(current) {
+                if applet == "busybox" {
+                    current = &current[next..];
+                    resolved = true;
+                    continue;
+                }
+                if !catalog::BUSYBOX_APPLETS.contains(&applet.as_str()) {
+                    unknown_applet = Some(applet);
+                    current = &current[next..];
+                    resolved = true;
+                    break;
+                }
                 current_name = applet;
                 programs.push(current_name.clone());
                 current = &current[next..];
@@ -254,7 +272,8 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
         return None;
     }
     Some(WrapperResolution {
-        delegated_program: Some(current_name),
+        delegated_program: unknown_applet.is_none().then_some(current_name),
+        unknown_applet,
         programs,
         flags: flags_from_raw(current),
         positional: positional_from_raw(current),
