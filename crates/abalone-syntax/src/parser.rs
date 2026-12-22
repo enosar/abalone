@@ -1234,7 +1234,9 @@ fn queue_heredoc(
 // escaping. Backslash-newline continuations are removed before quote status is
 // determined, so a continuation alone does not make the delimiter quoted.
 // Quotes and backslashes inside `${...}` braces belong to the expansion text and
-// do not mark the outer delimiter word as quoted.
+// do not mark the outer delimiter word as quoted. Command substitutions are not
+// modeled in delimiter words, so quotes inside `$(...)` or backticks must not
+// masquerade as outer quoting; reject them fail-closed.
 fn heredoc_delimiter_is_quoted(raw: &str) -> Result<bool, ParseError> {
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -1244,9 +1246,26 @@ fn heredoc_delimiter_is_quoted(raw: &str) -> Result<bool, ParseError> {
                 let look = skip_line_continuations(raw, i + 1)?;
                 if bytes.get(look) == Some(&b'{') {
                     i = skip_braced_param(raw, look + 1);
+                } else if bytes.get(look) == Some(&b'(') {
+                    return Err(ParseError::new(
+                        "command substitution in here-document delimiter is not supported",
+                        None,
+                    ));
                 } else {
                     i = look;
                 }
+            }
+            b'`' => {
+                return Err(ParseError::new(
+                    "command substitution in here-document delimiter is not supported",
+                    None,
+                ));
+            }
+            b'<' | b'>' if bytes.get(i + 1) == Some(&b'(') => {
+                return Err(ParseError::new(
+                    "process substitution in here-document delimiter is not supported",
+                    None,
+                ));
             }
             b'\'' | b'"' => return Ok(true),
             b'\\' => {
@@ -1913,7 +1932,13 @@ fn read_word(
                     return Err(ParseError::new("trailing backslash", Some(i)));
                 }
                 let ch = input[i..].chars().next().unwrap();
-                lit.push(ch);
+                if ch == '-' && parts.is_empty() && lit.is_empty() {
+                    // Preserve the lexical quoting of an escaped leading dash so
+                    // redirect lowering can distinguish `>&\-report` from `>&-report`.
+                    parts.push(IrWordPart::SingleQuoted("-".to_string()));
+                } else {
+                    lit.push(ch);
+                }
                 i += ch.len_utf8();
             }
             _ => {
@@ -3231,6 +3256,60 @@ mod tests {
             ShellDialect::Bash
         )
         .is_ok());
+    }
+
+    #[test]
+    fn heredoc_command_substitution_delimiters_are_rejected() {
+        for script in [
+            "cat <<$(echo 'END')\n$(touch marker)\n$(echo END)\n$(echo 'END')\n",
+            "cat <<$(printf 'END')\n$(touch marker)\nEND\n",
+            "cat 0<<$(printf 'END')\n$(touch marker)\nEND\n",
+            "cat <<`printf 'END'`\n$(touch marker)\nEND\n",
+            "cat <<$\\\n(printf 'END')\n$(touch marker)\nEND\n",
+            "cat << <(echo 'END')\n$(touch marker)\n<(echo END)\n",
+            "cat << >(echo 'END')\n$(touch marker)\n>(echo END)\n",
+        ] {
+            let err = parse_script(script, ShellDialect::Bash)
+                .expect_err("command-substitution heredoc delimiter must be rejected");
+            assert!(
+                err.message.contains("here-document delimiter"),
+                "{script:?}: {err}"
+            );
+        }
+
+        // Ordinary quoted, escaped, and braced parameter-expansion delimiters
+        // keep their prior quote-status behavior.
+        assert!(parse_script(
+            "cat <<${v:-'END'}\n$(touch marker)\n${v:-END}\n",
+            ShellDialect::Bash,
+        )
+        .is_err());
+        let script = "cat <<${v:-'END'}\n$HOME\n${v:-'END'}\ntouch marker\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .expect("safe expanding body with literal closing line should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$HOME\n"));
+    }
+
+    #[test]
+    fn escaped_leading_dash_preserves_quoted_part() {
+        let redirect = first_redirect("echo ok >&\\-report");
+        assert_eq!(redirect.kind, RedirectKind::DupOut);
+        assert_eq!(redirect.target.display_text(), "-report");
+        assert_eq!(
+            redirect.target.parts,
+            vec![
+                IrWordPart::SingleQuoted("-".to_string()),
+                IrWordPart::Literal("report".to_string()),
+            ]
+        );
+
+        // Escapes elsewhere still fold into literal text.
+        let redirect = first_redirect("echo ok >&a\\-report");
+        assert_eq!(
+            redirect.target.parts,
+            vec![IrWordPart::Literal("a-report".to_string())]
+        );
     }
 
     #[test]

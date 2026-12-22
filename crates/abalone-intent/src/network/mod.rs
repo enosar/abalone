@@ -2456,6 +2456,84 @@ mod tests {
     }
 
     #[test]
+    fn docker_daemon_endpoint_scan_stops_at_image_or_container() {
+        for raw in [
+            vec!["--host", "tcp://daemon.example:2375", "run", "nginx"],
+            vec!["--host=tcp://daemon.example:2375", "run", "nginx"],
+            vec!["run", "--host", "tcp://daemon.example:2375", "nginx"],
+            vec!["run", "--host=tcp://daemon.example:2375", "nginx"],
+            vec!["run", "-H", "tcp://daemon.example:2375", "nginx"],
+            vec!["run", "-Htcp://daemon.example:2375", "nginx"],
+            vec!["exec", "--host", "tcp://daemon.example:2375", "container"],
+        ] {
+            let analysis = analyze_network(
+                "docker",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert!(
+                analysis.domains.contains(&"daemon.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&2375),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis
+                    .targets
+                    .contains(&"tcp://daemon.example:2375".to_string()),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+        }
+
+        for raw in [
+            vec!["run", "nginx", "--host=tcp://example.invalid:2375"],
+            vec!["run", "nginx", "echo", "--host=tcp://example.invalid:2375"],
+            vec!["run", "nginx", "-Htcp://example.invalid:2375"],
+            vec![
+                "exec",
+                "container",
+                "echo",
+                "--host=tcp://example.invalid:2375",
+            ],
+        ] {
+            let analysis = analyze_network(
+                "docker",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert!(
+                !analysis.domains.contains(&"example.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                !analysis.ports.contains(&2375),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                !analysis
+                    .targets
+                    .iter()
+                    .any(|target| target.contains("example.invalid")),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+        }
+    }
+
+    #[test]
     fn ssh_hostname_option_records_actual_endpoint_and_port() {
         for raw in [
             vec!["-o", "HostName=actual.example", "bastion.example"],
@@ -2961,6 +3039,114 @@ mod tests {
         assert!(!actions.contains("s3cr3t"), "{actions}");
         assert!(!actions.contains("p4ss"), "{actions}");
         assert!(actions.contains("proxy.example"), "{actions}");
+    }
+
+    #[test]
+    fn curl_proxy1_0_and_expand_proxy1_0_register_proxy_endpoint() {
+        for raw in [
+            vec![
+                "--proxy1.0",
+                "http://blocked.example:8080",
+                "https://allowed.example",
+            ],
+            vec![
+                "--proxy1.0=http://blocked.example:8080",
+                "https://allowed.example",
+            ],
+            vec![
+                "--expand-proxy1.0",
+                "http://blocked.example:8080",
+                "https://allowed.example",
+            ],
+            vec![
+                "--expand-proxy1.0=http://blocked.example:8080",
+                "https://allowed.example",
+            ],
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert!(
+                analysis.domains.contains(&"blocked.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(analysis.domains.contains(&"allowed.example".to_string()));
+            assert!(
+                analysis.ports.contains(&8080),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(analysis
+                .targets
+                .iter()
+                .any(|target| target.contains("blocked.example")));
+        }
+
+        for raw in [
+            vec![
+                "--proxy1.0",
+                "http://proxy.example",
+                "https://allowed.example",
+            ],
+            vec![
+                "--expand-proxy1.0",
+                "http://proxy.example",
+                "https://allowed.example",
+            ],
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert!(
+                analysis.ports.contains(&1080),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+        }
+
+        for script in [
+            "curl --expand-proxy1.0 http://s3cr3t:p4ss@blocked.example:8080 https://allowed.example",
+            "curl --expand-proxy1.0=http://s3cr3t:p4ss@blocked.example:8080 https://allowed.example",
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"blocked.example".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+            assert!(command.affected_ports().contains(&8080), "{script}");
+            assert!(command.affected_ports().contains(&443), "{script}");
+            let actions = command.describe_actions().join(" ");
+            assert!(!actions.contains("s3cr3t"), "{script}: {actions}");
+            assert!(!actions.contains("p4ss"), "{script}: {actions}");
+            assert!(actions.contains("blocked.example"), "{script}: {actions}");
+        }
     }
 
     #[test]
@@ -4793,7 +4979,7 @@ mod tests {
         let config_over_uri = args(&["-o", "Port=\"2200\"", "ssh://host.example:2222"]);
         assert_eq!(ssh_transport_port(&config_over_uri), 2200);
         let analysis = analyze_network("ssh", &[], &[], &config_over_uri, &[], None);
-        assert!(analysis.ports.contains(&2200), "{:?}", analysis.ports);
+        assert_eq!(analysis.ports, vec![2200], "{:?}", analysis.ports);
         assert!(!analysis.ports.contains(&2222), "{:?}", analysis.ports);
 
         let flag_over_config_and_uri = args(&[
@@ -4805,7 +4991,8 @@ mod tests {
         ]);
         assert_eq!(ssh_transport_port(&flag_over_config_and_uri), 2300);
         let analysis = analyze_network("ssh", &[], &[], &flag_over_config_and_uri, &[], None);
-        assert!(analysis.ports.contains(&2300), "{:?}", analysis.ports);
+        assert_eq!(analysis.ports, vec![2300], "{:?}", analysis.ports);
+        assert!(!analysis.ports.contains(&2200), "{:?}", analysis.ports);
         assert!(!analysis.ports.contains(&2222), "{:?}", analysis.ports);
 
         for script in [
@@ -4836,5 +5023,85 @@ mod tests {
                 command.affected_ports()
             );
         }
+    }
+
+    #[test]
+    fn ssh_quoted_forward_options_tokenize_bind_destination_and_transport() {
+        let raw = args(&[
+            "-o",
+            "LocalForward \"8080\" \"db.example:5432\"",
+            "bastion.example",
+        ]);
+        assert_eq!(ssh_transport_port(&raw), 22);
+        let (bind, remote, hosts) = ssh_forward_ports(&raw);
+        assert_eq!(bind, vec![8080]);
+        assert_eq!(remote, vec![5432]);
+        assert_eq!(hosts, vec!["db.example".to_string()]);
+
+        let analysis = analyze_network("ssh", &[], &[], &raw, &[], None);
+        assert_eq!(analysis.bind_ports, vec![8080]);
+        assert_eq!(
+            analysis.ports.iter().copied().collect::<HashSet<_>>(),
+            HashSet::from([22, 5432]),
+            "{:?}",
+            analysis.ports
+        );
+        assert!(analysis.domains.contains(&"db.example".to_string()));
+        assert!(analysis.domains.contains(&"bastion.example".to_string()));
+        assert!(analysis.targets.contains(&"db.example".to_string()));
+        assert!(analysis.targets.contains(&"bastion.example".to_string()));
+        assert!(!analysis.targets.iter().any(|target| target.contains('"')));
+        assert!(!analysis.domains.iter().any(|domain| domain.contains('"')));
+        assert!(analysis.listen);
+
+        let remote_quoted = args(&[
+            "-o",
+            "RemoteForward \"9000\" \"localhost:22\"",
+            "bastion.example",
+        ]);
+        let (bind, remote, hosts) = ssh_forward_ports(&remote_quoted);
+        assert_eq!(bind, vec![9000]);
+        assert_eq!(remote, vec![22]);
+        assert_eq!(hosts, vec!["localhost".to_string()]);
+        let analysis = analyze_network("ssh", &[], &[], &remote_quoted, &[], None);
+        assert_eq!(analysis.bind_ports, vec![9000]);
+        assert!(analysis.ports.contains(&22));
+        assert!(analysis.listen);
+
+        let dynamic_quoted = args(&["-o", "DynamicForward \"1080\"", "bastion.example"]);
+        let analysis = analyze_network("ssh", &[], &[], &dynamic_quoted, &[], None);
+        assert_eq!(analysis.bind_ports, vec![1080]);
+        assert_eq!(analysis.ports, vec![22]);
+        assert!(analysis.listen);
+
+        let script = "ssh -o 'LocalForward \"8080\" \"db.example:5432\"' bastion.example";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert_eq!(
+            command.affected_ports().into_iter().collect::<HashSet<_>>(),
+            HashSet::from([22, 5432, 8080]),
+            "{script}"
+        );
+        assert!(
+            command
+                .network_domains()
+                .contains(&"db.example".to_string()),
+            "{script}: {:?}",
+            command.network_domains()
+        );
+        assert!(
+            command
+                .network_domains()
+                .contains(&"bastion.example".to_string()),
+            "{script}"
+        );
+        assert!(command
+            .network_targets()
+            .iter()
+            .all(|target| !target.contains('"')));
+        let actions = command.describe_actions().join(" ");
+        assert!(!actions.contains('"'), "{script}: {actions}");
     }
 }

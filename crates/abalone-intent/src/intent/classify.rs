@@ -1049,6 +1049,8 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "CAkey",
     "CAfile",
     "CApath",
+    "verifyCAfile",
+    "verifyCApath",
     "cert",
     "untrusted",
     "trusted",
@@ -1090,6 +1092,7 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "keylogfile",
     "ctlogfile",
     "psk_session",
+    "unix",
 ];
 
 const OPENSSL_S_CLIENT_DEFAULT_PORT: u16 = 4433;
@@ -1130,6 +1133,7 @@ const OPENSSL_S_CLIENT_DISCARD_OPTIONS: &[&str] = &[
     "engine",
     "provider",
     "propquery",
+    "bind",
 ];
 
 fn openssl_subcommand_index(raw_args: &[String]) -> Option<usize> {
@@ -1200,8 +1204,11 @@ fn openssl_endpoint_value(
             }
         }
         OpenSslOptionValue::Separated => match raw_args.get(index + 1) {
-            Some(value) if !value.is_empty() && !value.starts_with('-') => (Some(value.clone()), 2),
-            _ => (None, 1),
+            Some(value) => {
+                let value = (!value.is_empty()).then(|| value.clone());
+                (value, 2)
+            }
+            None => (None, 1),
         },
     }
 }
@@ -1245,20 +1252,6 @@ fn openssl_value_option_consumed(
                 1
             }
         }
-    }
-}
-
-fn openssl_optional_value_consumed(
-    raw_args: &[String],
-    index: usize,
-    value: OpenSslOptionValue<'_>,
-) -> usize {
-    match value {
-        OpenSslOptionValue::Inline(_) => 1,
-        OpenSslOptionValue::Separated => match raw_args.get(index + 1) {
-            Some(value) if !value.is_empty() && !value.starts_with('-') => 2,
-            _ => 1,
-        },
     }
 }
 
@@ -1330,6 +1323,7 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
     let mut host_endpoint: Option<String> = None;
     let mut host_insert_index: Option<usize> = None;
     let mut port: Option<String> = None;
+    let mut unix_socket_mode = false;
     let mut i = subcommand_index + 1;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -1340,6 +1334,9 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
                 }
             }
             break;
+        }
+        if openssl_named_option_value(arg, &["unix"]).is_some() {
+            unix_socket_mode = true;
         }
         if let Some(option) = openssl_s_client_endpoint_option(arg) {
             match option {
@@ -1384,7 +1381,7 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
             continue;
         }
         if let Some(value) = openssl_s_client_discard_option(arg) {
-            i += openssl_optional_value_consumed(raw_args, i, value);
+            i += openssl_value_option_consumed(raw_args, i, value);
             continue;
         }
         if let Some(value) = openssl_value_option(Some("s_client"), arg) {
@@ -1405,6 +1402,9 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
             .unwrap_or(endpoints.len())
             .min(endpoints.len());
         endpoints.insert(index, host);
+    }
+    if endpoints.is_empty() && !unix_socket_mode {
+        endpoints.push("localhost".to_string());
     }
     let mut normalized = Vec::new();
     for endpoint in &endpoints {
@@ -1579,7 +1579,7 @@ fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
                 continue;
             }
             if let Some(discard) = openssl_s_client_discard_option(arg) {
-                i += openssl_optional_value_consumed(raw_args, i, discard);
+                i += openssl_value_option_consumed(raw_args, i, discard);
                 continue;
             }
         }
@@ -4243,6 +4243,336 @@ mod tests {
                     "input file missing from paths for {script:?}: {paths:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_psk_identity_leading_dash_operand_does_not_leak() {
+        let raw = args(&[
+            "openssl",
+            "s_client",
+            "-psk_identity",
+            "-psk",
+            "-psk",
+            "MARKER",
+            "-connect",
+            "host.example:443",
+        ]);
+        let filtered = strip_sensitive_operands("openssl", &raw, &args(&[]));
+        assert_eq!(filtered, args(&["openssl", "s_client"]));
+        assert_eq!(
+            openssl_s_client_endpoints(&raw),
+            args(&["host.example:443"])
+        );
+
+        let script = "openssl s_client -psk_identity -psk -psk MARKER -connect host.example:443";
+        let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+        let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+        let command = lowered.intents.first().expect("lowered command intent");
+        let actions = command.describe_actions();
+        let paths = command.affected_paths();
+
+        assert!(
+            command
+                .network_targets()
+                .iter()
+                .any(|target| target == "host.example:443"),
+            "expected connect endpoint missing for {script:?}: {:?}",
+            command.network_targets()
+        );
+        assert!(
+            command
+                .network_domains()
+                .iter()
+                .any(|domain| domain == "host.example"),
+            "expected connect domain missing for {script:?}: {:?}",
+            command.network_domains()
+        );
+        assert!(
+            command.affected_ports().contains(&443),
+            "expected connect port missing for {script:?}: {:?}",
+            command.affected_ports()
+        );
+        assert!(
+            !command.affected_ports().contains(&4433),
+            "PSK operand became a default-port endpoint for {script:?}: {:?}",
+            command.affected_ports()
+        );
+        for forbidden in ["MARKER", "-psk"] {
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .all(|target| !target.contains(forbidden)),
+                "PSK operand {forbidden} leaked into network targets for {script:?}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .iter()
+                    .all(|domain| !domain.contains(forbidden)),
+                "PSK operand {forbidden} leaked into network domains for {script:?}: {:?}",
+                command.network_domains()
+            );
+            assert!(
+                paths.iter().all(|path| !path.contains(forbidden)),
+                "PSK operand {forbidden} leaked into paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                actions.iter().all(|action| !action.contains(forbidden)),
+                "PSK operand {forbidden} leaked into actions for {script:?}: {actions:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains(forbidden)),
+                "PSK operand {forbidden} leaked into effects for {script:?}: {:?}",
+                command.effects
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !format!("{intent:?}").contains(forbidden)),
+                "PSK operand {forbidden} leaked into intents for {script:?}: {:?}",
+                command.intents
+            );
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_defaults_to_localhost_tcp_endpoint() {
+        assert_eq!(
+            openssl_s_client_endpoints(&args(&["openssl", "s_client"])),
+            args(&["localhost:4433"])
+        );
+        assert_eq!(
+            openssl_s_client_endpoints(&args(&["openssl", "s_client", "-port", "8443"])),
+            args(&["localhost:8443"])
+        );
+        assert_eq!(
+            openssl_s_client_endpoints(&args(&[
+                "openssl",
+                "s_client",
+                "-unix",
+                "/tmp/openssl.sock",
+            ])),
+            args(&[])
+        );
+        assert_eq!(
+            openssl_s_client_endpoints(&args(&[
+                "openssl",
+                "s_client",
+                "-unix=/tmp/openssl.sock",
+                "-port",
+                "8443",
+            ])),
+            args(&[])
+        );
+
+        for (script, expected_endpoint, expected_port) in [
+            ("openssl s_client", "localhost:4433", 4433u16),
+            ("openssl s_client -port 8443", "localhost:8443", 8443),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .any(|target| target == expected_endpoint),
+                "default endpoint missing for {script:?}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .iter()
+                    .any(|domain| domain == "localhost"),
+                "default domain missing for {script:?}: {:?}",
+                command.network_domains()
+            );
+            assert!(
+                command.affected_ports().contains(&expected_port),
+                "default port missing for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                command.has_network_effect(),
+                "expected network effect for {script:?}"
+            );
+        }
+
+        let script = "openssl s_client -unix /tmp/openssl.sock";
+        let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+        let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+        let command = lowered.intents.first().expect("lowered command intent");
+        assert!(
+            command
+                .network_targets()
+                .iter()
+                .all(|target| !target.contains("localhost")),
+            "unix socket mode gained a TCP endpoint for {script:?}: {:?}",
+            command.network_targets()
+        );
+        assert!(
+            command
+                .network_domains()
+                .iter()
+                .all(|domain| domain != "localhost"),
+            "unix socket mode gained a localhost domain for {script:?}: {:?}",
+            command.network_domains()
+        );
+        assert!(
+            !command.affected_ports().contains(&4433),
+            "unix socket mode gained a default TCP port for {script:?}: {:?}",
+            command.affected_ports()
+        );
+    }
+
+    #[test]
+    fn openssl_s_client_bind_is_local_and_not_a_remote_endpoint() {
+        for raw in [
+            &[
+                "openssl",
+                "s_client",
+                "-bind",
+                "127.0.0.1:9000",
+                "-connect",
+                "host.example:443",
+            ][..],
+            &[
+                "openssl",
+                "s_client",
+                "--bind=127.0.0.1:9000",
+                "-connect",
+                "host.example:443",
+            ][..],
+        ] {
+            assert_eq!(
+                openssl_s_client_endpoints(&args(raw)),
+                args(&["host.example:443"])
+            );
+            assert_eq!(
+                strip_sensitive_operands("openssl", &args(raw), &args(&[])),
+                args(&["openssl", "s_client"])
+            );
+        }
+
+        let script = "openssl s_client -bind 127.0.0.1:9000 -connect host.example:443";
+        let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+        let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+        let command = lowered.intents.first().expect("lowered command intent");
+        let paths = command.affected_paths();
+
+        assert!(
+            command
+                .network_targets()
+                .iter()
+                .any(|target| target == "host.example:443"),
+            "remote endpoint missing for {script:?}: {:?}",
+            command.network_targets()
+        );
+        assert!(
+            command
+                .network_targets()
+                .iter()
+                .all(|target| !target.contains("127.0.0.1") && !target.contains("9000")),
+            "local bind leaked into network targets for {script:?}: {:?}",
+            command.network_targets()
+        );
+        assert!(
+            command
+                .network_domains()
+                .iter()
+                .any(|domain| domain == "host.example"),
+            "remote domain missing for {script:?}: {:?}",
+            command.network_domains()
+        );
+        assert!(
+            command
+                .network_domains()
+                .iter()
+                .all(|domain| !domain.contains("127.0.0.1")),
+            "local bind leaked into network domains for {script:?}: {:?}",
+            command.network_domains()
+        );
+        assert!(
+            command.affected_ports().contains(&443),
+            "remote port missing for {script:?}: {:?}",
+            command.affected_ports()
+        );
+        assert!(
+            !command.affected_ports().contains(&9000),
+            "local bind port leaked into remote ports for {script:?}: {:?}",
+            command.affected_ports()
+        );
+        assert!(
+            paths.iter().all(|path| !path.contains("127.0.0.1")),
+            "local bind leaked into paths for {script:?}: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn openssl_s_client_verification_ca_options_are_paths_not_endpoints() {
+        for (script, expected_path) in [
+            (
+                "openssl s_client -verifyCAfile trust.pem -connect host.example:443",
+                "trust.pem",
+            ),
+            (
+                "openssl s_client -verifyCAfile=trust.pem -connect host.example:443",
+                "trust.pem",
+            ),
+            (
+                "openssl s_client -verifyCApath trustdir -connect host.example:443",
+                "trustdir",
+            ),
+            (
+                "openssl s_client --verifyCApath=trustdir -connect host.example:443",
+                "trustdir",
+            ),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let paths = command.affected_paths();
+            let targets = command.network_targets();
+            let domains = command.network_domains();
+
+            assert!(
+                paths.iter().any(|path| path == expected_path),
+                "verification path {expected_path} missing for {script:?}: {paths:?}"
+            );
+            assert!(
+                targets.iter().any(|target| target == "host.example:443"),
+                "connect endpoint missing for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().any(|domain| domain == "host.example"),
+                "connect domain missing for {script:?}: {domains:?}"
+            );
+            assert!(
+                targets
+                    .iter()
+                    .all(|target| !target.contains("trust.pem") && !target.contains("trustdir")),
+                "verification path leaked into network targets for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains
+                    .iter()
+                    .all(|domain| domain != "trust.pem" && domain != "trustdir"),
+                "verification path leaked into network domains for {script:?}: {domains:?}"
+            );
+            assert!(
+                !command.affected_ports().contains(&4433),
+                "verification path became a default-port endpoint for {script:?}: {:?}",
+                command.affected_ports()
+            );
         }
     }
 

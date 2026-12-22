@@ -197,16 +197,20 @@ fn expand_port_ranges(ranges: &[(u16, u16)]) -> Vec<u16> {
 
 fn short_port_flag(name: &str, ch: char) -> bool {
     match name {
-        "ssh" | "mosh" | "nc" | "ncat" | "netcat" | "dig" | "httpd" => ch == 'p',
+        "mosh" | "nc" | "ncat" | "netcat" | "dig" | "httpd" => ch == 'p',
         "scp" | "sftp" => ch == 'P',
         _ => false,
     }
 }
 
-pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
-    let mut publication = DockerPublication::default();
+struct DockerBoundary<'a> {
+    subcommand: &'a str,
+    subcommand_end: usize,
+    option_end: usize,
+}
+
+fn docker_boundary(raw_args: &[String]) -> Option<DockerBoundary<'_>> {
     let mut i = 0;
-    let mut saw_run = false;
     let mut saw_container = false;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -246,18 +250,66 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
             i += 1;
             continue;
         }
-        saw_run = arg == "run";
-        i += 1;
-        break;
+        let subcommand = arg.as_str();
+        let subcommand_end = i + 1;
+        let value_flags = docker_value_flags(raw_args);
+        let mut j = subcommand_end;
+        while j < raw_args.len() {
+            let arg = &raw_args[j];
+            if arg == "--" {
+                break;
+            }
+            if arg.starts_with("--") {
+                if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+                continue;
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                let mut chars = arg[1..].chars().peekable();
+                let mut consumes_next = false;
+                while let Some(ch) = chars.next() {
+                    if short_option_takes_arg("docker", ch) {
+                        let rest: String = chars.collect();
+                        consumes_next = rest.is_empty();
+                        break;
+                    }
+                }
+                j += if consumes_next { 2 } else { 1 };
+                continue;
+            }
+            break;
+        }
+        return Some(DockerBoundary {
+            subcommand,
+            subcommand_end,
+            option_end: j,
+        });
     }
-    if !saw_run {
+    None
+}
+
+pub(super) fn docker_option_scan_end(raw_args: &[String]) -> usize {
+    docker_boundary(raw_args).map_or(raw_args.len(), |boundary| boundary.option_end)
+}
+
+pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
+    let mut publication = DockerPublication::default();
+    let Some(boundary) = docker_boundary(raw_args) else {
+        return publication;
+    };
+    if boundary.subcommand != "run" {
         return publication;
     }
+    let option_end = boundary.option_end;
+    let mut i = boundary.subcommand_end;
 
     let mut specs = Vec::new();
     let mut publish_all = false;
     let mut saw_publish = false;
-    while i < raw_args.len() {
+    while i < option_end {
         let arg = &raw_args[i];
         if arg == "--" {
             break;
@@ -367,13 +419,13 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
 }
 
 fn ssh_option_value(spec: &str, name: &str) -> Option<String> {
-    let (key, value) = split_ssh_option(spec)?;
+    let (key, tokens) = split_ssh_option(spec)?;
     if key.eq_ignore_ascii_case(name) {
-        let value = value.trim();
+        let value = tokens.join(" ");
         if value.is_empty() {
             None
         } else {
-            Some(value.to_string())
+            Some(value)
         }
     } else {
         None
@@ -383,10 +435,7 @@ fn ssh_option_value(spec: &str, name: &str) -> Option<String> {
 fn ssh_option_port(spec: &str) -> Option<u16> {
     let value = ssh_option_value(spec, "port")?;
     let token = value.split_whitespace().next()?;
-    normalize_ssh_config_quotes(token)
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port > 0)
+    token.parse::<u16>().ok().filter(|port| *port > 0)
 }
 
 pub(super) fn ssh_pre_command_args(raw_args: &[String]) -> &[String] {
@@ -826,35 +875,78 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
     (bind, remote, hosts)
 }
 
-fn normalize_ssh_config_quotes(value: &str) -> &str {
-    let value = value.trim();
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2 {
-        let quote = bytes[0];
-        if (quote == b'"' || quote == b'\'') && bytes[bytes.len() - 1] == quote {
-            return value[1..value.len() - 1].trim();
+fn tokenize_ssh_config_value(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        in_token = true;
+                    }
+                }
+                ch if ch.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                ch => {
+                    current.push(ch);
+                    in_token = true;
+                }
+            },
         }
     }
-    value
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
 }
 
-fn split_ssh_option(spec: &str) -> Option<(&str, &str)> {
+fn split_ssh_option(spec: &str) -> Option<(&str, Vec<String>)> {
     let spec = spec.trim();
     if let Some((key, value)) = spec.split_once('=') {
         let key = key.trim();
-        let value = normalize_ssh_config_quotes(value);
-        if key.is_empty() || value.is_empty() {
+        if key.is_empty() {
             return None;
         }
-        return Some((key, value));
+        let tokens = tokenize_ssh_config_value(value.trim());
+        if tokens.is_empty() || tokens.iter().all(|token| token.is_empty()) {
+            return None;
+        }
+        return Some((key, tokens));
     }
     let split_at = spec.find(char::is_whitespace)?;
     let key = spec[..split_at].trim();
-    let value = normalize_ssh_config_quotes(&spec[split_at..]);
-    if key.is_empty() || value.is_empty() {
+    if key.is_empty() {
         return None;
     }
-    Some((key, value))
+    let tokens = tokenize_ssh_config_value(spec[split_at..].trim());
+    if tokens.is_empty() || tokens.iter().all(|token| token.is_empty()) {
+        return None;
+    }
+    Some((key, tokens))
 }
 
 fn ssh_option_is_forward(spec: &str) -> bool {
@@ -874,16 +966,15 @@ fn apply_ssh_option(
     remote: &mut Vec<u16>,
     hosts: &mut Vec<String>,
 ) {
-    let Some((key, value)) = split_ssh_option(spec) else {
+    let Some((key, tokens)) = split_ssh_option(spec) else {
         return;
     };
     match key.to_ascii_lowercase().as_str() {
         "localforward" | "remoteforward" => {
-            let mut parts = value.split_whitespace();
-            let Some(listen) = parts.next() else {
+            let Some(listen) = tokens.first() else {
                 return;
             };
-            let combined = match parts.next() {
+            let combined = match tokens.get(1) {
                 Some(destination) => format!("{listen}:{destination}"),
                 None if key.eq_ignore_ascii_case("remoteforward") => listen.to_string(),
                 None if listen.contains(':') => listen.to_string(),
@@ -897,7 +988,7 @@ fn apply_ssh_option(
             apply_ssh_forward(option, &combined, bind, remote, hosts);
         }
         "dynamicforward" => {
-            if let Some(listen) = value.split_whitespace().next() {
+            if let Some(listen) = tokens.first() {
                 apply_ssh_forward('D', listen, bind, remote, hosts);
             }
         }
@@ -1048,15 +1139,6 @@ pub(super) fn extract_ports(
         if arg.starts_with('-') && arg != "-" {
             if arg.len() == 2 {
                 let ch = arg[1..].chars().next().unwrap();
-                if name == "ssh" && ch == 'o' {
-                    if let Some(spec) = raw_args.get(raw_index + 1) {
-                        if let Some(port) = ssh_option_port(spec) {
-                            push_port(port);
-                        }
-                    }
-                    raw_index += 2;
-                    continue;
-                }
                 if short_option_takes_arg(name, ch) {
                     if short_port_flag(name, ch) {
                         has_port_flag = true;
@@ -1079,20 +1161,6 @@ pub(super) fn extract_ports(
             let mut consumes_next = false;
             let mut port_value = None;
             while let Some(ch) = chars.next() {
-                if name == "ssh" && ch == 'o' {
-                    let rest: String = chars.collect();
-                    if rest.is_empty() {
-                        consumes_next = true;
-                        if let Some(spec) = raw_args.get(raw_index + 1) {
-                            if let Some(port) = ssh_option_port(spec) {
-                                push_port(port);
-                            }
-                        }
-                    } else if let Some(port) = ssh_option_port(&rest) {
-                        push_port(port);
-                    }
-                    break;
-                }
                 if short_option_takes_arg(name, ch) {
                     let rest: String = chars.collect();
                     if short_port_flag(name, ch) {

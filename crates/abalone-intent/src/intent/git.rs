@@ -105,6 +105,7 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
     let mut non_options = Vec::new();
     let mut separate_git_dirs = Vec::new();
     let mut bare = false;
+    let mut mirror = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -112,9 +113,21 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
             non_options.extend(args[i + 1..].iter().cloned());
             break;
         }
+        if arg == "--no-bare" {
+            bare = false;
+            i += 1;
+            continue;
+        }
+        if arg == "--no-mirror" {
+            mirror = false;
+            i += 1;
+            continue;
+        }
         if let Some(option) = crate::network::git_resolve_long_option(Some("clone"), arg) {
-            if matches!(option.option, "bare" | "mirror") {
-                bare = true;
+            match option.option {
+                "bare" => bare = true,
+                "mirror" => mirror = true,
+                _ => {}
             }
             if option.option == "separate-git-dir" {
                 let (value, consumed) = match option.inline_value {
@@ -208,7 +221,7 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
         if file.is_empty() {
             return None;
         }
-        let directory = if bare {
+        let directory = if bare || mirror {
             if file.ends_with(".git") {
                 file.to_string()
             } else {
@@ -312,6 +325,94 @@ mod tests {
         assert!(!looks_remote_target("./host.example:path.git"));
         assert!(looks_remote_source("host.example:project.git"));
         assert!(!looks_remote_target("host.example:project.git"));
+    }
+
+    #[test]
+    fn git_clone_negated_bare_and_mirror_flags_use_last_value() {
+        for (items, expected) in [
+            (
+                &["--bare", "--no-bare", "https://example.com/project.git"][..],
+                "project",
+            ),
+            (
+                &["--no-bare", "--bare", "https://example.com/project.git"][..],
+                "project.git",
+            ),
+            (
+                &["--mirror", "--no-mirror", "https://example.com/project.git"][..],
+                "project",
+            ),
+            (
+                &["--no-mirror", "--mirror", "https://example.com/project.git"][..],
+                "project.git",
+            ),
+            (
+                &["--mirror", "--no-bare", "https://example.com/project.git"][..],
+                "project.git",
+            ),
+            (
+                &["--bare", "--no-mirror", "https://example.com/project.git"][..],
+                "project.git",
+            ),
+            (
+                &["--bare", "--no-bare", "host.example:project.git"][..],
+                "project",
+            ),
+            (
+                &["--mirror", "--no-mirror", "host.example:project.git"][..],
+                "project",
+            ),
+            (
+                &[
+                    "--mirror",
+                    "--no-mirror",
+                    "https://host.example/project/.git",
+                ][..],
+                "project",
+            ),
+            (
+                &[
+                    "--bare",
+                    "--no-bare",
+                    "https://host.example/project.git.git",
+                ][..],
+                "project.git",
+            ),
+        ] {
+            assert_eq!(git_clone_targets(&args(items)), vec![expected], "{items:?}");
+        }
+
+        for (items, expected) in [
+            (
+                &[
+                    "--bare",
+                    "--no-bare",
+                    "https://example.com/project.git",
+                    "custom",
+                ][..],
+                "custom",
+            ),
+            (
+                &[
+                    "--mirror",
+                    "--no-mirror",
+                    "https://example.com/project.git",
+                    "custom.git",
+                ][..],
+                "custom.git",
+            ),
+            (
+                &[
+                    "--no-bare",
+                    "--bare",
+                    "host.example:project.git",
+                    "explicit-work",
+                ][..],
+                "explicit-work",
+            ),
+        ] {
+            assert_eq!(git_clone_targets(&args(items)), vec![expected], "{items:?}");
+        }
     }
 
     #[test]

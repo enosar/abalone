@@ -85,7 +85,7 @@ pub(super) fn docker_value_flags(raw_args: &[String]) -> &'static [&'static str]
 
 fn docker_flags_for_sub(sub: &str) -> &'static [&'static str] {
     match sub {
-        "run" | "create" => DOCKER_RUN_VALUE_FLAGS,
+        "run" | "create" | "exec" => DOCKER_RUN_VALUE_FLAGS,
         "build" => DOCKER_BUILD_VALUE_FLAGS,
         _ => DOCKER_BASIC_VALUE_FLAGS,
     }
@@ -135,6 +135,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--upload-file",
             "-x",
             "--proxy",
+            "--proxy1.0",
             "--preproxy",
             "-K",
             "--config",
@@ -1031,6 +1032,12 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
     } else {
         value_flags_for(name)
     };
+    let raw_args = if name == "docker" {
+        let end = super::ports::docker_option_scan_end(raw_args);
+        &raw_args[..end]
+    } else {
+        raw_args
+    };
     let mut values = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
@@ -1233,7 +1240,13 @@ pub(super) struct CurlEndpointOption {
 fn is_curl_proxy_option(flag: &str) -> bool {
     matches!(
         flag,
-        "--proxy" | "--preproxy" | "--socks4" | "--socks4a" | "--socks5" | "--socks5-hostname"
+        "--proxy"
+            | "--proxy1.0"
+            | "--preproxy"
+            | "--socks4"
+            | "--socks4a"
+            | "--socks5"
+            | "--socks5-hostname"
     )
 }
 
@@ -1677,6 +1690,11 @@ mod tests {
             canonical_curl_option("--expand-proxy=http://proxy.example:8080"),
             "--proxy=http://proxy.example:8080"
         );
+        assert_eq!(canonical_curl_option("--expand-proxy1.0"), "--proxy1.0");
+        assert_eq!(
+            canonical_curl_option("--expand-proxy1.0=http://proxy.example:8080"),
+            "--proxy1.0=http://proxy.example:8080"
+        );
         assert_eq!(
             canonical_curl_option("--expand-header=blocked.example:8443"),
             "--header=blocked.example:8443"
@@ -1692,6 +1710,7 @@ mod tests {
         let flags = value_flags_for("curl");
         for flag in [
             "--rate",
+            "--proxy1.0",
             "--proxy-cert-type",
             "--proxy-key-type",
             "--proxy-pinnedpubkey",
@@ -1707,6 +1726,7 @@ mod tests {
             "--expand-header",
             "--expand-data",
             "--expand-proxy",
+            "--expand-proxy1.0",
             "--expand-user",
             "--expand-variable",
             "--expand-output",

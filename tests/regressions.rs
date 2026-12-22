@@ -3841,3 +3841,200 @@ fn review16_round9_fix_rows() {
     assert!(cmd.has_file_write());
     assert!(cmd.affected_paths().contains(&"report".to_string()));
 }
+
+#[test]
+fn review16_round10_fix_rows() {
+    // Command-substitution heredoc delimiters are rejected fail-closed.
+    for script in [
+        "cat <<$(echo 'END')\n$(touch marker)\n$(echo END)\n$(echo 'END')\n",
+        "cat <<$(printf 'END')\n$(touch marker)\n$(printf END)\n",
+        "cat <<`echo 'END'`\n$(touch marker)\n`echo END`\n",
+    ] {
+        assert!(
+            parse_script(script, ShellDialect::Bash).is_err(),
+            "{script:?}"
+        );
+    }
+
+    // Quoted/escaped leading dash redirects are literal filenames.
+    for (script, expected) in [
+        ("echo ok >&\"-report\"", "-report"),
+        ("echo ok >&'-report'", "-report"),
+        ("echo ok >&\\-report", "-report"),
+        ("echo ok 1>&\"-report\"", "-report"),
+    ] {
+        let lowered = lower(script, ShellDialect::Bash);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_file_write(), "{script}");
+        assert!(
+            cmd.affected_paths().contains(&expected.to_string()),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+    }
+
+    // SSH quoted forwarding operands and exact transport precedence.
+    let ssh_forward = lower(
+        "ssh -o 'LocalForward \"8080\" \"db.example:5432\"' bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_forward.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"db.example".to_string()), "{domains:?}");
+    assert!(
+        domains.contains(&"bastion.example".to_string()),
+        "{domains:?}"
+    );
+    let ports = cmd.affected_ports();
+    assert!(ports.contains(&8080), "{ports:?}");
+    assert!(ports.contains(&5432), "{ports:?}");
+    assert!(ports.contains(&22), "{ports:?}");
+    assert!(!domains.iter().any(|d| d.contains('"')), "{domains:?}");
+
+    let ssh_override = lower(
+        "ssh -p 2300 -o 'Port=\"2200\"' ssh://host.example:2222",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_override.intents[0];
+    let ports = cmd.affected_ports();
+    assert_eq!(ports, vec![2300], "ports={ports:?}");
+
+    // Curl expanded HTTP/1.0 proxy destination.
+    let proxy10 = lower(
+        "curl --expand-proxy1.0 http://blocked.example:8080 https://allowed.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &proxy10.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"blocked.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"allowed.example".to_string()),
+        "{domains:?}"
+    );
+    let ports = cmd.affected_ports();
+    assert!(ports.contains(&8080), "{ports:?}");
+    assert!(ports.contains(&443), "{ports:?}");
+
+    // Docker daemon endpoint scan stops at container image/command.
+    let docker_pre = lower(
+        "docker --host tcp://daemon.example:2375 run nginx",
+        ShellDialect::Sh,
+    );
+    assert!(docker_pre.intents[0]
+        .network_domains()
+        .contains(&"daemon.example".to_string()));
+    let docker_post = lower(
+        "docker run nginx echo --host=tcp://example.invalid:2375",
+        ShellDialect::Sh,
+    );
+    assert!(!docker_post.intents[0]
+        .network_domains()
+        .contains(&"example.invalid".to_string()));
+
+    // OpenSSL required PSK operands, implicit localhost, bind, CA paths.
+    let marker = ["0123456789abcdef"].concat();
+    let psk_script =
+        format!("openssl s_client -psk_identity -psk -psk {marker} -connect host.example:443");
+    let psk = lower(&psk_script, ShellDialect::Sh);
+    let cmd = &psk.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"host.example".to_string()), "{domains:?}");
+    assert!(!domains.iter().any(|d| d.contains(&marker)), "{domains:?}");
+    assert!(!cmd.affected_paths().iter().any(|p| p.contains(&marker)));
+    let eval = Abalone::from_cedar_policy("permit(principal, action, resource);")
+        .unwrap()
+        .evaluate(&psk_script, ShellDialect::Sh)
+        .unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains(&marker), "{all_actions}");
+
+    let default_tls = lower("openssl s_client", ShellDialect::Sh);
+    let cmd = &default_tls.intents[0];
+    assert!(cmd.network_domains().contains(&"localhost".to_string()));
+    assert!(cmd.affected_ports().contains(&4433));
+    let default_port = lower("openssl s_client -port 8443", ShellDialect::Sh);
+    let cmd = &default_port.intents[0];
+    assert!(cmd.network_domains().contains(&"localhost".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+    let unix_mode = lower("openssl s_client -unix /tmp/sock", ShellDialect::Sh);
+    assert!(!unix_mode.intents[0]
+        .network_domains()
+        .contains(&"localhost".to_string()));
+
+    let bound = lower(
+        "openssl s_client -bind 127.0.0.1:9000 -connect host.example:443",
+        ShellDialect::Sh,
+    );
+    let cmd = &bound.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"host.example".to_string()), "{domains:?}");
+    assert!(!domains.contains(&"127.0.0.1".to_string()), "{domains:?}");
+    assert!(!cmd.affected_ports().contains(&9000));
+
+    for (script, expected_path, expected_dir) in [
+        (
+            "openssl s_client -verifyCAfile trust.pem -connect host.example:443",
+            "trust.pem",
+            "host.example",
+        ),
+        (
+            "openssl s_client -verifyCApath /etc/ssl/certs -connect host.example:443",
+            "/etc/ssl/certs",
+            "host.example",
+        ),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.affected_paths().contains(&expected_path.to_string()));
+        let domains = cmd.network_domains();
+        assert!(domains.contains(&expected_dir.to_string()), "{domains:?}");
+        assert!(!domains.contains(&expected_path.to_string()), "{domains:?}");
+    }
+
+    // Git negated bare/mirror modes and explicit destination.
+    for (script, expected) in [
+        (
+            "git clone --bare --no-bare https://host.example/project.git",
+            "project",
+        ),
+        (
+            "git clone --no-bare --bare https://host.example/project.git",
+            "project.git",
+        ),
+        (
+            "git clone --mirror --no-mirror https://host.example/project.git",
+            "project",
+        ),
+        (
+            "git clone --bare https://host.example/project.git target",
+            "target",
+        ),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&expected.to_string()), "{script}: {paths:?}");
+    }
+
+    // Wget rejected-log literal dash path vs normal log.
+    for script in [
+        "wget -r --spider --rejected-log=- https://files.example/",
+        "wget -r --spider --rejected-log - https://files.example/",
+        "wget -r --spider --rejected-lo=- https://files.example/",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_file_write(), "{script}");
+        assert!(
+            cmd.affected_paths().contains(&"-".to_string()),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+    }
+}

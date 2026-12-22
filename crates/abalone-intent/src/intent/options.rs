@@ -131,11 +131,16 @@ fn push_download_target(targets: &mut Vec<DownloadOutputTarget>, path: &str, app
 }
 
 fn push_curl_output_file(value: &str, targets: &mut Vec<DownloadOutputTarget>) {
-    push_auxiliary_file_target(value, false, targets);
+    push_auxiliary_file_target(value, false, false, targets);
 }
 
-fn push_auxiliary_file_target(value: &str, append: bool, targets: &mut Vec<DownloadOutputTarget>) {
-    if !value.is_empty() && value != "-" {
+fn push_auxiliary_file_target(
+    value: &str,
+    append: bool,
+    literal_dash: bool,
+    targets: &mut Vec<DownloadOutputTarget>,
+) {
+    if !value.is_empty() && (literal_dash || value != "-") {
         push_download_target(targets, value, append);
     }
 }
@@ -435,6 +440,7 @@ fn scan_auxiliary_outputs(
     short_flags: &[char],
     append_long_flags: &[&str],
     append_short_flags: &[char],
+    literal_dash_long_flags: &[&str],
 ) -> Vec<DownloadOutputTarget> {
     use crate::network::{short_option_takes_arg, value_flags_for};
     let value_flags = value_flags_for(name);
@@ -451,6 +457,7 @@ fn scan_auxiliary_outputs(
                     push_auxiliary_file_target(
                         value,
                         append_long_flags.contains(&canonical),
+                        literal_dash_long_flags.contains(&canonical),
                         &mut targets,
                     );
                     i += 1;
@@ -464,6 +471,7 @@ fn scan_auxiliary_outputs(
                     push_auxiliary_file_target(
                         value,
                         append_long_flags.contains(&canonical),
+                        literal_dash_long_flags.contains(&canonical),
                         &mut targets,
                     );
                 }
@@ -484,6 +492,7 @@ fn scan_auxiliary_outputs(
                         push_auxiliary_file_target(
                             value,
                             append_short_flags.contains(&ch),
+                            false,
                             &mut targets,
                         );
                     }
@@ -512,6 +521,7 @@ fn scan_auxiliary_outputs(
                         push_auxiliary_file_target(
                             &value,
                             append_short_flags.contains(&ch),
+                            false,
                             &mut targets,
                         );
                     }
@@ -1270,6 +1280,7 @@ pub(super) fn download_output_target_details(
                 &['o', 'a'],
                 &["--append-output"],
                 &['a'],
+                &["--rejected-log"],
             );
             for target in auxiliary {
                 push_download_target(&mut targets, &target.path, target.append);
@@ -1303,6 +1314,7 @@ pub(super) fn download_output_target_details(
                 name,
                 raw_args,
                 &["--log", "--save-session", "--save-cookies"],
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2542,6 +2554,94 @@ mod tests {
         let stdout = lower("wget -O - --rejected-log=reject.log https://files.example/");
         let paths = stdout.intents[0].affected_paths();
         assert_eq!(paths, vec!["reject.log".to_string()]);
+    }
+
+    #[test]
+    fn wget_rejected_log_dash_is_a_literal_file_target() {
+        for items in [
+            &["--rejected-log", "-", "https://files.example/index.html"][..],
+            &["--rejected-log=-", "https://files.example/index.html"][..],
+            &["--rejected-l", "-", "https://files.example/index.html"][..],
+            &["--rejected-l=-", "https://files.example/index.html"][..],
+            &["--rejected", "-", "https://files.example/index.html"][..],
+            &["--rejected=-", "https://files.example/index.html"][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![
+                    DownloadOutputTarget {
+                        path: "-".to_string(),
+                        append: false,
+                    },
+                    DownloadOutputTarget {
+                        path: "index.html".to_string(),
+                        append: false,
+                    },
+                ],
+                "{items:?}"
+            );
+        }
+
+        for script in [
+            "wget -r --spider --rejected-log=- https://files.example/",
+            "wget -r --spider --rejected-log - https://files.example/",
+            "wget -r --spider --rejected-l=- https://files.example/",
+            "wget -r --spider --rejected-l - https://files.example/",
+            "wget -r --spider --rejected=- https://files.example/",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(command.affected_paths(), vec!["-".to_string()], "{script}");
+            assert!(command.has_file_write(), "{script}");
+            assert!(
+                command.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileWrite { paths, append: false }
+                        if paths == &vec!["-".to_string()]
+                )),
+                "{script}: {:?}",
+                command.effects
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"files.example".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+        }
+
+        // Normal rejection logs and genuine stdout targets keep their behavior.
+        assert_eq!(
+            download_output_target_details(
+                "wget",
+                &args(&[
+                    "--rejected-log",
+                    "reject.log",
+                    "https://files.example/index.html",
+                ]),
+            ),
+            vec![
+                DownloadOutputTarget {
+                    path: "reject.log".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "index.html".to_string(),
+                    append: false,
+                },
+            ]
+        );
+        assert!(download_output_target_details(
+            "wget",
+            &args(&["--output-document", "-", "https://files.example/index.html",]),
+        )
+        .is_empty());
+        assert!(download_output_target_details(
+            "wget",
+            &args(&["-O", "-", "https://files.example/index.html"]),
+        )
+        .is_empty());
     }
 
     #[test]

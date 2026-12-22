@@ -295,15 +295,28 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
     }
 }
 
+/// Return `true` when the redirect target starts with a lexically unquoted `-`.
+/// Bash parses `>&-` as a descriptor-closing operator only when the dash is
+/// unquoted, so `>&"-report"` opens the file `-report` while `>&-report`
+/// closes the descriptor.
+fn has_unquoted_leading_dash(word: &IrWord) -> bool {
+    matches!(
+        word.parts.first(),
+        Some(IrWordPart::Literal(text)) if text.starts_with('-')
+    )
+}
+
 /// Return `true` when a `>&` target is a Bash descriptor operand rather than a
-/// combined-output filename. Bash treats `-` (and words beginning with `-`) as
-/// closing the descriptor, and digits with an optional trailing `-` as a
-/// descriptor duplication or move/close.
-fn is_descriptor_dup_target(target: &str) -> bool {
-    if target.starts_with('-') {
+/// combined-output filename. Bash recognizes a lexically unquoted leading `-`
+/// as closing the descriptor, treats an exact `-` as a close after expansion,
+/// and treats digits with an optional trailing `-` as a descriptor duplication
+/// or move/close.
+fn is_descriptor_dup_target(word: &IrWord) -> bool {
+    let target = word.display_text();
+    if target == "-" || has_unquoted_leading_dash(word) {
         return true;
     }
-    let digits = target.strip_suffix('-').unwrap_or(target);
+    let digits = target.strip_suffix('-').unwrap_or(&target);
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
@@ -313,7 +326,7 @@ pub(super) fn lower_redirect(r: &IrRedirect, dialect: ShellDialect) -> RedirectI
     if kind == RedirectKind::DupOut
         && dialect.supports_bash_extensions()
         && (r.fd.is_none() || r.fd == Some(1))
-        && !is_descriptor_dup_target(&target)
+        && !is_descriptor_dup_target(&r.target)
     {
         kind = RedirectKind::StdoutStderrTruncate;
     }
@@ -688,6 +701,42 @@ mod tests {
                 "file"
             };
             assert_eq!(cmd.affected_paths(), vec![target.to_string()], "{script}");
+        }
+    }
+
+    #[test]
+    fn quoted_dash_redirect_target_is_a_file_write() {
+        for script in [
+            "echo ok >&\"-report\"",
+            "echo ok >&'-report'",
+            "echo ok >&\\-report",
+            "echo ok 1>&\"-report\"",
+        ] {
+            let cmd = lower_command(script);
+            assert!(cmd.has_file_write(), "{script}: {cmd:?}");
+            assert_eq!(cmd.redirects.len(), 1, "{script}");
+            assert!(
+                cmd.redirects.iter().all(|redirect| redirect.is_write),
+                "{script}"
+            );
+            assert_eq!(
+                cmd.affected_paths(),
+                vec!["-report".to_string()],
+                "{script}"
+            );
+        }
+
+        // An exact `-` target closes the descriptor even when quoted or
+        // escaped, while an unquoted leading dash remains a descriptor close.
+        for script in ["echo ok >&\"-\"", "echo ok >&\\-", "echo ok >&-file"] {
+            let cmd = lower_command(script);
+            assert!(!cmd.has_file_write(), "{script}: {cmd:?}");
+            assert!(
+                cmd.redirects.iter().all(|redirect| !redirect.is_write),
+                "{script}"
+            );
+            assert!(cmd.affected_paths().is_empty(), "{script}");
+            assert_eq!(cmd.redirects[0].kind, RedirectKind::DupOut, "{script}");
         }
     }
 }
