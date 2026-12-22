@@ -2277,6 +2277,22 @@ fn curl_resolve_specs(resolved: &CurlExpansion, source: &str) -> Vec<String> {
     specs
 }
 
+fn curl_value_has_dynamic_marker(value: &str) -> bool {
+    value.contains('$')
+        || value.contains('`')
+        || value.contains("{{")
+        || value.contains("}}")
+        || value.contains("<(")
+        || value.contains(">(")
+}
+
+fn mark_dynamic_unresolved(mut resolved: CurlExpansion) -> CurlExpansion {
+    if curl_value_has_dynamic_marker(&resolved.value) {
+        resolved.unresolved = true;
+    }
+    resolved
+}
+
 pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Vec<String>) {
     let value_flags = value_flags_for("curl");
     let mut resolves = Vec::new();
@@ -2294,20 +2310,32 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
             continue;
         }
         if let Some(value) = arg.strip_prefix("--resolve=") {
-            let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+            let resolved = mark_dynamic_unresolved(resolve_curl_value(
+                value,
+                curl_option_expanded(raw_arg),
+                &variables,
+            ));
             resolves.extend(curl_resolve_specs(&resolved, value));
             i += 1;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--connect-to=") {
-            let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+            let resolved = mark_dynamic_unresolved(resolve_curl_value(
+                value,
+                curl_option_expanded(raw_arg),
+                &variables,
+            ));
             connect_tos.extend(curl_connect_to_specs(&resolved, value));
             i += 1;
             continue;
         }
         if arg == "--resolve" || arg == "--connect-to" {
             if let Some(value) = raw_args.get(i + 1) {
-                let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+                let resolved = mark_dynamic_unresolved(resolve_curl_value(
+                    value,
+                    curl_option_expanded(raw_arg),
+                    &variables,
+                ));
                 if arg == "--resolve" {
                     resolves.extend(curl_resolve_specs(&resolved, value));
                 } else {

@@ -257,9 +257,11 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
     let colon = url_scheme_colon(raw)?;
     let scheme = &raw[..colon];
     let template_scheme = scheme.contains("{{") || scheme.contains("}}");
+    let dynamic_scheme =
+        template_scheme || scheme.contains('$') || scheme.contains('`') || scheme.contains("<(");
     let mut chars = scheme.chars();
     let first = chars.next()?;
-    if !template_scheme
+    if !dynamic_scheme
         && (!first.is_ascii_alphabetic()
             || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
     {
@@ -269,14 +271,14 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
         return None;
     }
     let after_colon = &raw[colon + 1..];
-    if !template_scheme
+    if !dynamic_scheme
         && scheme_looks_like_host(scheme)
         && after_colon.starts_with('/')
         && !after_colon.starts_with("//")
     {
         return None;
     }
-    if template_scheme {
+    if dynamic_scheme {
         let slashes = after_colon.bytes().take_while(|&byte| byte == b'/').count();
         let rest = match slashes {
             1 => {
@@ -411,6 +413,12 @@ fn embedded_url_start(
         }
         if byte == b':' {
             break;
+        }
+        if byte == b'$' || byte == b'`' {
+            seen_alpha = true;
+            ordinary_len += 1;
+            index += 1;
+            continue;
         }
         if !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
             return None;

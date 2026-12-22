@@ -8001,3 +8001,104 @@ fn review56_sensitive_operands_and_curl_output_uncertainty() {
         );
     }
 }
+
+#[test]
+fn review57_attached_key_dynamic_scheme_and_inline_dynamic_overrides() {
+    let deny_has_unknown = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.has_unknown };
+    "#;
+    let deny_unknown_effect = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.effects.contains("unknown") };
+    "#;
+    let allow = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let deny_has = Abalone::from_cedar_policy(deny_has_unknown).unwrap();
+    let deny_effect = Abalone::from_cedar_policy(deny_unknown_effect).unwrap();
+    let allow = Abalone::from_cedar_policy(allow).unwrap();
+
+    // Attached -f dynamic key path does not hide the following -N passphrase.
+    let attached_key = "ssh-keygen -q -f\"$KEY_LOCATION\" -N PASSMARKER";
+    let lowered = lower(attached_key, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    assert!(cmd.has_unknown(), "{:?}", cmd.effects);
+    assert!(
+        cmd.affected_paths()
+            .iter()
+            .all(|path| !path.contains("PASSMARKER")),
+        "{:?}",
+        cmd.affected_paths()
+    );
+    assert!(
+        cmd.affected_paths()
+            .iter()
+            .any(|path| path.contains("$KEY_LOCATION")),
+        "{:?}",
+        cmd.affected_paths()
+    );
+
+    // Dynamic-scheme proxy credentials are redacted in both action APIs while
+    // Unknown and structured evidence remain.
+    let dynamic_scheme =
+        "curl -x\"$SCHEME://alice:PASSMARKER@proxy.example:8080\" https://origin.example";
+    let lowered = lower(dynamic_scheme, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    assert!(cmd.has_unknown(), "{:?}", cmd.effects);
+    for effect in &cmd.effects {
+        let description = effect.describe();
+        assert!(
+            !description.contains("PASSMARKER") && !description.contains("alice"),
+            "{description}"
+        );
+    }
+    let eval = allow.evaluate(dynamic_scheme, ShellDialect::Sh).unwrap();
+    for action in &eval.all_actions {
+        assert!(
+            !action.contains("PASSMARKER") && !action.contains("alice"),
+            "{action}"
+        );
+    }
+    assert!(
+        !deny_has
+            .check(dynamic_scheme, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !deny_effect
+            .check(dynamic_scheme, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    // Dynamic inline resolve/connect-to overrides preserve Unknown evidence.
+    for script in [
+        "curl --resolve=\"api.example:443:$IP\" https://api.example",
+        "curl --connect-to=\"api.example:443:$BACKEND:8443\" https://api.example",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_unknown(), "{script}: {:?}", cmd.effects);
+        assert!(
+            cmd.network_domains().contains(&"api.example".to_string()),
+            "{script}: {:?}",
+            cmd.network_domains()
+        );
+        assert!(
+            !deny_has.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+        assert!(
+            !deny_effect.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+        assert!(
+            allow.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+    }
+}

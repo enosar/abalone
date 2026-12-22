@@ -1011,49 +1011,81 @@ fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
     false
 }
 
+const SSH_KEYGEN_VALUE_OPTIONS: &[char] = &[
+    'a', 'b', 'C', 'E', 'f', 'F', 'G', 'I', 'J', 'K', 'M', 'm', 'n', 'N', 'O', 'P', 'r', 's', 'S',
+    't', 'V', 'w', 'W', 'Z',
+];
+
+fn strip_ssh_keygen_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            filtered.extend(raw_args[index + 1..].iter().cloned());
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            filtered.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if let Some((flag, _)) = arg.split_once('=') {
+            if matches!(flag, "-N" | "-P" | "--new-passphrase" | "--passphrase") {
+                index += 1;
+                continue;
+            }
+        }
+        if matches!(
+            arg.as_str(),
+            "-N" | "-P" | "--new-passphrase" | "--passphrase"
+        ) {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        let short = &arg[1..];
+        let mut consume_next = None::<char>;
+        for (offset, ch) in short.char_indices() {
+            if !SSH_KEYGEN_VALUE_OPTIONS.contains(&ch) {
+                continue;
+            }
+            let rest = &short[offset + ch.len_utf8()..];
+            if ch == 'f' {
+                if !rest.is_empty() {
+                    filtered.push(rest.to_string());
+                } else if let Some(next) = raw_args.get(index + 1) {
+                    filtered.push(next.clone());
+                    consume_next = Some('f');
+                }
+            } else if ch == 'N' || ch == 'P' {
+                if rest.is_empty() {
+                    consume_next = Some(ch);
+                }
+            } else if rest.is_empty() {
+                if let Some(next) = raw_args.get(index + 1) {
+                    if !next.starts_with('-') || next == "-" {
+                        filtered.push(next.clone());
+                    }
+                    consume_next = Some(ch);
+                }
+            }
+            break;
+        }
+        index += if consume_next.is_some() { 2 } else { 1 };
+    }
+    filtered
+}
+
 fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[String]) -> Vec<String> {
     if name == "openssl" {
         return strip_openssl_sensitive_operands(raw_args);
     }
     if name == "ssh-keygen" {
-        let mut filtered = Vec::new();
-        let mut skip_next = false;
-        for arg in raw_args {
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            if matches!(
-                arg.as_str(),
-                "-N" | "-P" | "--new-passphrase" | "--passphrase"
-            ) {
-                skip_next = true;
-                continue;
-            }
-            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-                let short = &arg[1..];
-                let mut consumes_next = false;
-                for (idx, ch) in short.char_indices() {
-                    if ch == 'N' || ch == 'P' {
-                        consumes_next = idx + ch.len_utf8() >= short.len();
-                        break;
-                    }
-                }
-                if consumes_next {
-                    skip_next = true;
-                }
-                continue;
-            }
-            if let Some((flag, _)) = arg.split_once('=') {
-                if matches!(flag, "-N" | "-P" | "--new-passphrase" | "--passphrase") {
-                    continue;
-                }
-            }
-            if !arg.starts_with('-') || arg == "-" {
-                filtered.push(arg.clone());
-            }
-        }
-        return filtered;
+        return strip_ssh_keygen_sensitive_operands(raw_args);
     }
     let sensitive: &[&str] = match name {
         "gpg" | "gpg2" => &[
