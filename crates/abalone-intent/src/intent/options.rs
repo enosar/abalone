@@ -135,7 +135,7 @@ fn derive_download_target_name(candidate: &str) -> String {
     } else if host.matches(':').count() == 1 {
         host.rsplit_once(':')
             .filter(|(host, port)| {
-                !host.is_empty() && !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit())
+                !host.is_empty() && (port.is_empty() || port.chars().all(|ch| ch.is_ascii_digit()))
             })
             .map_or(host, |(host, _)| host)
     } else {

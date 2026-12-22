@@ -4370,6 +4370,25 @@ mod tests {
     }
 
     #[test]
+    fn heredoc_frame_transfers_charge_work_budget() {
+        let mut script = String::from("echo $(echo");
+        for depth in 0..60 {
+            for index in 0..1000 {
+                script.push_str(&format!(" <<H{depth}_{index}"));
+            }
+            if depth < 59 {
+                script.push_str(" $(");
+            }
+        }
+        for _ in 0..60 {
+            script.push(')');
+        }
+        let err = parse_script(&script, ShellDialect::Bash)
+            .expect_err("nested pending heredoc transfers must charge work budget");
+        assert!(err.message.contains("work budget"), "{err}");
+    }
+
+    #[test]
     fn paren_substitution_lookbehind_charges_work_budget() {
         let mut consecutive = String::from("echo $(echo ");
         consecutive.push_str(&"(".repeat(100_000));

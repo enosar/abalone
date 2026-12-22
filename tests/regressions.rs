@@ -7528,3 +7528,62 @@ fn review51_parser_heredoc_budget_placeholder_boundary_and_trailing_slash_name()
         .unwrap();
     assert!(!checked.allowed);
 }
+
+#[test]
+fn review52_colon_dir_empty_port_filename_and_overflow_destination() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.affected_paths.contains("files.example") };
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+
+    // Output directory ending in a colon with an embedded credential-bearing URL.
+    for script in [
+        "curl --output-dir 'cache:' -o 'https://alice:SECRET@files.example/report' https://example.org",
+        "curl --output-dir 'reports:' -o 'https://alice:SECRET@files.example/report' https://example.org",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(!cmd.affected_paths().is_empty());
+        for effect in &cmd.effects {
+            let description = effect.describe();
+            for token in ["SECRET", "alice"] {
+                assert!(!description.contains(token), "{script}: {description}");
+            }
+        }
+        let eval = engine.evaluate(script, ShellDialect::Sh).unwrap();
+        for action in &eval.all_actions {
+            for token in ["SECRET", "alice"] {
+                assert!(!action.contains(token), "{script}: {action}");
+            }
+        }
+    }
+
+    // Empty explicit port in implicit curl filename uses hostname fallback.
+    let trailing = lower("curl -O https://files.example:/releases/", ShellDialect::Sh);
+    let paths = trailing.intents[0].affected_paths();
+    assert!(paths.contains(&"files.example".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"files.example:".to_string()), "{paths:?}");
+    let checked = engine
+        .check("curl -O https://files.example:/releases/", ShellDialect::Sh)
+        .unwrap();
+    assert!(!checked.allowed);
+
+    // Overflowing scheme-less empty-port URL retains original host, default
+    // port, and unresolved marker.
+    let huge = "{{e}}".repeat(1025);
+    let overflow_script = format!(
+        "curl --proto-default https --variable e= --expand-url 'repo.example:/archive/{huge}'"
+    );
+    let lowered = lower(&overflow_script, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"repo.example".to_string()), "{domains:?}");
+    let ports = cmd.affected_ports();
+    assert!(ports.contains(&443), "{ports:?}");
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|target| target.contains("unresolved") || target.contains("unknown.invalid")));
+}

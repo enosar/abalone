@@ -1371,6 +1371,9 @@ fn curl_static_partial_target_inner(value: &str, complete: bool) -> Option<Strin
 /// delimiter so a partially expanded authority is never mistaken for static.
 fn curl_static_partial_prefix_target(prefix: &str) -> Option<String> {
     let original = prefix;
+    if let Some(target) = curl_schemeless_empty_port_target(original, false) {
+        return Some(target);
+    }
     let normalized = curl_normalized_url(prefix);
     let prefix = normalized.as_ref();
     if let Some((_, rest)) = super::targets::split_url_scheme(prefix) {
