@@ -1021,9 +1021,7 @@ pub(super) fn aria2c_proxy_endpoints(raw_args: &[String]) -> Vec<String> {
 pub(super) fn docker_daemon_endpoint_port(raw: &str) -> Option<u16> {
     if let Some((scheme, _)) = super::targets::split_url_scheme(raw) {
         let (host, explicit_port) = super::targets::parse_url_host_port(raw)?;
-        if super::targets::classify_host(&host).is_none() {
-            return None;
-        }
+        super::targets::classify_host(&host)?;
         if explicit_port.is_some() {
             return explicit_port;
         }
