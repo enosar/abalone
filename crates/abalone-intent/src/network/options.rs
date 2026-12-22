@@ -180,6 +180,10 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--local-port",
             "--interface",
             "--dns-servers",
+            "--noproxy",
+            "--proto",
+            "--proto-redir",
+            "--proto-default",
             "--doh-url",
             "--unix-socket",
             "--abstract-unix-socket",
@@ -356,8 +360,6 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
         "http" | "https" | "xh" => &[
             "-o",
             "--output",
-            "-d",
-            "--data",
             "-H",
             "--header",
             "-u",
@@ -366,10 +368,6 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--auth",
             "-A",
             "--auth-type",
-            "-b",
-            "--body",
-            "-f",
-            "--form",
         ],
         "ssh" | "mosh" => &[
             "-p", "-i", "-l", "-o", "-F", "-L", "-R", "-D", "-J", "-b", "-c", "-e", "-m", "-E",
@@ -508,6 +506,7 @@ pub(crate) fn short_option_takes_arg(name: &str, ch: char) -> bool {
             'p' | 'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H'
         ),
         "httpd" => matches!(ch, 'p' | 'f' | 'C' | 'e'),
+        "http" | "https" | "xh" => matches!(ch, 'o' | 'H' | 'u' | 'a' | 'A'),
         "rsync" | "rclone" => matches!(ch, 'e' | 'f' | 'T' | 'B'),
         _ => false,
     }
@@ -763,6 +762,20 @@ fn is_curl_proxy_option(flag: &str) -> bool {
     )
 }
 
+fn curl_proxy_default_port(value: &str) -> u16 {
+    match super::targets::split_url_scheme(value) {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => 443,
+        _ => 1080,
+    }
+}
+
+fn curl_doh_default_port(value: &str) -> u16 {
+    match super::targets::split_url_scheme(value) {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => 80,
+        _ => 443,
+    }
+}
+
 fn push_curl_endpoint(endpoints: &mut Vec<CurlEndpointOption>, value: &str, default_port: u16) {
     if value.is_empty() {
         return;
@@ -784,26 +797,26 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
         }
         if let Some((flag, value)) = arg.split_once('=') {
             if is_curl_proxy_option(flag) {
-                push_curl_endpoint(&mut endpoints, value, 1080);
+                push_curl_endpoint(&mut endpoints, value, curl_proxy_default_port(value));
                 i += 1;
                 continue;
             }
             if flag == "--doh-url" {
-                push_curl_endpoint(&mut endpoints, value, 443);
+                push_curl_endpoint(&mut endpoints, value, curl_doh_default_port(value));
                 i += 1;
                 continue;
             }
         }
         if is_curl_proxy_option(arg) {
             if let Some(value) = raw_args.get(i + 1) {
-                push_curl_endpoint(&mut endpoints, value, 1080);
+                push_curl_endpoint(&mut endpoints, value, curl_proxy_default_port(value));
             }
             i += 2;
             continue;
         }
         if arg == "--doh-url" {
             if let Some(value) = raw_args.get(i + 1) {
-                push_curl_endpoint(&mut endpoints, value, 443);
+                push_curl_endpoint(&mut endpoints, value, curl_doh_default_port(value));
             }
             i += 2;
             continue;
@@ -821,7 +834,7 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'x' {
                     if let Some(value) = raw_args.get(i + 1) {
-                        push_curl_endpoint(&mut endpoints, value, 1080);
+                        push_curl_endpoint(&mut endpoints, value, curl_proxy_default_port(value));
                     }
                     i += 2;
                     continue;
@@ -841,11 +854,15 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
                     if rest.is_empty() {
                         consumes_next = true;
                         if let Some(value) = raw_args.get(i + 1) {
-                            push_curl_endpoint(&mut endpoints, value, 1080);
+                            push_curl_endpoint(
+                                &mut endpoints,
+                                value,
+                                curl_proxy_default_port(value),
+                            );
                         }
                     } else {
                         let value = rest.strip_prefix('=').unwrap_or(&rest);
-                        push_curl_endpoint(&mut endpoints, value, 1080);
+                        push_curl_endpoint(&mut endpoints, value, curl_proxy_default_port(value));
                     }
                     break;
                 }
@@ -861,6 +878,173 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
         i += 1;
     }
     endpoints
+}
+
+fn push_curl_dns_server_entries(servers: &mut Vec<String>, value: &str) {
+    for entry in split_resolve_addresses(value) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (host, _) = super::targets::parse_host_port(entry);
+        let host = host.trim_matches(['[', ']']);
+        if super::targets::classify_host(host).is_some() {
+            servers.push(entry.to_string());
+        }
+    }
+}
+
+pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
+    let value_flags = value_flags_for("curl");
+    let mut servers = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(value) = arg.strip_prefix("--dns-servers=") {
+            push_curl_dns_server_entries(&mut servers, value);
+            i += 1;
+            continue;
+        }
+        if arg == "--dns-servers" {
+            if let Some(value) = raw_args.get(i + 1) {
+                push_curl_dns_server_entries(&mut servers, value);
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                i += if short_option_takes_arg("curl", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if short_option_takes_arg("curl", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    servers
+}
+
+pub(super) fn aria2c_proxy_endpoints(raw_args: &[String]) -> Vec<String> {
+    const ARIA2C_PROXY_FLAGS: &[&str] = &[
+        "--all-proxy",
+        "--http-proxy",
+        "--https-proxy",
+        "--ftp-proxy",
+    ];
+    let value_flags = value_flags_for("aria2c");
+    let mut endpoints = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some((flag, value)) = arg.split_once('=') {
+            if ARIA2C_PROXY_FLAGS.contains(&flag) {
+                if !value.is_empty() {
+                    endpoints.push(value.to_string());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if ARIA2C_PROXY_FLAGS.contains(&arg.as_str()) {
+            if let Some(value) = raw_args.get(i + 1) {
+                if !value.is_empty() {
+                    endpoints.push(value.clone());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                i += if short_option_takes_arg("aria2c", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if short_option_takes_arg("aria2c", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    endpoints
+}
+
+pub(super) fn docker_daemon_endpoint_port(raw: &str) -> Option<u16> {
+    if let Some((scheme, _)) = super::targets::split_url_scheme(raw) {
+        let (host, explicit_port) = super::targets::parse_url_host_port(raw)?;
+        if super::targets::classify_host(&host).is_none() {
+            return None;
+        }
+        if explicit_port.is_some() {
+            return explicit_port;
+        }
+        if scheme.eq_ignore_ascii_case("ssh") {
+            Some(22)
+        } else if scheme.eq_ignore_ascii_case("http") {
+            Some(80)
+        } else if scheme.eq_ignore_ascii_case("https") {
+            Some(443)
+        } else {
+            None
+        }
+    } else {
+        let end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
+        let (host, port) = super::targets::parse_host_port(&raw[..end]);
+        if super::targets::classify_host(&host).is_some() {
+            port
+        } else {
+            None
+        }
+    }
 }
 
 fn strip_host_brackets(raw: &str) -> Option<&str> {

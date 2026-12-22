@@ -1044,9 +1044,10 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     i = queue_heredoc(input, i, kind, dialect, &mut tokens, &mut pending_heredocs)?;
                 }
             }
-            b'0'..=b'9' if is_fd_redirect(bytes, i) => {
+            b'0'..=b'9' if is_fd_redirect(input, i) => {
                 let fd = (b - b'0') as u32;
-                let (kind, next_i) = read_redirect_op(input, i + 1, dialect)?;
+                let operator = skip_line_continuations(input, i + 1);
+                let (kind, next_i) = read_redirect_op(input, operator, dialect)?;
                 tokens.push(Token::Redirect { fd: Some(fd), kind });
                 i = next_i;
                 if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
@@ -1417,9 +1418,48 @@ fn read_arith_cmd(input: &str, start: usize) -> Result<(String, usize), ParseErr
     let mut i = start;
     let mut depth = 0usize;
     let mut expr = String::new();
+    let mut quote = None::<u8>;
     while i < bytes.len() {
         charge_parse_work(1)?;
-        if bytes[i] == b'\\' {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'\'' {
+                // Single quotes preserve everything literally, including
+                // parentheses and backslashes.
+                let ch = input[i..].chars().next().unwrap();
+                expr.push(ch);
+                i += ch.len_utf8();
+                if b == b'\'' {
+                    quote = None;
+                }
+                continue;
+            }
+            // Double-quoted context: backslash escapes the next character
+            // (and absorbs line continuations), while parentheses stay opaque.
+            if b == b'\\' {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                    continue;
+                }
+                expr.push('\\');
+                i += 1;
+                if i >= bytes.len() {
+                    break;
+                }
+                let ch = input[i..].chars().next().unwrap();
+                expr.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if b == b'"' {
+                quote = None;
+            }
+            let ch = input[i..].chars().next().unwrap();
+            expr.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' {
             if bytes.get(i + 1) == Some(&b'\n') {
                 i += 2;
                 continue;
@@ -1434,13 +1474,19 @@ fn read_arith_cmd(input: &str, start: usize) -> Result<(String, usize), ParseErr
             i += ch.len_utf8();
             continue;
         }
-        if bytes[i] == b'(' {
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            expr.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
             depth += 1;
             expr.push('(');
             i += 1;
             continue;
         }
-        if bytes[i] == b')' {
+        if b == b')' {
             if depth > 0 {
                 depth -= 1;
                 expr.push(')');
@@ -1509,8 +1555,10 @@ fn read_extended_test(
 }
 
 // Return true if `bytes[i]` is a single-digit file descriptor prefix for a redirect.
-fn is_fd_redirect(bytes: &[u8], i: usize) -> bool {
-    matches!(bytes.get(i + 1), Some(b'<' | b'>'))
+fn is_fd_redirect(input: &str, i: usize) -> bool {
+    let bytes = input.as_bytes();
+    let operator = skip_line_continuations(input, i + 1);
+    matches!(bytes.get(operator), Some(b'<' | b'>'))
         && (i == 0
             || matches!(
                 bytes[i - 1],
@@ -3143,5 +3191,128 @@ mod tests {
         assert!(dynamic
             .iter()
             .any(|expr| matches!(expr.kind, DynamicKind::CommandSubstitution)));
+    }
+
+    #[test]
+    fn arithmetic_commands_ignore_parentheses_inside_quotes() {
+        for script in [
+            "((echo '(('); touch marker) # ))\n",
+            "((echo '(( '); touch marker) # ))\n",
+            "((echo \"((\"); touch marker) # ))\n",
+        ] {
+            let program =
+                parse_script(script, ShellDialect::Bash).expect("nested subshell should parse");
+            let commands = collect_commands(&program);
+            assert!(
+                commands.contains(&vec!["touch".to_string(), "marker".to_string()]),
+                "{script:?}: {commands:?}"
+            );
+            assert!(
+                collect_arithmetic_commands(&program).is_empty(),
+                "{script:?}"
+            );
+        }
+
+        // Quoted parentheses stay opaque to depth while their quote text is preserved.
+        let program = parse_script("((x = '((1))'))\n", ShellDialect::Bash)
+            .expect("quoted arithmetic command should parse");
+        assert_eq!(
+            collect_arithmetic_commands(&program),
+            vec!["x = '((1))'".to_string()]
+        );
+
+        let program = parse_script("echo $(( \"((2))\" ))\n", ShellDialect::Bash)
+            .expect("quoted arithmetic expansion should parse");
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["echo".to_string(), "$((\"((2))\"))".to_string()]]
+        );
+
+        // Normal arithmetic with parenthesized terms remains unchanged.
+        let program = parse_script("((1 + (2))); echo $((3 + (4)))\n", ShellDialect::Bash)
+            .expect("parenthesized arithmetic should parse");
+        assert_eq!(
+            collect_arithmetic_commands(&program),
+            vec!["1 + (2)".to_string()]
+        );
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["echo".to_string(), "$((3 + (4)))".to_string()]]
+        );
+    }
+
+    #[test]
+    fn continued_numeric_fd_redirects_keep_following_commands() {
+        let program = parse_script("2\\\n>out touch marker\n", ShellDialect::Bash)
+            .expect("continued fd redirect should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.fd, Some(2));
+        assert_eq!(redirect.kind, RedirectKind::StdoutTruncate);
+        assert_eq!(redirect.target.display_text(), "out");
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["touch".to_string(), "marker".to_string()]]
+        );
+
+        let redirect = first_redirect("2\\\n>>out touch marker\n");
+        assert_eq!(redirect.fd, Some(2));
+        assert_eq!(redirect.kind, RedirectKind::StdoutAppend);
+        assert_eq!(redirect.target.display_text(), "out");
+
+        let redirect = first_redirect("2\\\n<in touch marker\n");
+        assert_eq!(redirect.fd, Some(2));
+        assert_eq!(redirect.kind, RedirectKind::Stdin);
+        assert_eq!(redirect.target.display_text(), "in");
+
+        let script = "cat 2\\\n<<EOF\nhi\nEOF\ntouch marker\n";
+        let program =
+            parse_script(script, ShellDialect::Bash).expect("continued fd heredoc should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.fd, Some(2));
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
+
+        let script = "cat 2\\\n<<-EOF\n\thi\n\tEOF\ntouch marker\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .expect("continued fd strip heredoc should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.fd, Some(2));
+        assert_eq!(redirect.kind, RedirectKind::HereDocStrip);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
+
+        // Non-continuation numeric redirects still parse as fd redirects, while a
+        // bare descriptor digit remains an ordinary argument.
+        let program = parse_script("2>log touch marker\n", ShellDialect::Bash)
+            .expect("ordinary fd redirect should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.fd, Some(2));
+        assert_eq!(redirect.kind, RedirectKind::StdoutTruncate);
+        assert_eq!(redirect.target.display_text(), "log");
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["touch".to_string(), "marker".to_string()]]
+        );
+
+        let program =
+            parse_script("echo 2\n", ShellDialect::Bash).expect("argument digit should parse");
+        let command = first_command(&program);
+        assert_eq!(command.args[0].display_text(), "2");
+        assert!(command.redirects.is_empty());
     }
 }

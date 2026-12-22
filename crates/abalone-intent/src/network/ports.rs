@@ -387,7 +387,59 @@ fn ssh_option_port(spec: &str) -> Option<u16> {
         .filter(|port| *port > 0)
 }
 
+pub(super) fn ssh_pre_command_args(raw_args: &[String]) -> &[String] {
+    let value_flags = value_flags_for("ssh");
+    let mut operands = 0usize;
+    let mut i = 0;
+    let mut options_ended = false;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if !options_ended && arg == "--" {
+            options_ended = true;
+            i += 1;
+            continue;
+        }
+        if !options_ended && arg.starts_with('-') && arg != "-" {
+            if arg.starts_with("--") {
+                if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                i += if short_option_takes_arg("ssh", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if short_option_takes_arg("ssh", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        operands += 1;
+        if operands == 2 {
+            return &raw_args[..i];
+        }
+        i += 1;
+    }
+    raw_args
+}
+
 pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
+    let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
     let mut flag_port = None;
     let mut config_port = None;
@@ -479,6 +531,7 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
 }
 
 pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
+    let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
     let mut hostnames = Vec::new();
     let mut i = 0;
@@ -558,6 +611,7 @@ fn push_ssh_jump_spec(jumps: &mut Vec<String>, spec: &str) {
 }
 
 pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
+    let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
     let mut jumps = Vec::new();
     let mut i = 0;
@@ -669,6 +723,7 @@ pub(super) fn socat_listen_ports(positional: &[String]) -> Vec<u16> {
 }
 
 pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec<String>) {
+    let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
     let mut bind = Vec::new();
     let mut remote = Vec::new();
@@ -888,6 +943,11 @@ pub(super) fn extract_ports(
     name: &str,
     listen: bool,
 ) -> Vec<u16> {
+    let raw_args = if name == "ssh" {
+        ssh_pre_command_args(raw_args)
+    } else {
+        raw_args
+    };
     let git_operands;
     let candidates: Vec<&str> = if name == "git" {
         git_operands = super::git_remote_operands(raw_args);
@@ -1139,6 +1199,7 @@ pub(super) fn detect_listen(
 }
 
 fn ssh_has_forward(raw_args: &[String]) -> bool {
+    let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
     let mut i = 0;
     while i < raw_args.len() {

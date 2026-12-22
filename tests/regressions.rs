@@ -2750,3 +2750,237 @@ fn review11_round4_fix_rows() {
         );
     }
 }
+
+#[test]
+fn review12_round5_fix_rows() {
+    // Quoted parentheses do not confuse arithmetic-vs-subshell detection.
+    let quoted_arith = lower("((echo '(('); touch marker) # ))", ShellDialect::Bash);
+    assert!(quoted_arith
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+    // Continued numeric-FD redirects keep following commands.
+    let continued_fd = lower("2\\\n>log touch marker\n", ShellDialect::Sh);
+    assert!(continued_fd
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+
+    // OpenSSL passwd/KDF secrets stay out of paths/actions/effects.
+    let marker = ["MARK", "ER"].concat();
+    let engine = Abalone::from_cedar_policy("permit(principal, action, resource);").unwrap();
+    for script in [
+        format!("openssl passwd -6 {marker}"),
+        format!("openssl kdf -keylen 32 -kdfopt pass:{marker} -kdfopt salt:salty PBKDF2"),
+        format!("openssl kdf -keylen 32 --kdfopt=hexpass:{marker} PBKDF2"),
+    ] {
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(!paths.contains(&marker), "{script}: {paths:?}");
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains(&marker), "{script}: {actions}");
+        assert!(cmd
+            .intents
+            .iter()
+            .all(|intent| !format!("{intent:?}").contains(&marker)));
+        let eval = engine.evaluate(&script, ShellDialect::Sh).unwrap();
+        let all_actions = format!(
+            "{} {}",
+            eval.commands[0].actions.join(" "),
+            eval.all_actions.join(" ")
+        );
+        assert!(!all_actions.contains(&marker), "{script}: {all_actions}");
+    }
+
+    // Git remote add clustered fetch; Git global option dispatch and override.
+    let remote_fetch = lower(
+        "git remote add -ft main origin https://blocked.example/repo.git",
+        ShellDialect::Sh,
+    );
+    let cmd = &remote_fetch.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.has_network_effect());
+    let remote_tf = lower(
+        "git remote add -tf main origin https://blocked.example/repo.git",
+        ShellDialect::Sh,
+    );
+    assert!(!remote_tf.intents[0].has_network_effect());
+
+    let attr_rm = lower("git --attr-source HEAD rm -- tracked.txt", ShellDialect::Sh);
+    let cmd = &attr_rm.intents[0];
+    assert!(cmd.has_file_delete());
+    assert!(cmd.affected_paths().contains(&"tracked.txt".to_string()));
+    assert!(!cmd.affected_paths().contains(&"HEAD".to_string()));
+
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let no_exec_engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    let shallow_override = "git --shallow-file /tmp/s fetch --upload-pack=/tmp/helper /local/repo";
+    let lowered = lower(shallow_override, ShellDialect::Sh);
+    assert_eq!(lowered.intents[0].primary_intent_name(), "arbitrary_exec");
+    assert!(
+        !no_exec_engine
+            .check(shallow_override, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    // HTTPie Boolean output switches do not consume the URL.
+    for option in ["--body", "-b", "--form", "-f", "-d"] {
+        let script = format!("http {option} https://blocked.example:8443/report");
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_domains()
+                .contains(&"blocked.example".to_string()),
+            "{script}: {:?}",
+            cmd.network_domains()
+        );
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+    }
+
+    // Curl option arity, resolver endpoints, proxy defaults, and proxy redaction.
+    for script in [
+        "curl -O --noproxy localhost https://files.example/report",
+        "curl -O --noproxy=localhost https://files.example/report",
+        "curl -O --proto '=https' https://files.example/report",
+        "curl -O --proto-default https https://files.example/report",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(paths.contains(&"report".to_string()), "{script}: {paths:?}");
+        assert!(
+            !paths.contains(&"localhost".to_string())
+                && !paths.contains(&"=https".to_string())
+                && !paths.contains(&"https".to_string()),
+            "{script}: {paths:?}"
+        );
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"files.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            !domains.contains(&"localhost".to_string()),
+            "{script}: {domains:?}"
+        );
+    }
+    let dns_servers = lower(
+        "curl --dns-servers 192.0.2.53:5353,192.0.2.54 https://allowed.example/",
+        ShellDialect::Sh,
+    );
+    let cmd = &dns_servers.intents[0];
+    assert!(cmd
+        .network_ip_addresses()
+        .contains(&"192.0.2.53".to_string()));
+    assert!(cmd
+        .network_ip_addresses()
+        .contains(&"192.0.2.54".to_string()));
+    assert!(cmd.affected_ports().contains(&5353));
+    let http_proxy_default = lower(
+        "curl --proxy http://proxy.example https://allowed.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &http_proxy_default.intents[0];
+    assert!(cmd.network_domains().contains(&"proxy.example".to_string()));
+    assert!(cmd.affected_ports().contains(&1080));
+    let https_proxy_default = lower(
+        "curl --proxy https://proxy.example http://allowed.example/",
+        ShellDialect::Sh,
+    );
+    let cmd = &https_proxy_default.intents[0];
+    assert!(cmd.affected_ports().contains(&443));
+    assert!(cmd.affected_ports().contains(&80));
+
+    let aria_proxy_script =
+        "aria2c --all-proxy=http://user:pass@proxy.example:8080 https://files.example/report";
+    let aria_proxy = lower(aria_proxy_script, ShellDialect::Sh);
+    let cmd = &aria_proxy.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"proxy.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"files.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&8080));
+    let eval = engine
+        .evaluate(aria_proxy_script, ShellDialect::Sh)
+        .unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains("user:pass"), "{all_actions}");
+
+    // SSH stoppage at remote command; Git bare/mirror clone suffix; Docker daemon SSH port.
+    let remote_switch = lower("ssh bastion.example echo -p 9999", ShellDialect::Sh);
+    let ports = remote_switch.intents[0].affected_ports();
+    assert!(ports.contains(&22), "{ports:?}");
+    assert!(!ports.contains(&9999), "{ports:?}");
+    let option_after_host = lower("ssh bastion.example -p 2222 echo hi", ShellDialect::Sh);
+    assert!(option_after_host.intents[0]
+        .affected_ports()
+        .contains(&2222));
+    let remote_option_after_command = lower(
+        "ssh bastion.example echo -o Port=2222 -R 127.0.0.1:9000:localhost:90",
+        ShellDialect::Sh,
+    );
+    let cmd = &remote_option_after_command.intents[0];
+    assert!(cmd.affected_ports().contains(&22));
+    assert!(!cmd.affected_ports().contains(&2222));
+    assert!(!cmd.affected_ports().contains(&9000));
+    assert!(!cmd.has_network_listen());
+
+    for (script, expected) in [
+        (
+            "git clone --bare https://example.com/project.git",
+            "project.git",
+        ),
+        (
+            "git clone --mirror https://example.com/project.git",
+            "project.git",
+        ),
+        ("git clone https://example.com/project.git", "project"),
+        (
+            "git clone --bare https://example.com/project.git work",
+            "work",
+        ),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&expected.to_string()), "{script}: {paths:?}");
+    }
+
+    let docker_ssh = lower(
+        "docker -H ssh://daemon.example run -p 8080:80 nginx",
+        ShellDialect::Sh,
+    );
+    let cmd = &docker_ssh.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"daemon.example".to_string()));
+    assert!(cmd.affected_ports().contains(&22));
+    assert!(cmd.affected_ports().contains(&80));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    let docker_ssh_port = lower(
+        "docker -H ssh://daemon.example:2222 run -p 8080:80 nginx",
+        ShellDialect::Sh,
+    );
+    let ports = docker_ssh_port.intents[0].affected_ports();
+    assert!(ports.contains(&2222));
+    assert!(!ports.contains(&22));
+}

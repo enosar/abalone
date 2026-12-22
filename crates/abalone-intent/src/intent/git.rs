@@ -1,48 +1,19 @@
 use super::*;
 
 pub(super) fn strip_git_global_options(raw_args: &[String]) -> Vec<String> {
-    let mut effective = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
-        if !effective.is_empty() {
-            effective.extend(raw_args[i..].iter().cloned());
-            break;
-        }
         if arg == "--" {
-            effective.extend(raw_args[i + 1..].iter().cloned());
-            break;
+            return raw_args[i + 1..].to_vec();
         }
-        if matches!(
-            arg.as_str(),
-            "-C" | "-c"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--exec-path"
-                | "--config-env"
-                | "--super-prefix"
-        ) {
-            i += 2;
+        if let Some(consumes_next) = crate::network::git_global_option_arity(arg) {
+            i += if consumes_next { 2 } else { 1 };
             continue;
         }
-        if arg.starts_with("--git-dir=")
-            || arg.starts_with("--work-tree=")
-            || arg.starts_with("--namespace=")
-            || arg.starts_with("--exec-path=")
-            || arg.starts_with("--config-env=")
-            || arg.starts_with("--super-prefix=")
-            || (arg.starts_with("-C") && arg.len() > 2)
-            || (arg.starts_with("-c") && arg.len() > 2)
-            || (arg.starts_with('-') && arg != "-")
-        {
-            i += 1;
-            continue;
-        }
-        effective.push(arg.clone());
-        i += 1;
+        return raw_args[i..].to_vec();
     }
-    effective
+    Vec::new()
 }
 
 pub(super) fn git_command_args(
@@ -125,6 +96,7 @@ pub(super) fn git_local_targets(args: &[String], _clone: bool) -> Vec<String> {
 pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
     let mut non_options = Vec::new();
     let mut separate_git_dirs = Vec::new();
+    let mut bare = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -133,6 +105,9 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
             break;
         }
         if let Some(option) = crate::network::git_resolve_long_option(Some("clone"), arg) {
+            if matches!(option.option, "bare" | "mirror") {
+                bare = true;
+            }
             if option.option == "separate-git-dir" {
                 let (value, consumed) = match option.inline_value {
                     Some(value) => (Some(value.to_string()), 1),
@@ -225,11 +200,22 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
             None
         }?;
         let file = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-        let directory = file.trim_end_matches(".git");
+        if file.is_empty() {
+            return None;
+        }
+        let directory = if bare {
+            if file.ends_with(".git") {
+                file.to_string()
+            } else {
+                format!("{file}.git")
+            }
+        } else {
+            file.trim_end_matches(".git").to_string()
+        };
         if directory.is_empty() {
             None
         } else {
-            Some(directory.to_string())
+            Some(directory)
         }
     });
     let mut targets = Vec::new();
@@ -238,4 +224,49 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
         push_unique(&mut targets, git_dir);
     }
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn git_clone_targets_respects_bare_mirror_and_explicit_destination() {
+        assert_eq!(
+            git_clone_targets(&args(&["https://example.com/project.git"])),
+            vec!["project"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["--bare", "https://example.com/project.git"])),
+            vec!["project.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["--mirror", "https://example.com/project.git"])),
+            vec!["project.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["--bare", "https://example.com/project"])),
+            vec!["project.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&[
+                "--bare",
+                "https://example.com/project.git",
+                "custom.git"
+            ])),
+            vec!["custom.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&[
+                "--mirror",
+                "https://example.com/project.git",
+                "explicit-work"
+            ])),
+            vec!["explicit-work"]
+        );
+    }
 }

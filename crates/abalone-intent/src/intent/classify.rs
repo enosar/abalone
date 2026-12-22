@@ -236,19 +236,18 @@ pub(super) fn classify_intents(
                 });
             }
             "remote" => {
-                let action = sub_positional
-                    .iter()
-                    .find(|arg| !arg.starts_with('-'))
-                    .map(String::as_str)
+                let action_index = sub_positional.iter().position(|arg| !arg.starts_with('-'));
+                let action = action_index
+                    .map(|index| sub_positional[index].as_str())
                     .unwrap_or("");
                 let has_network_ops = match action {
                     "update" | "prune" => true,
                     "show" => !sub_positional
                         .iter()
                         .any(|arg| arg == "-n" || arg == "--no-query"),
-                    "add" => sub_positional
-                        .iter()
-                        .any(|arg| arg == "-f" || arg == "--fetch"),
+                    "add" => action_index.is_some_and(|index| {
+                        git_remote_add_requests_fetch(&sub_positional[index + 1..])
+                    }),
                     _ => false,
                 };
                 if matches!(action, "" | "get-url") {
@@ -846,6 +845,64 @@ fn git_execution_override(raw_args: &[String]) -> bool {
     false
 }
 
+fn git_remote_add_long_option(flag: &str) -> Option<&'static str> {
+    if flag.is_empty() {
+        return None;
+    }
+    let mut matched = None;
+    for option in ["fetch", "track", "master"] {
+        if option.starts_with(flag) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(option);
+        }
+    }
+    matched
+}
+
+fn git_remote_add_requests_fetch(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (flag, inline_value) = match long.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (long, None),
+            };
+            match git_remote_add_long_option(flag) {
+                Some("fetch") if inline_value.is_none() => return true,
+                Some("track" | "master") => {
+                    i += if inline_value.is_some() { 1 } else { 2 };
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'f' => return true,
+                    't' | 'm' => {
+                        consumes_next = chars.peek().is_none();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
     let mut i = 0;
     while i < raw_args.len() {
@@ -930,6 +987,12 @@ enum OpenSslMacOpt<'a> {
     Attached,
 }
 
+enum OpenSslKdfOpt<'a> {
+    Inline(&'a str),
+    Separated,
+    Attached(&'a str),
+}
+
 const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "in",
     "out",
@@ -1000,14 +1063,55 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "attime",
 ];
 
-fn openssl_subcommand(raw_args: &[String]) -> Option<&str> {
+fn openssl_subcommand_index(raw_args: &[String]) -> Option<usize> {
     let mut candidates = raw_args
         .iter()
-        .map(String::as_str)
-        .filter(|arg| !arg.starts_with('-') || *arg == "-");
+        .enumerate()
+        .filter(|(_, arg)| !arg.starts_with('-') || arg.as_str() == "-");
     match candidates.next() {
-        Some("openssl") => candidates.next(),
-        other => other,
+        Some((_, arg)) if arg.as_str() == "openssl" => candidates.next().map(|(index, _)| index),
+        Some((index, _)) => Some(index),
+        None => None,
+    }
+}
+
+fn openssl_subcommand(raw_args: &[String]) -> Option<&str> {
+    openssl_subcommand_index(raw_args).and_then(|index| raw_args.get(index).map(String::as_str))
+}
+
+fn openssl_kdfopt(arg: &str) -> Option<OpenSslKdfOpt<'_>> {
+    let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    let rest = option.strip_prefix("kdfopt")?;
+    if rest.is_empty() {
+        return Some(OpenSslKdfOpt::Separated);
+    }
+    if let Some(value) = rest.strip_prefix('=') {
+        return Some(OpenSslKdfOpt::Inline(value));
+    }
+    Some(OpenSslKdfOpt::Attached(rest))
+}
+
+fn openssl_kdfopt_value_is_secret(value: &str) -> bool {
+    let Some((name, _)) = value.split_once(':').or_else(|| value.split_once('=')) else {
+        return true;
+    };
+    let name = name.trim().to_ascii_lowercase();
+    matches!(name.as_str(), "key" | "hexkey") || name.contains("pass") || name.contains("secret")
+}
+
+fn openssl_passwd_salt_option<'a>(arg: &'a str) -> Option<OpenSslOptionValue<'a>> {
+    let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    if option == "salt" {
+        return Some(OpenSslOptionValue::Separated);
+    }
+    if let Some(value) = option.strip_prefix("salt=") {
+        return Some(OpenSslOptionValue::Inline(value));
+    }
+    let value = option.strip_prefix("salt")?;
+    if value.is_empty() {
+        None
+    } else {
+        Some(OpenSslOptionValue::Inline(value))
     }
 }
 
@@ -1045,10 +1149,36 @@ fn openssl_macopt_value_is_secret(value: &str) -> bool {
 
 fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     let subcommand = openssl_subcommand(raw_args);
+    let subcommand_index = openssl_subcommand_index(raw_args);
     let mut filtered = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
+        if let Some(kdfopt) = openssl_kdfopt(arg) {
+            match kdfopt {
+                OpenSslKdfOpt::Inline(value) => {
+                    if !value.is_empty() && !openssl_kdfopt_value_is_secret(value) {
+                        filtered.push(value.to_string());
+                    }
+                    i += 1;
+                }
+                OpenSslKdfOpt::Attached(value) => {
+                    if !value.is_empty() && !openssl_kdfopt_value_is_secret(value) {
+                        filtered.push(value.to_string());
+                    }
+                    i += 1;
+                }
+                OpenSslKdfOpt::Separated => {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        if !value.is_empty() && !openssl_kdfopt_value_is_secret(value) {
+                            filtered.push(value.clone());
+                        }
+                    }
+                    i += 2;
+                }
+            }
+            continue;
+        }
         if let Some(macopt) = openssl_macopt(arg) {
             match macopt {
                 OpenSslMacOpt::Inline(value) => {
@@ -1070,6 +1200,15 @@ fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
                 }
             }
             continue;
+        }
+        if subcommand == Some("passwd") {
+            if let Some(salt) = openssl_passwd_salt_option(arg) {
+                i += match salt {
+                    OpenSslOptionValue::Separated => 2,
+                    OpenSslOptionValue::Inline(_) => 1,
+                };
+                continue;
+            }
         }
         match openssl_sensitive_operand(arg) {
             Some(OpenSslSensitiveOperand::Inline) => {
@@ -1103,9 +1242,15 @@ fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
         // Option-like tokens are never positional targets unless they are the
         // consumed value of an ordinary value-taking option above. This keeps
         // attached credentials (`-ksecret`, `-Khex`, `-passinpass:...`) out of
-        // file effects and actions.
+        // file effects and actions. `openssl passwd` takes passwords as bare
+        // positional operands after options, so only the subcommand token and
+        // recognized option values (such as `-in file`) are preserved.
         if !arg.starts_with('-') || arg == "-" {
-            filtered.push(arg.clone());
+            let preserve =
+                subcommand != Some("passwd") || subcommand_index.is_some_and(|index| i <= index);
+            if preserve {
+                filtered.push(arg.clone());
+            }
         }
         i += 1;
     }
@@ -2195,6 +2340,344 @@ mod tests {
                 .intents
                 .iter()
                 .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })));
+        }
+    }
+
+    #[test]
+    fn strip_sensitive_operands_filters_openssl_passwd_positional_passwords() {
+        for (raw, expected) in [
+            (&["passwd", "-6", "MARKER"][..], &["passwd"][..]),
+            (&["passwd", "-5", "MARKER"][..], &["passwd"][..]),
+            (&["passwd", "-1", "MARKER"][..], &["passwd"][..]),
+            (&["passwd", "-apr1", "MARKER"][..], &["passwd"][..]),
+            (
+                &["passwd", "-6", "-salt", "SALT", "MARKER"][..],
+                &["passwd"][..],
+            ),
+            (
+                &["passwd", "-6", "-salt=SALT", "MARKER"][..],
+                &["passwd"][..],
+            ),
+            (
+                &["passwd", "-6", "-saltSALT", "MARKER"][..],
+                &["passwd"][..],
+            ),
+            (&["passwd", "-salt", "-in", "MARKER"][..], &["passwd"][..]),
+            (
+                &[
+                    "passwd",
+                    "-6",
+                    "-salt",
+                    "SALT",
+                    "-in",
+                    "passwords.txt",
+                    "MARKER",
+                ][..],
+                &["passwd", "passwords.txt"][..],
+            ),
+            (
+                &["openssl", "passwd", "-6", "MARKER"][..],
+                &["openssl", "passwd"][..],
+            ),
+        ] {
+            let filtered = strip_sensitive_operands("openssl", &args(raw), &args(&[]));
+            assert_eq!(
+                filtered,
+                args(expected),
+                "unexpected filtered operands for {raw:?}"
+            );
+            assert!(filtered.iter().all(|arg| !arg.contains("MARKER")));
+        }
+    }
+
+    #[test]
+    fn openssl_passwd_positional_secrets_do_not_leak() {
+        for (script, expected_file) in [
+            ("openssl passwd -6 MARKER", None),
+            ("openssl passwd -apr1 MARKER", None),
+            ("openssl passwd -6 -salt SALT MARKER", None),
+            (
+                "openssl passwd -6 -in passwords.txt MARKER",
+                Some("passwords.txt"),
+            ),
+            (
+                "openssl passwd -6 -salt SALT -in passwords.txt MARKER",
+                Some("passwords.txt"),
+            ),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let actions = command.describe_actions();
+            let paths = command.affected_paths();
+
+            assert!(
+                actions.iter().all(|action| !action.contains("MARKER")),
+                "password leaked in action description for {script:?}: {actions:?}"
+            );
+            assert!(
+                paths.iter().all(|path| !path.contains("MARKER")),
+                "password leaked in affected paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains("MARKER")),
+                "password leaked in effects for {script:?}"
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !format!("{intent:?}").contains("MARKER")),
+                "password leaked in intents for {script:?}"
+            );
+            if let Some(file) = expected_file {
+                assert!(
+                    paths.iter().any(|path| path == file),
+                    "input file missing from paths for {script:?}: {paths:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strip_sensitive_operands_filters_openssl_kdfopts() {
+        for raw in [
+            &["kdf", "-keylen", "32", "-kdfopt", "pass:MARKER", "PBKDF2"][..],
+            &["kdf", "-keylen", "32", "--kdfopt", "pass:MARKER", "PBKDF2"][..],
+            &["kdf", "-keylen", "32", "-kdfopt=pass:MARKER", "PBKDF2"][..],
+            &["kdf", "-keylen", "32", "--kdfopt=pass:MARKER", "PBKDF2"][..],
+            &["kdf", "-keylen", "32", "-kdfoptpass:MARKER", "PBKDF2"][..],
+            &[
+                "kdf",
+                "-keylen",
+                "32",
+                "-kdfopt",
+                "hexpass:MARKER",
+                "PBKDF2",
+            ][..],
+            &["kdf", "-keylen", "32", "-kdfopt", "key:MARKER", "PBKDF2"][..],
+            &["kdf", "-keylen", "32", "-kdfopt", "hexkey:MARKER", "PBKDF2"][..],
+            &["kdf", "-keylen", "32", "-kdfopt", "secret:MARKER", "PBKDF2"][..],
+        ] {
+            let filtered = strip_sensitive_operands("openssl", &args(raw), &args(&[]));
+            assert!(
+                filtered.iter().all(|arg| !arg.contains("MARKER")),
+                "secret leaked in filtered operands for {raw:?}: {filtered:?}"
+            );
+            assert!(
+                filtered.iter().any(|arg| arg == "PBKDF2"),
+                "algorithm missing from filtered operands for {raw:?}: {filtered:?}"
+            );
+        }
+
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "kdf",
+                "-keylen",
+                "32",
+                "-kdfopt",
+                "salt:salty",
+                "-kdfopt=digest:SHA256",
+                "-kdfoptcipher:AES-256-CBC",
+                "-kdfopt",
+                "iter:1000",
+                "-kdfopt",
+                "pass:MARKER",
+                "PBKDF2",
+            ]),
+            &args(&[]),
+        );
+        assert_eq!(
+            filtered,
+            args(&[
+                "kdf",
+                "32",
+                "salt:salty",
+                "digest:SHA256",
+                "cipher:AES-256-CBC",
+                "iter:1000",
+                "PBKDF2",
+            ])
+        );
+    }
+
+    #[test]
+    fn openssl_kdfopts_do_not_leak_into_actions_or_paths() {
+        for script in [
+            "openssl kdf -keylen 32 -kdfopt pass:MARKER -kdfopt salt:salty PBKDF2",
+            "openssl kdf -keylen 32 --kdfopt=pass:MARKER PBKDF2",
+            "openssl kdf -keylen 32 -kdfoptkey:MARKER PBKDF2",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let actions = command.describe_actions();
+            let paths = command.affected_paths();
+
+            assert!(
+                actions.iter().all(|action| !action.contains("MARKER")),
+                "secret leaked in action description for {script:?}: {actions:?}"
+            );
+            assert!(
+                paths.iter().all(|path| !path.contains("MARKER")),
+                "secret leaked in affected paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains("MARKER")),
+                "secret leaked in effects for {script:?}"
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !format!("{intent:?}").contains("MARKER")),
+                "secret leaked in intents for {script:?}"
+            );
+            assert!(
+                paths.iter().any(|path| path == "PBKDF2"),
+                "algorithm missing from paths for {script:?}: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_remote_add_clustered_fetch_option_arity() {
+        assert!(git_remote_add_requests_fetch(&args(&[
+            "-ft",
+            "main",
+            "origin",
+            "https://blocked.example/repo.git",
+        ])));
+        assert!(git_remote_add_requests_fetch(&args(&[
+            "-f",
+            "origin",
+            "https://blocked.example/repo.git",
+        ])));
+        assert!(git_remote_add_requests_fetch(&args(&[
+            "-t",
+            "main",
+            "-f",
+            "origin",
+            "https://blocked.example/repo.git",
+        ])));
+        assert!(git_remote_add_requests_fetch(&args(&[
+            "--fetch",
+            "origin",
+            "https://blocked.example/repo.git",
+        ])));
+        assert!(git_remote_add_requests_fetch(&args(&[
+            "-ftmain",
+            "origin",
+            "https://blocked.example/repo.git",
+        ])));
+        assert!(!git_remote_add_requests_fetch(&args(&[
+            "-tf",
+            "main",
+            "origin",
+            "https://blocked.example/repo.git",
+        ])));
+        assert!(!git_remote_add_requests_fetch(&args(&[
+            "-t",
+            "main",
+            "origin",
+            "https://blocked.example/repo.git",
+        ])));
+        assert!(!git_remote_add_requests_fetch(&args(&[
+            "-t",
+            "--fetch",
+            "origin",
+            "https://blocked.example/repo.git",
+        ])));
+        assert!(!git_remote_add_requests_fetch(&args(&[
+            "--track",
+            "--fetch",
+            "origin",
+            "https://blocked.example/repo.git",
+        ])));
+        assert!(!git_remote_add_requests_fetch(&args(&[
+            "--",
+            "-f",
+            "origin",
+            "https://blocked.example/repo.git",
+        ])));
+    }
+
+    #[test]
+    fn git_remote_add_clustered_fetch_requests_network() {
+        for script in [
+            "git remote add -ft main origin https://blocked.example/repo.git",
+            "git remote add -f origin https://blocked.example/repo.git",
+            "git remote add --fetch origin https://blocked.example/repo.git",
+            "git remote add -t main -f origin https://blocked.example/repo.git",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let domains = command.network_domains();
+            let ports = command.affected_ports();
+
+            assert!(
+                command.has_network_effect(),
+                "expected network effect for {script:?}"
+            );
+            assert!(
+                domains.iter().any(|domain| domain == "blocked.example"),
+                "network domain missing for {script:?}: {domains:?}"
+            );
+            assert!(
+                ports.contains(&443),
+                "network port missing for {script:?}: {ports:?}"
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .any(|intent| matches!(intent, IntentKind::NetworkSend { .. })),
+                "expected network_send intent for {script:?}"
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .any(|intent| matches!(intent, IntentKind::NetworkReceive { .. })),
+                "expected network_receive intent for {script:?}"
+            );
+            assert!(
+                !command
+                    .intents
+                    .iter()
+                    .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
+                "unexpected arbitrary_exec intent for {script:?}"
+            );
+        }
+
+        for script in [
+            "git remote add -tf main origin https://blocked.example/repo.git",
+            "git remote add -t main origin https://blocked.example/repo.git",
+            "git remote add -- -f origin https://blocked.example/repo.git",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+
+            assert!(
+                !command.has_network_effect(),
+                "unexpected network effect for {script:?}"
+            );
+            assert!(
+                !command.intents.iter().any(|intent| matches!(
+                    intent,
+                    IntentKind::NetworkSend { .. } | IntentKind::NetworkReceive { .. }
+                )),
+                "unexpected network intent for {script:?}"
+            );
         }
     }
 }

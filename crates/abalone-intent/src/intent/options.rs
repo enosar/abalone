@@ -1790,11 +1790,6 @@ mod tests {
 
     #[test]
     fn curl_request_target_arity_preserves_remote_name_derivation() {
-        // `--request-target` is part of the shared curl value-flag arity
-        // table; check the remote-name scanner honors it when present.
-        if !crate::network::value_flags_for("curl").contains(&"--request-target") {
-            return;
-        }
         let details = download_output_target_details(
             "curl",
             &args(&[

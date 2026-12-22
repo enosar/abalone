@@ -40,33 +40,8 @@ pub(crate) fn git_subcommand(raw_args: &[String]) -> Option<String> {
         if arg == "--" {
             return raw_args.get(i + 1).cloned();
         }
-        if matches!(
-            arg.as_str(),
-            "-C" | "-c"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--exec-path"
-                | "--config-env"
-                | "--super-prefix"
-        ) {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with("--git-dir=")
-            || arg.starts_with("--work-tree=")
-            || arg.starts_with("--namespace=")
-            || arg.starts_with("--exec-path=")
-            || arg.starts_with("--config-env=")
-            || arg.starts_with("--super-prefix=")
-            || (arg.starts_with("-C") && arg.len() > 2)
-            || (arg.starts_with("-c") && arg.len() > 2)
-        {
-            i += 1;
-            continue;
-        }
-        if arg.starts_with('-') && arg != "-" {
-            i += 1;
+        if let Some(consumes_next) = git_global_option_arity(arg) {
+            i += if consumes_next { 2 } else { 1 };
             continue;
         }
         return Some(arg.clone());
@@ -91,6 +66,7 @@ const GIT_GLOBAL_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
     ("config-env", RequiredValue),
     ("super-prefix", RequiredValue),
     ("attr-source", RequiredValue),
+    ("shallow-file", RequiredValue),
     ("bare", Flag),
     ("no-pager", Flag),
     ("paginate", Flag),
@@ -403,15 +379,47 @@ pub(crate) fn git_short_option_takes_value(subcommand: Option<&str>, ch: char) -
     }
 }
 
+pub(crate) fn git_global_option_arity(arg: &str) -> Option<bool> {
+    if arg.len() <= 1 || !arg.starts_with('-') || arg == "-" {
+        return None;
+    }
+    if let Some(rest) = arg.strip_prefix("--") {
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(git_resolve_long_option(None, arg).is_some_and(|option| {
+            option.inline_value.is_none() && (option.takes_value || option.option == "exec-path")
+        }));
+    }
+    let mut chars = arg[1..].chars().peekable();
+    while let Some(ch) = chars.next() {
+        if git_short_option_takes_value(None, ch) {
+            return Some(chars.peek().is_none());
+        }
+    }
+    Some(false)
+}
+
 pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
     let subcommand = git_subcommand(raw_args);
     let mut operands = Vec::new();
     let mut i = 0;
+    let mut seen_subcommand = false;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         if arg == "--" {
             operands.extend(raw_args[i + 1..].iter().cloned());
             break;
+        }
+        if !seen_subcommand {
+            if let Some(consumes_next) = git_global_option_arity(arg) {
+                i += if consumes_next { 2 } else { 1 };
+                continue;
+            }
+            seen_subcommand = true;
+            operands.push(arg.clone());
+            i += 1;
+            continue;
         }
         if let Some(option) = git_resolve_long_option(subcommand.as_deref(), arg) {
             if option.option == "bundle-uri" || option.option == "repo" {
@@ -427,62 +435,25 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
                 i += consumed;
                 continue;
             }
-            i += if option.takes_value && option.inline_value.is_none() {
-                2
-            } else {
-                1
-            };
+            let consumes_next = option.inline_value.is_none()
+                && (option.takes_value || option.option == "exec-path");
+            i += if consumes_next { 2 } else { 1 };
             continue;
         }
-        if matches!(
-            arg.as_str(),
-            "-C" | "-c"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--exec-path"
-                | "--config-env"
-                | "--super-prefix"
-                | "--depth"
-                | "-b"
-                | "--branch"
-                | "-o"
-                | "--origin"
-                | "--config"
-                | "--reference"
-                | "--reference-if-able"
-                | "--separate-git-dir"
-                | "--template"
-                | "--upload-pack"
-                | "--push-option"
-                | "--receive-pack"
-                | "--exec"
-                | "--shallow-since"
-                | "--shallow-exclude"
-                | "--filter"
-                | "--jobs"
-                | "-j"
-                | "--server-option"
-                | "--negotiation-tip"
-        ) || (arg == "-u" && subcommand.as_deref() == Some("clone"))
-        {
-            i += 2;
+        if arg.starts_with("--") {
+            i += 1;
             continue;
         }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+        if arg.starts_with('-') && arg != "-" {
             let mut consumes_next = false;
-            let mut chars = arg[1..].chars();
+            let mut chars = arg[1..].chars().peekable();
             while let Some(ch) = chars.next() {
                 if git_short_option_takes_value(subcommand.as_deref(), ch) {
-                    consumes_next = chars.next().is_none();
+                    consumes_next = chars.peek().is_none();
                     break;
                 }
             }
             i += if consumes_next { 2 } else { 1 };
-            continue;
-        }
-        if arg.starts_with('-') {
-            i += 1;
             continue;
         }
         operands.push(arg.clone());
@@ -607,10 +578,15 @@ pub(crate) fn analyze_network(
     }
 
     let git_operands = (name == "git").then(|| git_remote_operands(raw_args));
-    let effective_raw_args: &[String] = git_operands.as_deref().unwrap_or(raw_args);
+    let ssh_args = (name == "ssh").then(|| ssh_pre_command_args(raw_args));
+    let effective_raw_args: &[String] = match (&git_operands, ssh_args) {
+        (Some(operands), _) => operands,
+        (None, Some(args)) => args,
+        (None, None) => raw_args,
+    };
     let candidates: Vec<&str> = match &git_operands {
         Some(operands) => operands.iter().map(String::as_str).collect(),
-        None => candidate_target_args(name, raw_args),
+        None => candidate_target_args(name, effective_raw_args),
     };
     let mut ports = extract_ports(flags, positional, effective_raw_args, name, listen);
     let mut bind_ports = Vec::new();
@@ -624,8 +600,8 @@ pub(crate) fn analyze_network(
     } else if matches!(name, "nc" | "ncat" | "netcat") && listen {
         bind_ports = std::mem::take(&mut ports);
     } else if name == "ssh" {
-        let transport = ssh_transport_port(raw_args);
-        let (ssh_bind, ssh_remote, hosts) = ssh_forward_ports(raw_args);
+        let transport = ssh_transport_port(effective_raw_args);
+        let (ssh_bind, ssh_remote, hosts) = ssh_forward_ports(effective_raw_args);
         if listen {
             for port in ssh_bind {
                 push_unique(&mut bind_ports, port);
@@ -637,8 +613,8 @@ pub(crate) fn analyze_network(
         }
         ssh_hosts = hosts;
         push_unique(&mut ports, transport);
-        ssh_config_hosts = ssh_config_hostnames(raw_args);
-        ssh_jumps = ssh_jump_destinations(raw_args);
+        ssh_config_hosts = ssh_config_hostnames(effective_raw_args);
+        ssh_jumps = ssh_jump_destinations(effective_raw_args);
     } else if name == "docker" {
         if let Some(publication) = docker_publication {
             bind_ports = publication.bind;
@@ -676,7 +652,6 @@ pub(crate) fn analyze_network(
             }
         }
         for endpoint in curl_explicit_endpoints(raw_args) {
-            collector.add_argument(&endpoint.value);
             let (host, explicit_port) = if has_url_scheme(&endpoint.value) {
                 parse_url_host_port(&endpoint.value)
                     .map_or((None, None), |(host, port)| (Some(host), port))
@@ -692,14 +667,22 @@ pub(crate) fn analyze_network(
                 let (host, port) = parse_host_port(&endpoint.value[..end]);
                 (Some(host), port)
             };
-            let valid_host = host
-                .as_deref()
-                .is_some_and(|host| classify_host(host).is_some());
-            if valid_host && explicit_port.is_none() && url_scheme_port(&endpoint.value).is_none() {
-                if let Some(port) = endpoint.default_port {
+            if let Some(host) = host.as_deref().filter(|host| classify_host(host).is_some()) {
+                collector.add_target(&endpoint.value);
+                collector.add_host(host);
+                if let Some(port) = explicit_port.or(endpoint.default_port) {
                     push_unique(&mut collector.ports, port);
                 }
             }
+        }
+        for server in curl_dns_servers(raw_args) {
+            collector.add_argument(&server);
+        }
+    }
+
+    if name == "aria2c" {
+        for endpoint in aria2c_proxy_endpoints(raw_args) {
+            collector.add_argument(&endpoint);
         }
     }
 
@@ -713,6 +696,11 @@ pub(crate) fn analyze_network(
                 if let Some(port) = bare_url_port(name, default_port) {
                     push_unique(&mut collector.ports, port);
                 }
+            }
+        }
+        if name == "docker" {
+            if let Some(port) = docker_daemon_endpoint_port(&value) {
+                push_unique(&mut collector.ports, port);
             }
         }
     }
@@ -2366,5 +2354,655 @@ mod tests {
         assert!(command.affected_ports().contains(&8443), "{script}");
         assert!(command.affected_ports().contains(&2222), "{script}");
         assert!(!command.affected_ports().contains(&22), "{script}");
+    }
+
+    #[test]
+    fn git_global_option_scanner_handles_attr_source_and_shallow_file() {
+        assert_eq!(
+            git_subcommand(&args(&["--attr-source", "HEAD", "rm", "--", "tracked.txt"])),
+            Some("rm".to_string())
+        );
+        assert_eq!(
+            git_subcommand(&args(&["--attr-source=HEAD", "rm", "--", "tracked.txt"])),
+            Some("rm".to_string())
+        );
+        assert_eq!(
+            git_subcommand(&args(&["--shallow-file", "/tmp/s", "fetch", "origin"])),
+            Some("fetch".to_string())
+        );
+        assert_eq!(
+            git_subcommand(&args(&["--shallow-file=/tmp/s", "fetch", "origin"])),
+            Some("fetch".to_string())
+        );
+        assert_eq!(
+            git_remote_operands(&args(&["--attr-source", "HEAD", "rm", "--", "tracked.txt"])),
+            vec!["rm", "tracked.txt"]
+        );
+        assert_eq!(
+            git_remote_operands(&args(&["--shallow-file", "/tmp/s", "fetch", "origin"])),
+            vec!["fetch", "origin"]
+        );
+
+        let delete_script = "git --attr-source HEAD rm -- tracked.txt";
+        let syntax =
+            abalone_syntax::parse_script(delete_script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(
+            matches!(
+                command.primary_intent(),
+                Some(crate::IntentKind::DeleteFiles { targets, .. })
+                    if targets.contains(&"tracked.txt".to_string())
+            ),
+            "{delete_script}: {:?}",
+            command.primary_intent_name()
+        );
+
+        let override_script = "git --shallow-file /tmp/s fetch --upload-pack=/tmp/helper /repo";
+        let syntax =
+            abalone_syntax::parse_script(override_script, abalone_syntax::ShellDialect::Sh)
+                .unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(
+            matches!(
+                command.primary_intent(),
+                Some(crate::IntentKind::ArbitraryExec { runner })
+                    if runner == "git execution override"
+            ),
+            "{override_script}: {:?}",
+            command.primary_intent_name()
+        );
+    }
+
+    #[test]
+    fn httpie_boolean_switches_expose_destination_and_port() {
+        let url = "https://blocked.example:8443/report";
+        for name in ["http", "https", "xh"] {
+            for flag in ["--body", "-b", "--form", "-f", "--data", "-d"] {
+                let analysis = analyze_network(
+                    name,
+                    &[],
+                    &[],
+                    &args(&[flag, url]),
+                    &[NetworkOperation::Send],
+                    None,
+                );
+                assert_eq!(
+                    analysis.domains,
+                    vec!["blocked.example".to_string()],
+                    "{name} {flag}"
+                );
+                assert!(
+                    analysis.ports.contains(&8443),
+                    "{name} {flag}: {:?}",
+                    analysis.ports
+                );
+                assert_eq!(analysis.targets, vec![url.to_string()], "{name} {flag}");
+            }
+        }
+
+        let valued = analyze_network(
+            "http",
+            &[],
+            &[],
+            &args(&[
+                "-a",
+                "user:pass",
+                "-A",
+                "basic",
+                "-H",
+                "X-Test: hidden.example:9999",
+                "-o",
+                "/tmp/out",
+                "https://allowed.example:8443/report",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(valued.domains, vec!["allowed.example".to_string()]);
+        assert_eq!(valued.ports, vec![8443]);
+        assert_eq!(
+            valued.targets,
+            vec!["https://allowed.example:8443/report".to_string()]
+        );
+
+        let script = "http --body https://blocked.example:8443/report";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert_eq!(
+            command.network_domains(),
+            vec!["blocked.example".to_string()],
+            "{script}"
+        );
+        assert!(command.affected_ports().contains(&8443), "{script}");
+    }
+
+    #[test]
+    fn curl_protocol_and_noproxy_options_consume_values_without_hiding_url() {
+        let url = "https://files.example/report";
+        for raw in [
+            vec!["-O", "--noproxy", "localhost", url],
+            vec!["-O", "--noproxy=localhost", url],
+            vec!["-O", "--proto", "=https", url],
+            vec!["-O", "--proto==https", url],
+            vec!["-O", "--proto-redir", "=https", url],
+            vec!["-O", "--proto-default", "https", url],
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(
+                analysis.domains,
+                vec!["files.example".to_string()],
+                "{raw:?}"
+            );
+            assert_eq!(analysis.ports, vec![443], "{raw:?}");
+            assert_eq!(analysis.targets, vec![url.to_string()], "{raw:?}");
+        }
+
+        for script in [
+            "curl -O --noproxy localhost https://files.example/report",
+            "curl -O --proto '=https' https://files.example/report",
+            "curl -O --proto-redir '=https' https://files.example/report",
+            "curl -O --proto-default https https://files.example/report",
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            let paths = command.affected_paths();
+            assert!(paths.contains(&"report".to_string()), "{script}: {paths:?}");
+            assert!(
+                !paths
+                    .iter()
+                    .any(|path| { path == "localhost" || path == "=https" || path == "https" }),
+                "{script}: {paths:?}"
+            );
+            assert_eq!(
+                command.network_domains(),
+                vec!["files.example".to_string()],
+                "{script}"
+            );
+            assert!(command.affected_ports().contains(&443), "{script}");
+        }
+    }
+
+    #[test]
+    fn curl_dns_servers_are_destinations_separate_from_url_candidates() {
+        for raw in [
+            vec![
+                "--dns-servers",
+                "192.0.2.53,192.0.2.54:5353",
+                "https://files.example/report",
+            ],
+            vec![
+                "--dns-servers=192.0.2.53,192.0.2.54:5353",
+                "https://files.example/report",
+            ],
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(
+                analysis.domains,
+                vec!["files.example".to_string()],
+                "{raw:?}"
+            );
+            assert!(
+                analysis.ip_addresses.contains(&"192.0.2.53".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.ip_addresses.contains(&"192.0.2.54".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.ports.contains(&5353),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                !analysis.ports.contains(&80),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.contains(&"192.0.2.54:5353".to_string()),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+        }
+
+        let v6 = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--dns-servers",
+                "[2001:db8::53]:5353",
+                "https://files.example/report",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(v6.ip_addresses.contains(&"2001:db8::53".to_string()));
+        assert!(v6.ports.contains(&5353));
+        assert!(v6.ports.contains(&443));
+        assert!(!v6.ports.contains(&80));
+    }
+
+    #[test]
+    fn curl_proxy_default_ports_follow_proxy_scheme() {
+        let http_proxy = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&["--proxy", "http://proxy.example", "https://allowed.example"]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(http_proxy.domains.contains(&"proxy.example".to_string()));
+        assert!(http_proxy.ports.contains(&1080), "{:?}", http_proxy.ports);
+        assert!(http_proxy.ports.contains(&443), "{:?}", http_proxy.ports);
+        assert!(!http_proxy.ports.contains(&80), "{:?}", http_proxy.ports);
+        assert!(!http_proxy.ports.contains(&8080), "{:?}", http_proxy.ports);
+
+        let https_proxy = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&["--proxy", "https://proxy.example", "http://allowed.example"]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(https_proxy.ports.contains(&443), "{:?}", https_proxy.ports);
+        assert!(https_proxy.ports.contains(&80), "{:?}", https_proxy.ports);
+        assert!(
+            !https_proxy.ports.contains(&1080),
+            "{:?}",
+            https_proxy.ports
+        );
+
+        let explicit = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--proxy",
+                "http://proxy.example:8080",
+                "https://allowed.example",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(explicit.ports.contains(&8080), "{:?}", explicit.ports);
+        assert!(explicit.ports.contains(&443), "{:?}", explicit.ports);
+        assert!(!explicit.ports.contains(&1080), "{:?}", explicit.ports);
+        assert!(!explicit.ports.contains(&80), "{:?}", explicit.ports);
+
+        let script = "curl --proxy http://s3cr3t:p4ss@proxy.example https://allowed.example/report";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(command
+            .network_domains()
+            .contains(&"proxy.example".to_string()));
+        assert!(
+            command.affected_ports().contains(&1080),
+            "{:?}",
+            command.affected_ports()
+        );
+        assert!(command.affected_ports().contains(&443));
+        let actions = command.describe_actions().join(" ");
+        assert!(!actions.contains("s3cr3t"), "{actions}");
+        assert!(!actions.contains("p4ss"), "{actions}");
+        assert!(actions.contains("proxy.example"), "{actions}");
+    }
+
+    #[test]
+    fn aria2c_proxy_options_are_network_destinations() {
+        let url = "https://files.example/report";
+        for flag in [
+            "--all-proxy",
+            "--http-proxy",
+            "--https-proxy",
+            "--ftp-proxy",
+        ] {
+            let equals = format!("{flag}=http://proxy.example:8080");
+            for raw in [
+                vec![equals.as_str(), url],
+                vec![flag, "http://proxy.example:8080", url],
+            ] {
+                let analysis = analyze_network(
+                    "aria2c",
+                    &[],
+                    &[],
+                    &args(&raw),
+                    &[NetworkOperation::Send],
+                    None,
+                );
+                assert!(
+                    analysis.domains.contains(&"files.example".to_string()),
+                    "{flag} {raw:?}: {:?}",
+                    analysis.domains
+                );
+                assert!(
+                    analysis.domains.contains(&"proxy.example".to_string()),
+                    "{flag} {raw:?}: {:?}",
+                    analysis.domains
+                );
+                assert!(
+                    analysis.ports.contains(&443),
+                    "{flag} {raw:?}: {:?}",
+                    analysis.ports
+                );
+                assert!(
+                    analysis.ports.contains(&8080),
+                    "{flag} {raw:?}: {:?}",
+                    analysis.ports
+                );
+                assert!(
+                    analysis
+                        .targets
+                        .contains(&"http://proxy.example:8080".to_string()),
+                    "{flag} {raw:?}: {:?}",
+                    analysis.targets
+                );
+            }
+        }
+
+        let script =
+            "aria2c --all-proxy=http://s3cr3t:p4ss@proxy.example:8080 https://files.example/report";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(command
+            .network_domains()
+            .contains(&"proxy.example".to_string()));
+        assert!(command
+            .network_domains()
+            .contains(&"files.example".to_string()));
+        assert!(command.affected_ports().contains(&8080));
+        assert!(command.affected_ports().contains(&443));
+        let paths = command.affected_paths();
+        assert!(paths.contains(&"report".to_string()), "{paths:?}");
+        assert!(
+            !paths
+                .iter()
+                .any(|path| path.contains("s3cr3t") || path.contains("p4ss")),
+            "{paths:?}"
+        );
+        let actions = command.describe_actions().join(" ");
+        assert!(!actions.contains("s3cr3t"), "{actions}");
+        assert!(!actions.contains("p4ss"), "{actions}");
+        assert!(actions.contains("proxy.example"), "{actions}");
+    }
+
+    #[test]
+    fn ssh_remote_command_boundary_ignores_command_switches() {
+        let ignored = analyze_network(
+            "ssh",
+            &[],
+            &[],
+            &args(&["bastion.example", "echo", "-p", "9999"]),
+            &[],
+            None,
+        );
+        assert_eq!(ignored.ports, vec![22]);
+        assert_eq!(ignored.domains, vec!["bastion.example".to_string()]);
+        assert!(ignored.bind_ports.is_empty());
+        assert!(!ignored.listen);
+
+        let after_destination = analyze_network(
+            "ssh",
+            &[],
+            &[],
+            &args(&["bastion.example", "-p", "2222", "echo", "hi"]),
+            &[],
+            None,
+        );
+        assert_eq!(after_destination.ports, vec![2222]);
+        assert_eq!(
+            after_destination.domains,
+            vec!["bastion.example".to_string()]
+        );
+
+        let option_in_command = analyze_network(
+            "ssh",
+            &[],
+            &[],
+            &args(&["bastion.example", "echo", "-o", "Port=2222"]),
+            &[],
+            None,
+        );
+        assert_eq!(option_in_command.ports, vec![22]);
+        assert_eq!(
+            option_in_command.domains,
+            vec!["bastion.example".to_string()]
+        );
+
+        assert_eq!(
+            ssh_transport_port(&args(&["bastion.example", "echo", "-p", "9999"])),
+            22
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["bastion.example", "-p", "2222", "echo", "hi"])),
+            2222
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["bastion.example", "echo", "-o", "Port=2222"])),
+            22
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["-p", "2222", "bastion.example", "echo", "hi"])),
+            2222
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["--", "bastion.example", "-p", "9999"])),
+            22
+        );
+
+        let switches = [
+            "-L",
+            "8080:remote.example:80",
+            "-R",
+            "9000:remote2.example:90",
+            "-o",
+            "HostName=actual.example",
+            "-J",
+            "jump.example:2201",
+            "-W",
+            "internal.example:8443",
+        ];
+        let mut ignored_raw = vec!["bastion.example".to_string(), "echo".to_string()];
+        ignored_raw.extend(switches.iter().map(|value| value.to_string()));
+        let ignored = analyze_network("ssh", &[], &[], &ignored_raw, &[], None);
+        assert_eq!(ignored.ports, vec![22], "{:?}", ignored.ports);
+        assert_eq!(
+            ignored.domains,
+            vec!["bastion.example".to_string()],
+            "{:?}",
+            ignored.domains
+        );
+        assert_eq!(ignored.targets, vec!["bastion.example".to_string()]);
+        assert!(ignored.bind_ports.is_empty());
+        assert!(!ignored.listen);
+        let (ignored_bind, ignored_remote, ignored_hosts) = ssh_forward_ports(&ignored_raw);
+        assert!(ignored_bind.is_empty());
+        assert!(ignored_remote.is_empty());
+        assert!(ignored_hosts.is_empty());
+        assert!(ssh_config_hostnames(&ignored_raw).is_empty());
+        assert!(ssh_jump_destinations(&ignored_raw).is_empty());
+
+        let mut active_raw = vec![
+            "bastion.example".to_string(),
+            "-p".to_string(),
+            "2222".to_string(),
+        ];
+        active_raw.extend(switches.iter().map(|value| value.to_string()));
+        active_raw.extend(["echo".to_string(), "hi".to_string()]);
+        let active = analyze_network("ssh", &[], &[], &active_raw, &[], None);
+        assert!(active.listen);
+        assert!(active.bind_ports.contains(&8080));
+        assert!(active.bind_ports.contains(&9000));
+        for port in [2222, 80, 90, 8443, 2201] {
+            assert!(active.ports.contains(&port), "{port}: {:?}", active.ports);
+        }
+        assert!(!active.ports.contains(&22), "{:?}", active.ports);
+        for domain in [
+            "bastion.example",
+            "remote.example",
+            "remote2.example",
+            "actual.example",
+            "jump.example",
+            "internal.example",
+        ] {
+            assert!(
+                active.domains.contains(&domain.to_string()),
+                "{domain}: {:?}",
+                active.domains
+            );
+        }
+        assert!(!active
+            .domains
+            .iter()
+            .any(|domain| domain == "echo" || domain == "hi"));
+    }
+
+    #[test]
+    fn docker_daemon_endpoint_defaults_are_independent_of_publication() {
+        for raw in [
+            vec![
+                "-H",
+                "ssh://daemon.example",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+            vec!["-Hssh://daemon.example", "run", "-p", "8080:80", "nginx"],
+            vec![
+                "--host",
+                "ssh://daemon.example",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+            vec![
+                "--host=ssh://daemon.example",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+        ] {
+            let analysis = analyze_network(
+                "docker",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Listen],
+                None,
+            );
+            assert_eq!(analysis.bind_ports, vec![8080], "{raw:?}");
+            assert!(
+                analysis.ports.contains(&80),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&22),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                !analysis.ports.contains(&8080),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(analysis.domains.contains(&"daemon.example".to_string()));
+            assert!(analysis
+                .targets
+                .contains(&"ssh://daemon.example".to_string()));
+            assert!(analysis.listen);
+        }
+
+        let explicit = analyze_network(
+            "docker",
+            &[],
+            &[],
+            &args(&[
+                "-H",
+                "ssh://daemon.example:2222",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ]),
+            &[NetworkOperation::Listen],
+            None,
+        );
+        assert_eq!(explicit.bind_ports, vec![8080]);
+        assert!(explicit.ports.contains(&80));
+        assert!(explicit.ports.contains(&2222));
+        assert!(!explicit.ports.contains(&22));
+        assert!(!explicit.ports.contains(&8080));
+        assert!(explicit.domains.contains(&"daemon.example".to_string()));
+
+        let http = analyze_network(
+            "docker",
+            &[],
+            &[],
+            &args(&["-H", "http://daemon.example", "ps"]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(http.ports, vec![80]);
+        assert_eq!(http.domains, vec!["daemon.example".to_string()]);
+        let https = analyze_network(
+            "docker",
+            &[],
+            &[],
+            &args(&["-H", "https://daemon.example", "ps"]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(https.ports, vec![443]);
+        assert_eq!(https.domains, vec!["daemon.example".to_string()]);
+
+        let script = "docker -H ssh://daemon.example run -p 8080:80 nginx";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(command
+            .network_domains()
+            .contains(&"daemon.example".to_string()));
+        assert!(command.affected_ports().contains(&22), "{script}");
+        assert!(command.affected_ports().contains(&8080), "{script}");
+        assert!(command.affected_ports().contains(&80), "{script}");
     }
 }
