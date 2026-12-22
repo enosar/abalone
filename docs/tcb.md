@@ -1,23 +1,22 @@
 # Trusted Computing Base (TCB) & Guarantee Boundaries
 
-`abalone` establishes formal, enforceable guarantees over clearly defined execution boundaries rather than claiming universal command safety.
+`abalone` establishes static safety decisions over clearly defined analysis boundaries rather than claiming universal command safety.
 
 ## Trusted Computing Base (TCB)
 
-The local TCB consists of:
+The TCB consists of:
 1. **Rust standard library & `rustc` compiler**
-2. **Linux/Unix kernel** (`execve`, `pipe`, `openat`/`O_NOFOLLOW`, `setpgid`, `setrlimit`, `prctl(PR_SET_NO_NEW_PRIVS)`, `kill`)
-3. **`cedar-policy` evaluator** (`4.16.0`) and the compiled `ABALONE_CEDAR_SCHEMA`
-4. **Abalone's parser, static planner, SHA-256 digest binding, and contract verifier** (`src/parser.rs`, `src/planner.rs`, `src/auth.rs`, `src/runtime.rs`, `src/contracts.rs`)
-5. **The authorized executable binaries themselves** (within the granted OS capability/rlimit/filesystem boundaries)
+2. **`cedar-policy` evaluator** (`4.16.0`) and the caller-supplied policy, optional schema, and optional entities in `ValidationSpec`
+3. **Abalone's parser, intent lowering, scorer, and Cedar checker** (`src/parser.rs`, `src/intent.rs`, `src/scorer.rs`, `src/cedar_engine.rs`, `src/lib.rs`)
 
 ## Claimed Guarantees and Their Limits
 
 | Guarantee | Mechanism | Explicit Limit |
 | --- | --- | --- |
-| **Authorization (Default-Deny)** | Cedar `Authorizer` against `ABALONE_CEDAR_SCHEMA` for both `Action::"execute"` and `Action::"plan_execute"` | Policy is only as restrictive as the caller's Cedar rules; unknown executables are flagged (`has_unknown_executables = true`) and must be explicitly permitted or denied by policy. |
-| **Execution Fidelity** | SHA-256 `canonical_digest` on `ExecutionPlan` + `AuthorizationReceipt::verify_for_plan` | Protects against in-process plan tampering and post-auth optimization drift; does not protect against a compromised host kernel or root attacker modifying process memory. |
-| **Fail-Closed Parsing & Planning** | Unresolved variables, command substitutions, background `&`, and unsupported dialect syntax are rejected in `parse_script` and `build_execution_plan` | Dialects outside `sh`/`bash`/`zsh`/`dash`/`ash`/`fish` are rejected; complex control flow (`if`/`for`/`while`/`case`) is parsed into Syntax IR for Cedar inspection but rejected by the flat deterministic `ExecutionPlan` executor. |
-| **Capability Containment** | `Command::new` (no `sh -c`), `env_clear()`, `O_NOFOLLOW` + canonicalized workspace containment on redirections, `PR_SET_NO_NEW_PRIVS`, `setpgid`, `setrlimit` | Applies to child processes spawned by `runtime::execute_plan`. Note: `O_NOFOLLOW` prevents symlink traversal on the final path component of redirections, while `Command::args` passes path arguments directly to binaries (which may themselves open paths unless further confined by OS namespaces/seccomp/Landlock). |
-| **Verification & Evidence Integrity** | Mandatory `OperationContract` rules + `PreExecutionSnapshot` staleness check + SHA-256 `evidence_digest` | Postconditions verify observable filesystem/exit-code/output state; they cannot observe arbitrary external side effects (e.g., remote API mutations) unless modeled as assertions. |
-| **Remote Honesty (SSH)** | `RemoteTarget::guarantee_report` & `check_guarantees` | Without a trusted remote Abalone runtime (`has_trusted_runtime == false`), `capability_containment` and `postcondition_verification` are reported as `Unverified` and `execution_fidelity` as `BestEffort`. Any policy requiring higher guarantees is rejected fail-closed. |
+| **Execute Authorization (Default-Deny)** | Cedar `Authorizer` evaluates `Action::"execute"` for each lowered `CommandIntent`; no matching `permit` denies, and `forbid` overrides `permit` | Policy is only as restrictive as the caller's Cedar rules. `ValidationSpec::with_schema` supplies a schema for entity loading and request construction, but the policy set is parsed without Cedar policy type validation; policy/schema consistency is the caller's responsibility. Intent lowering and risk scoring are heuristics and may miss runtime behavior, dynamic expansion targets, or effects inside external binaries. |
+| **Syntax Gating** | Cedar `Action::"syntax"` blocks matching `forbid` policies and request/context construction failures | By default `Action::"syntax"` is forbid-only: absence of a syntax `permit` does not deny unless `ValidationSpec::with_require_syntax_permit(true)` is set. |
+| **Risk Threshold** | `ValidationSpec::max_risk_score` (`0..=99`) checked by `Abalone::check` and `Abalone::evaluate` | `Abalone::score` returns only the numeric risk assessment and bypasses Cedar and threshold enforcement. Risk scoring is heuristic. |
+| **Validation Scope** | Syntax IR plus lowered Intent IR, including nested command substitutions lowered from command words, environment assignments, and arguments | Not every shell construct produces a separate execute intent (for example, nested commands inside redirect targets, standalone arithmetic, and some compound redirections). Callers should deny unanalyzable syntax. |
+| **Policy Evaluation Errors** | Execute-path diagnostics record Cedar policy evaluation errors when a decision is denied | Cedar's authorizer uses error-skipping evaluation semantics: an erroneous policy expression alongside a matching `permit` may still allow a request, and syntax evaluation errors are not surfaced as violations. Validate policies independently. |
+| **Fail-Closed Parsing** | `parse_script` rejects detected malformed/unsupported syntax and dialects; `Abalone::check` returns `allowed = false` whenever any Cedar or risk-threshold violation exists | Detected parse errors prevent authorization, but accepted input is not proof of complete analysis: the parser may accept constructs whose full semantics are not modeled (for example, parameter-expansion modifier values stored as literals). |
+| **Static Analysis Only** | No command generation, escaping, assembly, or process execution code is part of the library | Callers own execution, sandboxing, and TOCTOU-safe invocation of approved commands. |

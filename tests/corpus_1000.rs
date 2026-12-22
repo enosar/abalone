@@ -133,7 +133,7 @@ fn top_500_catalog_has_500_unique_entries() {
 fn corpus_1000_parses_lowers_scores_and_validates() {
     let corpus = build_1000_corpus();
 
-    // Permissive Cedar policy for syntax/IR/assembly verification
+    // Permissive Cedar policy for syntax/IR/safety-check verification
     let permissive = Abalone::from_cedar_policy(
         r#"
         permit(principal, action == Abalone::Action::"execute", resource);
@@ -176,10 +176,14 @@ fn corpus_1000_parses_lowers_scores_and_validates() {
             risk.score()
         );
 
-        let approved = permissive
-            .generate_safe_command(script, *dialect)
-            .unwrap_or_else(|e| panic!("case {idx} failed permissive generate_safe_command: {e}"));
-        assert!(!approved.command.is_empty());
+        let result = permissive
+            .check(script, *dialect)
+            .unwrap_or_else(|e| panic!("case {idx} failed permissive check: {e}"));
+        assert!(
+            result.allowed,
+            "case {idx} rejected by permissive policy: {:?}",
+            result.violations
+        );
 
         // Strict policy must still succeed cleanly without panicking (may allow or deny)
         let _strict_res = strict.check(script, *dialect).unwrap();

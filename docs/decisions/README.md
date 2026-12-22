@@ -1,0 +1,7 @@
+# Decision Log
+
+Chronological index of durable project decisions. Each numbered entry records context, alternatives, the accepted choice, rationale, consequences, decision source, and links to proof/verification.
+
+| ID | Date | Status | Title |
+| --- | --- | --- | --- |
+| [0001](0001-safety-checker-only.md) | 2026-12-21 | Accepted | Restrict abalone to static command safety checking |

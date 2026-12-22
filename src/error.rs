@@ -9,12 +9,6 @@ pub enum AbaloneError {
     Parse(ParseError),
     /// Invalid Cedar policy, schema, or entities specification.
     CedarSpec(String),
-    /// Cedar policy evaluation denied execution.
-    Validation(Vec<ValidationViolation>),
-    /// Risk score exceeded the configured threshold.
-    RiskThresholdExceeded { score: u8, max_allowed: u8 },
-    /// Failed to assemble/escape the validated IR for the target dialect.
-    Assembly(String),
 }
 
 impl fmt::Display for AbaloneError {
@@ -23,20 +17,6 @@ impl fmt::Display for AbaloneError {
         match self {
             AbaloneError::Parse(e) => write!(f, "shell parse error: {e}"),
             AbaloneError::CedarSpec(msg) => write!(f, "cedar specification error: {msg}"),
-            AbaloneError::Validation(vs) => {
-                write!(f, "validation failed ({} violation(s)):", vs.len())?;
-                for v in vs {
-                    write!(f, " [{v}]")?;
-                }
-                Ok(())
-            }
-            AbaloneError::RiskThresholdExceeded { score, max_allowed } => {
-                write!(
-                    f,
-                    "risk score {score} exceeds maximum allowed threshold {max_allowed}"
-                )
-            }
-            AbaloneError::Assembly(msg) => write!(f, "assembly error: {msg}"),
         }
     }
 }
