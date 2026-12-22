@@ -929,7 +929,11 @@ impl CurlVariables {
                 // `trim` is idempotent, so a supported chain of `trim`
                 // transformations composes to a single trim without rescanning
                 // the source for every chain segment.
-                let value = if trim { source.trim() } else { source.as_str() };
+                let value = if trim {
+                    curl_trim_ascii_whitespace(source)
+                } else {
+                    source.as_str()
+                };
                 if !self.append_expansion(&mut out, value) {
                     return self.overflow(out, value);
                 }
@@ -1066,6 +1070,12 @@ fn curl_variable_assignment_name(assignment: &str) -> Option<&str> {
 
 fn curl_variable_transforms_are_trims(transforms: &str) -> bool {
     !transforms.is_empty() && transforms.split(',').all(|transform| transform == "trim")
+}
+
+/// Curl's `trim` transformation uses C-locale `isspace`: only ASCII
+/// space/tab/newline/vertical-tab/form-feed/carriage-return are trimmed.
+fn curl_trim_ascii_whitespace(value: &str) -> &str {
+    value.trim_matches(|ch: char| matches!(ch, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'))
 }
 
 fn curl_variable_ranged_base(name: &str) -> Option<&str> {
@@ -3204,6 +3214,22 @@ mod tests {
                 analysis.domains
             );
         }
+    }
+
+    #[test]
+    fn curl_trim_resolution_uses_ascii_whitespace_only() {
+        let mut variables = CurlVariables::default();
+        let nbsp = '\u{00a0}';
+        variables.observe(&format!("value={nbsp}report.txt{nbsp}"), false);
+        let resolved = variables.resolve("{{value:trim}}");
+        assert_eq!(resolved.value, format!("{nbsp}report.txt{nbsp}"));
+        assert!(!resolved.unresolved);
+
+        let ascii = " \t\n\r\x0b\x0c";
+        variables.observe(&format!("value={ascii}report.txt{ascii}"), false);
+        let resolved = variables.resolve("{{value:trim}}");
+        assert_eq!(resolved.value, "report.txt");
+        assert!(!resolved.unresolved);
     }
 
     #[test]

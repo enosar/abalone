@@ -257,15 +257,14 @@ impl CurlVariables {
         let resolved_name = if raw_name.contains("{{") {
             let name_expansion = self.resolve(raw_name);
             if name_expansion.unresolved {
-                // The assignment target is not statically known; drop every
-                // previously known binding so stale destinations cannot survive.
-                self.values.clear();
-                self.dynamic.clear();
+                // The assignment target is not statically known; every known
+                // binding could survive or be overwritten, so retain each name
+                // as dynamic rather than silently dropping its evidence.
+                self.mark_known_dynamic();
                 return;
             }
             if name_expansion.value.is_empty() {
-                self.values.clear();
-                self.dynamic.clear();
+                self.mark_known_dynamic();
                 return;
             }
             Some(name_expansion.value)
@@ -342,6 +341,15 @@ impl CurlVariables {
         }
     }
 
+    fn mark_known_dynamic(&mut self) {
+        let mut known: Vec<String> = self.dynamic.iter().cloned().collect();
+        known.extend(self.values.keys().cloned());
+        self.values.clear();
+        for name in known {
+            self.mark_dynamic(&name);
+        }
+    }
+
     fn is_dynamic_name(&self, name: &str) -> bool {
         self.dynamic.contains(name)
             || curl_variable_ranged_base(name).is_some_and(|base| self.dynamic.contains(base))
@@ -368,10 +376,7 @@ impl CurlVariables {
         if !resolved.unresolved {
             return None;
         }
-        if self.unresolved_assignment_could_read(
-            assignment,
-            resolved.value == CURL_EXPANSION_OVERFLOW_MARKER,
-        ) {
+        if self.unresolved_assignment_could_read(assignment) {
             return Some(".".to_string());
         }
         if curl_variable_file_path(assignment).is_some() {
@@ -387,7 +392,7 @@ impl CurlVariables {
     /// its source could supply the assignment separator (`@`/`=`) before any
     /// literal separator; otherwise a literal or missing value cannot read a
     /// file.
-    fn unresolved_assignment_could_read(&self, assignment: &str, overflowed: bool) -> bool {
+    fn unresolved_assignment_could_read(&self, assignment: &str) -> bool {
         let mut rest = assignment.strip_prefix('%').unwrap_or(assignment);
         loop {
             let Some(open) = rest.find("{{") else {
@@ -402,19 +407,14 @@ impl CurlVariables {
             };
             let expression = &after_open[..close];
             let suffix = &after_open[close + 2..];
-            if self.expression_could_supply_separator(expression, overflowed, !suffix.is_empty()) {
+            if self.expression_could_supply_separator(expression, !suffix.is_empty()) {
                 return true;
             }
             rest = suffix;
         }
     }
 
-    fn expression_could_supply_separator(
-        &self,
-        expression: &str,
-        overflowed: bool,
-        has_suffix: bool,
-    ) -> bool {
+    fn expression_could_supply_separator(&self, expression: &str, has_suffix: bool) -> bool {
         let (name, transforms) = match expression.split_once(':') {
             Some((name, transforms)) => (name, Some(transforms)),
             None => (expression, None),
@@ -436,12 +436,7 @@ impl CurlVariables {
                 return true;
             }
             let may_read = curl_variable_source_may_read_file(source);
-            return match transforms {
-                Some(_) => {
-                    may_read || (has_suffix && curl_variable_source_may_read_with_suffix(source))
-                }
-                None => overflowed && may_read,
-            };
+            return may_read || (has_suffix && curl_variable_source_may_read_with_suffix(source));
         }
         self.is_dynamic_name(name)
     }
@@ -486,7 +481,11 @@ impl CurlVariables {
                 // `trim` is idempotent, so a supported chain of `trim`
                 // transformations composes to a single trim without rescanning
                 // the source for every chain segment.
-                let value = if trim { source.trim() } else { source.as_str() };
+                let value = if trim {
+                    curl_trim_ascii_whitespace(source)
+                } else {
+                    source.as_str()
+                };
                 if !self.append_expansion(&mut out, value) {
                     return Self::overflow();
                 }
@@ -614,6 +613,12 @@ fn curl_variable_source_may_read_with_suffix(source: &str) -> bool {
 
 fn curl_variable_transforms_are_trims(transforms: &str) -> bool {
     !transforms.is_empty() && transforms.split(',').all(|transform| transform == "trim")
+}
+
+/// Curl's `trim` transformation uses C-locale `isspace`: only ASCII
+/// space/tab/newline/vertical-tab/form-feed/carriage-return are trimmed.
+fn curl_trim_ascii_whitespace(value: &str) -> &str {
+    value.trim_matches(|ch: char| matches!(ch, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'))
 }
 
 fn curl_variable_ranged_base(name: &str) -> Option<&str> {

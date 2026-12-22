@@ -6816,16 +6816,159 @@ fn astra_invariant_read_evidence_survives_settled_expansions() {
     let literal = engine.check(literal_script, ShellDialect::Sh).unwrap();
     assert!(literal.allowed, "{:?}", literal_lower.intents[0].effects);
 
-    // Substitution comment followed by an empty heredoc must not hide the command.
-    let script = "echo \"$(cat <<'END' # note\nEND\n)\"";
+    // Substitution comment followed by an empty heredoc must not hide the
+    // nested or following commands.
+    let script = "echo \"$(cat <<'END' # note\nEND\n)\"; printf ok";
     let lowered = lower(script, ShellDialect::Bash);
     assert!(lowered.intents.iter().any(|intent| intent.program == "cat"));
+    assert!(lowered
+        .intents
+        .iter()
+        .any(|intent| intent.program == "printf"));
     let eval = engine.evaluate(script, ShellDialect::Bash).unwrap();
-    assert!(
-        eval.commands
-            .iter()
-            .any(|command| !command.actions.is_empty()),
+    let cat = eval
+        .commands
+        .iter()
+        .find(|command| command.program == "cat")
+        .expect("evaluate should report nested cat command");
+    assert_eq!(
+        cat.actions,
+        vec!["read file(s) / stdin".to_string()],
         "{:?}",
         eval.commands
+    );
+    let printf = eval
+        .commands
+        .iter()
+        .find(|command| command.program == "printf")
+        .expect("evaluate should report following printf command");
+    assert_eq!(
+        printf.actions,
+        vec!["run `printf` (text_output)".to_string()],
+        "{:?}",
+        eval.commands
+    );
+}
+
+#[test]
+fn review41_curl_final_review_fix_rows() {
+    // Unresolved assignment names retain known bindings as conservative reads.
+    let policy = r#"
+        permit(
+            principal,
+            action == Abalone::Action::"execute",
+            resource
+        );
+        forbid(
+            principal,
+            action == Abalone::Action::"execute",
+            resource
+        ) when {
+            context.effects.contains("file_read")
+        };
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+    for script in [
+        "curl --variable spec=body@report.txt --expand-variable 'x{{missing}}=one' --expand-variable '{{spec}}' https://example.org",
+        "curl --variable empty= --variable spec=body@report.txt --expand-variable '{{empty}}=one' --expand-variable '{{spec}}' https://example.org",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let reads = intent_reads(cmd);
+        assert!(reads.contains(&".".to_string()), "{script}: {reads:?}");
+        assert!(
+            cmd.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileRead { paths } if paths.contains(&".".to_string())
+            )),
+            "{script}: {:?}",
+            cmd.effects
+        );
+        let result = engine.check(script, ShellDialect::Sh).unwrap();
+        assert!(!result.allowed, "{script} should retain read evidence");
+        let eval = engine.evaluate(script, ShellDialect::Sh).unwrap();
+        assert!(!eval.allowed, "{script} evaluate should retain read denial");
+        assert!(
+            eval.commands.iter().any(|command| command
+                .actions
+                .iter()
+                .any(|action| action.contains("read file(s): ."))),
+            "{script}: {:?}",
+            eval.commands
+        );
+    }
+
+    // Suffix-aware overflow recovery keeps file reads for untransformed placeholders.
+    let overflow_value = format!("{}{}report.txt", "{{e}}".repeat(1024), "{{prefix}}");
+    let overflow_script = format!(
+        "curl --variable e= --variable prefix=body@ --expand-variable '{overflow_value}' https://example.org"
+    );
+    let overflow = lower(&overflow_script, ShellDialect::Sh);
+    let cmd = &overflow.intents[0];
+    let reads = intent_reads(cmd);
+    assert!(reads.contains(&".".to_string()), "{reads:?}");
+    assert!(
+        cmd.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileRead { paths } if paths.contains(&".".to_string())
+        )),
+        "{:?}",
+        cmd.effects
+    );
+
+    // Plain and chained trim expansions keep the resolved file read.
+    for (script, expected) in [
+        (
+            "curl --variable prefix=body@ --expand-variable '{{prefix}}report.txt' https://example.org",
+            "report.txt",
+        ),
+        (
+            "curl --variable prefix=body@ --expand-variable '{{prefix:trim,trim}}report.txt' https://example.org",
+            "report.txt",
+        ),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let reads = intent_reads(cmd);
+        assert!(
+            reads.contains(&expected.to_string()),
+            "{script}: {reads:?}"
+        );
+        assert!(
+            cmd.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileRead { paths } if paths.contains(&expected.to_string())
+            )),
+            "{script}: {:?}",
+            cmd.effects
+        );
+    }
+
+    // Curl trims only ASCII whitespace; NBSP remains part of the form file path.
+    let nbsp_part = lower(
+        r#"curl --variable $'part=@-\u00a0' --expand-form 'f={{part:trim}}' https://example.org"#,
+        ShellDialect::Sh,
+    );
+    let reads = intent_reads(&nbsp_part.intents[0]);
+    assert!(reads.contains(&"-\u{00a0}".to_string()), "{reads:?}");
+    assert!(!reads.contains(&"-".to_string()), "{reads:?}");
+
+    let ascii_part = lower(
+        r#"curl --variable $'part=@report.txt \t\n\r\v\f' --expand-form 'f={{part:trim}}' https://example.org"#,
+        ShellDialect::Sh,
+    );
+    assert!(
+        intent_reads(&ascii_part.intents[0]).contains(&"report.txt".to_string()),
+        "{:?}",
+        intent_reads(&ascii_part.intents[0])
+    );
+    let ascii_stdin = lower(
+        r#"curl --variable $'part=@- \t\n\r\v\f' --expand-form 'f={{part:trim}}' https://example.org"#,
+        ShellDialect::Sh,
+    );
+    assert!(
+        intent_reads(&ascii_stdin.intents[0]).is_empty(),
+        "{:?}",
+        intent_reads(&ascii_stdin.intents[0])
     );
 }
