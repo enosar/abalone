@@ -7,3 +7,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0001](0001-safety-checker-only.md) | 2026-12-21 | Accepted | Restrict abalone to static command safety checking |
 | [0002](0002-workspace-subcrates.md) | 2026-12-21 | Accepted | Split the pipeline into workspace sub-crates with a facade |
 | [0003](0003-standard-intents-catalog-flavors.md) | 2026-12-21 | Accepted | Standardized Layer 2 intents, source-inventory catalogs, and shell/environment flavor hints |
+| [0004](0004-supported-scope-and-unknown.md) | 2026-12-22 | Accepted | ~90% common-command scope, documented known gaps, and policy-visible Unknown effects |
