@@ -265,12 +265,16 @@ impl TargetCollector {
     }
 
     pub(super) fn add_url(&mut self, raw: &str) {
-        if let Some((host, port)) = parse_url_host_port(raw) {
+        self.add_url_with_parsed(raw, raw);
+    }
+
+    pub(super) fn add_url_with_parsed(&mut self, raw: &str, parsed: &str) {
+        if let Some((host, port)) = parse_url_host_port(parsed) {
             self.add_target(raw);
             self.add_host(&host);
             if let Some(port) = port {
                 push_unique(&mut self.ports, port);
-            } else if let Some(port) = url_scheme_port(raw) {
+            } else if let Some(port) = url_scheme_port(parsed) {
                 push_unique(&mut self.ports, port);
             }
         }

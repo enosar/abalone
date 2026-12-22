@@ -840,6 +840,32 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
     (segments, auxiliary.into_vec())
 }
 
+/// Return URL-list file operands (`--url @file` / `--expand-url @file`)
+/// after variable expansion, excluding stdin (`@-`) and independent of any
+/// `--output-dir` relocation.
+pub(super) fn curl_url_list_read_paths(raw_args: &[String]) -> Vec<String> {
+    let (segments, _) = scan_curl_segments(raw_args);
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for segment in &segments {
+        for url in &segment.urls {
+            if !url.unknown_list || !is_curl_url_list_operand(&url.value) {
+                continue;
+            }
+            let Some(path) = url.value.strip_prefix('@') else {
+                continue;
+            };
+            if path.is_empty() || path == "-" {
+                continue;
+            }
+            if seen.insert(path.to_string()) {
+                paths.push(path.to_string());
+            }
+        }
+    }
+    paths
+}
+
 fn canonical_auxiliary_long<'a>(name: &str, flag: &'a str) -> Option<&'a str> {
     if matches!(name, "wget" | "wget2") {
         resolve_wget_long_option(flag)

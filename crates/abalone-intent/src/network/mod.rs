@@ -84,6 +84,13 @@ pub(crate) fn split_scp_remote(raw: &str) -> Option<(&str, &str)> {
     let separator = separator?;
     let host_part = &raw[..separator];
     let path = &raw[separator + 1..];
+    if host_part.is_empty()
+        || host_part
+            .chars()
+            .any(|ch| matches!(ch, '/' | '\\' | '?' | '#') || ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
     let host = match host_part.split_once('@') {
         Some((user, host)) => {
             if user.is_empty() || host.is_empty() {
@@ -93,7 +100,7 @@ pub(crate) fn split_scp_remote(raw: &str) -> Option<(&str, &str)> {
         }
         None => host_part,
     };
-    if host.is_empty() || path.is_empty() || host.contains('/') {
+    if host.is_empty() || path.is_empty() {
         return None;
     }
     if host.len() == 1 && host.chars().all(|ch| ch.is_ascii_alphabetic()) && path.starts_with('\\')
@@ -829,6 +836,38 @@ fn push_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
     }
 }
 
+/// Normalize curl's accepted one-, two-, or three-slash URL separators to the
+/// canonical `scheme://` form used by target parsing. Returns `None` when the
+/// operand is unchanged or is not a curl-style URL.
+fn normalize_curl_url(raw: &str) -> Option<String> {
+    let colon = raw.find(':')?;
+    let scheme = &raw[..colon];
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let after = &raw[colon + 1..];
+    let slashes = after.bytes().take_while(|&byte| byte == b'/').count();
+    if slashes == 0 || slashes > 3 || slashes == 2 {
+        return None;
+    }
+    let rest = &after[slashes..];
+    if rest.is_empty() {
+        return None;
+    }
+    let mut normalized = String::with_capacity(raw.len() + 1);
+    normalized.push_str(scheme);
+    normalized.push_str("://");
+    normalized.push_str(rest);
+    Some(normalized)
+}
+
 pub(crate) fn analyze_network(
     name: &str,
     flags: &[String],
@@ -943,19 +982,17 @@ pub(crate) fn analyze_network(
             }
         }
         for endpoint in curl_explicit_endpoints(raw_args) {
-            let (host, explicit_port) = if has_url_scheme(&endpoint.value) {
-                parse_url_host_port(&endpoint.value)
-                    .map_or((None, None), |(host, port)| (Some(host), port))
-            } else if has_userinfo_prefix(&endpoint.value) {
-                userinfo_authority(&endpoint.value)
+            let normalized = normalize_curl_url(&endpoint.value);
+            let parsed = normalized.as_deref().unwrap_or(&endpoint.value);
+            let (host, explicit_port) = if has_url_scheme(parsed) {
+                parse_url_host_port(parsed).map_or((None, None), |(host, port)| (Some(host), port))
+            } else if has_userinfo_prefix(parsed) {
+                userinfo_authority(parsed)
                     .map(parse_user_host)
                     .map_or((None, None), |(host, port)| (Some(host), port))
             } else {
-                let end = endpoint
-                    .value
-                    .find(['/', '?', '#'])
-                    .unwrap_or(endpoint.value.len());
-                let (host, port) = parse_host_port(&endpoint.value[..end]);
+                let end = parsed.find(['/', '?', '#']).unwrap_or(parsed.len());
+                let (host, port) = parse_host_port(&parsed[..end]);
                 (Some(host), port)
             };
             if let Some(host) = host.as_deref().filter(|host| classify_host(host).is_some()) {
@@ -990,8 +1027,17 @@ pub(crate) fn analyze_network(
             .collect()
     };
     for (value, proto_default) in destination_values {
-        collector.add_argument(&value);
-        if URL_TOOLS.contains(&name) && !has_url_scheme(&value) {
+        let normalized = if name == "curl" {
+            normalize_curl_url(&value)
+        } else {
+            None
+        };
+        if let Some(normalized) = normalized.as_deref() {
+            collector.add_url_with_parsed(&value, normalized);
+        } else {
+            collector.add_argument(&value);
+        }
+        if URL_TOOLS.contains(&name) && normalized.is_none() && !has_url_scheme(&value) {
             let end = value.find(['/', '?', '#']).unwrap_or(value.len());
             let authority = &value[..end];
             let (_, port) = parse_host_port(authority);
@@ -1051,8 +1097,19 @@ pub(crate) fn analyze_network(
             } {
                 continue;
             }
-            if name == "git" && split_scp_remote(arg).is_some() {
-                continue;
+            if name == "git" {
+                let slash_before_colon = arg
+                    .split_once(':')
+                    .is_some_and(|(before, _)| before.contains('/'));
+                if split_scp_remote(arg).is_some() || slash_before_colon {
+                    continue;
+                }
+            }
+            if name == "curl" {
+                if let Some(normalized) = normalize_curl_url(arg) {
+                    collector.add_url_with_parsed(arg, &normalized);
+                    continue;
+                }
             }
             if has_url_scheme(arg) {
                 if name == "ssh" {
@@ -1154,6 +1211,7 @@ pub(crate) fn analyze_network(
                     || arg.starts_with('/')
                     || arg.starts_with('.')
                     || has_url_scheme(arg)
+                    || (name == "curl" && normalize_curl_url(arg).is_some())
                     || has_userinfo_prefix(arg)
                     || parse_ip_literal(arg).is_some()
                 {
@@ -4626,6 +4684,233 @@ mod tests {
                 analysis.targets.contains(&remote.to_string()),
                 "{remote}: {:?}",
                 analysis.targets
+            );
+        }
+    }
+
+    #[test]
+    fn git_local_path_slash_before_colon_is_not_an_scp_remote() {
+        for local in [
+            "team/repo@v1:cache.git",
+            "team/repo:cache.git",
+            "team/repo@host.example:cache.git",
+            "user@team/repo:cache.git",
+        ] {
+            assert_eq!(split_scp_remote(local), None, "{local}");
+            let analysis = analyze_network(
+                "git",
+                &[],
+                &[],
+                &args(&["clone", local]),
+                &[NetworkOperation::Send, NetworkOperation::Receive],
+                None,
+            );
+            assert!(
+                analysis.targets.is_empty(),
+                "{local}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                analysis.domains.is_empty(),
+                "{local}: {:?}",
+                analysis.domains
+            );
+            assert!(analysis.ports.is_empty(), "{local}: {:?}", analysis.ports);
+        }
+
+        for (remote, host, path) in [
+            ("git@host.example:repo.git", "host.example", "repo.git"),
+            ("host.example:repo.git", "host.example", "repo.git"),
+            (
+                "user@host.example:group/repo.git",
+                "host.example",
+                "group/repo.git",
+            ),
+        ] {
+            assert_eq!(split_scp_remote(remote), Some((host, path)), "{remote}");
+        }
+
+        let script = "git clone team/repo@v1:cache.git";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        let write_targets = command
+            .intents
+            .iter()
+            .find_map(|intent| match intent {
+                crate::IntentKind::WriteFiles { targets, .. } => Some(targets.clone()),
+                _ => None,
+            })
+            .expect("clone write targets");
+        assert_eq!(write_targets, vec![".".to_string()], "{script}");
+        assert!(command.network_targets().is_empty(), "{script}");
+        assert!(command.network_domains().is_empty(), "{script}");
+        assert!(command.affected_ports().is_empty(), "{script}");
+    }
+
+    #[test]
+    fn curl_accepts_one_to_three_url_separator_slashes() {
+        for url in [
+            "https:///example.org:8443/report",
+            "https:/example.org:8443/report",
+            "https://example.org:8443/report",
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&[url]),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(
+                analysis.domains,
+                vec!["example.org".to_string()],
+                "{url}: {:?}",
+                analysis.domains
+            );
+            assert_eq!(analysis.ports, vec![8443], "{url}: {:?}", analysis.ports);
+            assert_eq!(
+                analysis.targets,
+                vec![url.to_string()],
+                "{url}: {:?}",
+                analysis.targets
+            );
+        }
+
+        for (url, expected_port) in [
+            ("https:///example.org", 443),
+            ("https:/example.org/path", 443),
+            ("https://example.org/path?next=user@other.example", 443),
+            (
+                "https:///example.org:8443/path?next=user@other.example",
+                8443,
+            ),
+            ("https:///user:pass@example.org:8443/report", 8443),
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&[url]),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(
+                analysis.domains,
+                vec!["example.org".to_string()],
+                "{url}: {:?}",
+                analysis.domains
+            );
+            assert_eq!(
+                analysis.ports,
+                vec![expected_port],
+                "{url}: {:?}",
+                analysis.ports
+            );
+            assert_eq!(
+                analysis.targets,
+                vec![url.to_string()],
+                "{url}: {:?}",
+                analysis.targets
+            );
+        }
+
+        for raw in [
+            vec!["--url", "https:///example.org:8443/report"],
+            vec!["--url=https:///example.org:8443/report"],
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(
+                analysis.domains,
+                vec!["example.org".to_string()],
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert_eq!(analysis.ports, vec![8443], "{raw:?}: {:?}", analysis.ports);
+            assert_eq!(
+                analysis.targets,
+                vec!["https:///example.org:8443/report".to_string()],
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+        }
+
+        let proxy = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--proxy",
+                "https:///proxy.example:8080",
+                "https:///example.org:8443/report",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(proxy.domains.contains(&"proxy.example".to_string()));
+        assert!(proxy.domains.contains(&"example.org".to_string()));
+        assert!(proxy.ports.contains(&8080), "{:?}", proxy.ports);
+        assert!(proxy.ports.contains(&8443), "{:?}", proxy.ports);
+        assert!(proxy
+            .targets
+            .contains(&"https:///proxy.example:8080".to_string()));
+        assert!(proxy
+            .targets
+            .contains(&"https:///example.org:8443/report".to_string()));
+
+        let script = "curl https:///example.org:8443/report";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert_eq!(
+            command.network_domains(),
+            vec!["example.org".to_string()],
+            "{script}"
+        );
+        assert!(
+            command.affected_ports().contains(&8443),
+            "{script}: {:?}",
+            command.affected_ports()
+        );
+        assert!(
+            command
+                .network_targets()
+                .contains(&"https:///example.org:8443/report".to_string()),
+            "{script}: {:?}",
+            command.network_targets()
+        );
+    }
+
+    #[test]
+    fn other_url_tools_do_not_normalize_curl_slash_separators() {
+        for url in [
+            "https:///example.org:8443/report",
+            "https:/example.org:8443/report",
+        ] {
+            let analysis = analyze_network(
+                "wget",
+                &[],
+                &[],
+                &args(&[url]),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert!(analysis.domains.is_empty(), "{url}: {:?}", analysis.domains);
+            assert!(analysis.targets.is_empty(), "{url}: {:?}", analysis.targets);
+            assert!(
+                !analysis.ports.contains(&8443),
+                "{url}: {:?}",
+                analysis.ports
             );
         }
     }

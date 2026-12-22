@@ -800,6 +800,8 @@ struct CurlExpansion {
     value: String,
     unresolved: bool,
     known_authority: Option<String>,
+    /// Bounded expanded text accumulated before an expansion overflow.
+    expanded_prefix: Option<String>,
 }
 
 impl CurlVariables {
@@ -890,21 +892,21 @@ impl CurlVariables {
             if open > 0 {
                 let literal = &rest[..open];
                 if !self.append_expansion(&mut out, literal) {
-                    return Self::overflow(&out, literal);
+                    return Self::overflow(out, literal);
                 }
             }
             if iterations >= CURL_EXPANSION_MAX_ITERATIONS {
-                return Self::overflow(&out, rest);
+                return Self::overflow(out, rest);
             }
             iterations += 1;
             let after_open = &rest[open + 2..];
             let Some(close) = after_open.find("}}") else {
                 let remainder = &rest[open..];
                 if !self.charge_work(after_open.len()) {
-                    return Self::overflow(&out, remainder);
+                    return Self::overflow(out, remainder);
                 }
                 if !self.append_expansion(&mut out, remainder) {
-                    return Self::overflow(&out, remainder);
+                    return Self::overflow(out, remainder);
                 }
                 rest = "";
                 break;
@@ -917,28 +919,28 @@ impl CurlVariables {
             };
             if let Some(source) = lookup.and_then(|name| self.values.get(name)) {
                 if !self.charge_work(source.len()) {
-                    return Self::overflow(&out, source);
+                    return Self::overflow(out, source);
                 }
                 let value = if trim { source.trim() } else { source.as_str() };
                 if !self.append_expansion(&mut out, value) {
-                    return Self::overflow(&out, value);
+                    return Self::overflow(out, value);
                 }
             } else {
                 unresolved = true;
                 if !self.append_expansion(&mut out, "{{") {
-                    return Self::overflow(&out, "{{");
+                    return Self::overflow(out, "{{");
                 }
                 if !self.append_expansion(&mut out, expression) {
-                    return Self::overflow(&out, expression);
+                    return Self::overflow(out, expression);
                 }
                 if !self.append_expansion(&mut out, "}}") {
-                    return Self::overflow(&out, "}}");
+                    return Self::overflow(out, "}}");
                 }
             }
             rest = &after_open[close + 2..];
         }
         if !self.append_expansion(&mut out, rest) {
-            return Self::overflow(&out, rest);
+            return Self::overflow(out, rest);
         }
         if out.contains("{{") {
             unresolved = true;
@@ -947,14 +949,17 @@ impl CurlVariables {
             value: out,
             unresolved,
             known_authority: None,
+            expanded_prefix: None,
         }
     }
 
-    fn overflow(partial: &str, rejected: &str) -> CurlExpansion {
+    fn overflow(partial: String, rejected: &str) -> CurlExpansion {
+        let known_authority = curl_overflow_known_authority(&partial, rejected);
         CurlExpansion {
             value: CURL_EXPANSION_OVERFLOW_MARKER.to_string(),
             unresolved: true,
-            known_authority: curl_overflow_known_authority(partial, rejected),
+            known_authority,
+            expanded_prefix: (!partial.is_empty()).then_some(partial),
         }
     }
 
@@ -1081,6 +1086,7 @@ fn resolve_curl_value(value: &str, expanded: bool, variables: &CurlVariables) ->
             value: value.to_string(),
             unresolved: false,
             known_authority: None,
+            expanded_prefix: None,
         }
     }
 }
@@ -2292,25 +2298,48 @@ fn push_curl_dns_server_truncated_entry(servers: &mut Vec<String>, entry: &str) 
     }
 }
 
-/// Recover static DNS-server fields from a bounded original-source prefix when
-/// expansion overflows, mirroring resolve recovery. When the final
-/// comma-delimited entry was cut, only its independently terminated fields are
-/// recovered so a truncated address or port is never mistaken for complete
-/// static evidence.
+/// Recover static DNS-server entries from a bounded prefix. When `truncated`
+/// is set, the final comma-delimited entry may have been cut mid-field, so
+/// only its independently terminated host field is recovered.
+fn push_curl_dns_server_prefix_recovery(servers: &mut Vec<String>, prefix: &str, truncated: bool) {
+    let mut entries = split_resolve_addresses(prefix);
+    let truncated_entry = if truncated { entries.pop() } else { None };
+    for entry in entries {
+        push_curl_dns_server_entry(servers, entry, true);
+    }
+    if let Some(entry) = truncated_entry {
+        push_curl_dns_server_truncated_entry(servers, entry);
+    }
+}
+
+/// Recover static DNS-server fields from the bounded expanded prefix and
+/// original source when expansion overflows, keeping the unresolved marker.
+/// The expanded prefix preserves variable-derived resolvers; the source
+/// fallback preserves static entries beyond the overflow point. A trailing
+/// entry that may have been cut mid-field is only trusted for independently
+/// terminated host fields (including closed bracketed IPv6 literals).
 fn push_curl_dns_server_expansion(
     servers: &mut Vec<String>,
     resolved: &CurlExpansion,
     source: &str,
 ) {
     if resolved.value == CURL_EXPANSION_OVERFLOW_MARKER {
-        let (prefix, truncated) = curl_expansion_fallback_prefix(source);
-        let mut entries = split_resolve_addresses(prefix);
-        let truncated_entry = if truncated { entries.pop() } else { None };
-        for entry in entries {
-            push_curl_dns_server_entry(servers, entry, true);
+        let expanded_start = servers.len();
+        if let Some(prefix) = resolved
+            .expanded_prefix
+            .as_deref()
+            .filter(|p| !p.is_empty())
+        {
+            push_curl_dns_server_prefix_recovery(servers, prefix, true);
         }
-        if let Some(entry) = truncated_entry {
-            push_curl_dns_server_truncated_entry(servers, entry);
+        let expanded_end = servers.len();
+        let (prefix, truncated) = curl_expansion_fallback_prefix(source);
+        let mut source_recovered = Vec::new();
+        push_curl_dns_server_prefix_recovery(&mut source_recovered, prefix, truncated);
+        for entry in source_recovered {
+            if !servers[expanded_start..expanded_end].contains(&entry) {
+                servers.push(entry);
+            }
         }
     } else {
         push_curl_dns_server_entries(servers, &resolved.value, resolved.unresolved);
@@ -4410,6 +4439,7 @@ mod tests {
             value: format!("{{{{h:url}}}}:443:{list}"),
             unresolved: true,
             known_authority: None,
+            expanded_prefix: None,
         };
         let specs = curl_resolve_specs(&expansion, &expansion.value);
         assert_eq!(specs.len(), 2);
@@ -4439,6 +4469,7 @@ mod tests {
             value: CURL_EXPANSION_OVERFLOW_MARKER.to_string(),
             unresolved: true,
             known_authority: None,
+            expanded_prefix: None,
         };
         let specs = curl_resolve_specs(&overflow, &source);
         assert_eq!(specs.len(), 2);
@@ -4584,6 +4615,86 @@ mod tests {
                 analysis.domains
             );
         }
+    }
+
+    #[test]
+    fn curl_expand_dns_servers_overflow_preserves_variable_derived_resolvers() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let huge = "h".repeat(CURL_VARIABLE_MAX_VALUE_BYTES);
+        let huge_assignment = format!("huge={huge}");
+        let value = "{{resolver}}:{{huge}}";
+        let inline = format!("--expand-dns-servers={value}");
+        for (resolver, expected_server, expected_ip) in [
+            ("192.0.2.53", "192.0.2.53", "192.0.2.53"),
+            ("[2001:db8::1]", "[2001:db8::1]", "2001:db8::1"),
+        ] {
+            let resolver_assignment = format!("resolver={resolver}");
+            for raw in [
+                args(&[
+                    "--variable",
+                    resolver_assignment.as_str(),
+                    "--variable",
+                    huge_assignment.as_str(),
+                    "--expand-dns-servers",
+                    value,
+                    "https://front.example",
+                ]),
+                args(&[
+                    "--variable",
+                    resolver_assignment.as_str(),
+                    "--variable",
+                    huge_assignment.as_str(),
+                    inline.as_str(),
+                    "https://front.example",
+                ]),
+            ] {
+                let servers = curl_dns_servers(&raw);
+                assert!(
+                    servers.iter().any(|server| server == expected_server),
+                    "{raw:?}: {servers:?}"
+                );
+                assert!(
+                    servers.iter().any(|server| server == "unknown.invalid"),
+                    "{raw:?}: {servers:?}"
+                );
+                assert!(
+                    servers
+                        .iter()
+                        .all(|server| !server.contains("huge") && !server.contains("resolver")),
+                    "{raw:?}: {servers:?}"
+                );
+                let analysis =
+                    analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+                assert!(
+                    analysis.ip_addresses.contains(&expected_ip.to_string()),
+                    "{raw:?}: {:?}",
+                    analysis.ip_addresses
+                );
+                assert!(
+                    analysis.domains.contains(&"unknown.invalid".to_string()),
+                    "{raw:?}: {:?}",
+                    analysis.domains
+                );
+            }
+        }
+
+        // A trailing comma entry followed by the overflowing expansion may have
+        // been cut mid-field and must not be mistaken for a complete address.
+        let trailing = args(&[
+            "--variable",
+            "resolver=192.0.2.53",
+            "--variable",
+            huge_assignment.as_str(),
+            "--expand-dns-servers",
+            "{{resolver}},10.0.0.1{{huge}}",
+            "https://front.example",
+        ]);
+        assert_eq!(
+            curl_dns_servers(&trailing),
+            vec!["192.0.2.53".to_string(), "unknown.invalid".to_string()]
+        );
     }
 
     #[test]

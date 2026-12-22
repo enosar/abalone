@@ -520,7 +520,7 @@ pub(super) fn classify_intents(
     }
 
     if name == "curl" {
-        let url_list_read_targets = curl_url_list_read_targets(raw_args);
+        let url_list_read_targets = curl_url_list_read_paths(raw_args);
         if !url_list_read_targets.is_empty() {
             push_unique(
                 &mut intents,
@@ -623,72 +623,6 @@ pub(super) fn classify_intents(
         intents.insert(0, IntentKind::ArbitraryExec { runner });
     }
     intents
-}
-
-fn curl_short_cluster_consumes_next(arg: &str) -> bool {
-    let rest = arg.strip_prefix('-').unwrap_or(arg);
-    for (index, ch) in rest.char_indices() {
-        if ch == ':' {
-            return false;
-        }
-        if crate::network::short_option_takes_arg("curl", ch) {
-            return rest[index + ch.len_utf8()..].is_empty();
-        }
-    }
-    false
-}
-
-fn curl_url_list_read_targets(raw_args: &[String]) -> Vec<String> {
-    let value_flags = crate::network::value_flags_for("curl");
-    let mut targets = Vec::new();
-    let mut seen = HashSet::new();
-    let mut i = 0;
-    while i < raw_args.len() {
-        let raw_arg = &raw_args[i];
-        let canonical = crate::network::canonical_curl_option(raw_arg);
-        let arg = canonical.as_ref();
-        if arg == "--" {
-            break;
-        }
-        let operand = if arg == "--url" {
-            let value = raw_args.get(i + 1).map(String::as_str);
-            i += 2;
-            value
-        } else if let Some(value) = arg.strip_prefix("--url=") {
-            i += 1;
-            Some(value)
-        } else if arg.starts_with("--") {
-            if crate::network::long_option_takes_value("curl", value_flags, raw_arg) {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        } else if arg.starts_with('-') && arg != "-" {
-            i += if curl_short_cluster_consumes_next(arg) {
-                2
-            } else {
-                1
-            };
-            continue;
-        } else {
-            i += 1;
-            continue;
-        };
-        let Some(value) = operand else {
-            continue;
-        };
-        let Some(path) = value.strip_prefix('@') else {
-            continue;
-        };
-        if path.is_empty() || path == "-" {
-            continue;
-        }
-        if seen.insert(path.to_string()) {
-            targets.push(path.to_string());
-        }
-    }
-    targets
 }
 
 fn sed_option_flags(raw_args: &[String]) -> (bool, bool) {
@@ -1229,6 +1163,7 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
 ];
 
 const OPENSSL_S_CLIENT_DEFAULT_PORT: u16 = 4433;
+const OPENSSL_S_CLIENT_SYNTHESIZED_ENDPOINT_MAX_BYTES: usize = 64 * 1024;
 
 const OPENSSL_S_CLIENT_DISCARD_OPTIONS: &[&str] = &[
     "cipher",
@@ -1742,18 +1677,38 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
             let normalized = openssl_s_client_normalize_endpoint(&endpoint.value, port);
             openssl_s_client_endpoint_service(&normalized).map(str::to_string)
         });
+    let mut synthesized_bytes = 0usize;
     let mut normalized = Vec::with_capacity(endpoints.len());
     for endpoint in &endpoints {
         let normalized_endpoint = match endpoint.kind {
             OpenSslSClientEndpointKind::Proxy
                 if openssl_s_client_endpoint_service(&endpoint.value).is_none() =>
             {
-                match destination_service.as_deref() {
-                    Some(service) => {
-                        openssl_s_client_normalize_endpoint_service(&endpoint.value, service)
+                let mut inherited = None;
+                if let Some(service) = destination_service.as_deref() {
+                    let fits_budget = endpoint
+                        .value
+                        .trim()
+                        .len()
+                        .checked_add(service.len())
+                        .and_then(|bytes| bytes.checked_add(3))
+                        .and_then(|bytes| synthesized_bytes.checked_add(bytes))
+                        .is_some_and(|next| {
+                            next <= OPENSSL_S_CLIENT_SYNTHESIZED_ENDPOINT_MAX_BYTES
+                        });
+                    if fits_budget {
+                        let candidate =
+                            openssl_s_client_normalize_endpoint_service(&endpoint.value, service);
+                        if let Some(next) = synthesized_bytes.checked_add(candidate.len()) {
+                            if next <= OPENSSL_S_CLIENT_SYNTHESIZED_ENDPOINT_MAX_BYTES {
+                                synthesized_bytes = next;
+                                inherited = Some(candidate);
+                            }
+                        }
                     }
-                    None => openssl_s_client_normalize_endpoint(&endpoint.value, port),
                 }
+                inherited
+                    .unwrap_or_else(|| openssl_s_client_normalize_endpoint(&endpoint.value, port))
             }
             _ => openssl_s_client_normalize_endpoint(&endpoint.value, port),
         };
@@ -4158,6 +4113,58 @@ mod tests {
     }
 
     #[test]
+    fn openssl_s_client_service_inheritance_is_bounded() {
+        let service = "s".repeat(4096);
+        let connect = format!("api.example:{service}");
+        let mut raw = args(&["openssl", "s_client", "-connect", &connect]);
+        const PROXIES: usize = 512;
+        for index in 0..PROXIES {
+            raw.push("-proxy".to_string());
+            raw.push(format!("proxy{index}.example"));
+        }
+
+        let endpoints = openssl_s_client_endpoints(&raw);
+        assert_eq!(endpoints.len(), PROXIES + 1);
+        assert!(
+            endpoints.iter().any(|endpoint| endpoint == &connect),
+            "destination host evidence lost"
+        );
+        for index in 0..PROXIES {
+            let prefix = format!("proxy{index}.example:");
+            assert!(
+                endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.starts_with(&prefix)),
+                "proxy host evidence lost at {index}"
+            );
+        }
+
+        let inherited_copies = endpoints
+            .iter()
+            .filter(|endpoint| endpoint.contains(&service))
+            .count();
+        assert!(inherited_copies < PROXIES);
+        assert!(
+            inherited_copies * service.len() <= OPENSSL_S_CLIENT_SYNTHESIZED_ENDPOINT_MAX_BYTES,
+            "service copies bypassed the synthesis budget: {inherited_copies}"
+        );
+        let total_bytes: usize = endpoints.iter().map(String::len).sum();
+        assert!(
+            total_bytes
+                <= OPENSSL_S_CLIENT_SYNTHESIZED_ENDPOINT_MAX_BYTES
+                    + service.len()
+                    + endpoints.len() * 32,
+            "aggregate endpoint output was not bounded: {total_bytes} bytes"
+        );
+        assert!(
+            endpoints
+                .iter()
+                .any(|endpoint| endpoint == "proxy511.example:4433"),
+            "exhausted budget did not retain default-service proxy host"
+        );
+    }
+
+    #[test]
     fn openssl_s_client_zero_padded_numeric_ports_are_canonicalized() {
         let padded = format!("{}80", "0".repeat(4096));
         let padded_endpoint = format!("example.org:{padded}");
@@ -5932,6 +5939,74 @@ mod tests {
                     .affected_paths()
                     .iter()
                     .all(|path| path != "-" && path != "downloads/-"),
+                "stdin URL list leaked into affected paths for {script:?}: {:?}",
+                command.affected_paths()
+            );
+        }
+    }
+
+    #[test]
+    fn curl_expanded_url_list_files_are_read_without_output_dir_relocation() {
+        for script in [
+            "curl --variable list=@urls.txt --expand-url '{{list}}'",
+            "curl --variable list=@urls.txt --expand-url={{list}}",
+            "curl --output-dir downloads --variable list=@urls.txt --expand-url '{{list}}'",
+            "curl --variable list=@urls.txt --expand-url '{{list}}' --output-dir downloads",
+            "curl --expand-url @urls.txt",
+            "curl --expand-url=@urls.txt",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let mut read_targets = Vec::new();
+            for intent in &command.intents {
+                if let IntentKind::ReadFiles { targets } = intent {
+                    read_targets.extend(targets.iter().map(String::as_str));
+                }
+            }
+            assert!(
+                read_targets.contains(&"urls.txt"),
+                "expected ReadFiles target urls.txt for {script:?}: {:?}",
+                command.intents
+            );
+            assert!(
+                read_targets
+                    .iter()
+                    .all(|target| *target != "downloads/urls.txt"),
+                "output-dir relocated read target for {script:?}: {read_targets:?}"
+            );
+            assert!(
+                command
+                    .affected_paths()
+                    .iter()
+                    .any(|path| path == "urls.txt"),
+                "expected urls.txt in affected paths for {script:?}: {:?}",
+                command.affected_paths()
+            );
+        }
+
+        for script in [
+            "curl --variable list=@- --expand-url '{{list}}'",
+            "curl --variable list=@- --expand-url={{list}}",
+            "curl --output-dir downloads --variable list=@- --expand-url '{{list}}'",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            assert!(
+                command.intents.iter().all(|intent| match intent {
+                    IntentKind::ReadFiles { targets } =>
+                        targets.iter().all(|target| target != "-" && target != "@-"),
+                    _ => true,
+                }),
+                "stdin URL list must not be a ReadFiles target for {script:?}: {:?}",
+                command.intents
+            );
+            assert!(
+                command
+                    .affected_paths()
+                    .iter()
+                    .all(|path| path != "-" && path != "@-" && path != "downloads/-"),
                 "stdin URL list leaked into affected paths for {script:?}: {:?}",
                 command.affected_paths()
             );

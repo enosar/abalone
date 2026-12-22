@@ -5682,3 +5682,141 @@ fn review16_round23_fix_rows() {
             .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
     }
 }
+
+#[test]
+fn review16_round24_fix_rows() {
+    // Repeat lookahead requires adjacent brace in Zsh, independent brace in Bash.
+    assert!(parse_script(
+        "repeat() { echo ok; }; repeat 3; { echo done; }",
+        ShellDialect::Bash
+    )
+    .is_ok());
+    assert!(parse_script("repeat 3 { echo ok; }", ShellDialect::Zsh).is_ok());
+
+    // Local Git path before colon is not an SCP remote.
+    let local_git = lower("git clone team/repo@v1:cache.git", ShellDialect::Sh);
+    let cmd = &local_git.intents[0];
+    assert!(!cmd.network_domains().contains(&"v1".to_string()));
+    assert!(!cmd.affected_ports().contains(&22));
+    assert!(
+        cmd.network_targets().is_empty(),
+        "{:?}",
+        cmd.network_targets()
+    );
+
+    // Curl accepts three slashes after scheme and preserves destination.
+    let triple = lower("curl https:///example.org:8443/report", ShellDialect::Sh);
+    let cmd = &triple.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"example.org".to_string()), "{domains:?}");
+    assert!(cmd.affected_ports().contains(&8443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("example.org:8443/report")));
+
+    // OpenSSL proxy service inheritance is bounded across many proxies.
+    let long_service = "s".repeat(2000);
+    let mut proxy_script = format!("openssl s_client -connect api.example:{long_service}");
+    for index in 0..100 {
+        proxy_script.push_str(&format!(" -proxy proxy{index}.example"));
+    }
+    let bounded = lower(&proxy_script, ShellDialect::Sh);
+    let cmd = &bounded.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"api.example".to_string()), "{domains:?}");
+    assert!(
+        domains.contains(&"proxy0.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"proxy99.example".to_string()),
+        "{domains:?}"
+    );
+    let total_target_bytes: usize = cmd.network_targets().iter().map(String::len).sum();
+    assert!(
+        total_target_bytes < 300_000,
+        "endpoint synthesis over budget: {total_target_bytes}"
+    );
+
+    // Expanded URL-list operands emit ReadFiles without relocating via output-dir.
+    for script in [
+        "curl --variable list=@urls.txt --expand-url '{{list}}'",
+        "curl --variable list=@urls.txt --expand-url='{{list}}'",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let reads: Vec<&String> = cmd
+            .intents
+            .iter()
+            .filter_map(|intent| match intent {
+                IntentKind::ReadFiles { targets } => Some(targets.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            reads.iter().any(|target| *target == "urls.txt"),
+            "{script}: {reads:?}"
+        );
+    }
+    let relocated = lower(
+        "curl --variable list=@urls.txt --output-dir downloads --expand-url '{{list}}'",
+        ShellDialect::Sh,
+    );
+    let reads: Vec<String> = relocated.intents[0]
+        .intents
+        .iter()
+        .filter_map(|intent| match intent {
+            IntentKind::ReadFiles { targets } => Some(targets.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(reads.iter().any(|target| target == "urls.txt"));
+    assert!(!reads.iter().any(|target| target == "downloads/urls.txt"));
+
+    // DNS overflow preserves variable-derived IPv4 and bracketed IPv6.
+    for (resolver, expected_ip) in [
+        ("192.0.2.53", "192.0.2.53"),
+        ("[2001:db8::53]", "2001:db8::53"),
+    ] {
+        let mut args = vec![
+            "curl".to_string(),
+            "--variable".to_string(),
+            format!("resolver={resolver}"),
+            "--variable".to_string(),
+            "p=a".to_string(),
+        ];
+        for _ in 0..20 {
+            args.push("--expand-variable".to_string());
+            args.push("p={{p}}{{p}}".to_string());
+        }
+        args.push("--expand-dns-servers".to_string());
+        args.push("'{{resolver}}:{{p}}'".to_string());
+        args.push("https://files.example".to_string());
+        let script = args
+            .iter()
+            .map(|arg| {
+                if arg.contains('{') && !arg.starts_with('\'') && !arg.starts_with("--expand-") {
+                    format!("'{arg}'")
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_ip_addresses()
+                .contains(&expected_ip.to_string()),
+            "{resolver}: {:?}",
+            cmd.network_ip_addresses()
+        );
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+    }
+}

@@ -733,11 +733,18 @@ impl<'a> Parser<'a> {
         if !matches!(self.tokens.get(self.pos + 1), Some(Token::Word(_))) {
             return false;
         }
-        let mut idx = self.pos + 2;
+        let after_count = self.pos + 2;
+        // The alternate Zsh form requires the brace group immediately after the
+        // count. A separator (including a newline) ends the `repeat` command, so
+        // a following brace group is an independent statement.
+        if self.keyword_at(after_count) == Some("{") {
+            return true;
+        }
+        let mut idx = after_count;
         while matches!(self.tokens.get(idx), Some(Token::Semi)) {
             idx += 1;
         }
-        matches!(self.keyword_at(idx), Some("do" | "{"))
+        self.keyword_at(idx) == Some("do")
     }
 
     // Parse any redirections attached immediately after a compound statement.
@@ -5080,6 +5087,59 @@ mod tests {
             panic!("expected for body list");
         };
         assert!(body.first.negated);
+    }
+
+    #[test]
+    fn repeat_lookahead_requires_adjacent_brace_group() {
+        for dialect in [ShellDialect::Bash, ShellDialect::Sh] {
+            for script in [
+                "repeat() { echo ok; }; repeat 3; { echo done; }",
+                "repeat() { echo ok; }\nrepeat 3\n{ echo done; }\n",
+            ] {
+                let program = parse_script(script, dialect)
+                    .unwrap_or_else(|e| panic!("{dialect} should accept {script:?}: {e}"));
+                assert_eq!(
+                    collect_commands(&program),
+                    vec![
+                        vec!["repeat".to_string(), "3".to_string()],
+                        vec!["echo".to_string(), "done".to_string()]
+                    ],
+                    "{dialect} should parse the brace group independently in {script:?}"
+                );
+            }
+            for script in [
+                "repeat 3 { echo hi; }",
+                "repeat \"$COUNT\" do echo hi; done",
+                "repeat $COUNT do echo hi; done",
+                "repeat \"$COUNT\" { echo hi; }",
+                "repeat $COUNT { echo hi; }",
+            ] {
+                assert!(
+                    parse_script(script, dialect).is_err(),
+                    "{dialect} should reject repeat loop syntax in {script:?}"
+                );
+            }
+        }
+
+        for script in ["repeat 3 { echo hi; }", "repeat 3 do echo hi; done"] {
+            let program = parse_script(script, ShellDialect::Zsh)
+                .unwrap_or_else(|e| panic!("Zsh should accept {script:?}: {e}"));
+            let IrStatement::List(list) = &program.statements[0] else {
+                panic!("expected a command list");
+            };
+            let IrPipelineElement::Compound { stmt, .. } = &list.first.elements[0] else {
+                panic!("expected a compound repeat statement");
+            };
+            let IrStatement::Repeat(repeat) = stmt.as_ref() else {
+                panic!("expected repeat statement");
+            };
+            assert_eq!(repeat.count.display_text(), "3");
+            assert_eq!(
+                collect_commands(&repeat.body),
+                vec![vec!["echo".to_string(), "hi".to_string()]]
+            );
+        }
+        assert!(parse_script("repeat ; do echo; done", ShellDialect::Zsh).is_err());
     }
 
     #[test]
