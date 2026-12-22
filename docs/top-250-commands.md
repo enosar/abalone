@@ -32,7 +32,7 @@ The 100 commands added beyond the prior curated subset have explicit `CatalogInt
 | IaC scanners | 5 | `ReadFiles`, `NetworkSend`, `NetworkReceive` |
 | Secret manager (`ansible-vault`) | 1 | `ReadFiles`, `WriteFiles`; `encrypt_string` preserves `--vault-password-file`/`--output`, filters plaintext and network operands |
 | Vault CLI (`vault`) | 1 | `NetworkSend`, `NetworkReceive` |
-| Language runtimes, package managers, builders & test tools | 41 | `ArbitraryExec`, `ReadFiles`, `WriteFiles`, `ModifyFiles`, `NetworkSend`, `NetworkReceive`; `poetry config` sensitive operands filtered (including after global `-C`/`--directory`/`--project` options) |
+| Language runtimes, package managers, builders & test tools | 41 | `ArbitraryExec`, `ReadFiles`, `WriteFiles`, `ModifyFiles`, `NetworkSend`, `NetworkReceive`; `poetry config` sensitive operands filtered (including after global `-C`/`-P`/`--directory`/`--project` options) |
 | Version managers | 5 | `ArbitraryExec`, `ModifyFiles`, `NetworkSend`, `NetworkReceive` |
 | Formatters | 7 | `ReadFiles`, `ModifyFiles`, `WriteFiles` |
 | Dependency/security audit tools | 2 | `ReadFiles`, `NetworkSend`, `NetworkReceive` |

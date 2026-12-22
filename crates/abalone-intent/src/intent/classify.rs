@@ -1089,7 +1089,7 @@ fn poetry_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
         }
         if arg.starts_with('-') && arg != "-" {
             let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-            if matches!(flag, "-C" | "--directory" | "--project") && !arg.contains('=') {
+            if matches!(flag, "-C" | "-P" | "--directory" | "--project") && !arg.contains('=') {
                 index += 2;
             } else {
                 index += 1;
@@ -1123,7 +1123,7 @@ fn strip_poetry_sensitive_operands(raw_args: &[String]) -> Vec<String> {
             continue;
         }
         let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-        if matches!(flag, "-C" | "--directory" | "--project") && !arg.contains('=') {
+        if matches!(flag, "-C" | "-P" | "--directory" | "--project") && !arg.contains('=') {
             index += 2;
         } else {
             index += 1;
