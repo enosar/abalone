@@ -83,6 +83,49 @@ pub(super) fn rewrite_output_targets(
                 }
             }
         }
+        "flake8" | "pylint" | "mypy" | "bandit" | "checkov" | "tfsec" | "tflint" => {
+            let mut i = 0usize;
+            while i < raw_args.len() {
+                let arg = &raw_args[i];
+                if arg == "--" {
+                    break;
+                }
+                let takes_next = matches!(
+                    arg.as_str(),
+                    "--output-file"
+                        | "--output-file-path"
+                        | "--output"
+                        | "--cache-dir"
+                        | "--out"
+                        | "-o"
+                );
+                if takes_next {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        if value != "-" {
+                            push_unique_string(&mut targets, &mut targets_seen, value);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(value) = arg
+                    .strip_prefix("--output-file=")
+                    .or_else(|| arg.strip_prefix("--output-file-path="))
+                    .or_else(|| arg.strip_prefix("--output="))
+                    .or_else(|| arg.strip_prefix("--cache-dir="))
+                    .or_else(|| arg.strip_prefix("--out="))
+                {
+                    if !value.is_empty() && value != "-" {
+                        push_unique_string(&mut targets, &mut targets_seen, value);
+                    }
+                } else if let Some(value) = arg.strip_prefix("-o") {
+                    if !value.is_empty() && value != "-" {
+                        push_unique_string(&mut targets, &mut targets_seen, value);
+                    }
+                }
+                i += 1;
+            }
+        }
         _ => {}
     }
     targets

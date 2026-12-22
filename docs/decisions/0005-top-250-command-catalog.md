@@ -23,15 +23,16 @@ The 1,000-case corpus also remained at 1,000 cases while command coverage grew. 
 
 - **Catalog source:** replace `TOP_150_COMMANDS`/`catalog/sources/top150_commands.rs` with `TOP_250_COMMANDS`/`catalog/sources/top250_commands.rs`. The array contains the first 250 unique entries of the former top-500 list in order: 19 Version Control & Code Hosting, 83 Networking, Remote Access & Security, 47 Containers, Orchestration & Virtualization, 40 Cloud Providers & Infrastructure as Code, and 61 Rust, JS/TS, Python & Toolchains commands.
 - **Standardized intents for the 100 new commands** in `crates/abalone-intent/src/catalog/specs/tools.rs`:
-  - cloud/deploy/automation (31): `ArbitraryExec`, `NetworkSend`, `NetworkReceive`;
+  - cloud/deploy/automation (32, including `aws-vault`): `ArbitraryExec`, `NetworkSend`, `NetworkReceive`;
   - IaC scanners (5): `ReadFiles`, `NetworkSend`, `NetworkReceive`;
-  - secret managers (3): `ReadFiles`, `WriteFiles`, `NetworkSend`, `NetworkReceive`;
+  - secret manager `ansible-vault` (1): `ReadFiles`, `WriteFiles`, `NetworkSend`, `NetworkReceive`;
+  - `vault` CLI (1): `NetworkSend`, `NetworkReceive` (no positional file inference, avoiding token leakage);
   - language runtimes, package managers, builders, and test tools (41): `ArbitraryExec`, `ReadFiles`, `WriteFiles`, `ModifyFiles`, `NetworkSend`, `NetworkReceive`;
   - version managers (5): `ArbitraryExec`, `ModifyFiles`, `NetworkSend`, `NetworkReceive`;
-  - formatters (7): `ReadFiles`, `ModifyFiles`;
+  - formatters (7): `ReadFiles`, `ModifyFiles`, `WriteFiles`;
   - dependency/security audit tools (2): `ReadFiles`, `NetworkSend`, `NetworkReceive`;
   - compiler cache `sccache` (1): `ReadFiles`, `WriteFiles`;
-  - linters and type checkers (5): `ReadFiles`.
+  - linters and type checkers (5): `ReadFiles`, with explicit report destinations (`--output-file`, `--output`, `--cache-dir`, `--out`, `-o`) lowering to `WriteFiles`.
 - **Tests and corpus:** `tests/corpus_1000.rs` keeps 1,000 cases as 250 top-command cases + 400 pipelines + 150 conditional + 100 variable/redirection + 100 multi-statement/substitution cases. `tests/pipeline.rs` asserts `TOP_250_COMMANDS.len() == 250` and catalog inventory coverage; catalog source unit tests assert every top-250 entry resolves with non-empty standardized intents and common flags, and specification uniqueness still holds.
 - **Documentation:** replace `docs/top-150-commands.md` with [`docs/top-250-commands.md`](../top-250-commands.md), listing all 250 grouped names and the standardized intent categories for the new entries; update [README](../../README.md), [docs index](../README.md), [architecture](../architecture.md), [security model](../security-model.md), and the [decision log](README.md). Preserve 0003's historical text with an explicit superseding status and fixed link.
 - **Unchanged contracts:** `GNU_COREUTILS` (107), `BSD_COREUTILS` (321), `BUSYBOX_APPLETS` (307), `SHELL_BUILTINS` (119), flavor resolution/fallback order, lookup APIs, and the standardized vocabulary remain unchanged.
@@ -46,7 +47,7 @@ The 250-entry set reaches the full cloud/IaC inventory and the most common Rust,
 - The 100 new commands gain explicit risk profiles/specs and standardized intents in `catalog/specs/tools.rs`; unmodeled commands outside the catalog still use the existing external fallback contract from [0004](0004-supported-scope-and-unknown.md).
 - `tests/corpus_1000.rs` covers all 250 top commands plus 400 pipelines, 150 conditional scripts, 100 variable/redirection scripts, and 100 multi-statement/substitution scripts (1,000 total).
 - Active documentation references `TOP_250_COMMANDS` and `docs/top-250-commands.md`; the 0003 historical record is retained with the catalog portion marked superseded.
-- Verification counts remain unchanged: `tests/regressions.rs` 65 tests, inline syntax 59, inline intent 302; corpus 1,000 cases.
+- Verification counts: `tests/regressions.rs` 66 tests, inline syntax 59, inline intent 302; corpus 1,000 cases.
 
 ## Decision source
 
@@ -58,4 +59,5 @@ Erik request on 2026-12-22: replace the top-150 catalog with the first 250 entri
 - Lean models: `lean/AbaloneProofs/Invariants.lean` proves the standardized intent-to-verb and network-operation semantics reused by the new catalog specifications (see [`lean/README.md`](../../lean/README.md)); the catalog table itself is not formalized.
 - Catalog unit tests (`crates/abalone-intent/src/catalog/mod.rs`): `source_inventories_are_cataloged` asserts every `TOP_250_COMMANDS` entry resolves with non-empty intents and common flags; `catalog_specifications_are_unique` guards against duplicate specs.
 - Integration coverage: `tests/pipeline.rs::catalog_inventories_cover_coreutils_busybox_builtins_and_top250` asserts `TOP_250_COMMANDS.len() == 250` and inventory coverage; `tests/corpus_1000.rs::top_250_catalog_has_250_unique_entries` and `corpus_1000_parses_lowers_scores_and_validates` cover the 1,000-case corpus composition.
-- Verification counts remain: `tests/regressions.rs` (65 tests), inline syntax tests (59), inline intent tests (302), corpus 1,000 cases (250 top commands + 400 pipelines + 150 conditional + 100 variable + 100 multi).
+- `tests/regressions.rs::review58_top250_catalog_intent_classifications` covers `vault` token redaction, `aws-vault exec` arbitrary execution, formatter `WriteFiles`, and explicit linter report destinations (`flake8`/`pylint`/`mypy`/`bandit`) with Cedar write denial.
+- Verification counts: `tests/regressions.rs` (66 tests), inline syntax tests (59), inline intent tests (302), corpus 1,000 cases (250 top commands + 400 pipelines + 150 conditional + 100 variable + 100 multi).

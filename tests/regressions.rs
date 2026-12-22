@@ -8118,3 +8118,86 @@ fn review57_attached_key_dynamic_scheme_and_inline_dynamic_overrides() {
         );
     }
 }
+
+#[test]
+fn review58_top250_catalog_intent_classifications() {
+    // Vault login token must not become a file target or leak into actions.
+    let vault = lower("vault login s.TOKENMARKER", ShellDialect::Sh);
+    let cmd = &vault.intents[0];
+    assert!(
+        cmd.affected_paths().is_empty(),
+        "{:?}",
+        cmd.affected_paths()
+    );
+    for effect in &cmd.effects {
+        let description = effect.describe();
+        assert!(!description.contains("TOKENMARKER"), "{description}");
+    }
+
+    // aws-vault exec runs a delegated command and records execution intent.
+    let aws = lower("aws-vault exec prod -- echo hi", ShellDialect::Sh);
+    let cmd = &aws.intents[0];
+    assert!(
+        cmd.intents
+            .iter()
+            .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
+        "{:?}",
+        cmd.intents
+    );
+    assert!(
+        cmd.affected_paths().is_empty(),
+        "{:?}",
+        cmd.affected_paths()
+    );
+
+    // Formatters rewrite file content and therefore expose file writes.
+    for script in ["rustfmt src/lib.rs", "black app.py"] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_file_write(), "{script}: {:?}", cmd.effects);
+        assert!(
+            cmd.affected_paths()
+                .iter()
+                .any(|path| path == "src/lib.rs" || path == "app.py"),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+    }
+
+    // Explicit linter report destinations emit WriteFiles; source remains read.
+    for (script, report) in [
+        ("flake8 --output-file report.txt src.py", "report.txt"),
+        ("flake8 --output-file=report.txt src.py", "report.txt"),
+        ("pylint --output report.txt src.py", "report.txt"),
+        ("mypy --cache-dir .mypy_cache src.py", ".mypy_cache"),
+        ("bandit -o report.txt src.py", "report.txt"),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.intents.iter().any(|intent| matches!(
+                intent,
+                IntentKind::WriteFiles { targets, .. } if targets.contains(&report.to_string())
+            )),
+            "{script}: {:?}",
+            cmd.intents
+        );
+        assert!(
+            cmd.affected_paths().contains(&"src.py".to_string()),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+    }
+    let deny_write = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.has_file_write };
+    "#;
+    let engine = Abalone::from_cedar_policy(deny_write).unwrap();
+    assert!(
+        !engine
+            .check("flake8 --output-file report.txt src.py", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+}

@@ -28,12 +28,13 @@ The 100 commands added beyond the prior curated subset have explicit `CatalogInt
 
 | Group | Count | Standardized catalog intents |
 | --- | --- | --- |
-| Cloud providers, deployment & automation | 31 | `ArbitraryExec`, `NetworkSend`, `NetworkReceive` |
+| Cloud providers, deployment & automation (includes `aws-vault`) | 32 | `ArbitraryExec`, `NetworkSend`, `NetworkReceive` |
 | IaC scanners | 5 | `ReadFiles`, `NetworkSend`, `NetworkReceive` |
-| Secret managers | 3 | `ReadFiles`, `WriteFiles`, `NetworkSend`, `NetworkReceive` |
+| Secret manager (`ansible-vault`) | 1 | `ReadFiles`, `WriteFiles`, `NetworkSend`, `NetworkReceive` |
+| Vault CLI (`vault`) | 1 | `NetworkSend`, `NetworkReceive` |
 | Language runtimes, package managers, builders & test tools | 41 | `ArbitraryExec`, `ReadFiles`, `WriteFiles`, `ModifyFiles`, `NetworkSend`, `NetworkReceive` |
 | Version managers | 5 | `ArbitraryExec`, `ModifyFiles`, `NetworkSend`, `NetworkReceive` |
-| Formatters | 7 | `ReadFiles`, `ModifyFiles` |
+| Formatters | 7 | `ReadFiles`, `ModifyFiles`, `WriteFiles` |
 | Dependency/security audit tools | 2 | `ReadFiles`, `NetworkSend`, `NetworkReceive` |
 | Compiler cache (`sccache`) | 1 | `ReadFiles`, `WriteFiles` |
-| Linters & type checkers | 5 | `ReadFiles` |
+| Linters & type checkers | 5 | `ReadFiles` plus `WriteFiles` for explicit report destinations (`--output-file`, `--output`, `--cache-dir`, `--out`, `-o`) |
