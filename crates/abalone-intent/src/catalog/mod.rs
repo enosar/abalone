@@ -1,11 +1,11 @@
 //! Layer 2 command catalog covering GNU coreutils, BSD coreutils, BusyBox
-//! applets, sh/bash/zsh/ash built-ins, and an additional top-150 external list.
+//! applets, sh/bash/zsh/ash built-ins, and an additional top-250 external list.
 
 mod sources;
 
 pub use sources::{
     BSD_COREUTILS, BUSYBOX_APPLETS, GNU_COREUTILS, SHELL_ASH_BUILTINS, SHELL_BASH_BUILTINS,
-    SHELL_BUILTINS, SHELL_SH_BUILTINS, SHELL_ZSH_BUILTINS, TOP_150_COMMANDS,
+    SHELL_BUILTINS, SHELL_SH_BUILTINS, SHELL_ZSH_BUILTINS, TOP_250_COMMANDS,
 };
 
 use crate::coreutils::CoreutilFamily;
@@ -255,7 +255,7 @@ mod tests {
             .chain(BSD_COREUTILS.iter())
             .chain(BUSYBOX_APPLETS.iter())
             .chain(SHELL_BUILTINS.iter())
-            .chain(TOP_150_COMMANDS.iter())
+            .chain(TOP_250_COMMANDS.iter())
         {
             let entry = lookup_catalog_entry(name)
                 .unwrap_or_else(|| panic!("catalog missing source command `{name}`"));
@@ -325,9 +325,9 @@ mod tests {
                 "expected standardized intents for `{name}`"
             );
         }
-        assert!(TOP_150_COMMANDS.contains(&"nc"));
-        assert!(TOP_150_COMMANDS.contains(&"git"));
-        assert!(TOP_150_COMMANDS.contains(&"tcpdump"));
+        assert!(TOP_250_COMMANDS.contains(&"nc"));
+        assert!(TOP_250_COMMANDS.contains(&"git"));
+        assert!(TOP_250_COMMANDS.contains(&"tcpdump"));
         let nc = lookup_catalog_entry("nc").unwrap();
         let nc_ops = nc.network_operations();
         assert!(nc_ops.contains(&NetworkOperation::Send));

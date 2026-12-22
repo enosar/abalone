@@ -1,7 +1,7 @@
 use abalone::catalog::{
     lookup_catalog_entry, lookup_catalog_entry_with_flavor, BSD_COREUTILS, BUSYBOX_APPLETS,
     GNU_COREUTILS, SHELL_ASH_BUILTINS, SHELL_BASH_BUILTINS, SHELL_BUILTINS, SHELL_SH_BUILTINS,
-    SHELL_ZSH_BUILTINS, TOP_150_COMMANDS,
+    SHELL_ZSH_BUILTINS, TOP_250_COMMANDS,
 };
 use abalone::{
     classify_network_target, lower_to_intent, lower_to_intent_with_hints, parse_script, Abalone,
@@ -653,19 +653,19 @@ fn environment_flavor_hints_select_catalog_flavor_and_reach_cedar_context() {
 }
 
 #[test]
-fn catalog_inventories_cover_coreutils_busybox_builtins_and_top150() {
+fn catalog_inventories_cover_coreutils_busybox_builtins_and_top250() {
     assert_eq!(GNU_COREUTILS.len(), 107);
     assert_eq!(BSD_COREUTILS.len(), 321);
     assert_eq!(BUSYBOX_APPLETS.len(), 307);
     assert_eq!(SHELL_BUILTINS.len(), 119);
-    assert_eq!(TOP_150_COMMANDS.len(), 150);
+    assert_eq!(TOP_250_COMMANDS.len(), 250);
 
     for name in GNU_COREUTILS
         .iter()
         .chain(BSD_COREUTILS.iter())
         .chain(BUSYBOX_APPLETS.iter())
         .chain(SHELL_BUILTINS.iter())
-        .chain(TOP_150_COMMANDS.iter())
+        .chain(TOP_250_COMMANDS.iter())
     {
         let entry = lookup_catalog_entry(name)
             .unwrap_or_else(|| panic!("catalog missing source command `{name}`"));
@@ -683,9 +683,9 @@ fn catalog_inventories_cover_coreutils_busybox_builtins_and_top150() {
     assert!(SHELL_BASH_BUILTINS.contains(&"mapfile"));
     assert!(SHELL_ZSH_BUILTINS.contains(&"print"));
     assert!(SHELL_ASH_BUILTINS.contains(&"local"));
-    assert!(TOP_150_COMMANDS.contains(&"nc"));
-    assert!(TOP_150_COMMANDS.contains(&"git"));
-    assert!(TOP_150_COMMANDS.contains(&"tcpdump"));
+    assert!(TOP_250_COMMANDS.contains(&"nc"));
+    assert!(TOP_250_COMMANDS.contains(&"git"));
+    assert!(TOP_250_COMMANDS.contains(&"tcpdump"));
 
     assert_eq!(
         lookup_catalog_entry("nc").unwrap().family,

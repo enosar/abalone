@@ -77,4 +77,38 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
     entries!(60, &[CatalogIntent::ArbitraryExec], None, DANGER_NONE;
         "hush",
     ),
+    entries!(45, &[CatalogIntent::ArbitraryExec, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
+        "sam", "cdk", "gcloud", "gsutil", "bq", "az", "azd", "oci", "doctl", "hcloud",
+        "flyctl", "vercel", "netlify", "heroku", "railway", "wrangler", "supabase", "firebase",
+        "terraform", "tofu", "terragrunt", "pulumi", "ansible", "ansible-playbook",
+        "ansible-galaxy", "chef", "puppet", "salt", "nomad", "consul", "etcdctl",
+    ),
+    entries!(35, &[CatalogIntent::ReadFiles, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
+        "tflint", "tfsec", "checkov", "infracost", "ansible-lint",
+    ),
+    entries!(40, &[CatalogIntent::ReadFiles, CatalogIntent::WriteFiles, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
+        "aws-vault", "ansible-vault", "vault",
+    ),
+    entries!(45, &[CatalogIntent::ArbitraryExec, CatalogIntent::ReadFiles, CatalogIntent::WriteFiles, CatalogIntent::ModifyFiles, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
+        "rustc", "cargo", "cargo-nextest", "cargo-watch", "wasm-pack", "trunk", "maturin",
+        "node", "npm", "npx", "yarn", "pnpm", "pnpx", "bun", "bunx", "deno", "tsc", "tsx",
+        "esbuild", "vite", "webpack", "turbo", "nx", "jest", "vitest", "playwright", "cypress",
+        "python", "python3", "pip", "pip3", "pipx", "uv", "poetry", "pdm", "conda", "mamba",
+        "virtualenv", "pytest", "tox", "jupyter",
+    ),
+    entries!(40, &[CatalogIntent::ArbitraryExec, CatalogIntent::ModifyFiles, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
+        "rustup", "nvm", "fnm", "volta", "pyenv",
+    ),
+    entries!(35, &[CatalogIntent::ReadFiles, CatalogIntent::ModifyFiles], None, DANGER_NONE;
+        "rustfmt", "eslint", "prettier", "biome", "ruff", "black", "isort",
+    ),
+    entries!(35, &[CatalogIntent::ReadFiles, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
+        "cargo-audit", "cargo-deny",
+    ),
+    entries!(35, &[CatalogIntent::ReadFiles, CatalogIntent::WriteFiles], None, DANGER_NONE;
+        "sccache",
+    ),
+    entries!(35, &[CatalogIntent::ReadFiles], None, DANGER_NONE;
+        "flake8", "pylint", "mypy", "pyright", "bandit",
+    ),
 ];

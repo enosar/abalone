@@ -44,7 +44,7 @@ pub struct CommandProfile {
 /// Look up classification and base risk for any command name.
 ///
 /// Known commands come from the Layer 2 catalog (GNU coreutils, BSD coreutils,
-/// BusyBox, shell built-ins, and the top-150 external list). Unknown commands
+/// BusyBox, shell built-ins, and the top-250 external list). Unknown commands
 /// are classified as `CoreutilFamily::External` with a moderate-high default risk.
 #[must_use]
 pub fn classify_command(program: &str) -> CommandProfile {

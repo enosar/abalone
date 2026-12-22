@@ -1,7 +1,7 @@
 # 0003 — Standardized Layer 2 intents, source-inventory catalogs, and shell/environment flavor hints
 
 - **Date:** 2026-12-21
-- **Status:** Accepted
+- **Status:** Accepted (top-150 catalog portion superseded by [0005](0005-top-250-command-catalog.md))
 - **Decision source:** Erik request on 2026-12-21: pass a Layer 1 shell flavor (`zsh`, `bash`, `ash`, plain `sh`) and support the full syntax tree for each; lower all shell built-ins, executables, and argument meanings into standardized Layer 2 intents/verbs including file read/write/modify/delete and network send/receive/resolve (DNS) with domains and IP addresses; accept an environment flavor hint (`Auto`/`Gnu`/`Bsd`/`BusyBox`) for Layer 2; expand catalogs to GNU coreutils, BSD coreutils, BusyBox applets, shell built-ins, and a top-150 external list replacing the former top-500 list.
 
 ## Context
@@ -41,7 +41,7 @@ Explicit shell flavor gating lets Layer 1 parse the complete syntax tree while r
 
 - `CommandIntent.kind` is replaced by `CommandIntent.intents`; `CommandIntent.has_file_write` / `has_file_delete` helpers are added; `ScriptEvaluation.hints` and `CommandEvaluation.{intents, flavor}` are exposed. `IntentKind::ChangePermissions` (not `CatalogIntent::ChangePermissions`) is replaced by `IntentKind::ModifyFiles`.
 - `CatalogEntry.network_capable` changes from a field to a method (`network_capable()`); download tools attach `WriteFiles` for output destinations, and network/listening effects distinguish `PortBind` ports from destination `Effect::Network.ports`.
-- `TOP_500_COMMANDS` and `docs/top-500-commands.md` are removed in favor of `TOP_150_COMMANDS` and [`docs/top-150-commands.md`](../top-150-commands.md).
+- `TOP_500_COMMANDS` and `docs/top-500-commands.md` are removed in favor of `TOP_150_COMMANDS` and `docs/top-150-commands.md` (the top-150 catalog was later superseded by [0005](0005-top-250-command-catalog.md) and [`docs/top-250-commands.md`](../top-250-commands.md)).
 - Existing `Abalone::check`/`score`/`evaluate` still default to `IntentHints::default()` (`Auto`) for compatibility; `_with_hints` variants accept explicit environment flavor hints.
 - POSIX `(( ... ))` parses as nested subshells in `sh`/`dash`/`ash`, so policies must not treat it as an arithmetic command in those flavors.
 - Review-driven hardening: unknown commands preserve `external_command` as primary with redirects; assignment/compound redirects emit intents (`:redirect` for compounds); `find`/`sed -i`/Git remote/global-option cases preserve multiple actions; BusyBox multicall (`busybox <applet>`), `env <command>`, download output files, and network listener detection work through lowering; socat/nc/SSH bind ports are separated from destination ports and simultaneous outbound+listen is preserved; network targets collect all destinations, canonicalize domains/IPs, skip option values, and default ports per URL scheme; shell-builtin family resolution respects the selected dialect and qualified paths; parser guards EOF/progress, dialect-rejects newline here-strings/`;;&`, supports zsh alternate `repeat` and non-reserved identifiers, and requires a terminator before loop body keywords; Cedar syntax feature traversal recursively inspects substitutions/modifiers; Cedar evaluation errors fail closed.
