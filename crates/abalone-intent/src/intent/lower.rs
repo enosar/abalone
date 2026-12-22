@@ -248,6 +248,7 @@ impl LowerCtx {
         }
         let mut delegated_program = None;
         let mut wrapper_unresolved_runner = None;
+        let mut busybox_install = None;
         if cmd.program.is_some() && matches!(base_name.as_str(), "busybox" | "env") {
             if let Some(resolved) = resolve_wrappers(&base_name, &raw_args) {
                 flags = resolved.flags;
@@ -264,6 +265,7 @@ impl LowerCtx {
                 }
                 delegated_program = resolved.delegated_program;
                 wrapper_unresolved_runner = resolved.unresolved_runner;
+                busybox_install = resolved.busybox_install;
             }
         }
 
@@ -321,6 +323,7 @@ impl LowerCtx {
             self.lower_nested_subs(&r.target, in_conditional, in_subshell, in_background);
         }
 
+        let mut unresolved_network_targets = Vec::new();
         let (mut intents, mut family, flavor) = if cmd.program.is_none() {
             (
                 apply_redirect_intents(vec![IntentKind::VariableAssignment], &redirects),
@@ -349,19 +352,46 @@ impl LowerCtx {
             } else {
                 entry.as_ref()
             };
-            let intents = classify_intents(
-                class_name,
-                &flags,
-                &positional_args,
-                &raw_args,
-                &redirects,
-                class_entry,
-            );
+            let intents = if let Some(install) = &busybox_install {
+                let mut targets = vec![install.destination.clone()];
+                if install.uncertain && !targets.iter().any(|target| target == ".") {
+                    targets.push(".".to_string());
+                }
+                apply_redirect_intents(
+                    vec![IntentKind::WriteFiles {
+                        targets,
+                        append: false,
+                    }],
+                    &redirects,
+                )
+            } else {
+                let install_parse = if class_name == "install" {
+                    let parsed = parse_install_args(&raw_args);
+                    flags = parsed.flags.clone();
+                    positional_args = parsed.operands.clone();
+                    Some(parsed)
+                } else {
+                    None
+                };
+                classify_intents(
+                    class_name,
+                    &flags,
+                    &positional_args,
+                    &raw_args,
+                    &redirects,
+                    class_entry,
+                    ClassifyOptions {
+                        install: install_parse.as_ref(),
+                        unresolved_network_targets: &mut unresolved_network_targets,
+                    },
+                )
+            };
             (intents, family, flavor)
         };
         if let Some(runner) = wrapper_unresolved_runner {
             intents =
                 apply_redirect_intents(vec![IntentKind::ArbitraryExec { runner }], &redirects);
+            unresolved_network_targets.clear();
         }
         if wrapper_env_assignments
             && !env_keys.is_empty()
@@ -383,9 +413,9 @@ impl LowerCtx {
             delegated_program.as_deref(),
             wrapper_env_assignments,
             &intents,
-            &flags,
             &positional_args,
             &env_keys,
+            &unresolved_network_targets,
         );
 
         CommandIntent {

@@ -23,7 +23,9 @@ fn has_file_read(command: &CommandIntent) -> bool {
 
 #[test]
 fn remote_vcs_catalog_entries_declare_network_operations() {
-    for name in ["cvs", "fossil", "git", "git-lfs", "hg", "hub", "svn", "tea"] {
+    for name in [
+        "cvs", "fossil", "git", "git-lfs", "hg", "hub", "jj", "svn", "tea",
+    ] {
         let entry = lookup_catalog_entry(name).unwrap_or_else(|| panic!("missing {name}"));
         let operations = entry.network_operations();
         assert!(
@@ -88,6 +90,12 @@ fn remote_vcs_operations_emit_network_intents_effects_and_targets() {
             "example.org",
             443,
         ),
+        (
+            "jj git clone https://example.org/repo",
+            "https://example.org/repo",
+            "example.org",
+            443,
+        ),
     ] {
         let command = lower(script);
         assert!(
@@ -147,6 +155,11 @@ fn local_vcs_commands_have_no_network_effects() {
         "fossil status",
         "hub status",
         "tea --version",
+        "jj status",
+        "jj log",
+        "jj --ignore-working-copy status",
+        "jj git init",
+        "jj git clone file:///srv/repo",
     ] {
         let command = lower(script);
         assert!(
@@ -185,6 +198,104 @@ fn local_vcs_commands_have_no_network_effects() {
         "{:?}",
         git_lfs_fetch.effects
     );
+
+    for script in ["jj git fetch", "jj -R /srv/repo git push"] {
+        let command = lower(script);
+        assert!(
+            command.has_network_effect(),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(command.has_network_send(), "{script}");
+        assert!(command.has_network_receive(), "{script}");
+    }
+}
+
+#[test]
+fn svn_credentials_are_filtered_before_file_and_network_classification() {
+    for script in [
+        "svn checkout --password TOKENMARKER https://example.org/repo",
+        "svn checkout --password=TOKENMARKER https://example.org/repo",
+        "svn checkout --username USERMARKER --password TOKENMARKER https://example.org/repo",
+        "svn checkout --username=USERMARKER --password=TOKENMARKER https://example.org/repo",
+        "svn --password TOKENMARKER checkout https://example.org/repo",
+        "svn checkout --config-option servers:global:http-proxy-password=TOKENMARKER https://example.org/repo",
+        "svn checkout --config-option=servers:global:http-proxy-password=TOKENMARKER https://example.org/repo",
+    ] {
+        let command = lower(script);
+        assert!(
+            command.has_network_effect(),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(command.has_network_send(), "{script}");
+        assert!(command.has_network_receive(), "{script}");
+        assert_eq!(
+            command.network_targets(),
+            vec!["https://example.org/repo".to_string()],
+            "{script}"
+        );
+        let paths = command.affected_paths();
+        assert!(
+            paths.contains(&"https://example.org/repo".to_string()),
+            "{script}: {paths:?}"
+        );
+        let actions = command.describe_actions().join(" ");
+        assert!(actions.contains("example.org"), "{script}: {actions}");
+        let intents = format!("{:?}", command.intents);
+        let effects = format!("{:?}", command.effects);
+        for marker in ["TOKENMARKER", "USERMARKER"] {
+            assert!(
+                paths.iter().all(|path| !path.contains(marker)),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .all(|target| !target.contains(marker)),
+                "{script}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .iter()
+                    .all(|domain| !domain.contains(marker)),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+            assert!(!actions.contains(marker), "{script}: {actions}");
+            assert!(!intents.contains(marker), "{script}: {intents}");
+            assert!(!effects.contains(marker), "{script}: {effects}");
+        }
+    }
+
+    let port_target = lower("svn checkout --password=TOKENMARKER https://example.org:8443/repo");
+    assert_eq!(
+        port_target.network_targets(),
+        vec!["https://example.org:8443/repo".to_string()]
+    );
+    assert!(port_target.affected_ports().contains(&8443));
+    assert!(port_target
+        .affected_paths()
+        .contains(&"https://example.org:8443/repo".to_string()));
+
+    let local = lower("svn status --password TOKENMARKER");
+    assert!(!local.has_network_effect(), "{:?}", local.effects);
+    assert!(
+        local
+            .affected_paths()
+            .iter()
+            .all(|path| !path.contains("TOKENMARKER")),
+        "{:?}",
+        local.affected_paths()
+    );
+    assert!(
+        !local.describe_actions().join(" ").contains("TOKENMARKER"),
+        "{:?}",
+        local.describe_actions()
+    );
 }
 
 #[test]
@@ -199,13 +310,14 @@ fn network_denying_policy_covers_remote_vcs_but_allows_local_status() {
     for script in [
         "hg clone https://example.org/repo",
         "svn checkout https://example.org/repo",
+        "jj git clone https://example.org/repo",
     ] {
         assert!(
             !engine.check(script, ShellDialect::Sh).unwrap().allowed,
             "{script} should be denied when network is forbidden"
         );
     }
-    for script in ["hg status", "svn status"] {
+    for script in ["hg status", "svn status", "jj status"] {
         assert!(
             engine.check(script, ShellDialect::Sh).unwrap().allowed,
             "{script} should remain allowed"

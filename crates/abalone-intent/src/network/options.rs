@@ -438,7 +438,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "-p", "-s", "-w", "-x", "-X", "-e", "-c", "-i", "-O", "-T", "-I", "-q",
         ],
         "ping" | "ping6" => &["-c", "-i", "-w", "-W", "-s", "-t", "-T", "-l", "-Q", "-p"],
-        "dig" | "host" | "nslookup" => &["-p", "-P", "-t", "-c", "-b", "-q", "-x"],
+        "dig" | "host" | "nslookup" => &["-p", "-P", "-t", "-c", "-b", "-q", "-x", "--query"],
         "scp" | "sftp" => &["-P", "-i", "-o", "-F", "-l", "-S", "-c", "-J", "-b"],
         "rsync" | "rclone" => &[
             "-e",
@@ -461,6 +461,51 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--token",
             "-o",
             "--output",
+        ],
+        "jj" => &[
+            "-R",
+            "--repository",
+            "--config",
+            "--config-toml",
+            "--config-file",
+            "--at-operation",
+            "--at-time",
+            "--color",
+        ],
+        "svn" => &[
+            "-r",
+            "--revision",
+            "-c",
+            "--change",
+            "-m",
+            "--message",
+            "-F",
+            "--file",
+            "--encoding",
+            "--editor-cmd",
+            "--targets",
+            "--depth",
+            "--set-depth",
+            "--changelist",
+            "--accept",
+            "-l",
+            "--limit",
+            "-x",
+            "--extensions",
+            "--diff-cmd",
+            "--old",
+            "--new",
+            "--with-revprop",
+            "--strip",
+            "--native-eol",
+            "--search",
+            "--search-and",
+            "--show-item",
+            "--username",
+            "--password",
+            "--config-dir",
+            "--config-option",
+            "--trust-server-cert-failures",
         ],
         _ => &[],
     }
@@ -1930,7 +1975,7 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
             i += 1;
             continue;
         }
-        if matches!(name, "dig" | "host" | "nslookup") && (arg == "-q" || arg == "-x") {
+        if matches!(name, "dig" | "host" | "nslookup") && matches!(arg, "-q" | "-x" | "--query") {
             if let Some(value) = raw_args.get(i + 1) {
                 values.push(value.clone());
             }

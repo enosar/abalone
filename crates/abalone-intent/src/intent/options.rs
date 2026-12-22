@@ -4,6 +4,147 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 
+pub(super) struct InstallParse {
+    pub(super) flags: Vec<String>,
+    pub(super) operands: Vec<String>,
+    pub(super) directory: bool,
+    pub(super) target_directory: Option<String>,
+}
+
+fn looks_like_install_mode(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if value.chars().all(|ch| ('0'..='7').contains(&ch)) {
+        return true;
+    }
+    value.split(',').all(|clause| {
+        let mut chars = clause.chars().peekable();
+        if chars.peek().is_none() {
+            return false;
+        }
+        while matches!(chars.peek(), Some('u' | 'g' | 'o' | 'a')) {
+            chars.next();
+        }
+        match chars.next() {
+            Some('-' | '+' | '=') => {}
+            _ => return false,
+        }
+        chars.all(|ch| matches!(ch, 'r' | 'w' | 'x' | 'X' | 's' | 't' | 'u' | 'g' | 'o'))
+    })
+}
+
+/// Operand-aware parsing for GNU `install` options and operands.
+///
+/// Value-taking options are consumed without exposing their values as
+/// positional operands or synthesizing short flags from attached values.
+pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
+    let mut flags = Vec::new();
+    let mut operands = Vec::new();
+    let mut directory = false;
+    let mut target_directory = None;
+    let mut end_options = false;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if end_options {
+            operands.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_options = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-" || !arg.starts_with('-') {
+            operands.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline_value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            flags.push(format!("--{name}"));
+            if name == "directory" {
+                directory = true;
+                i += 1;
+                continue;
+            }
+            let takes_value = matches!(
+                name,
+                "group" | "mode" | "owner" | "suffix" | "target-directory" | "strip-program"
+            );
+            if takes_value {
+                let value = if let Some(value) = inline_value {
+                    Some(value.to_string())
+                } else if let Some(value) = raw_args.get(i + 1) {
+                    i += 1;
+                    Some(value.clone())
+                } else {
+                    None
+                };
+                if name == "target-directory" {
+                    if let Some(value) = value {
+                        target_directory = Some(value);
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        flags.push(arg.clone());
+        let cluster = &arg[1..];
+        let mut consumes_next = false;
+        let mut offset = 0usize;
+        while offset < cluster.len() {
+            let ch = cluster[offset..].chars().next().unwrap_or_default();
+            let ch_len = ch.len_utf8();
+            offset += ch_len;
+            flags.push(format!("-{ch}"));
+            if ch == 'd' {
+                directory = true;
+                continue;
+            }
+            if matches!(ch, 'g' | 'm' | 'o' | 'S' | 't') {
+                let rest = &cluster[offset..];
+                if !rest.is_empty() {
+                    if ch == 't' {
+                        target_directory = Some(rest.to_string());
+                    }
+                } else {
+                    let mut take_next = true;
+                    if ch == 'm' && offset > ch_len && directory {
+                        if let Some(next) = raw_args.get(i + 1) {
+                            if !looks_like_install_mode(next) {
+                                take_next = false;
+                            }
+                        }
+                    }
+                    if take_next {
+                        if let Some(next) = raw_args.get(i + 1) {
+                            if ch == 't' {
+                                target_directory = Some(next.clone());
+                            }
+                            consumes_next = true;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        i += if consumes_next { 2 } else { 1 };
+    }
+    InstallParse {
+        flags,
+        operands,
+        directory,
+        target_directory,
+    }
+}
+
 pub(super) fn rewrite_output_targets(
     name: &str,
     raw_args: &[String],

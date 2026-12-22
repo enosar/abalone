@@ -56,6 +56,11 @@ pub(super) fn network_intents_for_catalog(
     intents
 }
 
+pub(super) struct ClassifyOptions<'a> {
+    pub(super) install: Option<&'a InstallParse>,
+    pub(super) unresolved_network_targets: &'a mut Vec<String>,
+}
+
 pub(super) fn classify_intents(
     name: &str,
     flags: &[String],
@@ -63,6 +68,7 @@ pub(super) fn classify_intents(
     raw_args: &[String],
     redirects: &[RedirectIntent],
     entry: Option<&CatalogEntry>,
+    options: ClassifyOptions<'_>,
 ) -> Vec<IntentKind> {
     let catalog_intents = entry.map(|e| e.intents).unwrap_or(&[]);
     let default_port = entry.and_then(|e| e.default_port);
@@ -406,6 +412,7 @@ pub(super) fn classify_intents(
             | "npm"
             | "pnpm"
             | "cargo"
+            | "svn"
     ) {
         strip_sensitive_operands(name, raw_args, positional)
     } else {
@@ -459,6 +466,8 @@ pub(super) fn classify_intents(
         Some(strip_vault_sensitive_raw_args(raw_args))
     } else if name == "cargo" {
         Some(strip_cargo_sensitive_raw_args(raw_args))
+    } else if name == "svn" {
+        Some(strip_svn_sensitive_raw_args(raw_args))
     } else {
         None
     };
@@ -477,17 +486,39 @@ pub(super) fn classify_intents(
     if let Some(endpoints) = openssl_s_client_endpoint_args.as_deref() {
         register_openssl_s_client_endpoints(&mut analysis, endpoints);
     }
+    options.unresolved_network_targets.clear();
+    options
+        .unresolved_network_targets
+        .extend(super::effects::collect_unresolved_network_targets(
+            &analysis.targets,
+        ));
 
     let transfer_like = matches!(
         name,
-        "cp" | "mv" | "ln" | "link" | "install" | "scp" | "sftp" | "rsync" | "rclone"
+        "cp" | "mv" | "ln" | "link" | "scp" | "sftp" | "rsync" | "rclone"
     );
-    let install_directory = name == "install"
-        && flags
-            .iter()
-            .any(|flag| matches!(flag.as_str(), "-d" | "--directory"));
-    let (read_targets, write_targets) = if install_directory {
-        (Vec::new(), positional.to_vec())
+    let mut install_directory = false;
+    let (read_targets, write_targets) = if let Some(parsed) = options.install {
+        if parsed.directory {
+            install_directory = true;
+            let mut writes = parsed.operands.clone();
+            if let Some(target) = &parsed.target_directory {
+                if !writes.contains(target) {
+                    writes.push(target.clone());
+                }
+            }
+            (Vec::new(), writes)
+        } else if let Some(target) = &parsed.target_directory {
+            (parsed.operands.clone(), vec![target.clone()])
+        } else if parsed.operands.len() >= 2 {
+            let split = parsed.operands.len() - 1;
+            (
+                parsed.operands[..split].to_vec(),
+                vec![parsed.operands[split].clone()],
+            )
+        } else {
+            (parsed.operands.clone(), parsed.operands.clone())
+        }
     } else if transfer_like && positional.len() >= 2 {
         (
             positional[..positional.len() - 1].to_vec(),
@@ -1032,7 +1063,7 @@ fn git_remote_add_requests_fetch(args: &[String]) -> bool {
 fn vcs_network_is_conditional(name: &str) -> bool {
     matches!(
         name,
-        "cvs" | "fossil" | "git-lfs" | "hg" | "hub" | "svn" | "tea"
+        "cvs" | "fossil" | "git-lfs" | "hg" | "hub" | "jj" | "svn" | "tea"
     )
 }
 
@@ -1077,8 +1108,40 @@ fn vcs_network_requested(
     {
         return true;
     }
+    if name == "jj" && jj_git_network_requested(raw_args) {
+        return true;
+    }
     vcs_subcommand(name, raw_args)
         .is_some_and(|subcommand| vcs_subcommand_is_remote(name, subcommand))
+}
+
+fn jj_git_network_requested(raw_args: &[String]) -> bool {
+    let mut operands: Vec<&str> = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if arg == "--" {
+            operands.extend(raw_args[index + 1..].iter().map(String::as_str));
+            break;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            index += if vcs_global_option_takes_value("jj", arg) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        operands.push(arg);
+        if operands.len() == 2 {
+            break;
+        }
+        index += 1;
+    }
+    matches!(
+        operands.as_slice(),
+        ["git", subcommand] if matches!(*subcommand, "fetch" | "push" | "pull" | "sync")
+    )
 }
 
 fn vcs_subcommand<'a>(name: &str, raw_args: &'a [String]) -> Option<&'a str> {
@@ -1121,10 +1184,20 @@ fn vcs_global_option_takes_value(name: &str, arg: &str) -> bool {
             "--config-option",
             "--username",
             "--password",
+            "--trust-server-cert-failures",
         ],
         "cvs" => &["-d"],
         "fossil" => &["-R", "--repository", "--user", "--admin-user"],
         "git-lfs" | "hub" | "tea" => &["-c", "--config"],
+        "jj" => &[
+            "-R",
+            "--repository",
+            "--config",
+            "--config-toml",
+            "--config-file",
+            "--at-operation",
+            "--at-time",
+        ],
         _ => &[],
     };
     options.contains(&arg)
@@ -1883,6 +1956,45 @@ fn strip_ssh_keygen_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     filtered
 }
 
+const SVN_SENSITIVE_VALUE_OPTIONS: &[&str] = &["--username", "--password", "--config-option"];
+
+fn svn_sensitive_option_inline(arg: &str) -> Option<bool> {
+    if !arg.starts_with("--") {
+        return None;
+    }
+    let (flag, inline) = arg
+        .split_once('=')
+        .map_or((arg, false), |(flag, _)| (flag, true));
+    SVN_SENSITIVE_VALUE_OPTIONS
+        .contains(&flag)
+        .then_some(inline)
+}
+
+fn strip_svn_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            filtered.push(arg.clone());
+            filtered.extend(raw_args[index + 1..].iter().cloned());
+            break;
+        }
+        if let Some(inline) = svn_sensitive_option_inline(arg) {
+            index += if inline { 1 } else { 2 };
+            continue;
+        }
+        filtered.push(arg.clone());
+        index += 1;
+    }
+    filtered
+}
+
+fn strip_svn_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let filtered = strip_svn_sensitive_raw_args(raw_args);
+    non_option_operands(&filtered)
+}
+
 fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[String]) -> Vec<String> {
     if name == "openssl" {
         return strip_openssl_sensitive_operands(raw_args);
@@ -1907,6 +2019,9 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
     }
     if name == "cargo" {
         return strip_cargo_sensitive_operands(raw_args);
+    }
+    if name == "svn" {
+        return strip_svn_sensitive_operands(raw_args);
     }
     let sensitive: &[&str] = match name {
         "gpg" | "gpg2" => &[

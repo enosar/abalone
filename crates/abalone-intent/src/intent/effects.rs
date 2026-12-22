@@ -741,9 +741,9 @@ pub(super) fn effects_from_intents(
     delegated_program: Option<&str>,
     env_wrapper_assignments: bool,
     intents: &[IntentKind],
-    flags: &[String],
     positional: &[String],
     env_keys: &[String],
+    unresolved_network_targets: &[String],
 ) -> Vec<Effect> {
     let name = program.rsplit('/').next().unwrap_or(program);
     let effective_name = delegated_program
@@ -889,6 +889,9 @@ pub(super) fn effects_from_intents(
     }
 
     if !net_operations.is_empty() {
+        for target in unresolved_network_targets {
+            push_unique_str(&mut net_targets, &mut net_targets_seen, target);
+        }
         effects.push(Effect::Network {
             targets: net_targets,
             domains: net_domains,
@@ -977,11 +980,9 @@ pub(super) fn effects_from_intents(
         unknown_reasons.push("unresolved file target".to_string());
     }
     let has_unresolved_network = effects.iter().any(|effect| match effect {
-        Effect::Network { targets, .. } => targets.iter().any(|target| {
-            target.contains("unknown.invalid")
-                || target.contains("unresolved")
-                || target_text_is_dynamic(target)
-        }),
+        Effect::Network { targets, .. } => targets
+            .iter()
+            .any(|target| is_unresolved_network_target(target)),
         _ => false,
     });
     let dynamic_network_operand = effects
@@ -997,7 +998,6 @@ pub(super) fn effects_from_intents(
         });
     }
 
-    let _ = flags;
     effects
 }
 
@@ -1008,6 +1008,23 @@ fn target_text_is_dynamic(value: &str) -> bool {
         || value.contains("}}")
         || value.contains("<(")
         || value.contains(">(")
+}
+
+fn is_unresolved_network_target(target: &str) -> bool {
+    target.contains("unknown.invalid")
+        || target.contains("unresolved")
+        || target_text_is_dynamic(target)
+}
+
+/// Collect raw network target evidence whose value cannot be validated as a
+/// static destination, so it stays policy-visible without polluting typed DNS
+/// domain/IP fields.
+pub(super) fn collect_unresolved_network_targets(targets: &[String]) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|target| is_unresolved_network_target(target))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

@@ -161,10 +161,69 @@ pub(super) fn parse_env_raw(raw_args: &[String]) -> EnvParse {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BusyboxInstall {
+    pub(super) destination: String,
+    pub(super) uncertain: bool,
+}
+
 pub(super) enum BusyboxParse {
     Applet { name: String, next: usize },
     Unresolved,
     Standalone,
+    Install(BusyboxInstall),
+}
+
+fn parse_busybox_install_operands(args: &[String]) -> (Option<String>, bool) {
+    let mut destination = None;
+    let mut uncertain = false;
+    let mut end_options = false;
+    for arg in args {
+        if !end_options && arg == "--" {
+            end_options = true;
+            continue;
+        }
+        if !end_options && arg == "-s" {
+            continue;
+        }
+        if !end_options && arg.starts_with('-') && arg != "-" {
+            // Unknown installer option: keep the modeled destination when
+            // present, but mark the result as conservative.
+            uncertain = true;
+            continue;
+        }
+        if destination.is_none() {
+            destination = Some(if arg.is_empty() {
+                ".".to_string()
+            } else {
+                arg.clone()
+            });
+        } else {
+            // BusyBox accepts at most one destination directory. Extra
+            // operands are unmodeled; report conservative write evidence.
+            uncertain = true;
+        }
+    }
+    (destination, uncertain)
+}
+
+fn parse_busybox_install_equals(value: &str, rest: &[String]) -> BusyboxInstall {
+    let destination = if value.is_empty() {
+        ".".to_string()
+    } else {
+        value.to_string()
+    };
+    let mut uncertain = false;
+    for arg in rest {
+        if arg == "-s" || arg == "--" {
+            continue;
+        }
+        uncertain = true;
+    }
+    BusyboxInstall {
+        destination,
+        uncertain,
+    }
 }
 
 pub(super) fn parse_busybox_raw(raw_args: &[String]) -> BusyboxParse {
@@ -174,6 +233,16 @@ pub(super) fn parse_busybox_raw(raw_args: &[String]) -> BusyboxParse {
         if arg == "--" {
             i += 1;
             break;
+        }
+        if arg == "--install" {
+            let (destination, uncertain) = parse_busybox_install_operands(&raw_args[i + 1..]);
+            return BusyboxParse::Install(BusyboxInstall {
+                destination: destination.unwrap_or_else(|| ".".to_string()),
+                uncertain,
+            });
+        }
+        if let Some(value) = arg.strip_prefix("--install=") {
+            return BusyboxParse::Install(parse_busybox_install_equals(value, &raw_args[i + 1..]));
         }
         if arg.starts_with('-') {
             i += 1;
@@ -205,6 +274,7 @@ pub(super) struct WrapperResolution {
     pub(super) raw_args: Vec<String>,
     pub(super) env_keys: Vec<String>,
     pub(super) unresolved_runner: Option<String>,
+    pub(super) busybox_install: Option<BusyboxInstall>,
 }
 
 pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<WrapperResolution> {
@@ -214,6 +284,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     let mut env_keys_seen: HashSet<String> = HashSet::new();
     let mut resolved = false;
     let mut unresolved_runner = None;
+    let mut busybox_install = None;
     loop {
         if current_name == "busybox" {
             match parse_busybox_raw(current) {
@@ -225,6 +296,11 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
                 }
                 BusyboxParse::Unresolved => {
                     unresolved_runner = Some("busybox".to_string());
+                    resolved = true;
+                    break;
+                }
+                BusyboxParse::Install(install) => {
+                    busybox_install = Some(install);
                     resolved = true;
                     break;
                 }
@@ -268,11 +344,16 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
         return None;
     }
     Some(WrapperResolution {
-        delegated_program: Some(current_name),
+        delegated_program: if busybox_install.is_some() {
+            None
+        } else {
+            Some(current_name)
+        },
         flags: flags_from_raw(current),
         positional: positional_from_raw(current),
         raw_args: current.to_vec(),
         env_keys,
         unresolved_runner,
+        busybox_install,
     })
 }
