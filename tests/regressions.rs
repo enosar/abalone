@@ -8612,6 +8612,19 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
         cargo_test_login.intents[0].affected_paths()
     );
 
+    let bandit_format = lower("bandit -fjson src.py", ShellDialect::Sh);
+    assert!(
+        !bandit_format.intents[0]
+            .intents
+            .iter()
+            .any(|intent| matches!(
+                intent,
+                IntentKind::WriteFiles { targets, .. } if targets.contains(&"n".to_string())
+            )),
+        "{:?}",
+        bandit_format.intents[0].intents
+    );
+
     // Vault command operands containing $ must not enter network actions.
     let vault_value = lower(
         "vault kv put -mount=secret creds 'password=pa$$word'",
@@ -8656,7 +8669,9 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
         ("ansible-lint --fix playbook.yml", "playbook.yml"),
         ("ansible-lint --fix", "."),
         ("ansible-lint --fix --sarif-file report.sarif", "."),
+        ("ansible-lint --fix -p first.yml second.yml", "first.yml"),
         ("bandit -qo report.json src.py", "report.json"),
+        ("bandit -xdemo --output=report.json src.py", "report.json"),
         (
             "ansible-lint --sarif-file report.sarif playbook.yml",
             "report.sarif",

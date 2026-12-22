@@ -134,7 +134,6 @@ pub(super) fn rewrite_output_targets(
                             | "--exclude"
                             | "-x"
                             | "--profile"
-                            | "-p"
                             | "--project-dir"
                     ) {
                         i += if arg.contains('=') { 1 } else { 2 };
@@ -211,25 +210,37 @@ pub(super) fn rewrite_output_targets(
                     && arg.len() > 1
                 {
                     let cluster = &arg[1..];
-                    if let Some(position) = cluster.find('o') {
-                        let rest = &cluster[position + 1..];
-                        let value = if let Some(value) = rest.strip_prefix('=') {
-                            Some(value)
-                        } else if !rest.is_empty() {
-                            Some(rest)
-                        } else {
-                            raw_args.get(i + 1).map(String::as_str)
-                        };
-                        if let Some(value) = value {
-                            if !value.is_empty() && value != "-" {
-                                push_unique_string(&mut targets, &mut targets_seen, value);
+                    let mut consumed_cluster = false;
+                    for (offset, ch) in cluster.char_indices() {
+                        if ch == 'o' {
+                            let rest = &cluster[offset + 1..];
+                            let value = if let Some(value) = rest.strip_prefix('=') {
+                                Some(value)
+                            } else if !rest.is_empty() {
+                                Some(rest)
+                            } else {
+                                raw_args.get(i + 1).map(String::as_str)
+                            };
+                            if let Some(value) = value {
+                                if !value.is_empty() && value != "-" {
+                                    push_unique_string(&mut targets, &mut targets_seen, value);
+                                }
                             }
+                            i += if rest.is_empty() { 2 } else { 1 };
+                            consumed_cluster = true;
+                            break;
                         }
-                        i += if rest.is_empty() && !arg.ends_with('=') {
-                            2
-                        } else {
-                            1
-                        };
+                        if matches!(
+                            ch,
+                            'a' | 'b' | 'c' | 'f' | 'i' | 'n' | 'p' | 's' | 't' | 'x'
+                        ) {
+                            let rest = &cluster[offset + 1..];
+                            i += if rest.is_empty() { 2 } else { 1 };
+                            consumed_cluster = true;
+                            break;
+                        }
+                    }
+                    if consumed_cluster {
                         continue;
                     }
                 }
