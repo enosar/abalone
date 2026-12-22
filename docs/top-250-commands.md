@@ -29,10 +29,10 @@ The 100 commands added beyond the prior curated subset have explicit `CatalogInt
 | Group | Count | Standardized catalog intents |
 | --- | --- | --- |
 | Cloud providers, deployment & automation (includes `aws-vault`) | 32 | `ArbitraryExec`, `NetworkSend`, `NetworkReceive` |
-| IaC scanners | 5 | `ReadFiles`, `NetworkSend`, `NetworkReceive`; ansible-lint `--fix`/`--sarif-file` and infracost `--out-file` emit `WriteFiles` |
+| IaC scanners | 5 | `ReadFiles`, `NetworkSend`, `NetworkReceive`; ansible-lint `--fix` (bare uses `.`)/`--sarif-file` and infracost `--out-file` emit `WriteFiles` |
 | Secret manager (`ansible-vault`) | 1 | `ReadFiles`, `WriteFiles`; `encrypt_string`/subcommands preserve `--vault-password-file`/`--output` file targets including dash-prefixed names; `encrypt_string` filters plaintext and network operands |
 | Vault CLI (`vault`) | 1 | `NetworkSend`, `NetworkReceive` |
-| Language runtimes, package managers, builders & test tools | 41 | `ArbitraryExec`, `ReadFiles`, `WriteFiles`, `ModifyFiles`, `NetworkSend`, `NetworkReceive`; checkov/npm secrets filtered; `poetry config`/`publish` credentials filtered (global `-C`/`-P`/`--directory`/`--project`, `-p`/`--password`, `--token`) and sensitive network operands suppressed; `uv publish`/`auth` credentials filtered (global/clustered flags) while publish endpoints (separated/inline/dynamic) and `uv pip install -t` paths retained |
+| Language runtimes, package managers, builders & test tools | 41 | `ArbitraryExec`, `ReadFiles`, `WriteFiles`, `ModifyFiles`, `NetworkSend`, `NetworkReceive`; checkov/npm secrets filtered (npm token keys structurally consume values; unrelated URLs preserved); `poetry config`/`publish` credentials filtered (global `-C`/`-P`/`--directory`/`--project`, `-p`/`--password`, `--token`) and sensitive network operands suppressed; `uv publish`/`auth` credentials filtered (global/clustered flags) while publish endpoints (separated/inline/dynamic Unknown marker) and `uv pip install -t` paths retained; vault `$` operands stay out of generic network targets |
 | Version managers | 5 | `ArbitraryExec`, `ModifyFiles`, `NetworkSend`, `NetworkReceive` |
 | Formatters | 7 | `ReadFiles`, `ModifyFiles`, `WriteFiles` |
 | Dependency/security audit tools | 2 | `ReadFiles`, `NetworkSend`, `NetworkReceive` |

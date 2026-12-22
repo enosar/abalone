@@ -114,10 +114,15 @@ pub(super) fn rewrite_output_targets(
                     .iter()
                     .any(|arg| arg == "--fix" || arg.starts_with("--fix="))
             {
+                let mut added = false;
                 for target in positional {
                     if !target.starts_with('-') || target == "-" {
                         push_unique_string(&mut targets, &mut targets_seen, target);
+                        added = true;
                     }
+                }
+                if !added {
+                    push_unique_string(&mut targets, &mut targets_seen, ".");
                 }
             }
             let short_output = name == "bandit";

@@ -8539,8 +8539,49 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
         );
     }
 
+    // Vault command operands containing $ must not enter network actions.
+    let vault_value = lower(
+        "vault kv put -mount=secret creds 'password=pa$$word'",
+        ShellDialect::Sh,
+    );
+    let cmd = &vault_value.intents[0];
+    let vault_actions = cmd.describe_actions().join(" ");
+    assert!(!vault_actions.contains("pa$$word"), "{vault_actions}");
+    assert!(
+        !cmd.network_targets().iter().any(|t| t.contains("pa$$word")),
+        "{:?}",
+        cmd.network_targets()
+    );
+
+    // Both npm token assignment forms and uv auth cluster filter credentials.
+    for script in [
+        "npm config set //registry.npmjs.org/:_authToken TOKENMARKER",
+        "npm config set //registry.npmjs.org/:_authToken=TOKENMARKER",
+        "uv auth login registry.example -vt https://example.org/TOKENMARKER",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains("TOKENMARKER"), "{script}: {actions}");
+        assert!(
+            !cmd.affected_paths()
+                .iter()
+                .any(|p| p.contains("TOKENMARKER")),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+        assert!(
+            !cmd.network_targets()
+                .iter()
+                .any(|t| t.contains("TOKENMARKER")),
+            "{script}: {:?}",
+            cmd.network_targets()
+        );
+    }
+
     for (script, target) in [
         ("ansible-lint --fix playbook.yml", "playbook.yml"),
+        ("ansible-lint --fix", "."),
         (
             "ansible-lint --sarif-file report.sarif playbook.yml",
             "report.sarif",

@@ -1180,6 +1180,15 @@ fn strip_poetry_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     filtered
 }
 
+fn is_dynamic_value(value: &str) -> bool {
+    value.contains('$')
+        || value.contains('`')
+        || value.contains("{{")
+        || value.contains("}}")
+        || value.contains("<(")
+        || value.contains(">(")
+}
+
 fn uv_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
     let mut index = 0usize;
     while index < raw_args.len() {
@@ -1259,6 +1268,18 @@ fn uv_filtered_raw_args(raw_args: &[String]) -> Vec<String> {
             index += 1;
             continue;
         }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let short = &arg[1..];
+            let mut consumes_next = false;
+            for (offset, ch) in short.char_indices() {
+                if matches!(ch, 't' | 'p' | 'u') {
+                    consumes_next = offset + ch.len_utf8() >= short.len();
+                    break;
+                }
+            }
+            index += if consumes_next { 2 } else { 1 };
+            continue;
+        }
         if !arg.starts_with('-') || arg == "-" || (arg.starts_with("--") && !inline) {
             filtered.push(arg.clone());
         }
@@ -1277,7 +1298,11 @@ fn uv_publish_network_args(raw_args: &[String]) -> Vec<String> {
         if matches!(arg.as_str(), "--publish-url" | "--index" | "--check-url") {
             if let Some(value) = raw_args.get(index + 1) {
                 if !value.starts_with('-') || value == "-" {
-                    endpoints.push(value.clone());
+                    if is_dynamic_value(value) {
+                        endpoints.push("https://unknown.invalid/unresolved".to_string());
+                    } else {
+                        endpoints.push(value.clone());
+                    }
                 }
             }
             index += 2;
@@ -1288,7 +1313,11 @@ fn uv_publish_network_args(raw_args: &[String]) -> Vec<String> {
             .find_map(|prefix| arg.strip_prefix(prefix))
         {
             if !value.is_empty() {
-                endpoints.push(value.to_string());
+                if is_dynamic_value(value) {
+                    endpoints.push("https://unknown.invalid/unresolved".to_string());
+                } else {
+                    endpoints.push(value.to_string());
+                }
             }
         }
         index += 1;
@@ -1369,12 +1398,31 @@ fn strip_checkov_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     non_option_operands(&filtered)
 }
 
+fn npm_is_token_key(arg: &str) -> bool {
+    let key = arg.split_once('=').map_or(arg, |(key, _)| key);
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("//") && lower.contains(":_authtoken")
+        || lower.starts_with("_authtoken")
+        || lower.starts_with("npm_config__authtoken")
+}
+
 fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
-    raw_args
-        .iter()
-        .filter(|arg| !arg.to_ascii_lowercase().contains("_authtoken"))
-        .cloned()
-        .collect()
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if npm_is_token_key(arg) {
+            if arg.contains('=') {
+                index += 1;
+            } else {
+                index += 2;
+            }
+            continue;
+        }
+        filtered.push(arg.clone());
+        index += 1;
+    }
+    filtered
 }
 
 fn strip_npm_sensitive_operands(raw_args: &[String]) -> Vec<String> {
