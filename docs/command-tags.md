@@ -25,9 +25,12 @@ Tags are exposed in four places:
   commands with no more specific tag fall back to `utilities`.
 - Every external command with an explicit catalog specification has curated
   primary-purpose tags; this is enforced by catalog tests.
-- `CommandIntent::tags()` returns the union of the wrapper program and
-  `delegated_program` tags (for example `busybox uuencode` and `env openssl`), so
-  a wrapper cannot bypass a tag denylist for the delegated tool.
+- `CommandIntent::tags()` returns the union of the wrapper chain and
+  `delegated_program` tags (for example `busybox uuencode`, `env busybox uuencode`,
+  and `env openssl`), so recognized wrappers cannot bypass a tag denylist for the
+  delegated tool. Unresolved `env -S`/ambiguous wrapper forms conservatively lower
+  to `ArbitraryExec` and may not carry delegated tags; deny unknown/arbitrary-exec
+  usage separately when needed.
 - Commands outside the catalog have no tags and also emit `Effect::Unknown`
   (`context.has_unknown`). Deny unknown analysis separately when needed.
 

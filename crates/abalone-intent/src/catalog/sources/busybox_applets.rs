@@ -10,6 +10,7 @@ pub const BUSYBOX_APPLETS: &[&str] = &[
     "add-shell",
     "awk",
     "basename",
+    "base64",
     "beep",
     "blkid",
     "brctl",

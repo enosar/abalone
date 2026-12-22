@@ -177,14 +177,19 @@ pub(super) fn parse_busybox_raw(raw_args: &[String]) -> Option<(String, usize)> 
     }
     let applet = raw_args.get(i)?;
     let base = applet.rsplit('/').next()?;
-    if base == "busybox" || !catalog::BUSYBOX_APPLETS.contains(&base) {
+    if base.is_empty() || base == "busybox" {
         return None;
     }
+    // Unknown applets are still delegated: classification falls back to an
+    // external command with policy-visible Unknown evidence instead of treating
+    // the invocation as an inert BusyBox status command.
     Some((base.to_string(), i + 1))
 }
 
 pub(super) struct WrapperResolution {
     pub(super) delegated_program: Option<String>,
+    /// Wrapper chain names in resolution order, including intermediates.
+    pub(super) programs: Vec<String>,
     pub(super) flags: Vec<String>,
     pub(super) positional: Vec<String>,
     pub(super) raw_args: Vec<String>,
@@ -194,6 +199,7 @@ pub(super) struct WrapperResolution {
 
 pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<WrapperResolution> {
     let mut current_name = name.to_string();
+    let mut programs = vec![current_name.clone()];
     let mut current: &[String] = raw_args;
     let mut env_keys = Vec::new();
     let mut env_keys_seen: HashSet<String> = HashSet::new();
@@ -203,6 +209,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
         if current_name == "busybox" {
             if let Some((applet, next)) = parse_busybox_raw(current) {
                 current_name = applet;
+                programs.push(current_name.clone());
                 current = &current[next..];
                 resolved = true;
                 continue;
@@ -234,6 +241,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
                     .unwrap_or(&command_name)
                     .to_string();
                 current_name = base;
+                programs.push(current_name.clone());
                 current = &current[next..];
                 resolved = true;
                 continue;
@@ -247,6 +255,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     }
     Some(WrapperResolution {
         delegated_program: Some(current_name),
+        programs,
         flags: flags_from_raw(current),
         positional: positional_from_raw(current),
         raw_args: current.to_vec(),

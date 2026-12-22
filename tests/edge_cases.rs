@@ -824,6 +824,7 @@ fn intent_vocabulary_and_effect_descriptions_cover_all_variants() {
         ],
         flavor: EnvironmentFlavor::Gnu,
         delegated_program: None,
+        tags: Default::default(),
         effects: vec![
             Effect::FileRead {
                 paths: vec!["in".to_string()],

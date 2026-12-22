@@ -45,7 +45,7 @@ Dependencies flow one way: `abalone-syntax` <- `abalone-intent` <- `abalone-scor
    | --- | --- | --- |
    | GNU coreutils | 107 | `GNU_COREUTILS` programs (`catalog/sources/gnu_coreutils.rs`) |
    | BSD coreutils | 321 | `BSD_COREUTILS` FreeBSD `bin`/`usr.bin` utilities and extras (`catalog/sources/bsd_coreutils.rs`) |
-   | BusyBox applets | 307 | `BUSYBOX_APPLETS` (`catalog/sources/busybox_applets.rs`), including `ash`, `sh`, `hush`, `reboot`, `poweroff`, `halt`, `busybox` |
+   | BusyBox applets | 308 | `BUSYBOX_APPLETS` (`catalog/sources/busybox_applets.rs`), including `ash`, `sh`, `hush`, `reboot`, `poweroff`, `halt`, `busybox` |
    | Shell built-ins | 119 | Unique union of `SHELL_SH_BUILTINS`, `SHELL_BASH_BUILTINS`, `SHELL_ZSH_BUILTINS`, and `SHELL_ASH_BUILTINS` (`catalog/sources/shell_builtins.rs`) |
    | External top-250 | 250 | `TOP_250_COMMANDS` (`catalog/sources/top250_commands.rs`) additional list (first 250 entries of the former top-500 list) |
 

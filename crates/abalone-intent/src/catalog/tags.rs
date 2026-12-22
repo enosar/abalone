@@ -51,6 +51,12 @@ impl CommandTagSet {
         self.0 & tag_bit(tag) != 0
     }
 
+    /// Remove `tag` from the set.
+    #[must_use]
+    pub const fn without(self, tag: CommandTag) -> Self {
+        Self(self.0 & !tag_bit(tag))
+    }
+
     /// Whether the set is empty.
     #[must_use]
     pub const fn is_empty(self) -> bool {
@@ -385,8 +391,9 @@ const BUILD_TOOLS: &[&str] = &[
 ];
 
 const PACKAGE_MANAGEMENT: &[&str] = &[
-    "apk", "apt", "apt-get", "bun", "bunx", "cargo", "conda", "dpkg", "mamba", "npm", "npx", "pdm",
-    "pip", "pip3", "pipx", "pnpm", "pnpx", "poetry", "rpm", "uv", "yarn",
+    "apk", "apt", "apt-get", "bun", "bunx", "cargo", "conda", "dpkg", "fnm", "mamba", "npm", "npx",
+    "nvm", "pdm", "pip", "pip3", "pipx", "pnpm", "pnpx", "poetry", "pyenv", "rpm", "rustup", "uv",
+    "volta", "yarn",
 ];
 
 const VERSION_CONTROL: &[&str] = &[
@@ -461,8 +468,8 @@ const TRANSFERS: &[&str] = &[
 ];
 
 const HTTP: &[&str] = &[
-    "aria2c", "caddy", "curl", "fetch", "haproxy", "http", "https", "nginx", "traefik", "wget",
-    "xh",
+    "aria2c", "caddy", "curl", "fetch", "haproxy", "http", "httpd", "https", "nginx", "traefik",
+    "wget", "xh",
 ];
 
 const SECURITY: &[&str] = &[

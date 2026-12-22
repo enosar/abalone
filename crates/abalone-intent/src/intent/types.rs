@@ -147,6 +147,8 @@ pub struct CommandIntent {
     pub flavor: EnvironmentFlavor,
     /// Delegated command name for wrappers such as `busybox` and `env`.
     pub delegated_program: Option<String>,
+    /// Primary-purpose tags resolved for this invocation, including wrapper chain.
+    pub tags: crate::catalog::CommandTagSet,
     pub effects: Vec<Effect>,
     pub flags: Vec<String>,
     pub positional_args: Vec<String>,
@@ -167,21 +169,14 @@ impl CommandIntent {
         self.intents.first()
     }
 
-    /// Return deduplicated task tags for this command.
+    /// Return primary-purpose tags for this command.
     ///
-    /// Tags are the union of the wrapper program and delegated program, so a
-    /// wrapper cannot bypass a tag denylist for the delegated tool.
+    /// Tags are resolved during lowering from the catalog and the full wrapper
+    /// chain, so wrappers cannot bypass a tag denylist for the delegated tool
+    /// and qualified/dialect-external invocations do not regain shell-builtin tags.
     #[must_use]
     pub fn tags(&self) -> crate::catalog::CommandTagSet {
-        let mut tags = crate::catalog::CommandTagSet::EMPTY;
-        for program in
-            std::iter::once(self.program.as_str()).chain(self.delegated_program.as_deref())
-        {
-            if let Some(entry) = crate::catalog::lookup_catalog_entry(program) {
-                tags = tags.union(entry.tags);
-            }
-        }
-        tags
+        self.tags
     }
 
     /// Return canonical snake_case tag names in declaration order.
@@ -449,6 +444,7 @@ mod tests {
             intents: Vec::new(),
             flavor: EnvironmentFlavor::Auto,
             delegated_program: None,
+            tags: Default::default(),
             effects,
             flags: Vec::new(),
             positional_args: Vec::new(),

@@ -372,6 +372,19 @@ mod tests {
             .unwrap()
             .tags
             .contains(CommandTag::Dns));
+        assert!(lookup_catalog_entry("httpd")
+            .unwrap()
+            .tags
+            .contains(CommandTag::Http));
+        for manager in ["rustup", "nvm", "fnm", "volta", "pyenv"] {
+            assert!(
+                lookup_catalog_entry(manager)
+                    .unwrap()
+                    .tags
+                    .contains(CommandTag::PackageManagement),
+                "{manager} missing package_management"
+            );
+        }
     }
 
     #[test]

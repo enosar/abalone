@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
 use super::*;
+use crate::catalog::CommandTagSet;
+use crate::vocab::CommandTag;
 
 pub fn lower_to_intent(program: &IrProgram, dialect: ShellDialect) -> IntentProgram {
     lower_to_intent_with_hints(program, dialect, IntentHints::default())
@@ -194,6 +196,7 @@ impl LowerCtx {
                                 intents,
                                 flavor: EnvironmentFlavor::Auto,
                                 delegated_program: None,
+                                tags: CommandTagSet::EMPTY,
                                 effects,
                                 flags: Vec::new(),
                                 positional_args: Vec::new(),
@@ -247,6 +250,7 @@ impl LowerCtx {
             }
         }
         let mut delegated_program = None;
+        let mut wrapper_programs = Vec::new();
         let mut wrapper_unresolved_runner = None;
         if cmd.program.is_some() && matches!(base_name.as_str(), "busybox" | "env") {
             if let Some(resolved) = resolve_wrappers(&base_name, &raw_args) {
@@ -263,6 +267,7 @@ impl LowerCtx {
                     }
                 }
                 delegated_program = resolved.delegated_program;
+                wrapper_programs = resolved.programs;
                 wrapper_unresolved_runner = resolved.unresolved_runner;
             }
         }
@@ -388,12 +393,33 @@ impl LowerCtx {
             &env_keys,
         );
 
+        let mut tags = CommandTagSet::EMPTY;
+        if cmd.program.is_some() {
+            for tag_name in std::iter::once(base_name.as_str())
+                .chain(wrapper_programs.iter().map(String::as_str))
+                .chain(delegated_program.as_deref())
+            {
+                if let Some(entry) =
+                    catalog::lookup_catalog_entry_with_flavor(tag_name, self.hints.flavor)
+                {
+                    let entry_tags =
+                        if tag_name == base_name && family == CoreutilFamily::ShellBuiltin {
+                            entry.tags
+                        } else {
+                            entry.tags.without(CommandTag::ShellBuiltins)
+                        };
+                    tags = tags.union(entry_tags);
+                }
+            }
+        }
+
         CommandIntent {
             program,
             family,
             intents,
             flavor,
             delegated_program,
+            tags,
             effects,
             flags,
             positional_args,

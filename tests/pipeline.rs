@@ -656,7 +656,7 @@ fn environment_flavor_hints_select_catalog_flavor_and_reach_cedar_context() {
 fn catalog_inventories_cover_coreutils_busybox_builtins_and_top250() {
     assert_eq!(GNU_COREUTILS.len(), 107);
     assert_eq!(BSD_COREUTILS.len(), 321);
-    assert_eq!(BUSYBOX_APPLETS.len(), 307);
+    assert_eq!(BUSYBOX_APPLETS.len(), 308);
     assert_eq!(SHELL_BUILTINS.len(), 119);
     assert_eq!(TOP_250_COMMANDS.len(), 250);
 
@@ -954,6 +954,53 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
         .tags()
         .contains(CommandTag::Encoding));
 
+    let busybox_base64 = lower("busybox base64 file.bin", ShellDialect::Sh);
+    assert_eq!(
+        busybox_base64.intents[0].delegated_program.as_deref(),
+        Some("base64")
+    );
+    assert!(busybox_base64.intents[0]
+        .tags()
+        .contains(CommandTag::Encoding));
+
+    let nested_wrapper = lower("env busybox uuencode file.bin", ShellDialect::Sh);
+    assert_eq!(
+        nested_wrapper.intents[0].delegated_program.as_deref(),
+        Some("uuencode")
+    );
+    assert!(nested_wrapper.intents[0]
+        .tags()
+        .contains(CommandTag::SystemAdministration));
+    assert!(nested_wrapper.intents[0]
+        .tags()
+        .contains(CommandTag::Encoding));
+
+    let unknown_applet = lower(
+        "busybox definitely-not-an-applet file.bin",
+        ShellDialect::Sh,
+    );
+    assert_eq!(
+        unknown_applet.intents[0].delegated_program.as_deref(),
+        Some("definitely-not-an-applet")
+    );
+    assert!(unknown_applet.intents[0].has_unknown());
+
+    let qualified_echo = lower("/bin/echo hi", ShellDialect::Sh);
+    assert_eq!(qualified_echo.intents[0].family, CoreutilFamily::External);
+    assert!(!qualified_echo.intents[0]
+        .tags()
+        .contains(CommandTag::ShellBuiltins));
+    let bash_print = lower("print hi", ShellDialect::Bash);
+    assert_eq!(bash_print.intents[0].family, CoreutilFamily::External);
+    assert!(!bash_print.intents[0]
+        .tags()
+        .contains(CommandTag::ShellBuiltins));
+    let zsh_print = lower("print hi", ShellDialect::Zsh);
+    assert_eq!(zsh_print.intents[0].family, CoreutilFamily::ShellBuiltin);
+    assert!(zsh_print.intents[0]
+        .tags()
+        .contains(CommandTag::ShellBuiltins));
+
     let policy = r#"
         permit(principal, action == Abalone::Action::"execute", resource);
         forbid(principal, action == Abalone::Action::"execute", resource) when {
@@ -1007,6 +1054,12 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
     );
     assert!(
         !encoding_engine
+            .check("busybox base64 file.bin", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !encoding_engine
             .check(
                 "env openssl enc -base64 -in input.bin -out output.txt",
                 ShellDialect::Sh
@@ -1017,6 +1070,26 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
     assert!(
         encoding_engine
             .check("echo encoding", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    let system_admin_policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.tags.contains("system_administration")
+        };
+    "#;
+    let system_admin_engine = Abalone::from_cedar_policy(system_admin_policy).unwrap();
+    assert!(
+        !system_admin_engine
+            .check("env busybox uuencode file.bin", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        system_admin_engine
+            .check("base64 file.bin", ShellDialect::Sh)
             .unwrap()
             .allowed
     );
