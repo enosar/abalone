@@ -4383,3 +4383,146 @@ fn review16_round12_fix_rows() {
         assert!(ports.contains(&80), "{script}: {ports:?}");
     }
 }
+
+#[test]
+fn review16_round13_fix_rows() {
+    // ANSI-C \c\\ consumes both backslashes (maps to 0x1c).
+    let control_path = lower("touch $'\\c\\\\'", ShellDialect::Bash);
+    let paths = control_path.intents[0].affected_paths();
+    assert!(paths.iter().any(|p| p == "\u{1c}"), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p == "\u{1c}\\"),
+        "extra literal backslash leaked: {paths:?}"
+    );
+
+    // OpenSSL -xchain_build is a boolean and must not consume -psk.
+    let marker = ["a1b2c3d4e5f6"].concat();
+    let xchain_script =
+        format!("openssl s_client -xchain_build -psk {marker} -connect host.example:443");
+    let xchain = lower(&xchain_script, ShellDialect::Sh);
+    let cmd = &xchain.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"host.example".to_string()), "{domains:?}");
+    assert!(!domains.iter().any(|d| d.contains(&marker)), "{domains:?}");
+    assert!(!cmd.affected_paths().iter().any(|p| p.contains(&marker)));
+    let eval = Abalone::from_cedar_policy("permit(principal, action, resource);")
+        .unwrap()
+        .evaluate(&xchain_script, ShellDialect::Sh)
+        .unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains(&marker), "{all_actions}");
+
+    // Ranged curl variable assignment invalidates underlying variable.
+    let ranged = lower(
+        "curl --variable fmt=quiet --variable 'fmt[0-]=%output{report}' --expand-write-out '{{fmt}}' https://files.example/",
+        ShellDialect::Sh,
+    );
+    let cmd = &ranged.intents[0];
+    assert!(cmd.has_file_write());
+    let paths = cmd.affected_paths();
+    assert!(
+        paths.contains(&"report".to_string()) || paths.contains(&".".to_string()),
+        "{paths:?}"
+    );
+
+    // Expanded assignment name invalidates resolved binding, not literal template.
+    let expanded_name = lower(
+        "curl --variable name=url --variable url=https://allowed.example --expand-variable '{{name}}=https://blocked.example/{{missing}}' --expand-url '{{url}}'",
+        ShellDialect::Sh,
+    );
+    let cmd = &expanded_name.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        !domains.contains(&"allowed.example".to_string()),
+        "stale binding survived: {domains:?}"
+    );
+    let targets = cmd.network_targets();
+    assert!(
+        targets.iter().any(|t| t.contains("blocked.example")
+            || t.contains("unresolved")
+            || t.contains("unknown.invalid")),
+        "{targets:?}"
+    );
+
+    // Expansion overflow preserves statically known authority domain and port.
+    let mut overflow_script = vec![
+        "curl".to_string(),
+        "--variable".to_string(),
+        "huge=a".to_string(),
+    ];
+    for _ in 0..20 {
+        overflow_script.push("--expand-variable".to_string());
+        overflow_script.push("huge={{huge}}{{huge}}".to_string());
+    }
+    overflow_script.push("--expand-url".to_string());
+    overflow_script.push("'https://blocked.example:8443/{{huge}}'".to_string());
+    let overflow_joined = overflow_script
+        .iter()
+        .map(|arg| {
+            if arg.contains('{') && !arg.starts_with('\'') {
+                format!("'{arg}'")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let overflow = lower(&overflow_joined, ShellDialect::Sh);
+    let cmd = &overflow.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+    let targets = cmd.network_targets();
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")),
+        "{targets:?}"
+    );
+
+    // Global curl variables apply to positional protocol defaults across segments.
+    for separator in ["--next", "-:"] {
+        let script = format!(
+            "curl --variable p=https http://first.example {separator} --expand-proto-default '{{{{p}}}}' second.example"
+        );
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"first.example".to_string()),
+            "{separator}: {domains:?}"
+        );
+        assert!(
+            domains.contains(&"second.example".to_string()),
+            "{separator}: {domains:?}"
+        );
+        let ports = cmd.affected_ports();
+        assert!(ports.contains(&80), "{separator}: {ports:?}");
+        assert!(ports.contains(&443), "{separator}: {ports:?}");
+    }
+
+    // Output-directory joining respects aggregate path byte budget.
+    let large_dir = "d".repeat(65_536);
+    let mut output_dir_script = format!("curl --output-dir '{large_dir}' --remote-name-all");
+    for index in 0..20 {
+        output_dir_script.push_str(&format!(" https://files.example/f{index}"));
+    }
+    let dir_lowered = lower(&output_dir_script, ShellDialect::Sh);
+    let cmd = &dir_lowered.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(
+        paths.contains(&".".to_string()),
+        "overflow marker missing: {:?}",
+        paths.iter().map(|p| p.len()).collect::<Vec<_>>()
+    );
+    let total_path_bytes: usize = paths.iter().map(String::len).sum();
+    assert!(
+        total_path_bytes <= 2 * 1024 * 1024,
+        "path amplification exceeded budget: {total_path_bytes}"
+    );
+}

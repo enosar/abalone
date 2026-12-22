@@ -198,12 +198,54 @@ struct CurlExpansion {
 
 impl CurlVariables {
     fn observe(&mut self, assignment: &str, expanded: bool) {
+        let stripped = assignment.strip_prefix('%').unwrap_or(assignment);
+        let name_end = curl_variable_name_end(stripped);
+        let raw_name = &stripped[..name_end];
+        let suffix = &stripped[name_end..];
+        let resolved_name = if raw_name.contains("{{") {
+            let name_expansion = self.resolve(raw_name);
+            if name_expansion.unresolved {
+                // The assignment target is not statically known; drop every
+                // previously known binding so stale destinations cannot survive.
+                self.values.clear();
+                return;
+            }
+            if name_expansion.value.is_empty() {
+                self.values.clear();
+                return;
+            }
+            Some(name_expansion.value)
+        } else {
+            None
+        };
+        let effective_name = resolved_name.as_deref().unwrap_or(raw_name);
+        if effective_name.is_empty() {
+            return;
+        }
+        if let Some(base) = curl_variable_ranged_base(effective_name) {
+            // A ranged assignment modifies part of the base variable; its
+            // updated value is not statically known here, so drop both the
+            // range key and the underlying base value.
+            self.invalidate_name(effective_name);
+            if base != effective_name {
+                self.values.remove(base);
+            }
+            return;
+        }
+        let normalized;
+        let assignment = if resolved_name.is_some() {
+            let prefix = if assignment.starts_with('%') { "%" } else { "" };
+            normalized = format!("{prefix}{effective_name}{suffix}");
+            normalized.as_str()
+        } else {
+            assignment
+        };
         let resolved;
         let assignment = if expanded {
             let expansion = self.resolve(assignment);
             if expansion.unresolved {
                 if let Some(name) = curl_variable_assignment_name(assignment) {
-                    self.values.remove(name);
+                    self.invalidate_name(name);
                 }
                 return;
             }
@@ -213,9 +255,23 @@ impl CurlVariables {
             assignment
         };
         if let Some((name, value)) = static_curl_variable(assignment) {
-            self.values.insert(name.to_string(), value.to_string());
+            if let Some(base) = curl_variable_ranged_base(name) {
+                self.invalidate_name(name);
+                if base != name {
+                    self.values.remove(base);
+                }
+            } else {
+                self.values.insert(name.to_string(), value.to_string());
+            }
         } else if let Some(name) = curl_variable_assignment_name(assignment) {
-            self.values.remove(name);
+            self.invalidate_name(name);
+        }
+    }
+
+    fn invalidate_name(&mut self, name: &str) {
+        self.values.remove(name);
+        if let Some(base) = curl_variable_ranged_base(name) {
+            self.values.remove(base);
         }
     }
 
@@ -241,12 +297,16 @@ impl CurlVariables {
                 continue;
             };
             let expression = &after_open[..close];
-            let substitution = match expression.split_once(':') {
-                Some((name, "trim")) => self.values.get(name).map(|value| value.trim()),
-                Some(_) => None,
-                None => self.values.get(expression).map(String::as_str),
+            let (lookup, trim) = match expression.split_once(':') {
+                Some((name, "trim")) => (Some(name), true),
+                Some(_) => (None, false),
+                None => (Some(expression), false),
             };
-            if let Some(value) = substitution {
+            if let Some(source) = lookup.and_then(|name| self.values.get(name)) {
+                if !self.charge_work(source.len()) {
+                    return Self::overflow();
+                }
+                let value = if trim { source.trim() } else { source.as_str() };
                 if !self.append_expansion(&mut out, value) {
                     return Self::overflow();
                 }
@@ -280,6 +340,20 @@ impl CurlVariables {
         }
     }
 
+    fn charge_work(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Some(next_work) = self.work.get().checked_add(bytes) else {
+            return false;
+        };
+        if next_work > CURL_EXPANSION_MAX_WORK_BYTES {
+            return false;
+        }
+        self.work.set(next_work);
+        true
+    }
+
     fn append_expansion(&self, out: &mut String, text: &str) -> bool {
         if text.is_empty() {
             return true;
@@ -290,13 +364,9 @@ impl CurlVariables {
         if new_len > CURL_VARIABLE_MAX_VALUE_BYTES {
             return false;
         }
-        let Some(next_work) = self.work.get().checked_add(text.len()) else {
-            return false;
-        };
-        if next_work > CURL_EXPANSION_MAX_WORK_BYTES {
+        if !self.charge_work(text.len()) {
             return false;
         }
-        self.work.set(next_work);
         out.push_str(text);
         true
     }
@@ -315,21 +385,31 @@ fn static_curl_variable(assignment: &str) -> Option<(&str, &str)> {
     Some((name, value))
 }
 
-fn curl_variable_assignment_name(assignment: &str) -> Option<&str> {
-    let assignment = assignment.strip_prefix('%').unwrap_or(assignment);
-    let delimiter = [
+fn curl_variable_name_end(assignment: &str) -> usize {
+    [
         assignment.find('='),
         assignment.find('@'),
         assignment.find("<<"),
     ]
     .into_iter()
     .flatten()
-    .min();
-    let name = match delimiter {
-        Some(end) => &assignment[..end],
-        None => assignment,
-    };
+    .min()
+    .unwrap_or(assignment.len())
+}
+
+fn curl_variable_assignment_name(assignment: &str) -> Option<&str> {
+    let assignment = assignment.strip_prefix('%').unwrap_or(assignment);
+    let name = &assignment[..curl_variable_name_end(assignment)];
     (!name.is_empty()).then_some(name)
+}
+
+fn curl_variable_ranged_base(name: &str) -> Option<&str> {
+    let open = name.find('[')?;
+    let base = &name[..open];
+    if base.is_empty() || !name.ends_with(']') {
+        return None;
+    }
+    Some(base)
 }
 
 fn resolve_curl_value(value: &str, expanded: bool, variables: &CurlVariables) -> CurlExpansion {
@@ -1389,6 +1469,59 @@ fn effective_download_dir(name: &str, raw_args: &[String]) -> Option<String> {
     dir
 }
 
+const CURL_JOINED_PATH_MAX_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct JoinedPathBudget {
+    bytes: usize,
+    exceeded: bool,
+}
+
+impl JoinedPathBudget {
+    fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    fn join(&mut self, output_dir: Option<&str>, file: &str) -> Option<String> {
+        if self.exceeded {
+            return None;
+        }
+        let Some(dir) = output_dir.filter(|dir| !dir.is_empty() && !file.is_empty()) else {
+            return Some(file.to_string());
+        };
+        let dir = dir.trim_end_matches('/');
+        let bytes = dir
+            .len()
+            .checked_add(1)
+            .and_then(|len| len.checked_add(file.len()));
+        let Some(next) = bytes.and_then(|bytes| self.bytes.checked_add(bytes)) else {
+            self.exceeded = true;
+            return None;
+        };
+        if next > CURL_JOINED_PATH_MAX_BYTES {
+            self.exceeded = true;
+            return None;
+        }
+        self.bytes = next;
+        Some(format!("{dir}/{file}"))
+    }
+}
+
+fn push_joined_curl_output(
+    path: &str,
+    output_dir: Option<&str>,
+    budget: &mut JoinedPathBudget,
+    targets: &mut Vec<DownloadOutputTarget>,
+) {
+    if path.is_empty() || path == "-" {
+        return;
+    }
+    match budget.join(output_dir, path) {
+        Some(resolved) => push_download_target(targets, &resolved, false),
+        None => push_download_target(targets, ".", false),
+    }
+}
+
 fn resolve_download_output_path(output_dir: Option<&str>, file: &str) -> String {
     match output_dir {
         // curl prepends --output-dir to both -o and -O names, aria2c prepends
@@ -1402,18 +1535,6 @@ fn resolve_download_output_path(output_dir: Option<&str>, file: &str) -> String 
     }
 }
 
-fn push_curl_explicit_output(
-    path: &str,
-    output_dir: Option<&str>,
-    targets: &mut Vec<DownloadOutputTarget>,
-) {
-    if path.is_empty() || path == "-" {
-        return;
-    }
-    let resolved = resolve_download_output_path(output_dir, path);
-    push_download_target(targets, &resolved, false);
-}
-
 pub(super) fn download_output_target_details(
     name: &str,
     raw_args: &[String],
@@ -1425,26 +1546,35 @@ pub(super) fn download_output_target_details(
             for target in auxiliary {
                 push_download_target(&mut targets, &target.path, target.append);
             }
+            let mut path_budget = JoinedPathBudget::default();
             for segment in segments {
                 let output_dir = segment.output_dir.as_deref();
                 for path in segment.outputs.iter().flatten() {
-                    push_curl_explicit_output(path, output_dir, &mut targets);
+                    push_joined_curl_output(path, output_dir, &mut path_budget, &mut targets);
                 }
                 for (index, url) in segment.urls.iter().enumerate() {
-                    let derived = match segment.outputs.get(index) {
-                        Some(Some(_)) => None,
-                        Some(None) => Some(derive_download_target_name(url)),
-                        None if segment.remote_all => Some(derive_download_target_name(url)),
-                        None => None,
+                    let derived_from_url = match segment.outputs.get(index) {
+                        Some(Some(_)) => false,
+                        Some(None) => true,
+                        None if segment.remote_all => true,
+                        None => false,
                     };
-                    if let Some(file) = derived {
-                        let resolved = resolve_download_output_path(output_dir, &file);
-                        push_download_target(&mut targets, &resolved, false);
+                    if derived_from_url {
+                        if path_budget.exceeded() {
+                            push_download_target(&mut targets, ".", false);
+                        } else {
+                            let file = derive_download_target_name(url);
+                            push_joined_curl_output(
+                                &file,
+                                output_dir,
+                                &mut path_budget,
+                                &mut targets,
+                            );
+                        }
                     }
                 }
                 if segment.urls.is_empty() && segment.outputs.iter().any(Option::is_none) {
-                    let resolved = resolve_download_output_path(output_dir, ".");
-                    push_download_target(&mut targets, &resolved, false);
+                    push_joined_curl_output(".", output_dir, &mut path_budget, &mut targets);
                 }
             }
         }
@@ -3566,6 +3696,112 @@ mod tests {
                 "{script}"
             );
         }
+    }
+
+    #[test]
+    fn curl_ranged_variable_assignment_invalidates_base_in_file_scanner() {
+        let lowered = lower(
+            "curl --variable fmt=quiet --variable 'fmt[0-]=%output{report}' --expand-write-out '{{fmt}}' https://files.example/",
+        );
+        let command = &lowered.intents[0];
+        let paths = command.affected_paths();
+        assert!(command.has_file_write(), "{paths:?}");
+        assert!(
+            paths == vec![".".to_string()] || paths == vec!["report".to_string()],
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn curl_expanded_assignment_names_resolve_and_fail_closed_in_file_scanner() {
+        let resolved = lower(
+            "curl --variable name=out --variable out='%output{stale.txt}' --expand-variable '{{name}}=%output{fresh.txt}' --expand-write-out '{{out}}' https://files.example/",
+        );
+        assert_eq!(
+            resolved.intents[0].affected_paths(),
+            vec!["fresh.txt".to_string()]
+        );
+
+        let normal = download_output_target_details(
+            "curl",
+            &args(&[
+                "--variable",
+                "name=out",
+                "--variable",
+                "out=%output{stale.txt}",
+                "--variable",
+                "{{name}}=%output{fresh.txt}",
+                "--expand-write-out",
+                "{{out}}",
+                "https://files.example/",
+            ]),
+        );
+        assert_eq!(
+            normal,
+            vec![DownloadOutputTarget {
+                path: "fresh.txt".to_string(),
+                append: false,
+            }]
+        );
+
+        let unresolved_value = lower(
+            "curl --variable name=out --variable out='%output{stale.txt}' --expand-variable '{{name}}=%output{blocked/{{missing}}' --expand-write-out '{{out}}' https://files.example/",
+        );
+        assert_eq!(
+            unresolved_value.intents[0].affected_paths(),
+            vec![".".to_string()]
+        );
+        assert!(unresolved_value.intents[0].has_file_write());
+
+        let unresolved_name = lower(
+            "curl --variable out='%output{stale.txt}' --expand-variable '{{name}}=%output{fresh.txt}' --expand-write-out '{{out}}' https://files.example/",
+        );
+        assert_eq!(
+            unresolved_name.intents[0].affected_paths(),
+            vec![".".to_string()]
+        );
+        assert!(unresolved_name.intents[0].has_file_write());
+    }
+
+    #[test]
+    fn curl_trim_expansion_charges_work_budget() {
+        let mut variables = CurlVariables::default();
+        let spaces = " ".repeat(CURL_VARIABLE_MAX_VALUE_BYTES);
+        variables.observe(&format!("space={spaces}"), false);
+        let mut overflowed = false;
+        for _ in 0..(CURL_EXPANSION_MAX_WORK_BYTES / CURL_VARIABLE_MAX_VALUE_BYTES + 2) {
+            let resolved = variables.resolve("{{space:trim}}");
+            if resolved.unresolved {
+                assert_eq!(resolved.value, CURL_EXPANSION_OVERFLOW_MARKER);
+                overflowed = true;
+                break;
+            }
+            assert!(resolved.value.is_empty());
+        }
+        assert!(overflowed);
+        assert!(variables.work.get() <= CURL_EXPANSION_MAX_WORK_BYTES);
+    }
+
+    #[test]
+    fn curl_output_dir_joined_targets_are_bounded() {
+        let dir = "d".repeat(16 * 1024);
+        let mut raw = args(&["--output-dir", dir.as_str()]);
+        for index in 0..2000 {
+            raw.push("-o".to_string());
+            raw.push(format!("file{index}"));
+        }
+        raw.push("https://example.com/source".to_string());
+        let targets = download_output_target_details("curl", &raw);
+        let total: usize = targets.iter().map(|target| target.path.len()).sum();
+        assert!(
+            total <= CURL_JOINED_PATH_MAX_BYTES + 1,
+            "materialized {total} bytes"
+        );
+        assert!(
+            targets.iter().any(|target| target.path == "."),
+            "missing conservative unresolved target"
+        );
+        assert!(targets.len() < 2000, "unbounded targets: {}", targets.len());
     }
 
     #[test]

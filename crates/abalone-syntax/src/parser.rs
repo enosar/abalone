@@ -2130,6 +2130,12 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
                     out.push('c');
                     break;
                 };
+                // Bash consumes an escaped backslash so `\c\\` uses the
+                // decoded `\\` as its control operand rather than leaving a
+                // literal backslash behind.
+                if control == '\\' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                }
                 if !control.is_ascii() {
                     return Err(ParseError::new(
                         "non-ASCII ANSI-C byte escape is not supported",
@@ -4183,6 +4189,24 @@ mod tests {
                 vec![IrWordPart::AnsiCQuoted(expected.to_string())],
                 "{script:?}"
             );
+        }
+
+        // Bash consumes both backslashes in `\c\\`, mapping the escaped
+        // backslash to 0x1c instead of leaving an extra literal backslash.
+        for (script, expected) in [
+            ("echo $'\\c\\\\'\n", "\u{1c}"),
+            ("echo $'a\\c\\\\b'\n", "a\u{1c}b"),
+            ("echo $'\\c\\A'\n", "\u{1c}A"),
+        ] {
+            let program = parse_script(script, ShellDialect::Bash)
+                .expect("ANSI-C control escape should parse");
+            let command = first_command(&program);
+            assert_eq!(
+                command.args[0].parts,
+                vec![IrWordPart::AnsiCQuoted(expected.to_string())],
+                "{script:?}"
+            );
+            assert_eq!(command.args[0].display_text(), expected, "{script:?}");
         }
 
         // A trailing `\c` without a following character remains literal.

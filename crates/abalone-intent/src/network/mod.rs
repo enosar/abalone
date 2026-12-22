@@ -831,26 +831,19 @@ pub(crate) fn analyze_network(
         (None, Some(args)) => args,
         (None, None) => raw_args,
     };
-    let mut candidate_entries: Vec<(&str, Option<u16>)> = Vec::new();
+    let mut candidate_entries: Vec<(String, Option<u16>)> = Vec::new();
     match &git_operands {
         Some(operands) => {
-            candidate_entries.extend(operands.iter().map(|operand| (operand.as_str(), None)));
+            candidate_entries.extend(operands.iter().map(|operand| (operand.clone(), None)));
         }
         None if name == "curl" => {
-            for segment in curl_segments(effective_raw_args) {
-                let proto_default = curl_proto_default_port(segment);
-                candidate_entries.extend(
-                    candidate_target_args(name, segment)
-                        .into_iter()
-                        .map(|arg| (arg, proto_default)),
-                );
-            }
+            candidate_entries.extend(curl_positional_destination_values(effective_raw_args));
         }
         None => {
             candidate_entries.extend(
                 candidate_target_args(name, effective_raw_args)
                     .into_iter()
-                    .map(|arg| (arg, None)),
+                    .map(|arg| (arg.to_string(), None)),
             );
         }
     }
@@ -1015,7 +1008,9 @@ pub(crate) fn analyze_network(
     }
 
     if name != "socat" {
-        for &(arg, proto_default) in &candidate_entries {
+        for (arg, proto_default) in &candidate_entries {
+            let arg = arg.as_str();
+            let proto_default = *proto_default;
             if listen && !bind_ports.is_empty() && !matches!(name, "ssh" | "docker") && {
                 let end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
                 let authority = &arg[..end];
@@ -1080,7 +1075,8 @@ pub(crate) fn analyze_network(
     }
 
     if is_dns {
-        for &(arg, _) in &candidate_entries {
+        for (arg, _) in &candidate_entries {
+            let arg = arg.as_str();
             if arg.starts_with('+') || is_dns_record_type(arg) || is_getent_database(arg) {
                 continue;
             }
@@ -1102,7 +1098,8 @@ pub(crate) fn analyze_network(
         }
     } else {
         if HOST_FIRST_TOOLS.contains(&name) {
-            for &(arg, _) in &candidate_entries {
+            for (arg, _) in &candidate_entries {
+                let arg = arg.as_str();
                 if arg.starts_with('/')
                     || arg.starts_with('.')
                     || arg == "-"
@@ -1122,7 +1119,9 @@ pub(crate) fn analyze_network(
             }
         }
         if URL_TOOLS.contains(&name) {
-            for &(arg, proto_default) in &candidate_entries {
+            for (arg, proto_default) in &candidate_entries {
+                let arg = arg.as_str();
+                let proto_default = *proto_default;
                 if arg.starts_with('-')
                     || arg.starts_with('/')
                     || arg.starts_with('.')
@@ -1150,7 +1149,8 @@ pub(crate) fn analyze_network(
             }
         }
         if TRANSFER_TOOLS.contains(&name) {
-            for &(arg, _) in &candidate_entries {
+            for (arg, _) in &candidate_entries {
+                let arg = arg.as_str();
                 if has_url_scheme(arg)
                     || has_userinfo_prefix(arg)
                     || parse_ip_literal(arg).is_some()
@@ -1172,7 +1172,8 @@ pub(crate) fn analyze_network(
 
     // Socat endpoint context: `TCP:host:port` destinations and `TCP-LISTEN:port` binds.
     if name == "socat" {
-        for &(arg, _) in &candidate_entries {
+        for (arg, _) in &candidate_entries {
+            let arg = arg.as_str();
             for part in arg.split(',') {
                 let lower = part.to_ascii_lowercase();
                 for prefix in ["tcp:", "udp:", "tcp4:", "tcp6:", "udp4:", "udp6:"] {
@@ -3953,6 +3954,65 @@ mod tests {
         assert!(command.affected_ports().contains(&2375), "{script}");
         assert!(command.affected_ports().contains(&8080), "{script}");
         assert!(command.affected_ports().contains(&80), "{script}");
+    }
+
+    #[test]
+    fn curl_proto_default_expansion_carries_variables_across_segments() {
+        for separator in ["--next", "-:"] {
+            let raw = args(&[
+                "--variable",
+                "proto=https",
+                "http://first.example",
+                separator,
+                "--expand-proto-default",
+                "{{proto}}",
+                "second.example",
+            ]);
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.ports.contains(&80),
+                "{separator}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{separator}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.domains.contains(&"first.example".to_string()),
+                "{separator}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"second.example".to_string()),
+                "{separator}: {:?}",
+                analysis.domains
+            );
+
+            let url_raw = args(&[
+                "--variable",
+                "proto=https",
+                "http://first.example",
+                separator,
+                "--expand-proto-default",
+                "{{proto}}",
+                "--url",
+                "second.example",
+            ]);
+            let url_analysis =
+                analyze_network("curl", &[], &[], &url_raw, &[NetworkOperation::Send], None);
+            assert!(
+                url_analysis.ports.contains(&80),
+                "{separator}: {:?}",
+                url_analysis.ports
+            );
+            assert!(
+                url_analysis.ports.contains(&443),
+                "{separator}: {:?}",
+                url_analysis.ports
+            );
+        }
     }
 
     #[test]

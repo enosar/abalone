@@ -1114,7 +1114,6 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "expected-rpks",
     "xcert",
     "xchain",
-    "xchain_build",
     "xkey",
     "xcertform",
     "xkeyform",
@@ -5118,6 +5117,87 @@ mod tests {
                 command.intents
             );
         }
+    }
+
+    #[test]
+    fn openssl_s_client_xchain_build_boolean_does_not_consume_psk_option() {
+        let marker = ["MARK", "ER"].concat();
+        let script =
+            format!("openssl s_client -xchain_build -psk {marker} -connect host.example:443");
+        let raw = args(&[
+            "openssl",
+            "s_client",
+            "-xchain_build",
+            "-psk",
+            marker.as_str(),
+            "-connect",
+            "host.example:443",
+        ]);
+
+        let filtered = strip_sensitive_operands("openssl", &raw, &args(&[]));
+        assert_eq!(
+            filtered,
+            args(&["openssl", "s_client"]),
+            "unexpected filtered operands for xchain_build script"
+        );
+        assert!(
+            filtered.iter().all(|arg| !arg.contains(&marker)),
+            "PSK marker leaked into filtered operands: {filtered:?}"
+        );
+        assert_eq!(
+            openssl_s_client_endpoints(&raw),
+            args(&["host.example:443"]),
+            "unexpected endpoints for xchain_build script"
+        );
+
+        let syntax = parse_script(&script, ShellDialect::Sh).expect("parse should succeed");
+        let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+        let command = lowered.intents.first().expect("lowered command intent");
+        let paths = command.affected_paths();
+        let targets = command.network_targets();
+        let domains = command.network_domains();
+        let actions = command.describe_actions();
+
+        assert!(
+            domains.iter().any(|domain| domain == "host.example"),
+            "connect domain missing for {script:?}: {domains:?}"
+        );
+        assert!(
+            targets.iter().any(|target| target == "host.example:443"),
+            "connect endpoint missing for {script:?}: {targets:?}"
+        );
+        assert!(
+            paths.iter().all(|path| !path.contains(&marker)),
+            "PSK marker leaked into paths for {script:?}: {paths:?}"
+        );
+        assert!(
+            targets.iter().all(|target| !target.contains(&marker)),
+            "PSK marker leaked into network targets for {script:?}: {targets:?}"
+        );
+        assert!(
+            domains.iter().all(|domain| !domain.contains(&marker)),
+            "PSK marker leaked into network domains for {script:?}: {domains:?}"
+        );
+        assert!(
+            actions.iter().all(|action| !action.contains(&marker)),
+            "PSK marker leaked into actions for {script:?}: {actions:?}"
+        );
+        assert!(
+            command
+                .effects
+                .iter()
+                .all(|effect| !format!("{effect:?}").contains(&marker)),
+            "PSK marker leaked into effects for {script:?}: {:?}",
+            command.effects
+        );
+        assert!(
+            command
+                .intents
+                .iter()
+                .all(|intent| !format!("{intent:?}").contains(&marker)),
+            "PSK marker leaked into intents for {script:?}: {:?}",
+            command.intents
+        );
     }
 
     #[test]
