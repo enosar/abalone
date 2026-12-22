@@ -388,6 +388,17 @@ enum LongOptionResolution<'a> {
     NotFound,
 }
 
+/// Git treats some long options as aliases of one another; `git clone`
+/// accepts `ref-format` as an alias for `ref-storage-format`. Prefix
+/// abbreviations that match multiple spellings of the same option resolve to
+/// the canonical option instead of being ambiguous.
+fn git_canonical_long_option(name: &str) -> &str {
+    match name {
+        "ref-format" => "ref-storage-format",
+        _ => name,
+    }
+}
+
 fn resolve_long_in_table<'a>(
     flag: &str,
     inline_value: Option<&'a str>,
@@ -404,17 +415,27 @@ fn resolve_long_in_table<'a>(
         });
     }
     let mut matched: Option<(&'static str, GitOptionArity)> = None;
+    let mut alias_match = false;
     for &(name, arity) in table {
-        if name.starts_with(flag) {
-            if matched.is_some() {
+        if !name.starts_with(flag) {
+            continue;
+        }
+        if let Some((previous, _)) = matched {
+            if git_canonical_long_option(previous) != git_canonical_long_option(name) {
                 return LongOptionResolution::Ambiguous;
             }
+            alias_match = true;
+        } else {
             matched = Some((name, arity));
         }
     }
     match matched {
         Some((option, arity)) => LongOptionResolution::Found(GitLongOption {
-            option,
+            option: if alias_match {
+                git_canonical_long_option(option)
+            } else {
+                option
+            },
             inline_value,
             takes_value: arity == RequiredValue,
         }),
@@ -1572,6 +1593,97 @@ mod tests {
             assert!(
                 !paths.iter().any(|path| path == "files"),
                 "{negated}: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_clone_ref_storage_format_alias_abbreviations_consume_values() {
+        let remote = "https://blocked.example:8443/project.git";
+        for (flag, expected_option) in [
+            ("--ref-", "ref-storage-format"),
+            ("--ref-f", "ref-format"),
+            ("--ref-format", "ref-format"),
+            ("--ref-storage-format", "ref-storage-format"),
+            ("--object-", "object-storage-format"),
+        ] {
+            let resolved = git_resolve_long_option(Some("clone"), flag).unwrap();
+            assert_eq!(resolved.option, expected_option, "{flag}");
+            assert!(resolved.takes_value, "{flag}");
+            let attached = format!("{flag}=files");
+            let resolved = git_resolve_long_option(Some("clone"), &attached).unwrap();
+            assert_eq!(resolved.option, expected_option, "{attached}");
+            assert_eq!(resolved.inline_value, Some("files"), "{attached}");
+            assert!(resolved.takes_value, "{attached}");
+
+            let separate_raw = args(&["clone", flag, "files", remote]);
+            let attached_raw = args(&["clone", &attached, remote]);
+            for raw in [&separate_raw, &attached_raw] {
+                assert_eq!(git_remote_operands(raw), vec!["clone", remote]);
+                let analysis = analyze_network(
+                    "git",
+                    &[],
+                    &[],
+                    raw,
+                    &[NetworkOperation::Send, NetworkOperation::Receive],
+                    None,
+                );
+                assert_eq!(
+                    analysis.domains,
+                    vec!["blocked.example".to_string()],
+                    "{raw:?}"
+                );
+                assert_eq!(analysis.ports, vec![8443], "{raw:?}");
+                assert_eq!(analysis.targets, vec![remote.to_string()], "{raw:?}");
+                assert!(
+                    !analysis.targets.iter().any(|value| value == "files"),
+                    "{raw:?}: {:?}",
+                    analysis.targets
+                );
+            }
+        }
+
+        assert!(git_resolve_long_option(Some("clone"), "--ref").is_none());
+        assert!(git_resolve_long_option(Some("clone"), "--re").is_none());
+        assert!(git_resolve_long_option(Some("clone"), "--shallow-").is_none());
+
+        for (script, expected_path) in [
+            (
+                "git clone --ref- files https://blocked.example:8443/project.git",
+                "project",
+            ),
+            (
+                "git clone --ref-format files https://blocked.example:8443/project.git",
+                "project",
+            ),
+            (
+                "git clone --bare --quiet --ref- files https://blocked.example:8443/project.git",
+                "project.git",
+            ),
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.network_domains(),
+                vec!["blocked.example".to_string()],
+                "{script}"
+            );
+            assert_eq!(
+                command.network_targets(),
+                vec![remote.to_string()],
+                "{script}"
+            );
+            assert!(command.affected_ports().contains(&8443), "{script}");
+            let paths = command.affected_paths();
+            assert!(
+                paths.contains(&expected_path.to_string()),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                !paths.iter().any(|path| path == "files"),
+                "{script}: {paths:?}"
             );
         }
     }

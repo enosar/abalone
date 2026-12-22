@@ -1086,7 +1086,22 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 pipeline_leading = false;
             }
             b'0'..=b'9' => {
-                if let Some((fd, operator)) = parse_fd_redirect(input, i)? {
+                // A duplication redirect (`2>&`, `>&`, `<&`) awaits its target
+                // operand, so leading digits there are part of that word even
+                // when another redirect follows (`2>&01>out`).
+                let awaiting_dup_operand = matches!(
+                    tokens.last(),
+                    Some(Token::Redirect {
+                        kind: RedirectKind::DupIn | RedirectKind::DupOut,
+                        ..
+                    })
+                );
+                let fd_redirect = if awaiting_dup_operand {
+                    None
+                } else {
+                    parse_fd_redirect(input, i)?
+                };
+                if let Some((fd, operator)) = fd_redirect {
                     let (kind, next_i) = read_redirect_op(input, operator, dialect)?;
                     tokens.push(Token::Redirect { fd: Some(fd), kind });
                     i = next_i;
@@ -4098,6 +4113,61 @@ mod tests {
         for script in ["echo 4294967296>log\n", "echo 99999999999999999999>>log\n"] {
             assert!(
                 parse_script(script, ShellDialect::Bash).is_err(),
+                "{script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_redirect_operand_digits_are_not_fd_prefixes() {
+        let program = parse_script("echo hi 2>&01>out", ShellDialect::Bash)
+            .expect("duplicated descriptor operand followed by redirect should parse");
+        let command = first_command(&program);
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["echo".to_string(), "hi".to_string()]]
+        );
+        assert_eq!(command.redirects.len(), 2);
+        assert_eq!(command.redirects[0].fd, Some(2));
+        assert_eq!(command.redirects[0].kind, RedirectKind::DupOut);
+        assert_eq!(command.redirects[0].target.display_text(), "01");
+        assert_eq!(command.redirects[1].fd, None);
+        assert_eq!(command.redirects[1].kind, RedirectKind::StdoutTruncate);
+        assert_eq!(command.redirects[1].target.display_text(), "out");
+
+        let program = parse_script("echo hi >&01>out", ShellDialect::Bash)
+            .expect("bare duplicated output redirect operand should parse");
+        let command = first_command(&program);
+        assert_eq!(command.redirects.len(), 2);
+        assert_eq!(command.redirects[0].fd, None);
+        assert_eq!(command.redirects[0].kind, RedirectKind::DupOut);
+        assert_eq!(command.redirects[0].target.display_text(), "01");
+        assert_eq!(command.redirects[1].fd, None);
+        assert_eq!(command.redirects[1].kind, RedirectKind::StdoutTruncate);
+        assert_eq!(command.redirects[1].target.display_text(), "out");
+
+        let cases = [
+            ("echo hi 2>&1", Some(2), RedirectKind::DupOut, "1"),
+            ("echo hi 2>&-", Some(2), RedirectKind::DupOut, "-"),
+            ("echo hi 2>&file", Some(2), RedirectKind::DupOut, "file"),
+            (
+                "echo hi 2>file",
+                Some(2),
+                RedirectKind::StdoutTruncate,
+                "file",
+            ),
+            ("echo hi 2>& 1", Some(2), RedirectKind::DupOut, "1"),
+        ];
+        for (script, fd, kind, target) in cases {
+            let program =
+                parse_script(script, ShellDialect::Bash).expect("descriptor redirect should parse");
+            let command = first_command(&program);
+            assert_eq!(command.redirects.len(), 1, "{script:?}");
+            assert_eq!(command.redirects[0].fd, fd, "{script:?}");
+            assert_eq!(command.redirects[0].kind, kind, "{script:?}");
+            assert_eq!(
+                command.redirects[0].target.display_text(),
+                target,
                 "{script:?}"
             );
         }

@@ -184,6 +184,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--limit-rate",
             "--rate",
             "--parallel-max",
+            "--parallel-max-host",
             "--local-port",
             "--interface",
             "--dns-servers",
@@ -200,6 +201,8 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--proxy-tls13-ciphers",
             "--curves",
             "--proxy-capath",
+            "--crlfile",
+            "--proxy-crlfile",
             "--tls-max",
             "--pinnedpubkey",
             "--proxy-pinnedpubkey",
@@ -246,6 +249,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--expect100-timeout",
             "--happy-eyeballs-timeout-ms",
             "--keepalive-time",
+            "--keepalive-cnt",
             "--tftp-blksize",
             "--json",
             "--http-version",
@@ -869,11 +873,15 @@ impl CurlVariables {
             iterations += 1;
             let after_open = &rest[open + 2..];
             let Some(close) = after_open.find("}}") else {
-                if !self.append_expansion(&mut out, "{{") {
-                    return Self::overflow(&out, "{{");
+                let remainder = &rest[open..];
+                if !self.charge_work(after_open.len()) {
+                    return Self::overflow(&out, remainder);
                 }
-                rest = after_open;
-                continue;
+                if !self.append_expansion(&mut out, remainder) {
+                    return Self::overflow(&out, remainder);
+                }
+                rest = "";
+                break;
             };
             let expression = &after_open[..close];
             let (lookup, trim) = match expression.split_once(':') {
@@ -1061,26 +1069,39 @@ fn curl_fail_closed_target(value: &str) -> String {
 
 /// Preserve a static `scheme://authority` prefix from a partially expanded
 /// value while its path/query contains an unresolved placeholder. The known
-/// host and port stay visible next to an explicit unresolved marker.
+/// host and port stay visible next to an explicit unresolved marker. A
+/// scheme-less value keeps its validated authority when it is terminated by a
+/// path/query/fragment delimiter, so `files.example:8443/{{missing}}` still
+/// reports the known host and port.
 fn curl_static_partial_target(value: &str) -> Option<String> {
-    let (scheme, rest) = super::targets::split_url_scheme(value)?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
+    if let Some((scheme, rest)) = super::targets::split_url_scheme(value) {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        if authority.is_empty() || authority.contains("{{") || authority.contains("}}") {
+            return None;
+        }
+        let target = format!("{scheme}://{authority}{CURL_UNRESOLVED_PATH}");
+        let (host, _) = super::targets::parse_url_host_port(&target)?;
+        super::targets::classify_host(&host)?;
+        return Some(target);
+    }
+    let end = value.find(['/', '?', '#'])?;
+    let authority = &value[..end];
     if authority.is_empty() || authority.contains("{{") || authority.contains("}}") {
         return None;
     }
-    let target = format!("{scheme}://{authority}{CURL_UNRESOLVED_PATH}");
-    let (host, _) = super::targets::parse_url_host_port(&target)?;
+    let (host, _) = super::targets::parse_host_port(authority);
     super::targets::classify_host(&host)?;
-    Some(target)
+    Some(format!("{authority}{CURL_UNRESOLVED_PATH}"))
 }
 
 /// Extract a static authority from a prefix emitted before an expansion
 /// overflow. The authority must be terminated by a path/query/fragment
 /// delimiter so a partially expanded authority is never mistaken for static.
 fn curl_static_partial_prefix_target(prefix: &str) -> Option<String> {
-    let (_, rest) = super::targets::split_url_scheme(prefix)?;
-    rest.find(['/', '?', '#'])?;
+    if let Some((_, rest)) = super::targets::split_url_scheme(prefix) {
+        rest.find(['/', '?', '#'])?;
+    }
     curl_static_partial_target(prefix)
 }
 
@@ -2289,6 +2310,10 @@ mod tests {
             "--proxy-key-type",
             "--proxy-pinnedpubkey",
             "--parallel-max",
+            "--parallel-max-host",
+            "--keepalive-cnt",
+            "--crlfile",
+            "--proxy-crlfile",
         ] {
             assert!(flags.contains(&flag), "{flag}");
             assert!(long_option_takes_value("curl", flags, flag), "{flag}");
@@ -2606,6 +2631,99 @@ mod tests {
             .targets
             .iter()
             .any(|target| target.contains("unknown.invalid") && target.contains("unresolved")));
+    }
+
+    #[test]
+    fn curl_schemeless_unresolved_authority_is_preserved() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let unresolved = args(&[
+            "--proto-default",
+            "https",
+            "--expand-url",
+            "files.example:8443/{{missing}}",
+        ]);
+        let values = curl_destination_values(&unresolved);
+        assert!(
+            values
+                .iter()
+                .any(|(value, _)| value == "files.example:8443/unresolved-curl-expansion"),
+            "{values:?}"
+        );
+        assert!(
+            values
+                .iter()
+                .any(|(value, _)| value.contains("unknown.invalid") && value.contains("unresolved")),
+            "{values:?}"
+        );
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &unresolved,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.domains.contains(&"files.example".to_string()));
+        assert!(analysis.ports.contains(&8443), "{:?}", analysis.ports);
+        assert!(analysis
+            .targets
+            .iter()
+            .any(|target| target.contains("files.example") && target.contains("8443")));
+
+        let huge = "a".repeat(CURL_VARIABLE_MAX_VALUE_BYTES - 1024);
+        let oversized = args(&[
+            "--proto-default",
+            "https",
+            "--variable",
+            &format!("huge={huge}"),
+            "--expand-url",
+            "files.example:8443/{{huge}}{{huge}}",
+        ]);
+        let values = curl_destination_values(&oversized);
+        assert!(
+            values
+                .iter()
+                .any(|(value, _)| value == "files.example:8443/unresolved-curl-expansion"),
+            "{values:?}"
+        );
+        assert!(
+            values
+                .iter()
+                .any(|(value, _)| value.contains("unknown.invalid") && value.contains("unresolved")),
+            "{values:?}"
+        );
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &oversized,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.domains.contains(&"files.example".to_string()));
+        assert!(analysis.ports.contains(&8443), "{:?}", analysis.ports);
+        assert!(analysis
+            .targets
+            .iter()
+            .any(|target| target.contains("files.example") && target.contains("8443")));
+    }
+
+    #[test]
+    fn curl_unmatched_placeholders_charge_work_once_and_fail_closed() {
+        let small = CurlVariables::default();
+        let resolved = small.resolve("files.example/{{unclosed");
+        assert!(resolved.unresolved);
+        assert_eq!(resolved.value, "files.example/{{unclosed");
+        assert!(small.work.get() <= CURL_EXPANSION_MAX_WORK_BYTES);
+
+        let variables = CurlVariables::default();
+        let input = "{".repeat(CURL_EXPANSION_MAX_WORK_BYTES + 16);
+        let resolved = variables.resolve(&input);
+        assert!(resolved.unresolved);
+        assert_eq!(resolved.value, CURL_EXPANSION_OVERFLOW_MARKER);
+        assert!(variables.work.get() <= CURL_EXPANSION_MAX_WORK_BYTES);
     }
 
     #[test]

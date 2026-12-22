@@ -290,11 +290,15 @@ impl CurlVariables {
             iterations += 1;
             let after_open = &rest[open + 2..];
             let Some(close) = after_open.find("}}") else {
-                if !self.append_expansion(&mut out, "{{") {
+                let remainder = &rest[open..];
+                if !self.charge_work(after_open.len()) {
                     return Self::overflow();
                 }
-                rest = after_open;
-                continue;
+                if !self.append_expansion(&mut out, remainder) {
+                    return Self::overflow();
+                }
+                rest = "";
+                break;
             };
             let expression = &after_open[..close];
             let (lookup, trim) = match expression.split_once(':') {
@@ -537,7 +541,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     if let Some(value) = value {
                         let resolved = resolve_curl_value(value, expanded, &variables);
                         if !resolved.value.is_empty() {
-                            current.output_dir = Some(normalize_curl_output_dir(&resolved.value));
+                            current.output_dir = Some(normalize_output_dir(&resolved.value));
                         }
                     }
                     i += consumed;
@@ -562,8 +566,23 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     i += 1;
                     continue;
                 }
+                "no-remote-name" if inline_value.is_none() => {
+                    // With --remote-name-all active, --no-remote-name still
+                    // consumes the current transfer's output slot as a
+                    // non-writing destination.
+                    if current.remote_all {
+                        current.outputs.push(CurlOutput::Null);
+                    }
+                    i += 1;
+                    continue;
+                }
                 "remote-name-all" if inline_value.is_none() => {
                     current.remote_all = true;
+                    i += 1;
+                    continue;
+                }
+                "no-remote-name-all" if inline_value.is_none() => {
+                    current.remote_all = false;
                     i += 1;
                     continue;
                 }
@@ -1479,7 +1498,7 @@ fn effective_download_dir(name: &str, raw_args: &[String]) -> Option<String> {
         }
         i += 1;
     }
-    dir
+    dir.map(|dir| normalize_output_dir(&dir))
 }
 
 const CURL_JOINED_PATH_MAX_BYTES: usize = 1024 * 1024;
@@ -1490,7 +1509,7 @@ struct JoinedPathBudget {
     exceeded: bool,
 }
 
-fn normalize_curl_output_dir(dir: &str) -> String {
+fn normalize_output_dir(dir: &str) -> String {
     let trimmed = dir.trim_end_matches('/');
     if trimmed.is_empty() && !dir.is_empty() {
         "/".to_string()
@@ -1529,7 +1548,7 @@ impl JoinedPathBudget {
     }
 }
 
-fn push_joined_curl_output(
+fn push_joined_output(
     path: &str,
     output_dir: Option<&str>,
     literal_dash: bool,
@@ -1542,19 +1561,6 @@ fn push_joined_curl_output(
     match budget.join(output_dir, path) {
         Some(resolved) => push_download_target(targets, &resolved, false),
         None => push_download_target(targets, ".", false),
-    }
-}
-
-fn resolve_download_output_path(output_dir: Option<&str>, file: &str) -> String {
-    match output_dir {
-        // curl prepends --output-dir to both -o and -O names, aria2c prepends
-        // --dir to derived and --out names, and wget prepends -P to derived
-        // names, including absolute paths and directory components, without
-        // normalizing them.
-        Some(dir) if !dir.is_empty() && !file.is_empty() => {
-            format!("{}/{}", dir.trim_end_matches('/'), file)
-        }
-        _ => file.to_string(),
     }
 }
 
@@ -1574,13 +1580,7 @@ pub(super) fn download_output_target_details(
                 let output_dir = segment.output_dir.as_deref();
                 for output in &segment.outputs {
                     if let CurlOutput::File(path) = output {
-                        push_joined_curl_output(
-                            path,
-                            output_dir,
-                            false,
-                            &mut path_budget,
-                            &mut targets,
-                        );
+                        push_joined_output(path, output_dir, false, &mut path_budget, &mut targets);
                     }
                 }
                 for (index, url) in segment.urls.iter().enumerate() {
@@ -1593,13 +1593,7 @@ pub(super) fn download_output_target_details(
                     };
                     if derived_from_url {
                         let file = derive_download_target_name(url);
-                        push_joined_curl_output(
-                            &file,
-                            output_dir,
-                            true,
-                            &mut path_budget,
-                            &mut targets,
-                        );
+                        push_joined_output(&file, output_dir, true, &mut path_budget, &mut targets);
                     }
                 }
                 if segment.urls.is_empty()
@@ -1608,7 +1602,7 @@ pub(super) fn download_output_target_details(
                         .iter()
                         .any(|output| matches!(output, CurlOutput::RemoteName))
                 {
-                    push_joined_curl_output(".", output_dir, false, &mut path_budget, &mut targets);
+                    push_joined_output(".", output_dir, false, &mut path_budget, &mut targets);
                 }
             }
         }
@@ -1620,6 +1614,7 @@ pub(super) fn download_output_target_details(
         "wget" | "wget2" => {
             let output_dir = effective_download_dir(name, raw_args);
             let dir = output_dir.as_deref();
+            let mut path_budget = JoinedPathBudget::default();
             let (explicit_targets, explicit) = scan_wget_outputs(raw_args);
             for target in explicit_targets {
                 // wget applies -P/--directory-prefix only to names derived
@@ -1649,26 +1644,24 @@ pub(super) fn download_output_target_details(
                 let urls = crate::network::download_url_candidates(name, raw_args);
                 for url in &urls {
                     let target = derive_download_target_name(url);
-                    let resolved = resolve_download_output_path(dir, &target);
-                    push_download_target(&mut targets, &resolved, false);
+                    push_joined_output(&target, dir, true, &mut path_budget, &mut targets);
                 }
                 if (urls.is_empty() && has_unresolved_download_source(name, raw_args))
                     || has_unresolved_input_file(name, raw_args)
                 {
-                    let resolved = resolve_download_output_path(dir, ".");
-                    push_download_target(&mut targets, &resolved, false);
+                    push_joined_output(".", dir, false, &mut path_budget, &mut targets);
                 }
             }
         }
         "aria2c" => {
             let output_dir = effective_download_dir(name, raw_args);
             let dir = output_dir.as_deref();
+            let mut path_budget = JoinedPathBudget::default();
             let (explicit_targets, explicit) = scan_aria2c_outputs(raw_args);
             for target in explicit_targets {
                 // aria2c --out is always relative to --dir, even when the
                 // output name is absolute.
-                let resolved = resolve_download_output_path(dir, &target);
-                push_download_target(&mut targets, &resolved, false);
+                push_joined_output(&target, dir, false, &mut path_budget, &mut targets);
             }
             let auxiliary = scan_auxiliary_outputs(
                 name,
@@ -1686,19 +1679,16 @@ pub(super) fn download_output_target_details(
                 let urls = crate::network::download_url_candidates(name, raw_args);
                 for url in &urls {
                     let target = derive_download_target_name(url);
-                    let resolved = resolve_download_output_path(dir, &target);
-                    push_download_target(&mut targets, &resolved, false);
+                    push_joined_output(&target, dir, true, &mut path_budget, &mut targets);
                 }
                 if urls.is_empty() && has_unresolved_download_source(name, raw_args) {
-                    let resolved = resolve_download_output_path(dir, ".");
-                    push_download_target(&mut targets, &resolved, false);
+                    push_joined_output(".", dir, false, &mut path_budget, &mut targets);
                 }
             }
             if has_unresolved_input_file(name, raw_args) {
                 // aria2c --out applies only to command-line URLs; entries read
                 // from --input-file still write to their own unresolved names.
-                let resolved = resolve_download_output_path(dir, ".");
-                push_download_target(&mut targets, &resolved, false);
+                push_joined_output(".", dir, false, &mut path_budget, &mut targets);
             }
         }
         _ => {}
@@ -4033,5 +4023,197 @@ mod tests {
                 command.affected_paths()
             );
         }
+    }
+
+    #[test]
+    fn wget_and_aria2c_joined_outputs_are_bounded() {
+        let dir = "d".repeat(16 * 1024);
+        for (name, flag) in [("wget", "-P"), ("aria2c", "-d")] {
+            let mut raw = args(&[flag, dir.as_str()]);
+            for index in 0..2000 {
+                raw.push(format!("https://example.com/file{index}"));
+            }
+            let targets = download_output_target_details(name, &raw);
+            let total: usize = targets.iter().map(|target| target.path.len()).sum();
+            assert!(
+                total <= CURL_JOINED_PATH_MAX_BYTES + 1,
+                "{name}: materialized {total} bytes"
+            );
+            assert!(
+                targets.iter().any(|target| target.path == "."),
+                "{name}: missing conservative unresolved target"
+            );
+            assert!(
+                targets.len() < 2000,
+                "{name}: unbounded targets: {}",
+                targets.len()
+            );
+
+            for dir in ["/", "///"] {
+                let details = download_output_target_details(
+                    name,
+                    &args(&[flag, dir, "https://example.com/report"]),
+                );
+                assert_eq!(
+                    details,
+                    vec![DownloadOutputTarget {
+                        path: "/report".to_string(),
+                        append: false,
+                    }],
+                    "{name}: {dir}"
+                );
+            }
+            let slashes = format!("downloads{}", "/".repeat(65_536));
+            let details = download_output_target_details(
+                name,
+                &args(&[flag, slashes.as_str(), "https://example.com/report"]),
+            );
+            assert_eq!(
+                details,
+                vec![DownloadOutputTarget {
+                    path: "downloads/report".to_string(),
+                    append: false,
+                }],
+                "{name}: trailing slashes"
+            );
+        }
+    }
+
+    #[test]
+    fn curl_keepalive_count_and_file_options_keep_arity() {
+        let raw = args(&[
+            "--keepalive-cnt",
+            "3",
+            "--out-null",
+            "-O",
+            "https://files.example/first",
+            "https://files.example/second",
+        ]);
+        assert_eq!(
+            download_output_target_details("curl", &raw),
+            vec![DownloadOutputTarget {
+                path: "second".to_string(),
+                append: false,
+            }]
+        );
+        let lowered = lower(
+            "curl --keepalive-cnt 3 --out-null -O https://files.example/first https://files.example/second",
+        );
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&"second".to_string()), "{paths:?}");
+        assert!(!paths.contains(&"first".to_string()), "{paths:?}");
+
+        for (option, value) in [
+            ("--crlfile", "revoked.pem"),
+            ("--proxy-crlfile", "proxy-revoked.pem"),
+            ("--parallel-max-host", "4"),
+        ] {
+            for items in [
+                args(&[option, value, "-O", "https://files.example/report"]),
+                args(&[
+                    &format!("{option}={value}"),
+                    "-O",
+                    "https://files.example/report",
+                ]),
+            ] {
+                assert_eq!(
+                    download_output_target_details("curl", &items),
+                    vec![DownloadOutputTarget {
+                        path: "report".to_string(),
+                        append: false,
+                    }],
+                    "{items:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn curl_negated_remote_name_consumes_slots_matching_curl() {
+        let urls = [
+            "https://files.example/first",
+            "https://files.example/second",
+            "https://files.example/third",
+        ];
+        for (options, expected) in [
+            (
+                &["--remote-name-all", "--no-remote-name", "-O", "--out-null"][..],
+                "second",
+            ),
+            (&["--no-remote-name", "-O", "--out-null"][..], "first"),
+            (
+                &[
+                    "--remote-name-all",
+                    "--no-remote-name-all",
+                    "-O",
+                    "--out-null",
+                ][..],
+                "first",
+            ),
+            (
+                &[
+                    "--remote-name-all",
+                    "--no-remote-name",
+                    "-O",
+                    "--no-remote-name-all",
+                    "--out-null",
+                ][..],
+                "second",
+            ),
+        ] {
+            let mut raw: Vec<String> = options.iter().map(|option| (*option).to_string()).collect();
+            raw.extend(urls.iter().map(|url| (*url).to_string()));
+            assert_eq!(
+                download_output_target_details("curl", &raw),
+                vec![DownloadOutputTarget {
+                    path: expected.to_string(),
+                    append: false,
+                }],
+                "{options:?}"
+            );
+            let script = format!("curl {} {}", options.join(" "), urls.join(" "));
+            let lowered = lower(&script);
+            let paths = lowered.intents[0].affected_paths();
+            assert!(
+                paths.contains(&expected.to_string()),
+                "{options:?}: {paths:?}"
+            );
+            for other in ["first", "second", "third"] {
+                if other != expected {
+                    assert!(
+                        !paths.contains(&other.to_string()),
+                        "{options:?}: {paths:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn curl_unmatched_placeholders_charge_work_once_in_file_scanner() {
+        let small = CurlVariables::default();
+        let resolved = small.resolve("files.example/{{unclosed");
+        assert!(resolved.unresolved);
+        assert_eq!(resolved.value, "files.example/{{unclosed");
+        assert!(small.work.get() <= CURL_EXPANSION_MAX_WORK_BYTES);
+
+        let variables = CurlVariables::default();
+        let input = "{".repeat(CURL_EXPANSION_MAX_WORK_BYTES + 16);
+        let resolved = variables.resolve(&input);
+        assert!(resolved.unresolved);
+        assert_eq!(resolved.value, CURL_EXPANSION_OVERFLOW_MARKER);
+        assert!(variables.work.get() <= CURL_EXPANSION_MAX_WORK_BYTES);
+
+        let details = download_output_target_details(
+            "curl",
+            &args(&["--expand-write-out", &input, "https://files.example/"]),
+        );
+        assert_eq!(
+            details,
+            vec![DownloadOutputTarget {
+                path: ".".to_string(),
+                append: false,
+            }]
+        );
     }
 }

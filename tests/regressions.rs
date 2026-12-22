@@ -4639,3 +4639,113 @@ fn review16_round14_fix_rows() {
         "{targets:?}"
     );
 }
+
+#[test]
+fn review16_round15_fix_rows() {
+    // Numeric dup target followed by adjacent redirect parses.
+    assert!(parse_script("echo hi 2>&01>out", ShellDialect::Bash).is_ok());
+
+    // Git clone ref storage format alias abbreviations consume required value.
+    for script in [
+        "git clone --ref- files https://blocked.example:8443/project.git",
+        "git clone --ref-format files https://blocked.example:8443/project.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"blocked.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            !domains.contains(&"files".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+        let paths = cmd.affected_paths();
+        assert!(
+            paths.contains(&"project".to_string()),
+            "{script}: {paths:?}"
+        );
+        assert!(!paths.contains(&"files".to_string()), "{script}: {paths:?}");
+    }
+
+    // Scheme-less curl authority preserved on unresolved expansion.
+    let schemeless = lower(
+        "curl --proto-default https --expand-url 'files.example:8443/{{missing}}'",
+        ShellDialect::Sh,
+    );
+    let cmd = &schemeless.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"files.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&8443));
+    let targets = cmd.network_targets();
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")),
+        "{targets:?}"
+    );
+
+    // New curl value options consume operands without shifting output slots.
+    let keepalive = lower(
+        "curl --keepalive-cnt 3 --out-null -O https://files.example/first https://files.example/second",
+        ShellDialect::Sh,
+    );
+    let cmd = &keepalive.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(paths.contains(&"second".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"first".to_string()), "{paths:?}");
+    for script in [
+        "curl --crlfile revocations.pem --out-null -O https://files.example/first https://files.example/second",
+        "curl --proxy-crlfile revocations.pem --out-null -O https://files.example/first https://files.example/second",
+        "curl --parallel-max-host 4 --out-null -O https://files.example/first https://files.example/second",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(
+            paths.contains(&"second".to_string()),
+            "{script}: {paths:?}"
+        );
+        assert!(!paths.contains(&"first".to_string()), "{script}: {paths:?}");
+    }
+
+    // Negated remote-name slots in ordered output pairing.
+    let negated = lower(
+        "curl --remote-name-all --no-remote-name -O --out-null https://files.example/first https://files.example/second https://files.example/third",
+        ShellDialect::Sh,
+    );
+    let paths = negated.intents[0].affected_paths();
+    assert!(paths.contains(&"second".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"first".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"third".to_string()), "{paths:?}");
+
+    // Unmatched placeholder remains visible without stalling.
+    let unclosed = lower(
+        "curl --expand-url 'files.example/{{unclosed'",
+        ShellDialect::Sh,
+    );
+    assert!(!unclosed.intents[0].network_targets().is_empty());
+
+    // Wget and aria2c directory joins use aggregate path budget.
+    let large_dir = "d".repeat(65_536);
+    let mut wget_script = format!("wget -P '{large_dir}'");
+    let mut aria_script = format!("aria2c --dir '{large_dir}'");
+    for index in 0..20 {
+        wget_script.push_str(&format!(" https://files.example/f{index}"));
+        aria_script.push_str(&format!(" https://files.example/f{index}"));
+    }
+    for script in [wget_script, aria_script] {
+        let lowered = lower(&script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&".".to_string()), "overflow marker missing");
+        let total_path_bytes: usize = paths.iter().map(String::len).sum();
+        assert!(
+            total_path_bytes <= 2 * 1024 * 1024,
+            "path amplification exceeded budget: {total_path_bytes}"
+        );
+    }
+}
