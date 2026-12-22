@@ -310,11 +310,11 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
     without_query.to_string()
 }
 
-fn skip_placeholder(raw: &str, start: usize) -> Option<usize> {
+fn skip_placeholder(raw: &str, start: usize, limit: usize) -> Option<usize> {
     let bytes = raw.as_bytes();
     let mut index = start;
     let mut depth = 0usize;
-    while index < bytes.len() {
+    while index < bytes.len() && index < limit {
         if bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{') {
             depth += 1;
             index += 2;
@@ -333,6 +333,8 @@ fn skip_placeholder(raw: &str, start: usize) -> Option<usize> {
     None
 }
 
+const URL_SCHEME_SCAN_LIMIT: usize = 256;
+
 /// Recognize a URL-like scheme at `start`, returning the scheme colon index and
 /// the first authority byte after one-to-three slash separators. `file` schemes
 /// and one-character ordinary schemes (Windows drive prefixes) are excluded.
@@ -341,15 +343,17 @@ fn embedded_url_start(raw: &str, start: usize) -> Option<(usize, usize)> {
     if start >= bytes.len() {
         return None;
     }
+    let limit = start.saturating_add(URL_SCHEME_SCAN_LIMIT).min(bytes.len());
     let mut index = start;
     let mut has_placeholder = false;
     let mut seen_alpha = false;
     let mut ordinary_len = 0usize;
-    while index < bytes.len() {
+    while index < limit && index < bytes.len() {
         let byte = bytes[index];
         if byte == b'{' && bytes.get(index + 1) == Some(&b'{') {
-            index = skip_placeholder(raw, index)?;
+            index = skip_placeholder(raw, index, limit)?;
             has_placeholder = true;
+            seen_alpha = true;
             continue;
         }
         if byte == b':' {
@@ -398,6 +402,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
     let mut index = 0usize;
     let mut at_boundary = true;
     let mut saw_url = false;
+    let mut unmatched_placeholder = false;
     while index < bytes.len() {
         let byte = bytes[index];
         if saw_url && (byte == b'?' || byte == b'#') {
@@ -431,8 +436,14 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 continue;
             }
         }
-        if byte == b'{' && bytes.get(index + 1) == Some(&b'{') {
-            index = skip_placeholder(raw, index).unwrap_or(bytes.len());
+        if byte == b'{' && bytes.get(index + 1) == Some(&b'{') && !unmatched_placeholder {
+            if let Some(end) = skip_placeholder(raw, index, bytes.len()) {
+                index = end;
+                at_boundary = false;
+                continue;
+            }
+            unmatched_placeholder = true;
+            index += 1;
             at_boundary = false;
             continue;
         }

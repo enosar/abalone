@@ -2365,7 +2365,9 @@ fn read_paren_sub(
     let mut in_arithmetic = false;
     // Here-document bodies queued on the current logical line, skipped in
     // order after its newline so their literal text cannot affect paren depth.
-    let mut pending_heredocs: Vec<(String, bool, bool)> = Vec::new();
+    // Each open parenthesis/substitution context keeps its own queue so a
+    // newline inside a nested substitution cannot drain an enclosing queue.
+    let mut heredoc_frames: Vec<Vec<(String, bool, bool)>> = vec![Vec::new()];
     while j < bytes.len() && depth > 0 {
         charge_parse_work(1)?;
         match bytes[j] {
@@ -2406,7 +2408,9 @@ fn read_paren_sub(
                                 RedirectKind::HereDocStrip,
                                 dialect,
                             )?;
-                            pending_heredocs.push((delim, strip_tabs, expand));
+                            if let Some(frame) = heredoc_frames.last_mut() {
+                                frame.push((delim, strip_tabs, expand));
+                            }
                             at_word_start = false;
                             j = after_delim - 1;
                         }
@@ -2417,7 +2421,9 @@ fn read_paren_sub(
                                 RedirectKind::HereDoc,
                                 dialect,
                             )?;
-                            pending_heredocs.push((delim, strip_tabs, expand));
+                            if let Some(frame) = heredoc_frames.last_mut() {
+                                frame.push((delim, strip_tabs, expand));
+                            }
                             at_word_start = false;
                             j = after_delim - 1;
                         }
@@ -2458,6 +2464,7 @@ fn read_paren_sub(
                         in_arithmetic = paren_opens_arithmetic(input, j, dialect)?;
                     }
                     depth += 1;
+                    heredoc_frames.push(Vec::new());
                     at_word_start = true;
                 }
             }
@@ -2467,6 +2474,15 @@ fn read_paren_sub(
             }
             b')' => {
                 depth -= 1;
+                if depth > 0 {
+                    if let Some(popped) = heredoc_frames.pop() {
+                        if !popped.is_empty() {
+                            if let Some(parent) = heredoc_frames.last_mut() {
+                                parent.extend(popped);
+                            }
+                        }
+                    }
+                }
                 let (word_part, outer_param_braces, outer_arithmetic) =
                     paren_frames.pop().unwrap_or((false, 0, false));
                 param_braces = outer_param_braces;
@@ -2503,8 +2519,12 @@ fn read_paren_sub(
             }
             b'\n' => {
                 at_word_start = true;
-                if !pending_heredocs.is_empty() {
-                    let drained = std::mem::take(&mut pending_heredocs);
+                let has_pending = heredoc_frames.last().is_some_and(|frame| !frame.is_empty());
+                if has_pending {
+                    let drained = heredoc_frames
+                        .last_mut()
+                        .map(std::mem::take)
+                        .unwrap_or_default();
                     let mut next = j + 1;
                     for (delim, strip_tabs, expand) in drained {
                         next = skip_heredoc_body(input, next, &delim, strip_tabs, expand)?;

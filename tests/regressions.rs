@@ -7413,3 +7413,63 @@ fn review49_nested_url_redaction_and_wildcard_resolver_ip() {
         assert!(!result.allowed, "{script} must expose mapped IP to policy");
     }
 }
+
+#[test]
+fn review50_placeholder_sanitization_openssl_proxy_and_nested_heredoc() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+
+    // OpenSSL s_client keeps implicit localhost:4433 when only a proxy endpoint exists.
+    let proxied = lower(
+        "openssl s_client -proxy proxy.example:8080",
+        ShellDialect::Sh,
+    );
+    let cmd = &proxied.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"localhost".to_string()), "{domains:?}");
+    assert!(
+        domains.contains(&"proxy.example".to_string()),
+        "{domains:?}"
+    );
+    let ports = cmd.affected_ports();
+    assert!(ports.contains(&4433), "{ports:?}");
+    assert!(ports.contains(&8080), "{ports:?}");
+
+    // Unmatched template openers and leading placeholders still redact URL
+    // userinfo/query in both action APIs while preserving structured paths.
+    for script in [
+        "curl -o 'https://files.example/report{{draft?token=SECRET' https://example.org",
+        "curl -o '{{proto}}+ssh://user:MARKER@example.org/report?token=TAG' https://example.org",
+        "curl --output-dir 'draft{{' -o 'https://user:MARKER@example.org/report?token=TAG' https://example.org",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        for effect in &cmd.effects {
+            let description = effect.describe();
+            for token in ["SECRET", "MARKER", "TAG", "token="] {
+                assert!(!description.contains(token), "{script}: {description}");
+            }
+        }
+        let eval = engine.evaluate(script, ShellDialect::Sh).unwrap();
+        for action in &eval.all_actions {
+            for token in ["SECRET", "MARKER", "TAG", "token="] {
+                assert!(!action.contains(token), "{script}: {action}");
+            }
+        }
+        assert!(!cmd.affected_paths().is_empty());
+    }
+
+    // A newline inside a nested substitution must not drain an outer heredoc queue.
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        let script = "echo \"$(cat <<EOF $(true\n)\nbody\nEOF\n)\"";
+        let parsed = parse_script(script, dialect).unwrap_or_else(|err| panic!("{dialect}: {err}"));
+        let lowered = lower_to_intent(&parsed, dialect);
+        assert!(lowered.intents.iter().any(|intent| intent.program == "cat"));
+        assert!(lowered
+            .intents
+            .iter()
+            .any(|intent| intent.program == "true"));
+    }
+}

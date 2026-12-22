@@ -1697,7 +1697,11 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
             },
         );
     }
-    if endpoints.is_empty() && !unix_socket_mode {
+    if !unix_socket_mode
+        && !endpoints
+            .iter()
+            .any(|endpoint| endpoint.kind == OpenSslSClientEndpointKind::Destination)
+    {
         endpoints.push(OpenSslSClientEndpoint {
             value: "localhost".to_string(),
             kind: OpenSslSClientEndpointKind::Destination,
