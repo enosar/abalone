@@ -406,6 +406,16 @@ mod tests {
             .unwrap()
             .tags
             .contains(CommandTag::ArchivesCompression));
+        assert!(lookup_catalog_entry("ansible-vault")
+            .unwrap()
+            .tags
+            .contains(CommandTag::Cryptography));
+        for audit in ["cargo-audit", "cargo-deny"] {
+            assert!(lookup_catalog_entry(audit)
+                .unwrap()
+                .tags
+                .contains(CommandTag::Security));
+        }
     }
 
     #[test]

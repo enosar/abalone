@@ -38,6 +38,36 @@ pub fn lower_to_intent_with_hints(
     }
 }
 
+fn busybox_install_targets(raw_args: &[String]) -> Vec<String> {
+    let Some(index) = raw_args
+        .iter()
+        .position(|arg| arg == "--install" || arg.starts_with("--install="))
+    else {
+        return Vec::new();
+    };
+    if let Some(directory) = raw_args[index].strip_prefix("--install=") {
+        if !directory.is_empty() {
+            return vec![directory.to_string()];
+        }
+    }
+    let mut i = index + 1;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            if let Some(directory) = raw_args.get(i + 1).filter(|arg| !arg.is_empty()) {
+                return vec![(*directory).clone()];
+            }
+            break;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return vec![arg.clone()];
+    }
+    vec![".".to_string()]
+}
+
 pub(super) struct LowerCtx {
     dialect: ShellDialect,
     hints: IntentHints,
@@ -397,6 +427,16 @@ impl LowerCtx {
             let name = base_name.as_str();
             if program.contains('/') || !is_builtin_for_dialect(name, self.dialect) {
                 family = CoreutilFamily::External;
+            }
+        }
+
+        if cmd.program.is_some() && base_name == "busybox" {
+            let install_targets = busybox_install_targets(&raw_args);
+            if !install_targets.is_empty() {
+                intents.push(IntentKind::WriteFiles {
+                    targets: install_targets,
+                    append: false,
+                });
             }
         }
 

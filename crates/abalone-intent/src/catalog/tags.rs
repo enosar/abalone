@@ -240,6 +240,7 @@ const ENCODING: &[&str] = &[
 
 const CRYPTOGRAPHY: &[&str] = &[
     "age",
+    "ansible-vault",
     "certbot",
     "cfssl",
     "cryptpw",
@@ -477,6 +478,8 @@ const HTTP: &[&str] = &[
 
 const SECURITY: &[&str] = &[
     "bandit",
+    "cargo-audit",
+    "cargo-deny",
     "certbot",
     "checkov",
     "fail2ban-client",

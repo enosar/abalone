@@ -1031,15 +1031,26 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
         .tags()
         .contains(CommandTag::Encoding));
 
-    // Installer mode preserves the original flags and destination.
-    let installer = lower("busybox --install -s /opt/bin", ShellDialect::Sh);
+    // Installer mode preserves the original flags/destination and models its write.
+    let installer = lower("busybox --install -s /tmp/install", ShellDialect::Sh);
     assert_eq!(installer.intents[0].delegated_program, None);
     assert!(installer.intents[0]
         .flags
         .contains(&"--install".to_string()));
     assert!(installer.intents[0]
         .positional_args
-        .contains(&"/opt/bin".to_string()));
+        .contains(&"/tmp/install".to_string()));
+    assert!(installer.intents[0].has_file_write());
+    assert!(installer.intents[0]
+        .affected_paths()
+        .contains(&"/tmp/install".to_string()));
+
+    let installer_default = lower("busybox --install -s", ShellDialect::Sh);
+    assert!(installer_default.intents[0].has_file_write());
+    assert!(installer_default.intents[0].has_unknown());
+    assert!(installer_default.intents[0]
+        .affected_paths()
+        .contains(&".".to_string()));
 
     let qualified_echo = lower("/bin/echo hi", ShellDialect::Sh);
     assert_eq!(qualified_echo.intents[0].family, CoreutilFamily::External);

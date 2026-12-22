@@ -30,7 +30,8 @@ Tags are exposed in four places:
   `env busybox uuencode`, and `env openssl`), so recognized wrappers cannot bypass
   a tag denylist for the delegated tool. Unrecognized BusyBox applets are treated as
   unmodeled external commands (`ExternalCommand` + `Unknown`, no delegated catalog
-  tags), and `busybox --install ...` preserves its installer flags/destination.
+  tags), and `busybox --install ...` preserves its installer flags/destination while
+  recording a write for the destination directory (`.` when omitted).
   Unresolved `env -S`/ambiguous wrapper forms conservatively lower to `ArbitraryExec`
   and may not carry delegated tags; deny unknown/arbitrary-exec usage separately.
 - Commands outside the catalog have no tags and also emit `Effect::Unknown`
