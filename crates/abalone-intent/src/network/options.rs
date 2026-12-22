@@ -575,3 +575,186 @@ pub(super) fn scheme_default_port(name: &str, raw_args: &[String]) -> Option<u16
         _ => raw_args.iter().find_map(|arg| url_scheme_port(arg)),
     }
 }
+
+pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Vec<String>) {
+    let value_flags = value_flags_for("curl");
+    let mut resolves = Vec::new();
+    let mut connect_tos = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(value) = arg.strip_prefix("--resolve=") {
+            resolves.push(value.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--connect-to=") {
+            connect_tos.push(value.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--resolve" || arg == "--connect-to" {
+            if let Some(value) = raw_args.get(i + 1) {
+                if arg == "--resolve" {
+                    resolves.push(value.clone());
+                } else {
+                    connect_tos.push(value.clone());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                i += if short_option_takes_arg("curl", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if short_option_takes_arg("curl", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    (resolves, connect_tos)
+}
+
+fn strip_host_brackets(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let inner = rest.strip_suffix(']')?.trim();
+        if inner.is_empty() {
+            None
+        } else {
+            Some(inner)
+        }
+    } else if trimmed.is_empty() || trimmed.contains(['[', ']']) {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn split_resolve_addresses(raw: &str) -> Vec<&str> {
+    let mut addresses = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                addresses.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    addresses.push(&raw[start..]);
+    addresses
+}
+
+fn split_resolve_fields(spec: &str) -> Option<(&str, &str, &str)> {
+    let mut depth = 0usize;
+    let mut first_colon = None;
+    for (idx, ch) in spec.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => {
+                first_colon = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let first = first_colon?;
+    let host = &spec[..first];
+    let rest = &spec[first + 1..];
+    let (port, addresses) = rest.split_once(':')?;
+    Some((host, port, addresses))
+}
+
+pub(super) fn parse_curl_resolve(spec: &str) -> Option<(u16, Vec<String>)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let (host, port, raw_addresses) = split_resolve_fields(spec)?;
+    if host.trim().is_empty() {
+        return None;
+    }
+    let port = port.trim().parse::<u16>().ok()?;
+    let mut addresses = Vec::new();
+    for raw in split_resolve_addresses(raw_addresses) {
+        let Some(address) = strip_host_brackets(raw) else {
+            continue;
+        };
+        if super::targets::classify_host(address).is_some() {
+            addresses.push(address.to_string());
+        }
+    }
+    if addresses.is_empty() {
+        return None;
+    }
+    Some((port, addresses))
+}
+
+pub(super) fn parse_curl_connect_to(spec: &str) -> Option<(Option<String>, Option<u16>)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let fields = super::ports::split_colon_fields(spec);
+    if fields.len() != 4 {
+        return None;
+    }
+    let port1 = fields[1].trim();
+    if !port1.is_empty() && port1.parse::<u16>().is_err() {
+        return None;
+    }
+    let port2_raw = fields[3].trim();
+    let port2 = if port2_raw.is_empty() {
+        None
+    } else {
+        Some(port2_raw.parse::<u16>().ok()?)
+    };
+    let host2_raw = fields[2].trim();
+    let host2 = if host2_raw.is_empty() {
+        None
+    } else {
+        let host = strip_host_brackets(host2_raw)?;
+        if super::targets::classify_host(host).is_some() {
+            Some(host.to_string())
+        } else {
+            return None;
+        }
+    };
+    if host2.is_none() && port2.is_none() {
+        return None;
+    }
+    Some((host2, port2))
+}

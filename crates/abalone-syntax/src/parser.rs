@@ -974,8 +974,10 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 }
             }
             b'(' => {
-                if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() {
-                    let (expr, next_i) = read_arith_cmd(input, i + 2)?;
+                let second = skip_line_continuations(input, i + 1);
+                if bytes.get(second) == Some(&b'(') && dialect.supports_bash_extensions() {
+                    let (expr, next_i) = read_arith_cmd(input, second + 1)?;
+                    let expr = expr.replace("\\\n", "");
                     if expr.contains("$(") || expr.contains("${") || expr.contains('`') {
                         return Err(ParseError::new(
                             "dynamic arithmetic command is not supported",
@@ -1042,9 +1044,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     let delimiter_start = i;
                     let (delim_word, after_delim) = read_word(input, i, dialect, false)?;
                     let delimiter_raw = &input[delimiter_start..after_delim];
-                    let expand = !delimiter_raw
-                        .chars()
-                        .any(|ch| matches!(ch, '\\' | '\'' | '"'));
+                    let expand = !heredoc_delimiter_is_quoted(delimiter_raw);
                     let delim = delim_word.display_text();
                     tokens.push(Token::Word(delim_word));
                     pending_heredocs.push((
@@ -1080,6 +1080,64 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
     Ok(tokens)
 }
 
+// Return true when a here-document delimiter word contains active quoting or
+// escaping. Backslash-newline continuations are removed before quote status is
+// determined, so a continuation alone does not make the delimiter quoted.
+fn heredoc_delimiter_is_quoted(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => return true,
+            b'\\' => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+// Read one logical line, removing backslash-newline continuations. Backslash
+// escapes are tracked by parity so an even run before a newline is not a
+// continuation. Returns the joined line, next offset, and whether a newline
+// ended the logical line.
+fn read_continued_line(input: &str, start: usize) -> Result<(String, usize, bool), ParseError> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    let mut line = String::new();
+    let mut trailing_backslashes = 0usize;
+    loop {
+        let segment_start = i;
+        while i < bytes.len() && bytes[i] != b'\n' {
+            charge_parse_work(1)?;
+            if bytes[i] == b'\\' {
+                trailing_backslashes += 1;
+            } else {
+                trailing_backslashes = 0;
+            }
+            i += 1;
+        }
+        line.push_str(&input[segment_start..i]);
+        if i >= bytes.len() {
+            return Ok((line, i, false));
+        }
+        charge_parse_work(1)?;
+        if trailing_backslashes % 2 == 1 {
+            line.pop();
+            trailing_backslashes -= 1;
+            i += 1;
+            continue;
+        }
+        i += 1;
+        return Ok((line, i, true));
+    }
+}
+
 // Read a here-document body up to the matching delimiter line.
 fn read_heredoc_body(
     input: &str,
@@ -1090,44 +1148,43 @@ fn read_heredoc_body(
 ) -> Result<(String, usize), ParseError> {
     let mut body = String::new();
     let body_start = i;
-    while i <= input.len() {
-        charge_parse_work(1)?;
-        let line_end = input[i..].find('\n').map(|p| i + p).unwrap_or(input.len());
-        let line = &input[i..line_end];
+    loop {
+        let (line, next_i, had_newline) = if expand {
+            read_continued_line(input, i)?
+        } else {
+            charge_parse_work(1)?;
+            let line_end = input[i..].find('\n').map(|p| i + p).unwrap_or(input.len());
+            if line_end < input.len() {
+                (input[i..line_end].to_string(), line_end + 1, true)
+            } else {
+                (input[i..line_end].to_string(), line_end, false)
+            }
+        };
         let trimmed = if strip_tabs {
             line.trim_start_matches('\t')
         } else {
-            line
+            line.as_str()
         };
         if trimmed == delim {
-            let next_i = if line_end < input.len() {
-                line_end + 1
-            } else {
-                line_end
-            };
-            if expand {
-                let logical = body.replace("\\\n", "");
-                if logical.contains("$(")
-                    || logical.contains('`')
-                    || (logical.contains("${")
-                        && (logical.contains(';')
-                            || logical.contains('|')
-                            || logical.contains('&')))
-                {
-                    return Err(ParseError::new(
-                        "dynamic here-document content is not supported",
-                        Some(body_start),
-                    ));
-                }
+            if expand
+                && (body.contains("$(")
+                    || body.contains('`')
+                    || (body.contains("${")
+                        && (body.contains(';') || body.contains('|') || body.contains('&'))))
+            {
+                return Err(ParseError::new(
+                    "dynamic here-document content is not supported",
+                    Some(body_start),
+                ));
             }
             return Ok((body, next_i));
         }
         body.push_str(trimmed);
         body.push('\n');
-        if line_end >= input.len() {
+        if !had_newline && next_i >= input.len() {
             break;
         }
-        i = line_end + 1;
+        i = next_i;
     }
     Err(ParseError::new(
         format!("unterminated here-document (expected `{delim}`)"),
@@ -1466,7 +1523,7 @@ fn read_double_quoted(
     Ok((parts, i + 1))
 }
 
-fn decode_ansi_c(raw: &str) -> String {
+fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
     let mut out = String::new();
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -1505,8 +1562,15 @@ fn decode_ansi_c(raw: &str) -> String {
                 }
                 if digits == 0 {
                     out.push_str("\\x");
-                } else if let Some(ch) = char::from_u32(value) {
-                    out.push(ch);
+                } else if value == 0 {
+                    break;
+                } else if value <= 0x7f {
+                    out.push(char::from_u32(value).unwrap());
+                } else {
+                    return Err(ParseError::new(
+                        "non-ASCII ANSI-C byte escape is not supported",
+                        None,
+                    ));
                 }
             }
             'u' | 'U' => {
@@ -1521,8 +1585,18 @@ fn decode_ansi_c(raw: &str) -> String {
                     chars.next();
                     digits += 1;
                 }
+                if digits == 0 {
+                    out.push('\\');
+                    out.push(escaped);
+                    continue;
+                }
+                if value == 0 {
+                    break;
+                }
                 if let Some(ch) = char::from_u32(value) {
                     out.push(ch);
+                } else {
+                    return Err(ParseError::new("invalid ANSI-C Unicode escape", None));
                 }
             }
             '0'..='7' => {
@@ -1536,8 +1610,15 @@ fn decode_ansi_c(raw: &str) -> String {
                     chars.next();
                     digits += 1;
                 }
-                if let Some(ch) = char::from_u32(value) {
-                    out.push(ch);
+                if value == 0 {
+                    break;
+                } else if value <= 0x7f {
+                    out.push(char::from_u32(value).unwrap());
+                } else {
+                    return Err(ParseError::new(
+                        "non-ASCII ANSI-C byte escape is not supported",
+                        None,
+                    ));
                 }
             }
             other => {
@@ -1546,7 +1627,15 @@ fn decode_ansi_c(raw: &str) -> String {
             }
         }
     }
-    out
+    Ok(out)
+}
+
+fn skip_line_continuations(input: &str, mut index: usize) -> usize {
+    let bytes = input.as_bytes();
+    while bytes.get(index) == Some(&b'\\') && bytes.get(index + 1) == Some(&b'\n') {
+        index += 2;
+    }
+    index
 }
 
 // Parse a `$`-prefixed construct (`$VAR`, `${...}`, `$(...)`, `$((...))`, `$'...'`).
@@ -1557,10 +1646,11 @@ fn read_dollar(
     in_double_quotes: bool,
 ) -> Result<(IrWordPart, usize), ParseError> {
     let bytes = input.as_bytes();
-    let next = bytes.get(i + 1).copied();
+    let look = skip_line_continuations(input, i + 1);
+    let next = bytes.get(look).copied();
     match next {
         Some(b'\'') if !in_double_quotes => {
-            let start = i + 2;
+            let start = look + 1;
             let mut j = start;
             while j < bytes.len() && bytes[j] != b'\'' {
                 charge_parse_work(1)?;
@@ -1572,27 +1662,29 @@ fn read_dollar(
             if j >= bytes.len() {
                 return Err(ParseError::new("unterminated `$'...'` string", Some(i)));
             }
-            let decoded = decode_ansi_c(&input[start..j]);
+            let decoded = decode_ansi_c(&input[start..j])?;
             Ok((IrWordPart::AnsiCQuoted(decoded), j + 1))
         }
-        Some(b'(') if bytes.get(i + 2) == Some(&b'(') => {
-            let (expr, next_i) = read_arith_cmd(input, i + 3)?;
-            if expr.contains("$(") || expr.contains("${") || expr.contains('`') {
-                return Err(ParseError::new(
-                    "dynamic arithmetic expansion is not supported",
-                    Some(i),
-                ));
-            }
-            Ok((IrWordPart::Arithmetic(expr), next_i))
-        }
         Some(b'(') => {
-            let (inner, next_i) = read_paren_sub(input, i + 2)?;
+            let third = skip_line_continuations(input, look + 1);
+            if bytes.get(third) == Some(&b'(') {
+                let (expr, next_i) = read_arith_cmd(input, third + 1)?;
+                let expr = expr.replace("\\\n", "");
+                if expr.contains("$(") || expr.contains("${") || expr.contains('`') {
+                    return Err(ParseError::new(
+                        "dynamic arithmetic expansion is not supported",
+                        Some(i),
+                    ));
+                }
+                return Ok((IrWordPart::Arithmetic(expr), next_i));
+            }
+            let (inner, next_i) = read_paren_sub(input, look + 1)?;
             let sub_prog =
-                parse_script(inner, dialect).map_err(|e| rebase_parse_error(input, e, i + 2))?;
+                parse_script(inner, dialect).map_err(|e| rebase_parse_error(input, e, look + 1))?;
             Ok((IrWordPart::CommandSub(Box::new(sub_prog)), next_i))
         }
         Some(b'{') => {
-            let start = i + 2;
+            let start = look + 1;
             let mut j = start;
             let mut depth = 1usize;
             while j < bytes.len() && depth > 0 {
@@ -1625,17 +1717,17 @@ fn read_dollar(
                 braced: false,
                 modifier: None,
             }),
-            i + 2,
+            look + 1,
         )),
         Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
-            let mut j = i + 2;
+            let mut j = look + 1;
             while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                 charge_parse_work(1)?;
                 j += 1;
             }
             Ok((
                 IrWordPart::Variable(VarExpansion {
-                    name: input[i + 1..j].to_string(),
+                    name: input[look + 1..j].to_string(),
                     braced: false,
                     modifier: None,
                 }),
@@ -1863,4 +1955,105 @@ fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
         ));
     }
     Ok(prog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_script;
+    use crate::ir::{IrPipelineElement, IrRedirect, IrStatement, RedirectKind, ShellDialect};
+
+    fn first_redirect(script: &str) -> IrRedirect {
+        let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        let IrPipelineElement::Command(command) = &list.first.elements[0] else {
+            panic!("expected a simple command");
+        };
+        command
+            .redirects
+            .first()
+            .cloned()
+            .expect("expected a redirect")
+    }
+
+    #[test]
+    fn heredoc_delimiter_word_continuation_is_logical() {
+        let redirect = first_redirect("cat <<E\\\nOF\nhello\nEOF\n");
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hello\n"));
+
+        // The continued delimiter word is still unquoted, so dynamic content is rejected.
+        assert!(parse_script("cat <<E\\\nOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    }
+
+    #[test]
+    fn heredoc_closing_delimiter_line_allows_continuation() {
+        let redirect = first_redirect("cat <<EOF\nhello\nEO\\\nF\n");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hello\n"));
+
+        let redirect = first_redirect("cat <<EOF\na\\\nEOF\nEOF\n");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("aEOF\n"));
+
+        // The continued line joins the body, so it cannot terminate by itself.
+        assert!(parse_script("cat <<EOF\na\\\nEOF", ShellDialect::Bash).is_err());
+    }
+
+    #[test]
+    fn heredoc_quoted_delimiter_with_continuation_preserves_quotes_and_body() {
+        let redirect = first_redirect("cat <<\"EO\\\nF\"\na\\\nb\nEOF\n");
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("a\\\nb\n"));
+        assert!(parse_script(
+            "cat <<\"EO\\\nF\"\n$(touch marker)\nEOF\n",
+            ShellDialect::Bash
+        )
+        .is_ok());
+
+        let redirect = first_redirect("cat <<E\\\n'OF'\n$(touch marker)\nEOF\n");
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
+
+        // Single quotes preserve the continuation in the delimiter itself, and a
+        // quoted delimiter does not join continued closing lines.
+        assert!(parse_script("cat <<'EO\\\nF'\nhi\nEOF\n", ShellDialect::Bash).is_err());
+        assert!(parse_script("cat <<\"EO\\\nF\"\nhi\nEO\\\nF\n", ShellDialect::Bash).is_err());
+    }
+
+    #[test]
+    fn heredoc_unquoted_body_removes_line_continuations() {
+        let redirect = first_redirect("cat <<EOF\na\\\nb\nEOF\n");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("ab\n"));
+
+        // Existing dynamic-content guard sees the joined logical body.
+        assert!(parse_script("cat <<EOF\n$\\\n(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    }
+
+    #[test]
+    fn heredoc_normal_cases_still_work() {
+        let redirect = first_redirect("cat <<EOF\nhi\nEOF\n");
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+
+        let redirect = first_redirect("cat <<EOF\nhi\nEOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+
+        let redirect = first_redirect("cat <<-EOF\n\thi\n\tEOF\n");
+        assert_eq!(redirect.kind, RedirectKind::HereDocStrip);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+
+        let redirect = first_redirect("cat <<-EOF\n\tEO\\\nF\n");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+
+        let redirect = first_redirect("cat <<'EOF'\na\\\nb\n$(touch marker)\nEOF\n");
+        assert_eq!(
+            redirect.here_doc_body.as_deref(),
+            Some("a\\\nb\n$(touch marker)\n")
+        );
+
+        assert!(parse_script("cat <<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    }
 }

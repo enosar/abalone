@@ -35,7 +35,49 @@ pub(crate) fn is_download_operand(raw: &str) -> bool {
     port.is_some() && classify_host(&host).is_some()
 }
 
-fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
+pub(crate) fn git_subcommand(raw_args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            return raw_args.get(i + 1).cloned();
+        }
+        if matches!(
+            arg.as_str(),
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--exec-path"
+                | "--config-env"
+                | "--super-prefix"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--git-dir=")
+            || arg.starts_with("--work-tree=")
+            || arg.starts_with("--namespace=")
+            || arg.starts_with("--exec-path=")
+            || arg.starts_with("--config-env=")
+            || arg.starts_with("--super-prefix=")
+            || (arg.starts_with("-C") && arg.len() > 2)
+            || (arg.starts_with("-c") && arg.len() > 2)
+        {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            i += 1;
+            continue;
+        }
+        return Some(arg.clone());
+    }
+    None
+}
+
+pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
+    let subcommand = git_subcommand(raw_args);
     let mut operands = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
@@ -64,7 +106,6 @@ fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
                 | "--separate-git-dir"
                 | "--template"
                 | "--upload-pack"
-                | "-u"
                 | "--shallow-since"
                 | "--shallow-exclude"
                 | "--filter"
@@ -73,7 +114,8 @@ fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
                 | "--bundle-uri"
                 | "--server-option"
                 | "--negotiation-tip"
-        ) {
+        ) || (arg == "-u" && subcommand.as_deref() == Some("clone"))
+        {
             i += 2;
             continue;
         }
@@ -202,8 +244,13 @@ pub(crate) fn analyze_network(
         push_unique(&mut operations, NetworkOperation::Listen);
     }
 
-    let candidates = candidate_target_args(name, raw_args);
-    let mut ports = extract_ports(flags, positional, raw_args, name, listen);
+    let git_operands = (name == "git").then(|| git_remote_operands(raw_args));
+    let effective_raw_args: &[String] = git_operands.as_deref().unwrap_or(raw_args);
+    let candidates: Vec<&str> = match &git_operands {
+        Some(operands) => operands.iter().map(String::as_str).collect(),
+        None => candidate_target_args(name, raw_args),
+    };
+    let mut ports = extract_ports(flags, positional, effective_raw_args, name, listen);
     let mut bind_ports = Vec::new();
     let mut ssh_hosts = Vec::new();
 
@@ -246,6 +293,30 @@ pub(crate) fn analyze_network(
     collector.ports.extend(ports);
 
     let is_dns = operations.contains(&NetworkOperation::Resolve);
+
+    if name == "curl" {
+        let (resolve_specs, connect_to_specs) = curl_connection_overrides(raw_args);
+        for spec in resolve_specs {
+            if let Some((port, addresses)) = parse_curl_resolve(&spec) {
+                push_unique(&mut collector.ports, port);
+                for address in addresses {
+                    collector.add_target(&address);
+                    collector.add_host(&address);
+                }
+            }
+        }
+        for spec in connect_to_specs {
+            if let Some((host, port)) = parse_curl_connect_to(&spec) {
+                if let Some(host) = host {
+                    collector.add_target(&host);
+                    collector.add_host(&host);
+                }
+                if let Some(port) = port {
+                    push_unique(&mut collector.ports, port);
+                }
+            }
+        }
+    }
 
     for value in destination_option_values(raw_args, name) {
         collector.add_argument(&value);
@@ -308,12 +379,12 @@ pub(crate) fn analyze_network(
         }
     }
 
-    if name == "git" {
-        for arg in git_remote_operands(raw_args) {
-            if arg.starts_with('-') || has_url_scheme(&arg) {
+    if let Some(operands) = &git_operands {
+        for arg in operands {
+            if arg.starts_with('-') || has_url_scheme(arg) {
                 continue;
             }
-            let without_user = if has_userinfo_prefix(&arg) {
+            let without_user = if has_userinfo_prefix(arg) {
                 arg.find('@')
                     .map(|at| &arg[at + 1..])
                     .unwrap_or(arg.as_str())
@@ -322,7 +393,7 @@ pub(crate) fn analyze_network(
             };
             if let Some((host, path)) = without_user.split_once(':') {
                 if !host.is_empty() && !path.is_empty() && classify_host(host).is_some() {
-                    collector.add_target(&arg);
+                    collector.add_target(arg);
                     collector.add_host(host);
                     push_unique(&mut collector.ports, 22);
                 }
@@ -443,7 +514,7 @@ pub(crate) fn analyze_network(
     }
 
     if bind_ports.is_empty() && collector.ports.is_empty() {
-        let fallback = scheme_default_port(name, raw_args)
+        let fallback = scheme_default_port(name, effective_raw_args)
             .or(default_port)
             .or_else(|| {
                 if (matches!(name, "python" | "python3")
@@ -486,5 +557,241 @@ pub(crate) fn analyze_network(
         bind_ports,
         operations,
         listen,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn git_subcommand_skips_global_options_and_values() {
+        assert_eq!(
+            git_subcommand(&args(&["clone", "https://example.com/repo.git"])),
+            Some("clone".to_string())
+        );
+        assert_eq!(
+            git_subcommand(&args(&[
+                "-C",
+                "/tmp",
+                "-c",
+                "k=v",
+                "--git-dir=/repo",
+                "--work-tree",
+                "/work",
+                "--namespace=ns",
+                "--exec-path",
+                "/exec",
+                "--config-env=a=b",
+                "--super-prefix",
+                "prefix",
+                "fetch",
+                "origin",
+            ])),
+            Some("fetch".to_string())
+        );
+        assert_eq!(
+            git_subcommand(&args(&["-C/tmp", "-ck=v", "--git-dir=/r", "push"])),
+            Some("push".to_string())
+        );
+        assert_eq!(
+            git_subcommand(&args(&["--", "status"])),
+            Some("status".to_string())
+        );
+        assert_eq!(git_subcommand(&args(&["-c", "k=v"])), None);
+    }
+
+    #[test]
+    fn git_remote_operands_respects_u_arity_by_subcommand() {
+        assert_eq!(
+            git_remote_operands(&args(&["push", "-u", "origin", "main"])),
+            vec!["push", "origin", "main"]
+        );
+        assert_eq!(
+            git_remote_operands(&args(&["fetch", "-u", "origin"])),
+            vec!["fetch", "origin"]
+        );
+        assert_eq!(
+            git_remote_operands(&args(&[
+                "clone",
+                "-u",
+                "/usr/lib/git-core/git-upload-pack",
+                "https://repo.example/project",
+            ])),
+            vec!["clone", "https://repo.example/project"]
+        );
+        assert_eq!(
+            git_remote_operands(&args(&[
+                "clone",
+                "--config",
+                "core.sshCommand=echo",
+                "--server-option",
+                "https://blocked.example:8443",
+                "--branch",
+                "main",
+                "https://repo.example/project",
+            ])),
+            vec!["clone", "https://repo.example/project"]
+        );
+    }
+
+    #[test]
+    fn git_analysis_ignores_option_operands_but_keeps_operands() {
+        let clone = analyze_network(
+            "git",
+            &[],
+            &[],
+            &args(&[
+                "clone",
+                "--server-option",
+                "https://blocked.example:8443",
+                "https://repo.example/project",
+            ]),
+            &[NetworkOperation::Send, NetworkOperation::Receive],
+            None,
+        );
+        assert!(clone.domains.contains(&"repo.example".to_string()));
+        assert!(!clone.domains.contains(&"blocked.example".to_string()));
+        assert!(!clone.ports.contains(&8443));
+        assert!(clone.ports.contains(&443));
+        assert!(!clone
+            .targets
+            .iter()
+            .any(|target| target.contains("blocked.example")));
+
+        let scp = analyze_network(
+            "git",
+            &[],
+            &[],
+            &args(&["clone", "git@host.example:repo.git"]),
+            &[NetworkOperation::Send, NetworkOperation::Receive],
+            None,
+        );
+        assert!(scp.domains.contains(&"host.example".to_string()));
+        assert!(scp.ports.contains(&22));
+
+        let push = analyze_network(
+            "git",
+            &[],
+            &[],
+            &args(&["push", "-u", "git@host.example:repo.git"]),
+            &[NetworkOperation::Send, NetworkOperation::Receive],
+            None,
+        );
+        assert!(push.domains.contains(&"host.example".to_string()));
+        assert!(push.ports.contains(&22));
+    }
+
+    #[test]
+    fn curl_connection_overrides_add_destination_endpoints() {
+        let connect = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--connect-to",
+                "example.com:443:blocked.example:8443",
+                "https://example.com",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(connect.domains.contains(&"example.com".to_string()));
+        assert!(connect.domains.contains(&"blocked.example".to_string()));
+        assert!(connect.targets.contains(&"blocked.example".to_string()));
+        assert!(connect.ports.contains(&8443));
+
+        let resolve = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--resolve",
+                "allowed.example:443:blocked.example",
+                "https://allowed.example",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(resolve.domains.contains(&"blocked.example".to_string()));
+        assert!(resolve.targets.contains(&"blocked.example".to_string()));
+        assert!(resolve.ports.contains(&443));
+
+        let resolve_v6 = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--resolve",
+                "allowed.example:8443: [2001:db8::1] , 192.0.2.10",
+                "https://allowed.example",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(resolve_v6.ip_addresses.contains(&"2001:db8::1".to_string()));
+        assert!(resolve_v6.ip_addresses.contains(&"192.0.2.10".to_string()));
+        assert!(resolve_v6.targets.contains(&"2001:db8::1".to_string()));
+        assert!(resolve_v6.targets.contains(&"192.0.2.10".to_string()));
+        assert!(resolve_v6.ports.contains(&8443));
+
+        let connect_v6 = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--connect-to=example.com:443:[2001:db8::2]:8443",
+                "https://example.com",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(connect_v6.ip_addresses.contains(&"2001:db8::2".to_string()));
+        assert!(connect_v6.targets.contains(&"2001:db8::2".to_string()));
+        assert!(connect_v6.ports.contains(&8443));
+
+        let malformed = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--resolve",
+                "bad:notaport:blocked.example",
+                "--connect-to",
+                "example.com:443:blocked2.example",
+                "https://example.com",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(!malformed
+            .domains
+            .iter()
+            .any(|domain| domain.contains("blocked")));
+
+        let option_operand = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "-A",
+                "--resolve",
+                "allowed.example:443:blocked.example",
+                "https://allowed.example",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(!option_operand
+            .domains
+            .contains(&"blocked.example".to_string()));
+        assert!(!option_operand
+            .targets
+            .iter()
+            .any(|target| target.contains("blocked.example")));
     }
 }

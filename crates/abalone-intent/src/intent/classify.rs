@@ -551,7 +551,16 @@ pub(super) fn classify_intents(
     };
     let mut intents = apply_redirect_intents(intents, redirects);
     if let Some(runner) = execution_runner {
-        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+        if matches!(name, "nice" | "nohup" | "setsid") {
+            intents.retain(|intent| {
+                !matches!(
+                    intent,
+                    IntentKind::ArbitraryExec { .. } | IntentKind::ProcessControl { .. }
+                )
+            });
+        } else {
+            intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+        }
         intents.insert(0, IntentKind::ArbitraryExec { runner });
     }
     intents
@@ -683,8 +692,16 @@ fn nc_exec_runner(name: &str, raw_args: &[String]) -> Option<String> {
 }
 
 fn git_execution_override(raw_args: &[String]) -> bool {
-    for arg in raw_args {
+    let mut i = 0;
+    let mut subcommand = None;
+    while i < raw_args.len() {
+        let arg = raw_args[i].as_str();
         if arg == "--" {
+            i += 1;
+            if i < raw_args.len() {
+                subcommand = Some(raw_args[i].as_str());
+                i += 1;
+            }
             break;
         }
         if arg == "-c"
@@ -693,13 +710,79 @@ fn git_execution_override(raw_args: &[String]) -> bool {
             || arg.starts_with("--config-env=")
             || arg == "--exec-path"
             || arg.starts_with("--exec-path=")
+        {
+            return true;
+        }
+        if matches!(
+            arg,
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--git-dir=")
+            || arg.starts_with("--work-tree=")
+            || arg.starts_with("--namespace=")
+            || arg.starts_with("--super-prefix=")
+            || (arg.starts_with("-C") && arg.len() > 2)
+        {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            i += 1;
+            continue;
+        }
+        subcommand = Some(arg);
+        i += 1;
+        break;
+    }
+    let Some(subcommand) = subcommand else {
+        return false;
+    };
+    if subcommand != "clone" {
+        return false;
+    }
+    while i < raw_args.len() {
+        let arg = raw_args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--config"
+            || arg.starts_with("--config=")
             || arg == "--upload-pack"
             || arg.starts_with("--upload-pack=")
             || arg == "-u"
             || (arg.starts_with("-u") && arg.len() > 2 && !arg.starts_with("--"))
+            || arg == "-c"
+            || (arg.starts_with("-c") && arg.len() > 2 && !arg.starts_with("--"))
         {
             return true;
         }
+        if matches!(
+            arg,
+            "--depth"
+                | "-b"
+                | "--branch"
+                | "-o"
+                | "--origin"
+                | "--reference"
+                | "--reference-if-able"
+                | "--separate-git-dir"
+                | "--template"
+                | "--shallow-since"
+                | "--shallow-exclude"
+                | "--filter"
+                | "--jobs"
+                | "-j"
+                | "--bundle-uri"
+                | "--server-option"
+                | "--negotiation-tip"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
     }
     false
 }
@@ -744,7 +827,7 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
             "--passphrase-fd",
             "--passwd",
         ],
-        "openssl" => &["-passin", "-passout", "-pass"],
+        "openssl" => &["-passin", "-passout", "-pass", "-k", "-K"],
         _ => return positional.to_vec(),
     };
     let mut filtered = Vec::new();
@@ -763,8 +846,14 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
             skip_next = true;
             continue;
         }
+        if name == "openssl" && openssl_attached_sensitive_option(arg) {
+            continue;
+        }
         if sensitive.iter().any(|option| {
-            !option.starts_with("--") && arg.starts_with(option) && arg.len() > option.len()
+            !option.starts_with("--")
+                && !matches!(*option, "-k" | "-K")
+                && arg.starts_with(option)
+                && arg.len() > option.len()
         }) {
             continue;
         }
@@ -773,6 +862,18 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
         }
     }
     filtered
+}
+
+fn openssl_attached_sensitive_option(arg: &str) -> bool {
+    // Long OpenSSL options beginning with `-k` are not attached `-k` password
+    // values (for example `-key`, `-keyform`, or `-kdf`).
+    if ["-key", "-kdf", "-keepalive"]
+        .iter()
+        .any(|prefix| arg.starts_with(prefix))
+    {
+        return false;
+    }
+    (arg.starts_with("-k") || arg.starts_with("-K")) && arg.len() > 2
 }
 
 fn socat_exec_runner(raw_args: &[String]) -> Option<String> {
@@ -788,4 +889,260 @@ fn socat_exec_runner(raw_args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abalone_syntax::{parse_script, ShellDialect};
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn strip_sensitive_operands_filters_openssl_passwords_and_keys() {
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&["enc", "-k", "s3cret", "-K", "deadbeef", "-in", "plain.txt"]),
+            &args(&["enc", "s3cret", "deadbeef", "plain.txt"]),
+        );
+        assert_eq!(filtered, args(&["enc", "plain.txt"]));
+
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&["enc", "-ks3cret", "-Kdeadbeef", "-in", "plain.txt"]),
+            &args(&["enc", "plain.txt"]),
+        );
+        assert_eq!(filtered, args(&["enc", "plain.txt"]));
+    }
+
+    #[test]
+    fn strip_sensitive_operands_keeps_openssl_key_and_kdf_options() {
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&["req", "-key", "server.key", "-kdf", "PBKDF2", "req.cnf"]),
+            &args(&["req", "server.key", "PBKDF2", "req.cnf"]),
+        );
+        assert_eq!(filtered, args(&["req", "server.key", "PBKDF2", "req.cnf"]));
+    }
+
+    #[test]
+    fn strip_sensitive_operands_preserves_pass_options_and_gpg() {
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "enc",
+                "-passin",
+                "pass:secret",
+                "-passout=pass:out",
+                "-pass",
+                "inline",
+                "-in",
+                "plain.txt",
+            ]),
+            &args(&["enc", "plain.txt"]),
+        );
+        assert_eq!(filtered, args(&["enc", "plain.txt"]));
+
+        let filtered = strip_sensitive_operands(
+            "gpg",
+            &args(&[
+                "--passphrase",
+                "secret",
+                "--passphrase=inline",
+                "-o",
+                "out.gpg",
+                "in.txt",
+            ]),
+            &args(&["out.gpg", "in.txt"]),
+        );
+        assert_eq!(filtered, args(&["out.gpg", "in.txt"]));
+    }
+
+    #[test]
+    fn git_execution_override_is_subcommand_aware() {
+        let overrides = [
+            &[
+                "clone",
+                "--config",
+                "core.sshCommand=echo",
+                "https://example.com/repo.git",
+            ][..],
+            &[
+                "clone",
+                "--config=core.sshCommand=echo",
+                "https://example.com/repo.git",
+            ][..],
+            &[
+                "clone",
+                "--upload-pack",
+                "/tmp/up",
+                "https://example.com/repo.git",
+            ][..],
+            &[
+                "clone",
+                "--upload-pack=/tmp/up",
+                "https://example.com/repo.git",
+            ][..],
+            &["clone", "-u", "/tmp/up", "https://example.com/repo.git"][..],
+            &["clone", "-u/tmp/up", "https://example.com/repo.git"][..],
+            &[
+                "clone",
+                "-c",
+                "core.sshCommand=echo",
+                "https://example.com/repo.git",
+            ][..],
+            &[
+                "-c",
+                "core.sshCommand=echo",
+                "clone",
+                "https://example.com/repo.git",
+            ][..],
+            &[
+                "-ccore.sshCommand=echo",
+                "clone",
+                "https://example.com/repo.git",
+            ][..],
+            &["--config-env", "core.sshCommand=EVIL", "status"][..],
+            &["--config-env=core.sshCommand=EVIL", "status"][..],
+            &["--exec-path", "/tmp/evil", "status"][..],
+            &["--exec-path=/tmp/evil", "status"][..],
+            &["-C", "/repo", "-c", "core.sshCommand=echo", "status"][..],
+            &["--git-dir=/repo", "-cx=y", "status"][..],
+            &[
+                "--work-tree",
+                "/w",
+                "--namespace",
+                "ns",
+                "--super-prefix",
+                "p/",
+                "-c",
+                "x=y",
+                "status",
+            ][..],
+        ];
+        for case in overrides {
+            assert!(
+                git_execution_override(&args(case)),
+                "expected execution override for {case:?}"
+            );
+        }
+
+        let non_overrides = [
+            &["status", "-uno"][..],
+            &["push", "-u", "origin", "main"][..],
+            &["fetch", "-u", "origin"][..],
+            &[
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                "main",
+                "https://example.com/repo.git",
+            ][..],
+            &[
+                "clone",
+                "-b",
+                "main",
+                "-o",
+                "upstream",
+                "https://example.com/repo.git",
+            ][..],
+            &["clone", "--", "-u", "/tmp/up"][..],
+            &["status", "--config-env=core.sshCommand=EVIL"][..],
+            &["status", "-c", "x=y"][..],
+            &["-C", "/repo", "status", "-uno"][..],
+            &[
+                "--git-dir",
+                "/repo",
+                "clone",
+                "-b",
+                "main",
+                "https://example.com/repo.git",
+            ][..],
+            &["status", "--", "-c", "x=y"][..],
+            &["--", "-c", "x=y", "status"][..],
+        ];
+        for case in non_overrides {
+            assert!(
+                !git_execution_override(&args(case)),
+                "expected no execution override for {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_delegated_command_drops_process_control_credentials() {
+        for script in [
+            "nohup curl -u token https://example.com",
+            "nice curl -u token https://example.com",
+            "setsid curl -u token https://example.com",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+
+            assert!(
+                matches!(
+                    command.primary_intent(),
+                    Some(IntentKind::ArbitraryExec { .. })
+                ),
+                "expected arbitrary_exec primary intent for {script:?}"
+            );
+            assert!(
+                command.intents.iter().any(|intent| matches!(
+                    intent,
+                    IntentKind::ArbitraryExec { runner }
+                        if runner.as_str() == format!("{} delegated command", command.program)
+                )),
+                "expected delegated runner for {script:?}"
+            );
+            assert!(
+                !command
+                    .intents
+                    .iter()
+                    .any(|intent| matches!(intent, IntentKind::ProcessControl { .. })),
+                "unexpected process_control intent for {script:?}"
+            );
+            assert!(
+                command
+                    .describe_actions()
+                    .iter()
+                    .all(|action| !action.contains("token")),
+                "token leaked in action description for {script:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains("token")),
+                "token leaked in effects for {script:?}"
+            );
+            assert!(
+                !command
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::ProcessSignal { .. })),
+                "unexpected process signal effect for {script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_without_command_keeps_process_control() {
+        for script in ["nohup", "nice", "setsid"] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            assert!(matches!(
+                command.primary_intent(),
+                Some(IntentKind::ProcessControl { .. })
+            ));
+            assert!(!command
+                .intents
+                .iter()
+                .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })));
+        }
+    }
 }

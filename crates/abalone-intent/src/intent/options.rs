@@ -85,16 +85,11 @@ pub(super) fn rewrite_output_targets(
 
 pub(super) fn derive_download_target(candidate: &str, targets: &mut Vec<String>) {
     let no_query = candidate.split(['?', '#']).next().unwrap_or(candidate);
-    let path = if let Some((_, rest)) = crate::network::split_url_scheme(no_query) {
-        rest.split_once('/').map(|(_, path)| path).unwrap_or("")
-    } else if let Some((_, host_path)) = no_query.split_once('@') {
-        host_path
-            .split_once('/')
-            .map(|(_, path)| path)
-            .unwrap_or("")
-    } else {
-        no_query.split_once('/').map(|(_, path)| path).unwrap_or("")
-    };
+    let rest = crate::network::split_url_scheme(no_query)
+        .map(|(_, rest)| rest)
+        .unwrap_or(no_query);
+    // The authority ends at the first `/`; `@` after it is part of the path.
+    let path = rest.split_once('/').map(|(_, path)| path).unwrap_or("");
     let file = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     if !file.is_empty() && !path.is_empty() {
         push_unique(targets, file.to_string());
@@ -121,6 +116,25 @@ const CURL_AUX_LONG: &[&str] = &[
     "--alt-svc",
 ];
 const CURL_AUX_SHORT: &[char] = &['D', 'c'];
+
+fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut Vec<String>) {
+    let mut rest = value;
+    while let Some(pos) = rest.find('%') {
+        let after_percent = &rest[pos + 1..];
+        if let Some(after_escape) = after_percent.strip_prefix('%') {
+            rest = after_escape;
+            continue;
+        }
+        if let Some(after_open) = after_percent.strip_prefix("output{") {
+            if let Some(close) = after_open.find('}') {
+                push_output_file(&after_open[..close], auxiliary);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        rest = after_percent;
+    }
+}
 
 #[derive(Default)]
 struct CurlSegment {
@@ -189,6 +203,18 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<String>) {
             i += 1;
             continue;
         }
+        if arg == "--write-out" || arg == "-w" {
+            if let Some(value) = raw_args.get(i + 1) {
+                extract_curl_write_out_outputs(value, &mut auxiliary);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--write-out=") {
+            extract_curl_write_out_outputs(value, &mut auxiliary);
+            i += 1;
+            continue;
+        }
         if let Some((flag, value)) = arg.split_once('=') {
             if CURL_AUX_LONG.contains(&flag) {
                 push_output_file(value, &mut auxiliary);
@@ -253,6 +279,19 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<String>) {
                 if ch == 'O' {
                     current.outputs.push(None);
                     continue;
+                }
+                if ch == 'w' {
+                    let rest: String = chars.collect();
+                    let value = if rest.is_empty() {
+                        consumes_next = true;
+                        raw_args.get(i + 1).cloned()
+                    } else {
+                        Some(rest)
+                    };
+                    if let Some(value) = value {
+                        extract_curl_write_out_outputs(&value, &mut auxiliary);
+                    }
+                    break;
                 }
                 if CURL_AUX_SHORT.contains(&ch) {
                     let rest: String = chars.collect();
@@ -542,20 +581,58 @@ fn scan_aria2c_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
 }
 
 fn has_unresolved_download_source(name: &str, raw_args: &[String]) -> bool {
-    raw_args.iter().any(|arg| {
+    use crate::network::{short_option_takes_arg, value_flags_for};
+    let value_flags = value_flags_for(name);
+    let input_option = matches!(name, "wget" | "wget2" | "aria2c");
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            return i + 1 < raw_args.len();
+        }
         if arg == "-" || !arg.starts_with('-') {
             return true;
         }
-        if matches!(name, "wget" | "wget2" | "aria2c") {
-            if arg == "-i" || arg == "--input-file" || arg.starts_with("--input-file=") {
+        if input_option
+            && (arg == "-i" || arg == "--input-file" || arg.starts_with("--input-file="))
+        {
+            return true;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.len() == 2 {
+            let ch = arg[1..].chars().next().unwrap();
+            if input_option && ch == 'i' {
                 return true;
             }
-            if arg.starts_with("-i") && arg.len() > 2 && !arg.starts_with("--") {
+            i += if short_option_takes_arg(name, ch) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        let mut chars = arg[1..].chars().peekable();
+        let mut consumes_next = false;
+        while let Some(ch) = chars.next() {
+            if input_option && ch == 'i' {
                 return true;
+            }
+            if short_option_takes_arg(name, ch) {
+                let rest: String = chars.collect();
+                consumes_next = rest.is_empty();
+                break;
             }
         }
-        false
-    })
+        i += if consumes_next { 2 } else { 1 };
+    }
+    false
 }
 
 pub(super) fn download_output_targets(name: &str, raw_args: &[String]) -> Vec<String> {
@@ -640,4 +717,100 @@ pub(super) fn download_output_targets(name: &str, raw_args: &[String]) -> Vec<St
         _ => {}
     }
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lower_to_intent, IntentProgram};
+    use abalone_syntax::{parse_script, ShellDialect};
+
+    fn lower(script: &str) -> IntentProgram {
+        let syntax = parse_script(script, ShellDialect::Sh).unwrap();
+        lower_to_intent(&syntax, ShellDialect::Sh)
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn curl_write_out_output_directives_emit_auxiliary_writes() {
+        let multiple =
+            lower("curl --write-out '%output{a.txt}%output{}%output{b.txt}' https://example.com");
+        let paths = multiple.intents[0].affected_paths();
+        assert!(paths.contains(&"a.txt".to_string()));
+        assert!(paths.contains(&"b.txt".to_string()));
+        assert!(!paths.contains(&".".to_string()));
+
+        for (script, expected) in [
+            (
+                "curl '--write-out=%output{c.txt}' https://example.com",
+                "c.txt",
+            ),
+            ("curl -s -w '%output{d.txt}' https://example.com", "d.txt"),
+            ("curl -sw '%output{e.txt}' https://example.com", "e.txt"),
+            ("curl -w'%output{f.txt}' https://example.com", "f.txt"),
+            (
+                "curl --write-out '%%output{ignored.txt}%output{g.txt}' https://example.com",
+                "g.txt",
+            ),
+        ] {
+            let lowered = lower(script);
+            let paths = lowered.intents[0].affected_paths();
+            assert!(paths.contains(&expected.to_string()), "{script}: {paths:?}");
+        }
+        let escaped = lower("curl --write-out '%%output{ignored.txt}' https://example.com");
+        assert!(!escaped.intents[0].has_file_write());
+    }
+
+    #[test]
+    fn wget_clustered_input_option_detection_respects_option_arity() {
+        for items in [
+            &["-qiurls.txt"][..],
+            &["-qi", "urls.txt"][..],
+            &["-q", "-i", "urls.txt"][..],
+            &["-iurls.txt"][..],
+        ] {
+            assert!(
+                has_unresolved_download_source("wget", &args(items)),
+                "{items:?}"
+            );
+        }
+        for items in [
+            &["-Oout"][..],
+            &["-Oout", "-q"][..],
+            &["-Oi"][..],
+            &["-qOout"][..],
+            &["-O", "-i"][..],
+            &["-q"][..],
+        ] {
+            assert!(
+                !has_unresolved_download_source("wget", &args(items)),
+                "{items:?}"
+            );
+        }
+        assert!(lower("wget -qiurls.txt").intents[0].has_file_write());
+    }
+
+    #[test]
+    fn curl_remote_filename_keeps_at_sign_after_authority() {
+        for (script, expected) in [
+            ("curl -O https://example.com/releases/file@v2", "file@v2"),
+            ("curl -O example.com/releases/file@v2", "file@v2"),
+            (
+                "curl -O https://user@example.com/releases/file@v2",
+                "file@v2",
+            ),
+            ("curl -O https://user@example.com/releases/file", "file"),
+        ] {
+            let lowered = lower(script);
+            let paths = lowered.intents[0].affected_paths();
+            assert!(paths.contains(&expected.to_string()), "{script}: {paths:?}");
+            assert!(!paths.contains(&"v2".to_string()), "{script}: {paths:?}");
+        }
+        let mut targets = Vec::new();
+        derive_download_target("example.com/releases/file@v2", &mut targets);
+        assert_eq!(targets, vec!["file@v2".to_string()]);
+    }
 }

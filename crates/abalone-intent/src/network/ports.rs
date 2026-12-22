@@ -1,5 +1,4 @@
 //! Port extraction, listener detection, and forwarding/publish parsing.
-use std::collections::HashSet;
 
 use super::options::{candidate_target_args, short_option_takes_arg, value_flags_for};
 use super::push_unique;
@@ -143,9 +142,9 @@ fn parse_port_value(value: &str) -> Option<u16> {
     parse_host_port(authority).1
 }
 
-fn parse_port_range(value: &str) -> Vec<u16> {
+fn parse_port_ranges(value: &str) -> Vec<(u16, u16)> {
     if let Ok(port) = value.parse::<u16>() {
-        return vec![port];
+        return vec![(port, port)];
     }
     let Some((start, end)) = value.split_once('-') else {
         return Vec::new();
@@ -156,7 +155,36 @@ fn parse_port_range(value: &str) -> Vec<u16> {
     if start > end || start == 0 {
         return Vec::new();
     }
-    (start..=end).collect()
+    vec![(start, end)]
+}
+
+fn merge_port_ranges(mut ranges: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if u32::from(start) <= u32::from(last.1).saturating_add(1) {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn expand_port_ranges(ranges: &[(u16, u16)]) -> Vec<u16> {
+    let total: usize = ranges
+        .iter()
+        .map(|(start, end)| usize::from(end - start) + 1)
+        .sum();
+    let mut ports = Vec::with_capacity(total);
+    for &(start, end) in ranges {
+        ports.extend(start..=end);
+    }
+    ports
 }
 
 fn short_port_flag(name: &str, ch: char) -> bool {
@@ -254,6 +282,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
 
     let mut specs = Vec::new();
     let mut publish_all = false;
+    let mut saw_publish = false;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         if arg == "--" {
@@ -266,12 +295,14 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
             continue;
         }
         if let Some(value) = arg.strip_prefix("-p=") {
+            saw_publish = true;
             specs.push(value.to_string());
             i += 1;
             continue;
         }
         if arg.starts_with("--") {
             if arg == "--publish" {
+                saw_publish = true;
                 if let Some(value) = raw_args.get(i + 1) {
                     specs.push(value.clone());
                 }
@@ -279,6 +310,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
                 continue;
             }
             if let Some(value) = arg.strip_prefix("--publish=") {
+                saw_publish = true;
                 specs.push(value.to_string());
                 i += 1;
                 continue;
@@ -307,6 +339,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
             while let Some(ch) = chars.next() {
                 match ch {
                     'p' => {
+                        saw_publish = true;
                         let rest: String = chars.collect();
                         if rest.is_empty() {
                             if let Some(value) = raw_args.get(i + 1) {
@@ -336,30 +369,26 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
         break;
     }
 
-    let mut bind_seen = HashSet::new();
-    let mut remote_seen = HashSet::new();
+    let mut bind_ranges = Vec::new();
+    let mut remote_ranges = Vec::new();
     for spec in specs {
         let spec = spec.split('/').next().unwrap_or(&spec);
         let fields = split_colon_fields(spec);
         if let Some(container) = fields.last() {
-            for port in parse_port_range(container) {
-                if remote_seen.insert(port) {
-                    publication.remote.push(port);
-                }
-            }
+            remote_ranges.extend(parse_port_ranges(container));
         }
         if fields.len() >= 2 {
             if let Some(host) = fields.get(fields.len() - 2) {
-                for port in parse_port_range(host) {
-                    if bind_seen.insert(port) {
-                        publication.bind.push(port);
-                    }
-                }
+                bind_ranges.extend(parse_port_ranges(host));
             }
         }
     }
-    publication.listen =
-        publish_all || !publication.remote.is_empty() || !publication.bind.is_empty();
+    publication.bind = expand_port_ranges(&merge_port_ranges(bind_ranges));
+    publication.remote = expand_port_ranges(&merge_port_ranges(remote_ranges));
+    publication.listen = publish_all
+        || saw_publish
+        || !publication.remote.is_empty()
+        || !publication.bind.is_empty();
     publication
 }
 
@@ -474,6 +503,13 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
         if arg.starts_with('-') && arg != "-" {
             if arg.len() == 2 {
                 let ch = arg[1..].chars().next().unwrap();
+                if ch == 'o' {
+                    if let Some(spec) = raw_args.get(i + 1) {
+                        apply_ssh_option(spec, &mut bind, &mut remote, &mut hosts);
+                    }
+                    i += 2;
+                    continue;
+                }
                 if matches!(ch, 'L' | 'R' | 'D') {
                     if let Some(spec) = raw_args.get(i + 1) {
                         apply_ssh_forward(ch, spec, &mut bind, &mut remote, &mut hosts);
@@ -491,6 +527,18 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
             let mut chars = arg[1..].chars().peekable();
             let mut consumes_next = false;
             while let Some(ch) = chars.next() {
+                if ch == 'o' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        if let Some(spec) = raw_args.get(i + 1) {
+                            apply_ssh_option(spec, &mut bind, &mut remote, &mut hosts);
+                        }
+                    } else {
+                        apply_ssh_option(&rest, &mut bind, &mut remote, &mut hosts);
+                    }
+                    break;
+                }
                 if matches!(ch, 'L' | 'R' | 'D') {
                     let rest: String = chars.collect();
                     if rest.is_empty() {
@@ -515,6 +563,67 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
         i += 1;
     }
     (bind, remote, hosts)
+}
+
+fn split_ssh_option(spec: &str) -> Option<(&str, &str)> {
+    let spec = spec.trim();
+    if let Some((key, value)) = spec.split_once('=') {
+        return Some((key.trim(), value.trim()));
+    }
+    let split_at = spec.find(char::is_whitespace)?;
+    let key = spec[..split_at].trim();
+    let value = spec[split_at..].trim();
+    if key.is_empty() || value.is_empty() {
+        return None;
+    }
+    Some((key, value))
+}
+
+fn ssh_option_is_forward(spec: &str) -> bool {
+    split_ssh_option(spec)
+        .map(|(key, _)| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "localforward" | "remoteforward" | "dynamicforward"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn apply_ssh_option(
+    spec: &str,
+    bind: &mut Vec<u16>,
+    remote: &mut Vec<u16>,
+    hosts: &mut Vec<String>,
+) {
+    let Some((key, value)) = split_ssh_option(spec) else {
+        return;
+    };
+    match key.to_ascii_lowercase().as_str() {
+        "localforward" | "remoteforward" => {
+            let mut parts = value.split_whitespace();
+            let Some(listen) = parts.next() else {
+                return;
+            };
+            let combined = match parts.next() {
+                Some(destination) => format!("{listen}:{destination}"),
+                None if listen.contains(':') => listen.to_string(),
+                None => return,
+            };
+            let option = if key.eq_ignore_ascii_case("localforward") {
+                'L'
+            } else {
+                'R'
+            };
+            apply_ssh_forward(option, &combined, bind, remote, hosts);
+        }
+        "dynamicforward" => {
+            if let Some(listen) = value.split_whitespace().next() {
+                apply_ssh_forward('D', listen, bind, remote, hosts);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn apply_ssh_forward(
@@ -543,9 +652,11 @@ fn apply_ssh_forward(
     } else if fields.len() == 2 {
         if let Ok(port) = fields[0].parse::<u16>() {
             push_unique(bind, port);
-        }
-        if let Ok(port) = fields[1].parse::<u16>() {
-            push_unique(remote, port);
+            if let Ok(port) = fields[1].parse::<u16>() {
+                push_unique(remote, port);
+            }
+        } else if let Ok(port) = fields[1].parse::<u16>() {
+            push_unique(bind, port);
         }
     } else if fields.len() == 1 {
         if let Ok(port) = fields[0].parse::<u16>() {
@@ -561,7 +672,13 @@ pub(super) fn extract_ports(
     name: &str,
     listen: bool,
 ) -> Vec<u16> {
-    let candidates = candidate_target_args(name, raw_args);
+    let git_operands;
+    let candidates: Vec<&str> = if name == "git" {
+        git_operands = super::git_remote_operands(raw_args);
+        git_operands.iter().map(String::as_str).collect()
+    } else {
+        candidate_target_args(name, raw_args)
+    };
     let value_flags = value_flags_for(name);
     let mut ports = Vec::new();
     let mut push_port = |port: u16| {
@@ -678,13 +795,17 @@ pub(super) fn extract_ports(
             }
         }
         if has_port_flag {
-            let first_segment = arg.split(':').next().unwrap_or(arg);
+            let authority_end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
+            let authority = &arg[..authority_end];
+            let first_segment = authority.split(':').next().unwrap_or(authority);
             if let Ok(port) = first_segment.parse::<u16>() {
                 push_port(port);
                 continue;
             }
         }
-        let (_, port) = parse_host_port(arg);
+        let authority_end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
+        let authority = &arg[..authority_end];
+        let (_, port) = parse_host_port(authority);
         if let Some(port) = port {
             push_port(port);
         }
@@ -793,6 +914,15 @@ fn ssh_has_forward(raw_args: &[String]) -> bool {
         if arg.starts_with('-') && arg != "-" {
             if arg.len() == 2 {
                 let ch = arg[1..].chars().next().unwrap();
+                if ch == 'o' {
+                    if let Some(spec) = raw_args.get(i + 1) {
+                        if ssh_option_is_forward(spec) {
+                            return true;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
                 if matches!(ch, 'L' | 'R' | 'D') {
                     return true;
                 }
@@ -805,7 +935,21 @@ fn ssh_has_forward(raw_args: &[String]) -> bool {
             }
             let mut chars = arg[1..].chars().peekable();
             let mut consumes_next = false;
+            let mut found = false;
             while let Some(ch) = chars.next() {
+                if ch == 'o' {
+                    let rest: String = chars.collect();
+                    let spec = if rest.is_empty() {
+                        consumes_next = true;
+                        raw_args.get(i + 1).map(String::as_str)
+                    } else {
+                        Some(rest.as_str())
+                    };
+                    if spec.is_some_and(ssh_option_is_forward) {
+                        found = true;
+                    }
+                    break;
+                }
                 if matches!(ch, 'L' | 'R' | 'D') {
                     return true;
                 }
@@ -814,6 +958,9 @@ fn ssh_has_forward(raw_args: &[String]) -> bool {
                     consumes_next = rest.is_empty();
                     break;
                 }
+            }
+            if found {
+                return true;
             }
             i += if consumes_next { 2 } else { 1 };
             continue;

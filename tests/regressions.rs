@@ -1723,3 +1723,225 @@ fn review7_static_quote_and_continuation_rows() {
         );
     }
 }
+
+#[test]
+fn review8_parser_network_credentials_and_options_rows() {
+    // ANSI-C NUL truncates the word; non-ASCII byte escapes are rejected.
+    let nul_word = parse_script(r#"echo $'abc\0def'"#, ShellDialect::Sh).unwrap();
+    let json = nul_word.canonical_serialize();
+    assert!(json.contains("abc"));
+    assert!(!json.contains("def"));
+    assert!(parse_script(r#"echo $'a\xffb'"#, ShellDialect::Sh).is_err());
+    assert!(parse_script(r#"echo $'a\377b'"#, ShellDialect::Sh).is_err());
+
+    // Line continuations between `$` and command/arithmetic substitutions.
+    let continued_sub = parse_script("echo $\\\n(echo hi)", ShellDialect::Sh).unwrap();
+    assert!(continued_sub
+        .collect_dynamic_expressions()
+        .iter()
+        .any(|expr| matches!(expr.kind, DynamicKind::CommandSubstitution)));
+    let continued_arith = parse_script("echo $\\\n((1 + 2))", ShellDialect::Sh).unwrap();
+    assert!(continued_arith
+        .collect_dynamic_expressions()
+        .iter()
+        .any(|expr| matches!(expr.kind, DynamicKind::ArithmeticExpansion { .. })));
+
+    // Heredoc continuations: unquoted delimiter/body and closing delimiter join logically.
+    assert!(parse_script("cat <<E\\\nOF\nhi\nEOF\n", ShellDialect::Sh).is_ok());
+    assert!(parse_script("cat <<EOF\nhi\nEO\\\nF\n", ShellDialect::Sh).is_ok());
+    assert!(parse_script("cat <<'EOF'\na\\\nb\nEOF\n", ShellDialect::Sh).is_ok());
+    assert!(parse_script("cat <<EOF\na\\\nb\nEOF\n", ShellDialect::Sh).is_ok());
+
+    // OpenSSL -k/-K password operands do not enter paths or actions.
+    for flag in ["-k", "-K"] {
+        let secret = ["sec", "ret"].concat();
+        let script = format!("openssl enc {flag} {secret} -in in.txt -out out.enc");
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_file_write(), "{script}");
+        assert!(!cmd.affected_paths().contains(&secret), "{script}");
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains(&secret), "{script}: {actions}");
+    }
+
+    // Launchers drop ProcessControl so delegated credentials do not leak through actions.
+    let token = ["tok", "en.value"].concat();
+    let launcher_script = format!("nohup curl -u {token} https://example.com");
+    let launcher = lower(&launcher_script, ShellDialect::Sh);
+    let cmd = &launcher.intents[0];
+    assert!(!cmd
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ProcessControl { .. })));
+    let engine = Abalone::from_cedar_policy("permit(principal, action, resource);").unwrap();
+    let eval = engine.evaluate(&launcher_script, ShellDialect::Sh).unwrap();
+    let actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!actions.contains(&token), "{actions}");
+
+    // Git option arity: --server-option operands are not remote targets; only clone -u overrides.
+    let git_server_opt = lower(
+        "git clone --server-option https://blocked.example:8443 https://repo.example/project",
+        ShellDialect::Sh,
+    );
+    let cmd = &git_server_opt.intents[0];
+    assert!(!cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(!cmd.affected_ports().contains(&8443));
+    assert!(cmd.network_domains().contains(&"repo.example".to_string()));
+
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let no_exec_engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    for script in [
+        "git status -uno",
+        "git push -u origin main",
+        "git fetch -u origin",
+    ] {
+        assert!(
+            no_exec_engine
+                .check(script, ShellDialect::Sh)
+                .unwrap()
+                .allowed,
+            "{script}"
+        );
+    }
+    for script in [
+        "git clone --config core.sshCommand=echo https://example.com/repo.git",
+        "git clone -u /tmp/up https://example.com/repo.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert_eq!(
+            lowered.intents[0].primary_intent_name(),
+            "arbitrary_exec",
+            "{script}"
+        );
+        assert!(
+            !no_exec_engine
+                .check(script, ShellDialect::Sh)
+                .unwrap()
+                .allowed,
+            "{script}"
+        );
+    }
+
+    // SSH config forwarding options and listener-only reverse forwards.
+    let local_fwd = lower(
+        "ssh -o LocalForward=8080:internal.example:80 bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &local_fwd.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports.contains(&8080)
+    )));
+    assert!(cmd
+        .network_domains()
+        .contains(&"internal.example".to_string()));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&80)
+    )));
+    let dynamic_fwd = lower(
+        "ssh -o DynamicForward=1080 bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &dynamic_fwd.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports.contains(&1080)
+    )));
+    let remote_fwd = lower(
+        "ssh -o 'RemoteForward=9000 local.example:9000' bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &remote_fwd.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports.contains(&9000)
+    )));
+    assert!(cmd.network_domains().contains(&"local.example".to_string()));
+
+    let reverse_bind = lower("ssh -R 127.0.0.1:8080 bastion.example", ShellDialect::Sh);
+    let cmd = &reverse_bind.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(!cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&8080)
+    )));
+
+    // Port extraction ignores query ports outside the authority.
+    for script in [
+        "curl example.com/path?next=other:8443",
+        "curl https://example.com/path?next=other:8443",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(
+            !lowered.intents[0].affected_ports().contains(&8443),
+            "{script}"
+        );
+    }
+
+    // Docker unresolved and repeated ranges still listen and merge before expansion.
+    let docker_unresolved = lower("docker run -p \"$PORTS\" nginx", ShellDialect::Sh);
+    assert!(docker_unresolved.intents[0].has_network_listen());
+    let repeated = format!("docker run {} nginx", "-p 1-65535:1-65535 ".repeat(8));
+    let docker_repeated = lower(&repeated, ShellDialect::Sh);
+    let ports = docker_repeated.intents[0].affected_ports();
+    assert_eq!(ports.len(), 65535);
+    assert!(ports.contains(&1));
+    assert!(ports.contains(&65535));
+
+    // Curl connection overrides expose actual endpoints and ports; write-out creates files.
+    let connect_to = lower(
+        "curl --connect-to example.com:443:blocked.example:8443 https://example.com",
+        ShellDialect::Sh,
+    );
+    let cmd = &connect_to.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+    let resolve = lower(
+        "curl --resolve allowed.example:443:blocked.example https://allowed.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &resolve.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.affected_ports().contains(&443));
+    let writeout = lower(
+        "curl -w '%output{out.txt}' https://example.com/",
+        ShellDialect::Sh,
+    );
+    assert!(writeout.intents[0].has_file_write());
+    assert!(writeout.intents[0]
+        .affected_paths()
+        .contains(&"out.txt".to_string()));
+
+    // Clustered wget input option remains an unresolved download; filename keeps path @.
+    let wget_cluster = lower("wget -qiurls.txt", ShellDialect::Sh);
+    assert!(wget_cluster.intents[0].has_file_write());
+    let curl_at = lower(
+        "curl -O https://example.com/releases/file@v2",
+        ShellDialect::Sh,
+    );
+    let paths = curl_at.intents[0].affected_paths();
+    assert!(paths.contains(&"file@v2".to_string()));
+    assert!(!paths.contains(&"v2".to_string()));
+}
