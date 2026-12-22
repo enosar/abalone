@@ -1058,7 +1058,10 @@ pub(crate) fn analyze_network(
         for endpoint in curl_explicit_endpoints(raw_args) {
             let normalized = normalize_curl_url(&endpoint.value);
             let parsed = normalized.as_deref().unwrap_or(&endpoint.value);
-            let (host, explicit_port) = if has_url_scheme(parsed) {
+            let (host, explicit_port) = if let Some(host) = curl_schemeless_empty_port_host(parsed)
+            {
+                (Some(host), None)
+            } else if has_url_scheme(parsed) {
                 parse_url_host_port(parsed).map_or((None, None), |(host, port)| (Some(host), port))
             } else if has_userinfo_prefix(parsed) {
                 userinfo_authority(parsed)
@@ -1298,6 +1301,16 @@ pub(crate) fn analyze_network(
                     || parse_ip_literal(arg).is_some()
                 {
                     continue;
+                }
+                if name == "curl" {
+                    if let Some(host) = curl_schemeless_empty_port_host(arg) {
+                        collector.add_target(arg);
+                        collector.add_host(&host);
+                        if let Some(port) = bare_url_port(name, default_port, proto_default) {
+                            collector.add_port(port);
+                        }
+                        continue;
+                    }
                 }
                 let end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
                 let authority = &arg[..end];

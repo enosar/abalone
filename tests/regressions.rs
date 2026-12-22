@@ -7683,3 +7683,77 @@ fn review53_settled_destinations_ansi_c_and_resolver_placeholder_commas() {
     assert!(action.contains("report@local"), "{action}");
     assert!(!action.contains("files.example://local"), "{action}");
 }
+
+#[test]
+fn review54_overlimit_templates_positional_proxy_and_local_at_display() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.domains.contains("repo.example") };
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+
+    // Over-limit template scheme still redacts credentials and query markers.
+    let transforms = format!("{},trim", "trim,".repeat(80));
+    let script = format!(
+        "curl -o 'http{{{{S:{transforms}}}}}://alice:SECRET@files.example/report?token=TAG' https://example.org/"
+    );
+    let lowered = lower(&script, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    assert!(cmd.affected_paths().iter().any(|p| p.contains("http{{S:")));
+    for effect in &cmd.effects {
+        let description = effect.describe();
+        for token in ["SECRET", "alice", "TAG", "token="] {
+            assert!(!description.contains(token), "{description}");
+        }
+    }
+    let eval = engine.evaluate(&script, ShellDialect::Sh).unwrap();
+    for action in &eval.all_actions {
+        for token in ["SECRET", "alice", "TAG", "token="] {
+            assert!(!action.contains(token), "{action}");
+        }
+    }
+
+    // Positional, `--`, and proxy scheme-less empty-port destinations keep domains.
+    for script in [
+        "curl --proto-default https repo.example:/archive/report",
+        "curl --proto-default https -- repo.example:/archive/report",
+        "curl --proxy repo.example:/proxy --url https://origin.example",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"repo.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        let checked = engine.check(script, ShellDialect::Sh).unwrap();
+        assert!(!checked.allowed, "{script}");
+    }
+
+    // Literal @ filenames after empty-port authorities stay intact in display.
+    for script in [
+        "curl -o 'https://files.example:/report@local' https://example.org",
+        "curl -o 'https://localhost:/report@local' https://example.org",
+        "curl --proto-default https --url 'repo.example:/report@local' https://example.org",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let actions = format!(
+            "{:?}",
+            lowered.intents[0]
+                .effects
+                .iter()
+                .map(|e| e.describe())
+                .collect::<Vec<_>>()
+        );
+        assert!(!actions.contains("example://local"), "{script}: {actions}");
+        assert!(
+            !actions.contains("localhost://local"),
+            "{script}: {actions}"
+        );
+        assert!(
+            !actions.contains("repo.example://local"),
+            "{script}: {actions}"
+        );
+    }
+}

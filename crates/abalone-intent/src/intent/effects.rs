@@ -195,6 +195,12 @@ impl Effect {
     }
 }
 
+fn scheme_looks_like_host(scheme: &str) -> bool {
+    scheme.contains('.')
+        || scheme.eq_ignore_ascii_case("localhost")
+        || scheme.parse::<std::net::IpAddr>().is_ok()
+}
+
 /// Split a network URL into its scheme and the authority/path remainder,
 /// normalizing curl's accepted one- and three-slash separators to the
 /// canonical `scheme://` form. Returns `None` for non-URL inputs.
@@ -255,6 +261,13 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
         return None;
     }
     let after_colon = &raw[colon + 1..];
+    if !template_scheme
+        && scheme_looks_like_host(scheme)
+        && after_colon.starts_with('/')
+        && !after_colon.starts_with("//")
+    {
+        return None;
+    }
     if template_scheme {
         let slashes = after_colon.bytes().take_while(|&byte| byte == b'/').count();
         let rest = match slashes {
@@ -310,51 +323,80 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
     without_query.to_string()
 }
 
-fn skip_placeholder(raw: &str, start: usize, limit: usize) -> Option<usize> {
+fn placeholder_end_map(raw: &str) -> Vec<Option<usize>> {
     let bytes = raw.as_bytes();
-    let mut index = start;
-    let mut depth = 0usize;
-    while index < bytes.len() && index < limit {
-        if matches!(bytes[index], b'/' | b'?' | b'#') {
-            return None;
-        }
+    let mut ends = vec![None; bytes.len()];
+    if !raw.contains("{{") {
+        return ends;
+    }
+    let mut stack = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
         if bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{') {
-            depth += 1;
+            stack.push(index);
             index += 2;
             continue;
         }
-        if bytes[index] == b'}' && bytes.get(index + 1) == Some(&b'}') && depth > 0 {
-            depth -= 1;
-            index += 2;
-            if depth == 0 {
-                return Some(index);
+        if bytes[index] == b'}' && bytes.get(index + 1) == Some(&b'}') {
+            if let Some(open) = stack.pop() {
+                ends[open] = Some(index + 2);
             }
+            index += 2;
             continue;
         }
         index += 1;
     }
-    None
+    ends
 }
 
-const URL_SCHEME_SCAN_LIMIT: usize = 256;
+fn boundary_prefix(raw: &str) -> Vec<usize> {
+    let bytes = raw.as_bytes();
+    let mut prefix = Vec::with_capacity(bytes.len() + 1);
+    prefix.push(0usize);
+    for &byte in bytes {
+        prefix.push(
+            prefix.last().copied().unwrap_or(0) + usize::from(matches!(byte, b'/' | b'?' | b'#')),
+        );
+    }
+    prefix
+}
+
+fn valid_placeholder_end(
+    raw: &str,
+    ends: &[Option<usize>],
+    prefix: &[usize],
+    start: usize,
+) -> Option<usize> {
+    let end = ends.get(start).copied().flatten()?;
+    if raw.len() < end
+        || prefix.get(end).copied().unwrap_or(0) > prefix.get(start).copied().unwrap_or(0)
+    {
+        return None;
+    }
+    Some(end)
+}
 
 /// Recognize a URL-like scheme at `start`, returning the scheme colon index and
 /// the first authority byte after one-to-three slash separators. `file` schemes
 /// and one-character ordinary schemes (Windows drive prefixes) are excluded.
-fn embedded_url_start(raw: &str, start: usize) -> Option<(usize, usize)> {
+fn embedded_url_start(
+    raw: &str,
+    start: usize,
+    ends: &[Option<usize>],
+    prefix: &[usize],
+) -> Option<(usize, usize)> {
     let bytes = raw.as_bytes();
     if start >= bytes.len() {
         return None;
     }
-    let limit = start.saturating_add(URL_SCHEME_SCAN_LIMIT).min(bytes.len());
     let mut index = start;
     let mut has_placeholder = false;
     let mut seen_alpha = false;
     let mut ordinary_len = 0usize;
-    while index < limit && index < bytes.len() {
+    while index < bytes.len() {
         let byte = bytes[index];
         if byte == b'{' && bytes.get(index + 1) == Some(&b'{') {
-            index = skip_placeholder(raw, index, limit)?;
+            index = valid_placeholder_end(raw, ends, prefix, index)?;
             has_placeholder = true;
             seen_alpha = true;
             continue;
@@ -400,12 +442,17 @@ fn embedded_url_start(raw: &str, start: usize) -> Option<(usize, usize)> {
 /// pass. Structured targets are unchanged; only display strings use this.
 pub(super) fn sanitize_file_target(raw: &str) -> String {
     let bytes = raw.as_bytes();
+    let ends = placeholder_end_map(raw);
+    let prefix = if ends.iter().any(Option::is_some) {
+        boundary_prefix(raw)
+    } else {
+        Vec::new()
+    };
     let mut output: Option<String> = None;
     let mut last_copy = 0usize;
     let mut index = 0usize;
     let mut at_boundary = true;
     let mut saw_url = false;
-    let mut unmatched_placeholder = false;
     while index < bytes.len() {
         let byte = bytes[index];
         if saw_url && (byte == b'?' || byte == b'#') {
@@ -415,11 +462,13 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
             return output.unwrap_or_else(|| raw[..index].to_string());
         }
         if at_boundary {
-            if let Some((colon, rest_start)) = embedded_url_start(raw, index) {
-                if let Some((nested_colon, nested_rest)) = embedded_url_start(raw, rest_start) {
+            if let Some((colon, rest_start)) = embedded_url_start(raw, index, &ends, &prefix) {
+                if let Some((nested_colon, nested_rest)) =
+                    embedded_url_start(raw, rest_start, &ends, &prefix)
+                {
                     let nested_scheme = &raw[rest_start..nested_colon];
                     let nested_slashes = nested_rest - nested_colon - 1;
-                    if !(nested_scheme.contains('.') && nested_slashes == 1) {
+                    if !(scheme_looks_like_host(nested_scheme) && nested_slashes == 1) {
                         index = rest_start;
                         at_boundary = true;
                         continue;
@@ -448,16 +497,12 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 continue;
             }
         }
-        if byte == b'{' && bytes.get(index + 1) == Some(&b'{') && !unmatched_placeholder {
-            if let Some(end) = skip_placeholder(raw, index, bytes.len()) {
+        if byte == b'{' && bytes.get(index + 1) == Some(&b'{') {
+            if let Some(end) = valid_placeholder_end(raw, &ends, &prefix, index) {
                 index = end;
                 at_boundary = false;
                 continue;
             }
-            unmatched_placeholder = true;
-            index += 1;
-            at_boundary = false;
-            continue;
         }
         at_boundary = byte == b'/';
         index += 1;
