@@ -1246,6 +1246,10 @@ pub(crate) fn analyze_network(
                 }
                 continue;
             }
+            if is_dynamic_target_text(arg) {
+                collector.add_target(arg);
+                continue;
+            }
             collector.add_host_port(arg);
         }
     }

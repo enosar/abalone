@@ -83,7 +83,8 @@ pub(super) fn rewrite_output_targets(
                 }
             }
         }
-        "flake8" | "pylint" | "mypy" | "bandit" | "checkov" | "tfsec" | "tflint" => {
+        "flake8" | "pylint" | "mypy" | "bandit" | "checkov" | "tfsec" | "tflint"
+        | "ansible-lint" | "infracost" => {
             let options: &[&str] = match name {
                 "flake8" | "tflint" => &["--output-file"],
                 "pylint" => &["--output"],
@@ -104,8 +105,21 @@ pub(super) fn rewrite_output_targets(
                 "bandit" => &["--output"],
                 "checkov" => &["--output-file-path"],
                 "tfsec" => &["--out"],
+                "ansible-lint" => &["--sarif-file"],
+                "infracost" => &["--out-file"],
                 _ => &[],
             };
+            if name == "ansible-lint"
+                && raw_args
+                    .iter()
+                    .any(|arg| arg == "--fix" || arg.starts_with("--fix="))
+            {
+                for target in positional {
+                    if !target.starts_with('-') || target == "-" {
+                        push_unique_string(&mut targets, &mut targets_seen, target);
+                    }
+                }
+            }
             let short_output = name == "bandit";
             let literal_dash = matches!(name, "mypy" | "flake8" | "pylint");
             let mut i = 0usize;

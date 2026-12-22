@@ -392,7 +392,15 @@ pub(super) fn classify_intents(
 
     let filtered_positional = if matches!(
         name,
-        "gpg" | "gpg2" | "openssl" | "ssh-keygen" | "ansible-vault" | "poetry" | "uv"
+        "gpg"
+            | "gpg2"
+            | "openssl"
+            | "ssh-keygen"
+            | "ansible-vault"
+            | "poetry"
+            | "uv"
+            | "checkov"
+            | "npm"
     ) {
         strip_sensitive_operands(name, raw_args, positional)
     } else {
@@ -432,6 +440,12 @@ pub(super) fn classify_intents(
         Some(Vec::new())
     } else if name == "uv" && uv_publish_mode(raw_args) {
         Some(uv_publish_network_args(raw_args))
+    } else if name == "uv" && uv_auth_mode(raw_args) {
+        Some(uv_filtered_raw_args(raw_args))
+    } else if name == "checkov" {
+        Some(strip_checkov_sensitive_raw_args(raw_args))
+    } else if name == "npm" {
+        Some(strip_npm_sensitive_raw_args(raw_args))
     } else {
         None
     };
@@ -1179,7 +1193,12 @@ fn uv_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
             let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
             if matches!(
                 flag,
-                "-C" | "--directory" | "--project" | "--cache-dir" | "--config-file"
+                "-C" | "--directory"
+                    | "--project"
+                    | "--cache-dir"
+                    | "--config-file"
+                    | "--color"
+                    | "--allow-insecure-host"
             ) && !arg.contains('=')
             {
                 index += 2;
@@ -1201,26 +1220,46 @@ fn uv_publish_mode(raw_args: &[String]) -> bool {
     uv_subcommand(raw_args).as_deref() == Some("publish")
 }
 
-fn uv_publish_network_args(raw_args: &[String]) -> Vec<String> {
+fn uv_auth_mode(raw_args: &[String]) -> bool {
+    uv_subcommand(raw_args).as_deref() == Some("auth")
+}
+
+fn uv_credential_mode(raw_args: &[String]) -> bool {
+    uv_publish_mode(raw_args) || uv_auth_mode(raw_args)
+}
+
+fn uv_filtered_raw_args(raw_args: &[String]) -> Vec<String> {
     let mut filtered = Vec::new();
     let mut index = 0usize;
     while index < raw_args.len() {
         let arg = &raw_args[index];
         if arg == "--" {
+            filtered.extend(raw_args[index + 1..].iter().cloned());
             break;
         }
-        if matches!(arg.as_str(), "--publish-url" | "--index" | "--check-url") {
-            filtered.push(arg.clone());
-            if let Some(value) = raw_args.get(index + 1) {
-                filtered.push(value.clone());
-            }
+        let (flag, inline) = if arg.starts_with('-') && arg != "-" {
+            arg.split_once('=')
+                .map_or((arg.as_str(), false), |(flag, _)| (flag, true))
+        } else {
+            ("", false)
+        };
+        if matches!(
+            flag,
+            "--token" | "-t" | "--password" | "-p" | "--username" | "-u"
+        ) && !inline
+        {
             index += 2;
             continue;
         }
-        if ["--publish-url=", "--index=", "--check-url="]
-            .iter()
-            .any(|prefix| arg.starts_with(prefix))
+        if matches!(
+            flag,
+            "--token" | "-t" | "--password" | "-p" | "--username" | "-u"
+        ) && inline
         {
+            index += 1;
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" || (arg.starts_with("--") && !inline) {
             filtered.push(arg.clone());
         }
         index += 1;
@@ -1228,8 +1267,37 @@ fn uv_publish_network_args(raw_args: &[String]) -> Vec<String> {
     filtered
 }
 
+fn uv_publish_network_args(raw_args: &[String]) -> Vec<String> {
+    // Preserve explicit endpoint values, including inline `--publish-url=...`
+    // forms converted to standalone value tokens.
+    let mut endpoints = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if matches!(arg.as_str(), "--publish-url" | "--index" | "--check-url") {
+            if let Some(value) = raw_args.get(index + 1) {
+                if !value.starts_with('-') || value == "-" {
+                    endpoints.push(value.clone());
+                }
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = ["--publish-url=", "--index=", "--check-url="]
+            .iter()
+            .find_map(|prefix| arg.strip_prefix(prefix))
+        {
+            if !value.is_empty() {
+                endpoints.push(value.to_string());
+            }
+        }
+        index += 1;
+    }
+    endpoints
+}
+
 fn strip_uv_sensitive_operands(raw_args: &[String]) -> Vec<String> {
-    let publish = uv_publish_mode(raw_args);
+    let credential_mode = uv_credential_mode(raw_args);
     let mut filtered = Vec::new();
     let mut index = 0usize;
     while index < raw_args.len() {
@@ -1242,11 +1310,12 @@ fn strip_uv_sensitive_operands(raw_args: &[String]) -> Vec<String> {
             let (flag, inline) = arg
                 .split_once('=')
                 .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
-            if publish && matches!(flag, "--token" | "--password" | "--username") && !inline {
+            if credential_mode && matches!(flag, "--token" | "--password" | "--username") && !inline
+            {
                 index += 2;
                 continue;
             }
-            if publish && !arg.starts_with("--") && arg.len() > 1 {
+            if credential_mode && !arg.starts_with("--") && arg.len() > 1 {
                 let short = &arg[1..];
                 let mut consumes_next = false;
                 for (offset, ch) in short.char_indices() {
@@ -1270,6 +1339,48 @@ fn strip_uv_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     filtered
 }
 
+fn strip_checkov_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            filtered.extend(raw_args[index + 1..].iter().cloned());
+            break;
+        }
+        let (flag, inline) = if arg.starts_with('-') && arg != "-" {
+            arg.split_once('=')
+                .map_or((arg.as_str(), false), |(flag, _)| (flag, true))
+        } else {
+            ("", false)
+        };
+        if flag == "--bc-api-key" {
+            index += if inline { 1 } else { 2 };
+            continue;
+        }
+        filtered.push(arg.clone());
+        index += 1;
+    }
+    filtered
+}
+
+fn strip_checkov_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let filtered = strip_checkov_sensitive_raw_args(raw_args);
+    non_option_operands(&filtered)
+}
+
+fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+    raw_args
+        .iter()
+        .filter(|arg| !arg.to_ascii_lowercase().contains("_authtoken"))
+        .cloned()
+        .collect()
+}
+
+fn strip_npm_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let filtered = strip_npm_sensitive_raw_args(raw_args);
+    non_option_operands(&filtered)
+}
 fn pylint_init_hook(raw_args: &[String]) -> bool {
     raw_args.iter().any(|arg| arg.starts_with("--init-h"))
 }
@@ -1358,6 +1469,12 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
     }
     if name == "uv" {
         return strip_uv_sensitive_operands(raw_args);
+    }
+    if name == "checkov" {
+        return strip_checkov_sensitive_operands(raw_args);
+    }
+    if name == "npm" {
+        return strip_npm_sensitive_operands(raw_args);
     }
     let sensitive: &[&str] = match name {
         "gpg" | "gpg2" => &[

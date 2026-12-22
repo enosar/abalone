@@ -8486,3 +8486,76 @@ fn review60_ansible_vault_network_poetry_global_and_mypy_reports() {
         );
     }
 }
+
+#[test]
+fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
+    let uv_inline = lower(
+        "uv --color never publish --publish-url=https://blocked.example/upload --token https://example.org/TOKENMARKER",
+        ShellDialect::Sh,
+    );
+    let cmd = &uv_inline.intents[0];
+    assert!(
+        cmd.network_domains()
+            .contains(&"blocked.example".to_string()),
+        "{:?}",
+        cmd.network_domains()
+    );
+    assert!(
+        !cmd.network_targets()
+            .iter()
+            .any(|t| t.contains("TOKENMARKER")),
+        "{:?}",
+        cmd.network_targets()
+    );
+    assert!(!cmd.describe_actions().join(" ").contains("TOKENMARKER"));
+
+    let uv_dynamic = lower(
+        "uv publish --publish-url=\"$URL\" --token TOKENMARKER",
+        ShellDialect::Sh,
+    );
+    let cmd = &uv_dynamic.intents[0];
+    assert!(cmd.has_unknown(), "{:?}", cmd.effects);
+    assert!(!cmd.describe_actions().join(" ").contains("TOKENMARKER"));
+
+    for script in [
+        "uv auth login registry.example --token TOKENMARKER",
+        "uv --color never publish --token TOKENMARKER",
+        "checkov --bc-api-key KEYMARKER -d src",
+        "npm config set //registry.npmjs.org/:_authToken=TOKENMARKER",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains("MARKER"), "{script}: {actions}");
+        assert!(
+            !cmd.affected_paths().iter().any(|p| p.contains("MARKER")),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+        assert!(
+            !cmd.network_targets().iter().any(|t| t.contains("MARKER")),
+            "{script}: {:?}",
+            cmd.network_targets()
+        );
+    }
+
+    for (script, target) in [
+        ("ansible-lint --fix playbook.yml", "playbook.yml"),
+        (
+            "ansible-lint --sarif-file report.sarif playbook.yml",
+            "report.sarif",
+        ),
+        ("infracost --out-file cost.json", "cost.json"),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.intents.iter().any(|intent| matches!(
+                intent,
+                IntentKind::WriteFiles { targets, .. } if targets.contains(&target.to_string())
+            )),
+            "{script}: {:?}",
+            cmd.intents
+        );
+    }
+}
