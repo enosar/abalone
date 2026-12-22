@@ -8671,6 +8671,13 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
         ("ansible-lint --fix --sarif-file report.sarif", "."),
         ("ansible-lint --fix -p first.yml second.yml", "first.yml"),
         ("ansible-lint --fix -f json", "."),
+        ("ansible-lint --fix --skip-list name", "."),
+        ("ansible-lint --fix --tags foo", "."),
+        ("ansible-lint --fix --warn-list bar", "."),
+        (
+            "ansible-lint --generate-ignore playbook.yml",
+            ".ansible-lint-ignore",
+        ),
         ("bandit -qo report.json src.py", "report.json"),
         ("bandit -i -o report.json src.py", "report.json"),
         ("bandit -xdemo --output=report.json src.py", "report.json"),

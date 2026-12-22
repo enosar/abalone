@@ -109,6 +109,9 @@ pub(super) fn rewrite_output_targets(
                 "infracost" => &["--out-file"],
                 _ => &[],
             };
+            if name == "ansible-lint" && raw_args.iter().any(|arg| arg == "--generate-ignore") {
+                push_unique_string(&mut targets, &mut targets_seen, ".ansible-lint-ignore");
+            }
             if name == "ansible-lint"
                 && raw_args
                     .iter()
@@ -137,6 +140,9 @@ pub(super) fn rewrite_output_targets(
                             | "--project-dir"
                             | "--format"
                             | "-f"
+                            | "--skip-list"
+                            | "--tags"
+                            | "--warn-list"
                     ) {
                         i += if arg.contains('=') { 1 } else { 2 };
                         continue;
