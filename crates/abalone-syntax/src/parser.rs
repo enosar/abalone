@@ -1078,9 +1078,18 @@ fn queue_heredoc(
     pending_heredocs: &mut Vec<(usize, String, bool, bool)>,
 ) -> Result<usize, ParseError> {
     let bytes = input.as_bytes();
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        charge_parse_work(1)?;
-        i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' => {
+                charge_parse_work(1)?;
+                i += 1;
+            }
+            b'\\' if bytes.get(i + 1) == Some(&b'\n') => {
+                charge_parse_work(1)?;
+                i += 2;
+            }
+            _ => break,
+        }
     }
     let delimiter_start = i;
     let (_delim_word, after_delim) = read_word(input, i, dialect, false)?;
@@ -2298,6 +2307,92 @@ mod tests {
 
         // The continued delimiter word is still unquoted, so dynamic content is rejected.
         assert!(parse_script("cat <<E\\\nOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    }
+
+    #[test]
+    fn heredoc_logical_whitespace_before_delimiter_keeps_following_commands() {
+        let scripts = [
+            "cat <<\\\n EOF\nEOF\ntouch marker\n\n",
+            "cat << \\\n EOF\nEOF\ntouch marker\n\n",
+            "cat <<\\\nEOF\nEOF\ntouch marker\n\n",
+            "cat << \\\n\\\n EOF\nEOF\ntouch marker\n\n",
+        ];
+        for script in scripts {
+            let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+            let redirect = first_redirect_of(&program);
+            assert_eq!(redirect.kind, RedirectKind::HereDoc, "{script:?}");
+            assert_eq!(redirect.target.display_text(), "EOF", "{script:?}");
+            assert_eq!(redirect.here_doc_body.as_deref(), Some(""), "{script:?}");
+            assert_eq!(
+                collect_commands(&program),
+                vec![
+                    vec!["cat".to_string()],
+                    vec!["touch".to_string(), "marker".to_string()],
+                ],
+                "{script:?}"
+            );
+        }
+
+        // `<<-` and numeric-FD heredocs share the same delimiter parsing path.
+        let script = "cat <<-\\\n EOF\n\tEOF\ntouch marker\n";
+        let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.kind, RedirectKind::HereDocStrip);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
+
+        let script = "cat 0<<\\\n EOF\nEOF\ntouch marker\n\n";
+        let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.fd, Some(0));
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
+
+        // A missing delimiter is still rejected after consuming continuations.
+        assert!(parse_script("cat <<\\\n\n", ShellDialect::Bash).is_err());
+    }
+
+    #[test]
+    fn quoted_empty_heredoc_delimiters_are_preserved() {
+        let scripts = [
+            "cat <<\"\"\nhello\n\ntouch marker\n",
+            "cat <<''\nhello\n\ntouch marker\n",
+            "cat <<\\\n\"\"\nhello\n\ntouch marker\n",
+        ];
+        for script in scripts {
+            let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+            let redirect = first_redirect_of(&program);
+            assert_eq!(redirect.kind, RedirectKind::HereDoc, "{script:?}");
+            assert_eq!(redirect.target.display_text(), "", "{script:?}");
+            assert_eq!(
+                redirect.here_doc_body.as_deref(),
+                Some("hello\n"),
+                "{script:?}"
+            );
+            assert_eq!(
+                collect_commands(&program),
+                vec![
+                    vec!["cat".to_string()],
+                    vec!["touch".to_string(), "marker".to_string()],
+                ],
+                "{script:?}"
+            );
+        }
     }
 
     #[test]

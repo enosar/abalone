@@ -1,6 +1,8 @@
 //! Port extraction, listener detection, and forwarding/publish parsing.
 
-use super::options::{candidate_target_args, short_option_takes_arg, value_flags_for};
+use super::options::{
+    candidate_target_args, docker_value_flags, short_option_takes_arg, value_flags_for,
+};
 use super::push_unique;
 use super::targets::{has_url_scheme, parse_host_port, parse_url_host_port};
 
@@ -844,7 +846,11 @@ pub(super) fn extract_ports(
     } else {
         candidate_target_args(name, raw_args)
     };
-    let value_flags = value_flags_for(name);
+    let value_flags = if name == "docker" {
+        docker_value_flags(raw_args)
+    } else {
+        value_flags_for(name)
+    };
     let mut ports = Vec::new();
     let mut push_port = |port: u16| {
         if port > 0 {

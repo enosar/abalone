@@ -76,6 +76,300 @@ pub(crate) fn git_subcommand(raw_args: &[String]) -> Option<String> {
     None
 }
 
+const GIT_GLOBAL_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("git-dir", true),
+    ("work-tree", true),
+    ("namespace", true),
+    ("exec-path", true),
+    ("config-env", true),
+    ("super-prefix", true),
+    ("attr-source", true),
+    ("bare", false),
+    ("no-pager", false),
+    ("paginate", false),
+    ("no-replace-objects", false),
+    ("literal-pathspecs", false),
+    ("glob-pathspecs", false),
+    ("noglob-pathspecs", false),
+    ("icase-pathspecs", false),
+    ("no-optional-locks", false),
+    ("version", false),
+    ("help", false),
+    ("html-path", false),
+    ("man-path", false),
+    ("info-path", false),
+];
+
+const GIT_CLONE_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("depth", true),
+    ("branch", true),
+    ("origin", true),
+    ("config", true),
+    ("reference", true),
+    ("reference-if-able", true),
+    ("separate-git-dir", true),
+    ("template", true),
+    ("upload-pack", true),
+    ("shallow-since", true),
+    ("shallow-exclude", true),
+    ("filter", true),
+    ("jobs", true),
+    ("bundle-uri", true),
+    ("server-option", true),
+    ("negotiation-tip", true),
+    ("recurse-submodules", true),
+    ("revision", true),
+    ("ref-format", true),
+    ("bare", false),
+    ("mirror", false),
+    ("local", false),
+    ("no-hardlinks", false),
+    ("shared", false),
+    ("recursive", false),
+    ("single-branch", false),
+    ("no-single-branch", false),
+    ("quiet", false),
+    ("verbose", false),
+    ("progress", false),
+    ("no-checkout", false),
+    ("checkout", false),
+    ("detached", false),
+    ("ipv4", false),
+    ("ipv6", false),
+    ("dissociate", false),
+    ("sparse", false),
+    ("also-filter-submodules", false),
+    ("remote-head", false),
+    ("no-local", false),
+    ("no-shallow-submodules", false),
+    ("shallow-submodules", false),
+    ("no-recurse-submodules", false),
+];
+
+const GIT_FETCH_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("depth", true),
+    ("deepen", true),
+    ("shallow-since", true),
+    ("shallow-exclude", true),
+    ("upload-pack", true),
+    ("jobs", true),
+    ("refmap", true),
+    ("server-option", true),
+    ("negotiation-tip", true),
+    ("bundle-uri", true),
+    ("filter", true),
+    ("recurse-submodules", true),
+    ("output", true),
+    ("all", false),
+    ("append", false),
+    ("atomic", false),
+    ("dry-run", false),
+    ("force", false),
+    ("keep", false),
+    ("multiple", false),
+    ("prune", false),
+    ("prune-tags", false),
+    ("tags", false),
+    ("no-tags", false),
+    ("quiet", false),
+    ("verbose", false),
+    ("progress", false),
+    ("update-head-ok", false),
+    ("write-fetch-head", false),
+    ("no-write-fetch-head", false),
+    ("unshallow", false),
+    ("update-shallow", false),
+    ("auto-maintenance", false),
+    ("no-auto-maintenance", false),
+    ("ipv4", false),
+    ("ipv6", false),
+    ("self-update", false),
+    ("show-forced-updates", false),
+    ("no-show-forced-updates", false),
+];
+
+const GIT_PULL_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("depth", true),
+    ("deepen", true),
+    ("shallow-since", true),
+    ("shallow-exclude", true),
+    ("upload-pack", true),
+    ("jobs", true),
+    ("refmap", true),
+    ("server-option", true),
+    ("negotiation-tip", true),
+    ("bundle-uri", true),
+    ("filter", true),
+    ("recurse-submodules", true),
+    ("strategy", true),
+    ("strategy-option", true),
+    ("rebase", true),
+    ("cleanup", true),
+    ("into-name", true),
+    ("all", false),
+    ("append", false),
+    ("atomic", false),
+    ("dry-run", false),
+    ("force", false),
+    ("keep", false),
+    ("multiple", false),
+    ("prune", false),
+    ("prune-tags", false),
+    ("tags", false),
+    ("no-tags", false),
+    ("quiet", false),
+    ("verbose", false),
+    ("progress", false),
+    ("update-head-ok", false),
+    ("edit", false),
+    ("no-edit", false),
+    ("ff", false),
+    ("no-ff", false),
+    ("ff-only", false),
+    ("stat", false),
+    ("no-stat", false),
+    ("log", false),
+    ("no-log", false),
+    ("summary", false),
+    ("no-summary", false),
+    ("autostash", false),
+    ("no-autostash", false),
+    ("no-rebase", false),
+    ("no-recurse-submodules", false),
+    ("squash", false),
+    ("no-squash", false),
+    ("commit", false),
+    ("no-commit", false),
+    ("signoff", false),
+    ("no-signoff", false),
+    ("verify-signatures", false),
+    ("no-verify-signatures", false),
+    ("allow-unrelated-histories", false),
+    ("ipv4", false),
+    ("ipv6", false),
+    ("update-shallow", false),
+    ("unshallow", false),
+];
+
+const GIT_PUSH_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("repo", true),
+    ("push-option", true),
+    ("receive-pack", true),
+    ("exec", true),
+    ("force-with-lease", true),
+    ("recurse-submodules", true),
+    ("all", false),
+    ("branches", false),
+    ("mirror", false),
+    ("tags", false),
+    ("delete", false),
+    ("dry-run", false),
+    ("force", false),
+    ("porcelain", false),
+    ("progress", false),
+    ("prune", false),
+    ("quiet", false),
+    ("verbose", false),
+    ("thin", false),
+    ("set-upstream", false),
+    ("follow-tags", false),
+    ("atomic", false),
+    ("ipv4", false),
+    ("ipv6", false),
+    ("no-verify", false),
+    ("verify", false),
+    ("signed", false),
+];
+
+const GIT_LS_REMOTE_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("upload-pack", true),
+    ("repo", true),
+    ("sort", true),
+    ("ref-format", true),
+    ("server-option", true),
+    ("negotiation-tip", true),
+    ("heads", false),
+    ("tags", false),
+    ("refs", false),
+    ("quiet", false),
+    ("branches", false),
+    ("get-url", false),
+    ("symref", false),
+    ("exit-code", false),
+    ("ipv4", false),
+    ("ipv6", false),
+];
+
+pub(crate) struct GitLongOption<'a> {
+    pub(crate) option: &'static str,
+    pub(crate) inline_value: Option<&'a str>,
+    pub(crate) takes_value: bool,
+}
+
+fn git_subcommand_long_options(subcommand: &str) -> &'static [(&'static str, bool)] {
+    match subcommand {
+        "clone" => GIT_CLONE_LONG_OPTIONS,
+        "fetch" => GIT_FETCH_LONG_OPTIONS,
+        "pull" => GIT_PULL_LONG_OPTIONS,
+        "push" => GIT_PUSH_LONG_OPTIONS,
+        "ls-remote" => GIT_LS_REMOTE_LONG_OPTIONS,
+        _ => &[],
+    }
+}
+
+fn resolve_long_in_table<'a>(
+    flag: &str,
+    inline_value: Option<&'a str>,
+    table: &[(&'static str, bool)],
+) -> Option<GitLongOption<'a>> {
+    if let Some(&(option, takes_value)) = table.iter().find(|(name, _)| *name == flag) {
+        return Some(GitLongOption {
+            option,
+            inline_value,
+            takes_value,
+        });
+    }
+    if flag.len() < 3 {
+        return None;
+    }
+    let mut matched: Option<(&'static str, bool)> = None;
+    for &(name, takes_value) in table {
+        if name.starts_with(flag) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some((name, takes_value));
+        }
+    }
+    matched.map(|(option, takes_value)| GitLongOption {
+        option,
+        inline_value,
+        takes_value,
+    })
+}
+
+pub(crate) fn git_resolve_long_option<'a>(
+    subcommand: Option<&str>,
+    arg: &'a str,
+) -> Option<GitLongOption<'a>> {
+    let rest = arg.strip_prefix("--")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (flag, inline_value) = match rest.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (rest, None),
+    };
+    if let Some(subcommand) = subcommand {
+        if let Some(option) =
+            resolve_long_in_table(flag, inline_value, git_subcommand_long_options(subcommand))
+        {
+            return Some(option);
+        }
+    }
+    resolve_long_in_table(flag, inline_value, GIT_GLOBAL_LONG_OPTIONS)
+}
+
 pub(crate) fn git_short_option_takes_value(subcommand: Option<&str>, ch: char) -> bool {
     match ch {
         'C' | 'c' => true,
@@ -100,23 +394,25 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
             operands.extend(raw_args[i + 1..].iter().cloned());
             break;
         }
-        if arg == "--bundle-uri" || arg == "--repo" {
-            if let Some(value) = raw_args.get(i + 1) {
-                if !value.is_empty() {
-                    operands.push(value.clone());
+        if let Some(option) = git_resolve_long_option(subcommand.as_deref(), arg) {
+            if option.option == "bundle-uri" || option.option == "repo" {
+                let (value, consumed) = match option.inline_value {
+                    Some(value) => (Some(value.to_string()), 1),
+                    None => (raw_args.get(i + 1).cloned(), 2),
+                };
+                if let Some(value) = value {
+                    if !value.is_empty() {
+                        operands.push(value);
+                    }
                 }
+                i += consumed;
+                continue;
             }
-            i += 2;
-            continue;
-        }
-        if let Some(value) = arg
-            .strip_prefix("--bundle-uri=")
-            .or_else(|| arg.strip_prefix("--repo="))
-        {
-            if !value.is_empty() {
-                operands.push(value.to_string());
-            }
-            i += 1;
+            i += if option.takes_value && option.inline_value.is_none() {
+                2
+            } else {
+                1
+            };
             continue;
         }
         if matches!(
@@ -388,6 +684,19 @@ pub(crate) fn analyze_network(
 
     for jump in &ssh_jumps {
         collector.add_argument(jump);
+        let has_explicit_port = if has_url_scheme(jump) {
+            parse_url_host_port(jump).is_some_and(|(_, port)| port.is_some())
+        } else if has_userinfo_prefix(jump) {
+            userinfo_authority(jump)
+                .and_then(|authority| parse_user_host(authority).1)
+                .is_some()
+        } else {
+            let end = jump.find(['/', '?', '#']).unwrap_or(jump.len());
+            parse_host_port(&jump[..end]).1.is_some()
+        };
+        if !has_explicit_port {
+            push_unique(&mut collector.ports, 22);
+        }
     }
 
     if name != "socat" {

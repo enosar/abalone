@@ -2331,3 +2331,174 @@ fn review9_round2_fix_rows() {
         target.contains("192.0.2.9") || target == "app" || target.contains("app:")
     }));
 }
+
+#[test]
+fn review10_round3_fix_rows() {
+    // Continuation/whitespace before heredoc delimiters and quoted empty delimiters.
+    for script in [
+        "cat <<\\\n EOF\nEOF\ntouch marker\n\n",
+        "cat 0<<\\\n EOF\nEOF\ntouch marker\n\n",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(
+            lowered
+                .intents
+                .iter()
+                .any(|intent| intent.program == "touch"),
+            "{script}: {:?}",
+            lowered
+                .intents
+                .iter()
+                .map(|intent| &intent.program)
+                .collect::<Vec<_>>()
+        );
+    }
+    let empty_delim = lower("cat <<\"\"\nhi\n\ntouch marker\n", ShellDialect::Sh);
+    assert!(empty_delim
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+
+    // OpenSSL -keyout arity keeps credentials out while preserving option-like filenames.
+    let marker = ["MARK", "ER"].concat();
+    let openssl_script = format!(
+        "openssl req -new -newkey rsa:2048 -keyout -passout -passout pass:{marker} -subj /CN=test -out req.pem"
+    );
+    let opened = lower(&openssl_script, ShellDialect::Sh);
+    let cmd = &opened.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(!paths.contains(&marker), "{paths:?}");
+    assert!(paths.contains(&"-passout".to_string()), "{paths:?}");
+    assert!(paths.contains(&"req.pem".to_string()), "{paths:?}");
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains(&marker), "{actions}");
+    let engine = Abalone::from_cedar_policy("permit(principal, action, resource);").unwrap();
+    let eval = engine.evaluate(&openssl_script, ShellDialect::Sh).unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains(&marker), "{all_actions}");
+
+    // Docker build --pull is Boolean; run configuration operands remain excluded.
+    let docker_build = lower(
+        "docker build --pull https://build.example:8443/context.tar.gz",
+        ShellDialect::Sh,
+    );
+    let cmd = &docker_build.intents[0];
+    assert!(cmd.network_domains().contains(&"build.example".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+    let docker_run = lower(
+        "docker run --network app --ip 192.0.2.9 -p 8080:80 image",
+        ShellDialect::Sh,
+    );
+    let cmd = &docker_run.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(!cmd
+        .network_ip_addresses()
+        .contains(&"192.0.2.9".to_string()));
+
+    // Git abbreviated destinations, writes, and consumed option operands.
+    for script in [
+        "git clone --bundle-ur=https://bundle.example:8443/base.bundle https://repo.example/project.git",
+        "git clone --bundle-ur https://bundle.example:8443/base.bundle https://repo.example/project.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(domains.contains(&"bundle.example".to_string()), "{script}: {domains:?}");
+        assert!(domains.contains(&"repo.example".to_string()), "{script}: {domains:?}");
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+    }
+    for script in [
+        "git push --rep=https://blocked.example:8443/repo.git",
+        "git push --rep https://blocked.example:8443/repo.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_domains()
+                .contains(&"blocked.example".to_string()),
+            "{script}"
+        );
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+    }
+    for script in [
+        "git clone --separate-git-d=/restricted/meta https://repo.example/project.git work",
+        "git clone --separate-git-d /restricted/meta https://repo.example/project.git work",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&"work".to_string()), "{script}: {paths:?}");
+        assert!(
+            paths.contains(&"/restricted/meta".to_string()),
+            "{script}: {paths:?}"
+        );
+    }
+    let clone_config = lower(
+        "git clone --conf=core.sshCommand=echo https://repo.example/project.git work",
+        ShellDialect::Sh,
+    );
+    assert_eq!(
+        clone_config.intents[0].primary_intent_name(),
+        "arbitrary_exec"
+    );
+    let paths = clone_config.intents[0].affected_paths();
+    assert!(paths.contains(&"work".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"core.sshCommand=echo".to_string()));
+
+    // SSH unqualified jump hosts get their own default port independently.
+    let ssh_jump_default = lower(
+        "ssh -p 2222 -J jump.example bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_jump_default.intents[0];
+    assert!(cmd.network_domains().contains(&"jump.example".to_string()));
+    assert!(cmd.affected_ports().contains(&22));
+    assert!(cmd.affected_ports().contains(&2222));
+    let ssh_jump_chain = lower(
+        "ssh -o Port=2222 -o ProxyJump=jump1.example:2201,jump2.example bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_jump_chain.intents[0];
+    for port in [22, 2201, 2222] {
+        assert!(
+            cmd.affected_ports().contains(&port),
+            "{port}: {:?}",
+            cmd.affected_ports()
+        );
+    }
+
+    // Mixed wget input sources emit known and conservative unresolved writes.
+    let mixed_wget = lower(
+        "wget -qiurls.txt https://files.example/known.txt",
+        ShellDialect::Sh,
+    );
+    let paths = mixed_wget.intents[0].affected_paths();
+    assert!(paths.contains(&"known.txt".to_string()), "{paths:?}");
+    assert!(paths.contains(&".".to_string()), "{paths:?}");
+    let spider_wget = lower(
+        "wget --spider -qiurls.txt https://files.example/known.txt",
+        ShellDialect::Sh,
+    );
+    assert!(!spider_wget.intents[0].has_file_write());
+
+    // External curl write-out formats are unresolved; later literal overrides.
+    let external = lower("curl -w @format.txt https://example.com", ShellDialect::Sh);
+    assert!(external.intents[0]
+        .affected_paths()
+        .contains(&".".to_string()));
+    let overridden = lower(
+        "curl -w @format.txt -w '%{http_code}' https://example.com",
+        ShellDialect::Sh,
+    );
+    assert!(!overridden.intents[0].has_file_write());
+    let external_last = lower(
+        "curl -w '%{http_code}' -w @- https://example.com",
+        ShellDialect::Sh,
+    );
+    assert!(external_last.intents[0]
+        .affected_paths()
+        .contains(&".".to_string()));
+}

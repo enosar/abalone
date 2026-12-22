@@ -971,18 +971,27 @@ enum OpenSslSensitiveOperand {
     Separated,
 }
 
-enum OpenSslOptionValue {
-    Inline,
+enum OpenSslOptionValue<'a> {
+    Inline(&'a str),
     Separated,
 }
 
 const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "in",
     "out",
+    "inform",
+    "outform",
     "key",
     "keyform",
     "inkey",
+    "keyout",
+    "newkey",
+    "signkey",
+    "keyfile",
     "kdf",
+    "keyopt",
+    "pkeyopt",
+    "sigopt",
     "iv",
     "S",
     "md",
@@ -990,18 +999,53 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "config",
     "extensions",
     "reqexts",
+    "extfile",
+    "addext",
+    "copy_extensions",
     "subj",
     "days",
     "set_serial",
+    "serial",
     "name",
+    "section",
+    "nameopt",
+    "certopt",
     "certfile",
+    "CA",
+    "CAkey",
     "CAfile",
     "CApath",
+    "cert",
     "untrusted",
+    "trusted",
+    "CRLfile",
     "provider",
     "propquery",
     "rand",
     "engine",
+    "paramfile",
+    "algorithm",
+    "bufsize",
+    "mac",
+    "macalg",
+    "macopt",
+    "hmac",
+    "signature",
+    "outdir",
+    "infiles",
+    "spkac",
+    "crldays",
+    "crlhours",
+    "crlexts",
+    "startdate",
+    "enddate",
+    "policy",
+    "purpose",
+    "verify_depth",
+    "verify_hostname",
+    "verify_email",
+    "verify_ip",
+    "attime",
 ];
 
 fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
@@ -1009,23 +1053,6 @@ fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
-        if let Some(value_option) = openssl_value_option(arg) {
-            match value_option {
-                OpenSslOptionValue::Separated => {
-                    if let Some(value) = raw_args.get(i + 1) {
-                        if !value.starts_with('-') || value == "-" {
-                            filtered.push(value.clone());
-                        }
-                    }
-                    i += 2;
-                    continue;
-                }
-                OpenSslOptionValue::Inline => {
-                    i += 1;
-                    continue;
-                }
-            }
-        }
         match openssl_sensitive_operand(arg) {
             Some(OpenSslSensitiveOperand::Inline) => {
                 i += 1;
@@ -1037,6 +1064,28 @@ fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
             }
             None => {}
         }
+        if let Some(value_option) = openssl_value_option(arg) {
+            match value_option {
+                OpenSslOptionValue::Separated => {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        filtered.push(value.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                OpenSslOptionValue::Inline(value) => {
+                    if !value.is_empty() {
+                        filtered.push(value.to_string());
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        // Option-like tokens are never positional targets unless they are the
+        // consumed value of an ordinary value-taking option above. This keeps
+        // attached credentials (`-ksecret`, `-Khex`, `-passinpass:...`) out of
+        // file effects and actions.
         if !arg.starts_with('-') || arg == "-" {
             filtered.push(arg.clone());
         }
@@ -1045,30 +1094,22 @@ fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     filtered
 }
 
-fn openssl_value_option(arg: &str) -> Option<OpenSslOptionValue> {
+fn openssl_value_option(arg: &str) -> Option<OpenSslOptionValue<'_>> {
     let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
     if option.is_empty() {
         return None;
     }
-    let (flag, has_equals) = match option.split_once('=') {
-        Some((flag, _)) => (flag, true),
-        None => (option, false),
+    let (flag, value) = match option.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (option, None),
     };
-    if OPENSSL_VALUE_OPTIONS.contains(&flag) {
-        return Some(if has_equals {
-            OpenSslOptionValue::Inline
-        } else {
-            OpenSslOptionValue::Separated
-        });
+    if !OPENSSL_VALUE_OPTIONS.contains(&flag) {
+        return None;
     }
-    if !has_equals
-        && OPENSSL_VALUE_OPTIONS
-            .iter()
-            .any(|name| flag.starts_with(name) && flag.len() > name.len())
-    {
-        return Some(OpenSslOptionValue::Inline);
-    }
-    None
+    Some(match value {
+        Some(value) => OpenSslOptionValue::Inline(value),
+        None => OpenSslOptionValue::Separated,
+    })
 }
 
 fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
@@ -1094,16 +1135,6 @@ fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
     if ["passin", "passout", "pass", "password"]
         .iter()
         .any(|prefix| flag.starts_with(prefix) && flag.len() > prefix.len())
-    {
-        return Some(OpenSslSensitiveOperand::Inline);
-    }
-    // Long OpenSSL options beginning with `k` are not attached `-k` password
-    // values (for example `-key`, `-keyform`, `-kdf`, or `-keepalive`).
-    if !["key", "kdf", "keepalive"]
-        .iter()
-        .any(|prefix| flag.starts_with(prefix))
-        && (flag.starts_with('k') || flag.starts_with('K'))
-        && flag.len() > 1
     {
         return Some(OpenSslSensitiveOperand::Inline);
     }
@@ -1210,7 +1241,10 @@ mod tests {
             ]),
             &args(&["req", "req.cnf"]),
         );
-        assert_eq!(filtered, args(&["req", "req.cnf"]));
+        assert_eq!(
+            filtered,
+            args(&["req", "server.key", "PEM", "PBKDF2", "req.cnf"])
+        );
     }
 
     #[test]
@@ -1317,7 +1351,7 @@ mod tests {
             ]),
             &args(&["enc", "--k", "secret", "input.txt"]),
         );
-        assert_eq!(filtered, args(&["enc", "input.txt"]));
+        assert_eq!(filtered, args(&["enc", "--k", "input.txt"]));
 
         let filtered = strip_sensitive_operands(
             "openssl",
@@ -1334,6 +1368,109 @@ mod tests {
             &args(&["enc", "--k", "secret", "input.txt"]),
         );
         assert_eq!(filtered, args(&["enc", "file", "input.txt"]));
+    }
+
+    #[test]
+    fn strip_sensitive_operands_uses_exact_openssl_value_option_arity() {
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "req",
+                "-new",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                "-passout",
+                "-passout",
+                "pass:MARKER",
+                "-subj",
+                "/CN=test",
+                "-out",
+                "req.pem",
+            ]),
+            &args(&["req", "req.pem"]),
+        );
+        assert_eq!(
+            filtered,
+            args(&["req", "rsa:2048", "-passout", "/CN=test", "req.pem"])
+        );
+        assert!(filtered.iter().all(|arg| !arg.contains("MARKER")));
+
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "req", "-keyout", "key.pem", "-out", "req.pem", "-subj", "/CN=test",
+            ]),
+            &args(&["req", "req.pem"]),
+        );
+        assert_eq!(filtered, args(&["req", "key.pem", "req.pem", "/CN=test"]));
+
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "req",
+                "-keyout=-passout",
+                "-out=req.pem",
+                "-pkeyopt=rsa_padding_mode:oaep",
+                "-addext=subjectAltName=DNS:example.com",
+                "-passout=pass:MARKER",
+            ]),
+            &args(&["req"]),
+        );
+        assert_eq!(
+            filtered,
+            args(&[
+                "req",
+                "-passout",
+                "req.pem",
+                "rsa_padding_mode:oaep",
+                "subjectAltName=DNS:example.com",
+            ])
+        );
+        assert!(filtered.iter().all(|arg| !arg.contains("MARKER")));
+    }
+
+    #[test]
+    fn strip_sensitive_operands_keeps_openssl_file_targets_without_credentials() {
+        for (raw, expected) in [
+            (
+                &["enc", "-out", "req.pem", "-k", "secret", "-in", "input.txt"][..],
+                &["enc", "req.pem", "input.txt"][..],
+            ),
+            (
+                &[
+                    "pkcs12",
+                    "--password",
+                    "pass:MARKER",
+                    "-in",
+                    "cert.p12",
+                    "-out",
+                    "cert.pem",
+                ][..],
+                &["pkcs12", "cert.p12", "cert.pem"][..],
+            ),
+            (
+                &[
+                    "enc",
+                    "-ksecret",
+                    "-Kdeadbeef",
+                    "-passinpass:MARKER",
+                    "-in",
+                    "input.txt",
+                ][..],
+                &["enc", "input.txt"][..],
+            ),
+        ] {
+            let filtered = strip_sensitive_operands("openssl", &args(raw), &args(&[]));
+            assert_eq!(
+                filtered,
+                args(expected),
+                "unexpected filtered operands for {raw:?}"
+            );
+            assert!(filtered
+                .iter()
+                .all(|arg| !arg.contains("MARKER") && !arg.contains("secret")));
+        }
     }
 
     #[test]
@@ -1591,6 +1728,54 @@ mod tests {
                 "credential leaked in intents for {script:?}"
             );
         }
+    }
+
+    #[test]
+    fn openssl_keyout_option_arity_keeps_option_like_target_without_password_leak() {
+        let script = "openssl req -new -newkey rsa:2048 -keyout -passout -passout pass:MARKER -subj /CN=test -out req.pem";
+        let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+        let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+        let command = lowered.intents.first().expect("lowered command intent");
+        let leaked = |text: &str| text.contains("MARKER");
+        let actions = command.describe_actions();
+        let paths = command.affected_paths();
+
+        assert!(
+            actions.iter().all(|action| !leaked(action)),
+            "password leaked in action descriptions for {script:?}: {actions:?}"
+        );
+        assert!(
+            paths.iter().all(|path| !leaked(path)),
+            "password leaked in affected paths for {script:?}: {paths:?}"
+        );
+        assert!(
+            command
+                .effects
+                .iter()
+                .all(|effect| !leaked(&format!("{effect:?}"))),
+            "password leaked in effects for {script:?}"
+        );
+        assert!(
+            command
+                .intents
+                .iter()
+                .all(|intent| !leaked(&format!("{intent:?}"))),
+            "password leaked in intents for {script:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path == "-passout"),
+            "option-like filename target missing from paths for {script:?}: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path == "req.pem"),
+            "output filename target missing from paths for {script:?}: {paths:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| action.contains("-passout") && action.contains("req.pem")),
+            "file targets missing from action descriptions for {script:?}: {actions:?}"
+        );
     }
 
     #[test]

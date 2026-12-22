@@ -2,6 +2,93 @@
 
 use super::ports::DOCKER_RUN_VALUE_FLAGS;
 
+const DOCKER_BASIC_VALUE_FLAGS: &[&str] = &["-p", "--publish", "-v", "--volume", "-e", "--env"];
+const DOCKER_BUILD_VALUE_FLAGS: &[&str] = &[
+    "-t",
+    "--tag",
+    "-f",
+    "--file",
+    "--target",
+    "--build-arg",
+    "--label",
+    "--network",
+    "--progress",
+    "--platform",
+    "--output",
+    "-o",
+    "--secret",
+    "--ssh",
+    "--add-host",
+    "--cache-from",
+    "--cache-to",
+    "--iidfile",
+    "--metadata-file",
+    "--build-context",
+    "--builder",
+    "--ulimit",
+    "--shm-size",
+    "--memory",
+    "-m",
+    "--cpus",
+    "--attest",
+    "--call",
+    "--annotation",
+    "--no-cache-filter",
+    "--allow",
+    "--security-opt",
+    "--isolation",
+    "--target",
+];
+
+// Resolve Docker's subcommand-aware value options. In particular, `--pull`
+// takes a value for `docker run` but is Boolean for `docker build`.
+pub(super) fn docker_value_flags(raw_args: &[String]) -> &'static [&'static str] {
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            return raw_args
+                .get(i + 1)
+                .map_or(DOCKER_BASIC_VALUE_FLAGS, |sub| docker_flags_for_sub(sub));
+        }
+        if matches!(
+            arg.as_str(),
+            "-H" | "--host"
+                | "--context"
+                | "-c"
+                | "--config"
+                | "--log-level"
+                | "-l"
+                | "--tlscacert"
+                | "--tlscert"
+                | "--tlskey"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if arg == "container" {
+            if let Some(next) = raw_args.get(i + 1) {
+                return docker_flags_for_sub(next);
+            }
+            return DOCKER_BASIC_VALUE_FLAGS;
+        }
+        return docker_flags_for_sub(arg);
+    }
+    DOCKER_BASIC_VALUE_FLAGS
+}
+
+fn docker_flags_for_sub(sub: &str) -> &'static [&'static str] {
+    match sub {
+        "run" | "create" => DOCKER_RUN_VALUE_FLAGS,
+        "build" => DOCKER_BUILD_VALUE_FLAGS,
+        _ => DOCKER_BASIC_VALUE_FLAGS,
+    }
+}
+
 pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
     match name {
         "curl" => &[
@@ -446,7 +533,11 @@ pub(super) fn bare_url_port(name: &str, default_port: Option<u16>) -> Option<u16
 }
 
 pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> Vec<&'a str> {
-    let value_flags = value_flags_for(name);
+    let value_flags = if name == "docker" {
+        docker_value_flags(raw_args)
+    } else {
+        value_flags_for(name)
+    };
     let mut out = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
@@ -477,7 +568,11 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
 }
 
 pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<String> {
-    let value_flags = value_flags_for(name);
+    let value_flags = if name == "docker" {
+        docker_value_flags(raw_args)
+    } else {
+        value_flags_for(name)
+    };
     let mut values = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {

@@ -132,20 +132,25 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
             non_options.extend(args[i + 1..].iter().cloned());
             break;
         }
-        if let Some(git_dir) = arg.strip_prefix("--separate-git-dir=") {
-            if !git_dir.is_empty() {
-                push_unique(&mut separate_git_dirs, git_dir.to_string());
-            }
-            i += 1;
-            continue;
-        }
-        if arg == "--separate-git-dir" {
-            if let Some(git_dir) = args.get(i + 1) {
-                if !git_dir.is_empty() {
-                    push_unique(&mut separate_git_dirs, git_dir.clone());
+        if let Some(option) = crate::network::git_resolve_long_option(Some("clone"), arg) {
+            if option.option == "separate-git-dir" {
+                let (value, consumed) = match option.inline_value {
+                    Some(value) => (Some(value.to_string()), 1),
+                    None => (args.get(i + 1).cloned(), 2),
+                };
+                if let Some(git_dir) = value {
+                    if !git_dir.is_empty() {
+                        push_unique(&mut separate_git_dirs, git_dir);
+                    }
                 }
+                i += consumed;
+                continue;
             }
-            i += 2;
+            i += if option.takes_value && option.inline_value.is_none() {
+                2
+            } else {
+                1
+            };
             continue;
         }
         if matches!(

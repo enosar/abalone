@@ -154,6 +154,12 @@ const CURL_AUX_LONG: &[&str] = &[
 const CURL_AUX_SHORT: &[char] = &['D', 'c'];
 
 fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut Vec<DownloadOutputTarget>) {
+    if value.starts_with('@') {
+        // `@file` and `@-` read the write-out format from an external source
+        // whose contents are unknown; conservatively record an unresolved write.
+        push_download_target(auxiliary, ".", false);
+        return;
+    }
     let mut rest = value;
     while let Some(pos) = rest.find('%') {
         let after_percent = &rest[pos + 1..];
@@ -665,6 +671,62 @@ fn scan_aria2c_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
     (targets, explicit)
 }
 
+fn has_unresolved_input_file(name: &str, raw_args: &[String]) -> bool {
+    use crate::network::{short_option_takes_arg, value_flags_for};
+    if !matches!(name, "wget" | "wget2" | "aria2c") {
+        return false;
+    }
+    let value_flags = value_flags_for(name);
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-i" || arg == "--input-file" || arg.starts_with("--input-file=") {
+            return true;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                if ch == 'i' {
+                    return true;
+                }
+                i += if short_option_takes_arg(name, ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == 'i' {
+                    return true;
+                }
+                if short_option_takes_arg(name, ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn has_unresolved_download_source(name: &str, raw_args: &[String]) -> bool {
     use crate::network::{short_option_takes_arg, value_flags_for};
     let value_flags = value_flags_for(name);
@@ -803,7 +865,9 @@ pub(super) fn download_output_target_details(
                     let target = derive_download_target_name(url);
                     push_download_target(&mut targets, &target, false);
                 }
-                if urls.is_empty() && has_unresolved_download_source(name, raw_args) {
+                if (urls.is_empty() && has_unresolved_download_source(name, raw_args))
+                    || has_unresolved_input_file(name, raw_args)
+                {
                     push_download_target(&mut targets, ".", false);
                 }
             }
@@ -830,7 +894,9 @@ pub(super) fn download_output_target_details(
                     let target = derive_download_target_name(url);
                     push_download_target(&mut targets, &target, false);
                 }
-                if urls.is_empty() && has_unresolved_download_source(name, raw_args) {
+                if (urls.is_empty() && has_unresolved_download_source(name, raw_args))
+                    || has_unresolved_input_file(name, raw_args)
+                {
                     push_download_target(&mut targets, ".", false);
                 }
             }
@@ -1151,6 +1217,250 @@ mod tests {
             effect,
             Effect::FileWrite { paths, append } if paths.contains(&"report.log".to_string()) && *append
         )));
+    }
+
+    #[test]
+    fn wget_mixed_input_file_and_known_url_track_unresolved_source() {
+        for items in [
+            &["-qiurls.txt", "https://files.example/known.txt"][..],
+            &["-i", "urls.txt", "https://files.example/known.txt"][..],
+            &[
+                "--input-file",
+                "urls.txt",
+                "https://files.example/known.txt",
+            ][..],
+            &["--input-file=urls.txt", "https://files.example/known.txt"][..],
+        ] {
+            let details = download_output_target_details("wget", &args(items));
+            assert_eq!(
+                details,
+                vec![
+                    DownloadOutputTarget {
+                        path: "known.txt".to_string(),
+                        append: false,
+                    },
+                    DownloadOutputTarget {
+                        path: ".".to_string(),
+                        append: false,
+                    },
+                ],
+                "{items:?}"
+            );
+        }
+
+        let lowered = lower("wget -qiurls.txt https://files.example/known.txt");
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&"known.txt".to_string()), "{paths:?}");
+        assert!(paths.contains(&".".to_string()), "{paths:?}");
+
+        // Non-mixed cases: an input file alone stays unresolved, and a plain
+        // known URL still derives only its filename.
+        assert_eq!(
+            download_output_target_details("wget", &args(&["-qiurls.txt"])),
+            vec![DownloadOutputTarget {
+                path: ".".to_string(),
+                append: false,
+            }]
+        );
+        assert!(lower("wget -qiurls.txt").intents[0].has_file_write());
+        assert_eq!(
+            download_output_target_details("wget", &args(&["https://files.example/known.txt"]),),
+            vec![DownloadOutputTarget {
+                path: "known.txt".to_string(),
+                append: false,
+            }]
+        );
+        assert!(!lower("wget https://files.example/known.txt").intents[0]
+            .affected_paths()
+            .contains(&".".to_string()));
+    }
+
+    #[test]
+    fn wget_mixed_input_file_exclusions_retain_stdout_and_spider_behavior() {
+        for script in [
+            "wget --spider -qiurls.txt https://files.example/known.txt",
+            "wget -O - -qiurls.txt https://files.example/known.txt",
+        ] {
+            let lowered = lower(script);
+            let intent = &lowered.intents[0];
+            assert!(
+                !intent.has_file_write(),
+                "{script}: {:?}",
+                intent.affected_paths()
+            );
+            assert!(!intent.affected_paths().contains(&".".to_string()));
+        }
+
+        assert!(download_output_target_details(
+            "wget",
+            &args(&["--spider", "-qiurls.txt", "https://files.example/known.txt"]),
+        )
+        .is_empty());
+        assert!(download_output_target_details(
+            "wget",
+            &args(&[
+                "-O",
+                "-",
+                "-i",
+                "urls.txt",
+                "https://files.example/known.txt",
+            ]),
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn aria2c_mixed_input_file_and_known_url_track_unresolved_source() {
+        for items in [
+            &["-i", "urls.txt", "https://files.example/known.txt"][..],
+            &[
+                "--input-file",
+                "urls.txt",
+                "https://files.example/known.txt",
+            ][..],
+            &["--input-file=urls.txt", "https://files.example/known.txt"][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("aria2c", &args(items)),
+                vec![
+                    DownloadOutputTarget {
+                        path: "known.txt".to_string(),
+                        append: false,
+                    },
+                    DownloadOutputTarget {
+                        path: ".".to_string(),
+                        append: false,
+                    },
+                ],
+                "{items:?}"
+            );
+        }
+
+        assert_eq!(
+            download_output_target_details(
+                "aria2c",
+                &args(&[
+                    "-i",
+                    "urls.txt",
+                    "-o",
+                    "out.bin",
+                    "https://files.example/known.txt",
+                ]),
+            ),
+            vec![DownloadOutputTarget {
+                path: "out.bin".to_string(),
+                append: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn curl_external_write_out_formats_are_unresolved_writes() {
+        for items in [
+            &["-w", "@format.txt", "https://example.com"][..],
+            &["--write-out=@format.txt", "https://example.com"][..],
+            &["-sw", "@format.txt", "https://example.com"][..],
+            &["-w@format.txt", "https://example.com"][..],
+            &["-w", "@-", "https://example.com"][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("curl", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: ".".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        let lowered = lower("curl -w @format.txt https://example.com");
+        assert!(lowered.intents[0]
+            .affected_paths()
+            .contains(&".".to_string()));
+
+        // A later literal write-out overrides an earlier external format.
+        assert_eq!(
+            download_output_target_details(
+                "curl",
+                &args(&[
+                    "-w",
+                    "@format.txt",
+                    "-w",
+                    "%{http_code}",
+                    "https://example.com",
+                ]),
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            download_output_target_details(
+                "curl",
+                &args(&[
+                    "-w",
+                    "@format.txt",
+                    "--write-out=%output{kept.txt}",
+                    "https://example.com",
+                ]),
+            ),
+            vec![DownloadOutputTarget {
+                path: "kept.txt".to_string(),
+                append: false,
+            }]
+        );
+
+        // A later external format overrides an earlier literal format.
+        let details = download_output_target_details(
+            "curl",
+            &args(&[
+                "-w",
+                "%output{ignored.txt}",
+                "-w",
+                "@format.txt",
+                "https://example.com",
+            ]),
+        );
+        assert_eq!(
+            details,
+            vec![DownloadOutputTarget {
+                path: ".".to_string(),
+                append: false,
+            }]
+        );
+        let lowered = lower("curl -w '%output{ignored.txt}' -w @format.txt https://example.com");
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&".".to_string()), "{paths:?}");
+        assert!(!paths.contains(&"ignored.txt".to_string()), "{paths:?}");
+
+        // Literal directives, append semantics, and %% escapes are unchanged
+        // across segments.
+        assert_eq!(
+            download_output_target_details(
+                "curl",
+                &args(&[
+                    "-w",
+                    "@format.txt",
+                    "https://example.com/first",
+                    "--next",
+                    "-w",
+                    "%output{>>kept.log}%output{done.log}%%output{escaped.log}",
+                    "https://example.com/second",
+                ]),
+            ),
+            vec![
+                DownloadOutputTarget {
+                    path: ".".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "kept.log".to_string(),
+                    append: true,
+                },
+                DownloadOutputTarget {
+                    path: "done.log".to_string(),
+                    append: false,
+                },
+            ]
+        );
     }
 
     #[test]
