@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 
 pub(super) fn network_intent_payload(
@@ -527,11 +529,15 @@ pub(super) fn classify_intents(
 
     let mut output_targets = Vec::new();
     let mut append_targets = Vec::new();
+    let mut output_seen = HashSet::new();
+    let mut append_seen = HashSet::new();
     for target in download_output_target_details(name, raw_args) {
         if target.append {
-            push_unique(&mut append_targets, target.path);
-        } else {
-            push_unique(&mut output_targets, target.path);
+            if append_seen.insert(target.path.clone()) {
+                append_targets.push(target.path);
+            }
+        } else if output_seen.insert(target.path.clone()) {
+            output_targets.push(target.path);
         }
     }
     if name == "ssh" {

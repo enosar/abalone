@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 
@@ -118,22 +118,45 @@ pub(super) struct DownloadOutputTarget {
     pub(super) append: bool,
 }
 
-fn push_download_target(targets: &mut Vec<DownloadOutputTarget>, path: &str, append: bool) {
-    if path.is_empty() {
-        return;
+/// Order-preserving target collector with hash-backed membership.
+///
+/// Deduplication keys match the historical `(path, append)` identity so a
+/// path written and appended in the same command retains both entries.
+#[derive(Default)]
+struct DownloadOutputTargets {
+    targets: Vec<DownloadOutputTarget>,
+    seen: HashSet<(String, bool)>,
+}
+
+impl DownloadOutputTargets {
+    fn push(&mut self, path: &str, append: bool) {
+        if path.is_empty() {
+            return;
+        }
+        if self.seen.insert((path.to_string(), append)) {
+            self.targets.push(DownloadOutputTarget {
+                path: path.to_string(),
+                append,
+            });
+        }
     }
-    if !targets
-        .iter()
-        .any(|target| target.path == path && target.append == append)
-    {
-        targets.push(DownloadOutputTarget {
-            path: path.to_string(),
-            append,
-        });
+
+    fn extend(&mut self, targets: Vec<DownloadOutputTarget>) {
+        for target in targets {
+            self.push(&target.path, target.append);
+        }
+    }
+
+    fn into_vec(self) -> Vec<DownloadOutputTarget> {
+        self.targets
     }
 }
 
-fn push_curl_output_file(value: &str, targets: &mut Vec<DownloadOutputTarget>) {
+fn push_download_target(targets: &mut DownloadOutputTargets, path: &str, append: bool) {
+    targets.push(path, append);
+}
+
+fn push_curl_output_file(value: &str, targets: &mut DownloadOutputTargets) {
     push_auxiliary_file_target(value, false, false, targets);
 }
 
@@ -141,7 +164,7 @@ fn push_auxiliary_file_target(
     value: &str,
     append: bool,
     literal_dash: bool,
-    targets: &mut Vec<DownloadOutputTarget>,
+    targets: &mut DownloadOutputTargets,
 ) {
     if !value.is_empty() && (literal_dash || value != "-") {
         push_download_target(targets, value, append);
@@ -442,7 +465,7 @@ fn long_option_operand<'a>(
     }
 }
 
-fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut Vec<DownloadOutputTarget>) {
+fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut DownloadOutputTargets) {
     if value.starts_with('@') {
         // `@file` and `@-` read the write-out format from an external source
         // whose contents are unknown; conservatively record an unresolved write.
@@ -450,7 +473,17 @@ fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut Vec<DownloadOutpu
         return;
     }
     let mut rest = value;
-    while let Some(pos) = rest.find('%') {
+    while let Some(pos) = rest.find(['%', '\\']) {
+        if rest[pos..].starts_with('\\') {
+            // Curl consumes backslash escapes as pairs, so `\%` leaves the
+            // following `%` to begin a directive.
+            let escape_len = rest[pos + 1..]
+                .chars()
+                .next()
+                .map_or(1, |ch| 1 + ch.len_utf8());
+            rest = &rest[pos + escape_len..];
+            continue;
+        }
         let after_percent = &rest[pos + 1..];
         if let Some(after_escape) = after_percent.strip_prefix('%') {
             rest = after_escape;
@@ -499,7 +532,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
     let value_flags = value_flags_for("curl");
     let mut segments = Vec::new();
     let mut current = CurlSegment::default();
-    let mut auxiliary = Vec::new();
+    let mut auxiliary = DownloadOutputTargets::default();
     let mut variables = CurlVariables::default();
     let mut i = 0;
     while i < raw_args.len() {
@@ -745,7 +778,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             }
         }
     }
-    (segments, auxiliary)
+    (segments, auxiliary.into_vec())
 }
 
 fn canonical_auxiliary_long<'a>(name: &str, flag: &'a str) -> Option<&'a str> {
@@ -767,7 +800,7 @@ fn scan_auxiliary_outputs(
 ) -> Vec<DownloadOutputTarget> {
     use crate::network::{short_option_takes_arg, value_flags_for};
     let value_flags = value_flags_for(name);
-    let mut targets = Vec::new();
+    let mut targets = DownloadOutputTargets::default();
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -861,7 +894,7 @@ fn scan_auxiliary_outputs(
         }
         i += 1;
     }
-    targets
+    targets.into_vec()
 }
 
 const WGET_LONG_OPTIONS: &[&str] = &[
@@ -916,6 +949,7 @@ const WGET_LONG_OPTIONS: &[&str] = &[
     "--help",
     "--hsts-file",
     "--http-password",
+    "--http-passwd",
     "--http-user",
     "--https-only",
     "--ignore-case",
@@ -951,6 +985,7 @@ const WGET_LONG_OPTIONS: &[&str] = &[
     "--no-passive-ftp",
     "--no-proxy",
     "--no-remove-listing",
+    "--no-spider",
     "--no-use-server-timestamps",
     "--no-verbose",
     "--no-warc-compression",
@@ -971,6 +1006,7 @@ const WGET_LONG_OPTIONS: &[&str] = &[
     "--progress",
     "--protocol-directories",
     "--proxy-password",
+    "--proxy-passwd",
     "--proxy-user",
     "--quiet",
     "--quota",
@@ -1145,6 +1181,13 @@ fn scan_httpie_outputs(raw_args: &[String]) -> Vec<String> {
     Vec::new()
 }
 
+fn wget_boolean_flag_value(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "off" | "no" | "false" | "0"
+    )
+}
+
 fn scan_wget_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
     use crate::network::{short_option_takes_arg, value_flags_for};
     let value_flags = value_flags_for("wget");
@@ -1181,8 +1224,16 @@ fn scan_wget_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
                     i += if inline_value.is_some() { 1 } else { 2 };
                     continue;
                 }
-                Some("--spider") if inline_value.is_none() => {
-                    spider = true;
+                Some("--spider") => {
+                    spider = match inline_value {
+                        Some(value) => wget_boolean_flag_value(value),
+                        None => true,
+                    };
+                    i += 1;
+                    continue;
+                }
+                Some("--no-spider") if inline_value.is_none() => {
+                    spider = false;
                     i += 1;
                     continue;
                 }
@@ -1568,7 +1619,7 @@ fn push_joined_output(
     output_dir: Option<&str>,
     literal_dash: bool,
     budget: &mut JoinedPathBudget,
-    targets: &mut Vec<DownloadOutputTarget>,
+    targets: &mut DownloadOutputTargets,
 ) {
     if path.is_empty() || (path == "-" && !literal_dash) {
         return;
@@ -1583,13 +1634,11 @@ pub(super) fn download_output_target_details(
     name: &str,
     raw_args: &[String],
 ) -> Vec<DownloadOutputTarget> {
-    let mut targets = Vec::new();
+    let mut targets = DownloadOutputTargets::default();
     match name {
         "curl" => {
             let (segments, auxiliary) = scan_curl_segments(raw_args);
-            for target in auxiliary {
-                push_download_target(&mut targets, &target.path, target.append);
-            }
+            targets.extend(auxiliary);
             let mut path_budget = JoinedPathBudget::default();
             for segment in segments {
                 let output_dir = segment.output_dir.as_deref();
@@ -1652,9 +1701,7 @@ pub(super) fn download_output_target_details(
                 &['a'],
                 &["--rejected-log"],
             );
-            for target in auxiliary {
-                push_download_target(&mut targets, &target.path, target.append);
-            }
+            targets.extend(auxiliary);
             if !explicit {
                 let urls = crate::network::download_url_candidates(name, raw_args);
                 for url in &urls {
@@ -1687,9 +1734,7 @@ pub(super) fn download_output_target_details(
                 &[],
                 &[],
             );
-            for target in auxiliary {
-                push_download_target(&mut targets, &target.path, target.append);
-            }
+            targets.extend(auxiliary);
             if !explicit {
                 let urls = crate::network::download_url_candidates(name, raw_args);
                 for url in &urls {
@@ -1708,7 +1753,7 @@ pub(super) fn download_output_target_details(
         }
         _ => {}
     }
-    targets
+    targets.into_vec()
 }
 
 #[cfg(test)]
@@ -4371,5 +4416,341 @@ mod tests {
                 append: false,
             }]
         );
+    }
+
+    #[test]
+    fn curl_ipfs_gateway_endpoint_is_reported_and_credentials_redacted() {
+        for script in [
+            "curl --ipfs-gateway http://gateway.example:8080 ipfs://bafybeigagd5nmnn2iys2f3",
+            "curl --ipfs-gateway=http://gateway.example:8080 ipfs://bafybeigagd5nmnn2iys2f3",
+            "curl --expand-ipfs-gateway http://gateway.example:8080 ipfs://bafybeigagd5nmnn2iys2f3",
+            "curl --expand-ipfs-gateway=http://gateway.example:8080 ipfs://bafybeigagd5nmnn2iys2f3",
+            "curl --variable gw=http://gateway.example:8080 --expand-ipfs-gateway '{{gw}}' ipfs://bafybeigagd5nmnn2iys2f3",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"gateway.example".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+            assert!(
+                command.affected_ports().contains(&8080),
+                "{script}: {:?}",
+                command.affected_ports()
+            );
+        }
+
+        for script in [
+            "curl --ipfs-gateway http://s3cr3t:p4ss@gateway.example:8080 ipfs://bafybeigagd5nmnn2iys2f3",
+            "curl --variable gw=http://s3cr3t:p4ss@gateway.example:8080 --expand-ipfs-gateway '{{gw}}' ipfs://bafybeigagd5nmnn2iys2f3",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"gateway.example".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+            assert!(command.affected_ports().contains(&8080), "{script}");
+            let actions = command.describe_actions().join(" ");
+            assert!(!actions.contains("s3cr3t"), "{script}: {actions}");
+            assert!(!actions.contains("p4ss"), "{script}: {actions}");
+            assert!(actions.contains("gateway.example"), "{script}: {actions}");
+        }
+    }
+
+    #[test]
+    fn wget_password_aliases_are_consumed_and_redacted() {
+        for (script, items) in [
+            (
+                "wget --http-passwd secret.example https://files.example/report",
+                &[
+                    "--http-passwd",
+                    "secret.example",
+                    "https://files.example/report",
+                ][..],
+            ),
+            (
+                "wget --http-passwd=secret.example https://files.example/report",
+                &[
+                    "--http-passwd=secret.example",
+                    "https://files.example/report",
+                ][..],
+            ),
+            (
+                "wget --proxy-passwd secret.example https://files.example/report",
+                &[
+                    "--proxy-passwd",
+                    "secret.example",
+                    "https://files.example/report",
+                ][..],
+            ),
+            (
+                "wget --proxy-passwd=secret.example https://files.example/report",
+                &[
+                    "--proxy-passwd=secret.example",
+                    "https://files.example/report",
+                ][..],
+            ),
+            (
+                "wget --http-passwd --secret.example https://files.example/report",
+                &[
+                    "--http-passwd",
+                    "--secret.example",
+                    "https://files.example/report",
+                ][..],
+            ),
+            (
+                "wget --proxy-passwd --secret.example https://files.example/report",
+                &[
+                    "--proxy-passwd",
+                    "--secret.example",
+                    "https://files.example/report",
+                ][..],
+            ),
+        ] {
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "report".to_string(),
+                    append: false,
+                }],
+                "{script}"
+            );
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.network_domains(),
+                vec!["files.example".to_string()],
+                "{script}"
+            );
+            assert!(
+                command
+                    .network_targets()
+                    .contains(&"https://files.example/report".to_string()),
+                "{script}"
+            );
+            assert!(command.affected_ports().contains(&443), "{script}");
+            let actions = command.describe_actions().join(" ");
+            assert!(!actions.contains("secret.example"), "{script}: {actions}");
+            let paths = command.affected_paths();
+            assert!(paths.contains(&"report".to_string()), "{script}: {paths:?}");
+            assert!(
+                !paths.iter().any(|path| path.contains("secret")),
+                "{script}: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wget_backups_is_optional_inline_and_keeps_destination() {
+        for script in [
+            "wget --backups https://files.example/report",
+            "wget --backups=3 https://files.example/report",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.affected_paths(),
+                vec!["report".to_string()],
+                "{script}"
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"files.example".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+            assert!(command.affected_ports().contains(&443), "{script}");
+        }
+        for items in [
+            &["--backups", "https://files.example/report"][..],
+            &["--backups=3", "https://files.example/report"][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "report".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wget_spider_negation_uses_effective_boolean() {
+        for script in [
+            "wget --spider https://files.example/report",
+            "wget --no-spider --spider https://files.example/report",
+            "wget --spider=on https://files.example/report",
+            "wget --spider=off --spider=on https://files.example/report",
+            "wget --spider --no-spider --spider https://files.example/report",
+        ] {
+            let lowered = lower(script);
+            assert!(
+                !lowered.intents[0].has_file_write(),
+                "{script}: {:?}",
+                lowered.intents[0].affected_paths()
+            );
+        }
+
+        for script in [
+            "wget --spider --no-spider https://files.example/report",
+            "wget --spider=off https://files.example/report",
+            "wget --spider=on --spider=off https://files.example/report",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert!(
+                command.has_file_write(),
+                "{script}: {:?}",
+                command.affected_paths()
+            );
+            assert_eq!(
+                command.affected_paths(),
+                vec!["report".to_string()],
+                "{script}"
+            );
+        }
+
+        assert_eq!(
+            download_output_target_details(
+                "wget",
+                &args(&["--spider", "--no-spider", "https://files.example/report"]),
+            ),
+            vec![DownloadOutputTarget {
+                path: "report".to_string(),
+                append: false,
+            }]
+        );
+        assert!(download_output_target_details(
+            "wget",
+            &args(&["--no-spider", "--spider", "https://files.example/report"]),
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn curl_write_out_backslash_percent_escape_keeps_following_directive() {
+        let lowered = lower(r"curl -w '\%%output{report.txt}' https://example.com");
+        let command = &lowered.intents[0];
+        assert!(command.has_file_write());
+        assert_eq!(command.affected_paths(), vec!["report.txt".to_string()]);
+
+        let literal = lower(r"curl -w '%%literal' https://example.com");
+        assert!(!literal.intents[0].has_file_write());
+
+        let mixed = lower(r"curl -w '\%literal%output{real.txt}' https://example.com");
+        assert_eq!(
+            mixed.intents[0].affected_paths(),
+            vec!["real.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn curl_many_write_out_directives_dedup_in_order() {
+        const DISTINCT: usize = 50_000;
+        fn short_path(mut index: usize) -> String {
+            const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+            let mut out = [b'0'; 4];
+            for slot in out.iter_mut().rev() {
+                *slot = DIGITS[index % DIGITS.len()];
+                index /= DIGITS.len();
+            }
+            String::from_utf8(out.to_vec()).unwrap()
+        }
+
+        let mut format = String::new();
+        for index in 0..DISTINCT {
+            let path = short_path(index);
+            if index % 2 == 0 {
+                format.push_str(&format!("%output{{{path}}}"));
+            } else {
+                format.push_str(&format!("%output{{>>{path}}}"));
+            }
+        }
+        // Same-mode duplicates for every 100th non-append path.
+        for index in (0..DISTINCT).step_by(100) {
+            let path = short_path(index);
+            format.push_str(&format!("%output{{{path}}}"));
+        }
+        // Opposite append mode for the same path every 250th path.
+        for index in (0..DISTINCT).step_by(250) {
+            let path = short_path(index);
+            format.push_str(&format!("%output{{>>{path}}}"));
+        }
+        format.push_str("%output{zzzz}");
+
+        let raw = vec![
+            "-w".to_string(),
+            format.clone(),
+            "https://example.com".to_string(),
+        ];
+        let details = download_output_target_details("curl", &raw);
+        assert_eq!(details.len(), 50_201);
+        assert_eq!(
+            details[0],
+            DownloadOutputTarget {
+                path: "0000".to_string(),
+                append: false,
+            }
+        );
+        assert_eq!(
+            details[1],
+            DownloadOutputTarget {
+                path: "0001".to_string(),
+                append: true,
+            }
+        );
+        assert_eq!(
+            details.last(),
+            Some(&DownloadOutputTarget {
+                path: "zzzz".to_string(),
+                append: false,
+            })
+        );
+        assert_eq!(
+            details
+                .iter()
+                .filter(|target| target.path == "0000")
+                .count(),
+            2
+        );
+
+        let script = format!("curl -w '{format}' https://example.com");
+        let lowered = lower(&script);
+        let command = &lowered.intents[0];
+        let write_intents: Vec<_> = command
+            .intents
+            .iter()
+            .filter_map(|intent| match intent {
+                IntentKind::WriteFiles { targets, append } => Some((targets, *append)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(write_intents.len(), 2);
+        let non_append = write_intents
+            .iter()
+            .find(|(_, append)| !*append)
+            .map(|(targets, _)| *targets)
+            .unwrap();
+        let append = write_intents
+            .iter()
+            .find(|(_, append)| *append)
+            .map(|(targets, _)| *targets)
+            .unwrap();
+        assert_eq!(non_append.len(), 25_001);
+        assert_eq!(append.len(), 25_200);
+        assert_eq!(non_append.first(), Some(&"0000".to_string()));
+        assert_eq!(non_append.last(), Some(&"zzzz".to_string()));
+        assert_eq!(append.first(), Some(&"0001".to_string()));
+        assert_eq!(append.last(), Some(&short_path(49_750)));
     }
 }

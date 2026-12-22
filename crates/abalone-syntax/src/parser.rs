@@ -1907,7 +1907,12 @@ fn read_word(
     while i < bytes.len() {
         charge_parse_work(1)?;
         let b = bytes[i];
-        let process_sub_paren = if matches!(b, b'<' | b'>') && dialect.supports_bash_extensions() {
+        // Process substitution is inert inside double quotes, including inside a
+        // double-quoted `${...}` modifier; command substitution remains active.
+        let process_sub_paren = if matches!(b, b'<' | b'>')
+            && dialect.supports_bash_extensions()
+            && !in_double_quotes
+        {
             let paren = skip_line_continuations(input, i + 1)?;
             (bytes.get(paren) == Some(&b'(')).then_some(paren)
         } else {
@@ -3517,6 +3522,67 @@ mod tests {
             assert_eq!(redirect.target.display_text(), delimiter, "{script:?}");
             assert_eq!(redirect.here_doc_body.as_deref(), Some("body\n"));
         }
+    }
+
+    #[test]
+    fn double_quoted_modifier_process_substitution_stays_literal() {
+        let program = parse_script("echo \"${v:-<(echo hello)}\"\n", ShellDialect::Bash)
+            .expect("double-quoted modifier process substitution text should parse");
+        let command = first_command(&program);
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["echo".to_string(), "$v".to_string()]]
+        );
+        let IrWordPart::DoubleQuoted(quoted_parts) = &command.args[0].parts[0] else {
+            panic!("expected double-quoted word: {:?}", command.args[0].parts);
+        };
+        let IrWordPart::Variable(variable) = &quoted_parts[0] else {
+            panic!("expected variable expansion: {quoted_parts:?}");
+        };
+        let Some(VarModifier::Default(parts)) = &variable.modifier else {
+            panic!("expected default modifier: {variable:?}");
+        };
+        let literal: String = parts
+            .iter()
+            .map(|part| match part {
+                IrWordPart::Literal(text) => text.as_str(),
+                other => panic!("expected literal modifier part, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(literal, "<(echo hello)");
+        assert!(literal.contains("<(echo hello)"));
+        assert!(!command.args[0].parts[0].has_command_sub());
+        assert!(program.collect_dynamic_expressions().iter().all(|expr| {
+            !matches!(
+                &expr.kind,
+                DynamicKind::CommandSubstitution | DynamicKind::ProcessSubstitution { .. }
+            )
+        }));
+
+        // Command substitution inside a double-quoted modifier remains active.
+        let program = parse_script("echo \"${v:-$(echo hello)}\"\n", ShellDialect::Bash)
+            .expect("double-quoted modifier command substitution should parse");
+        let command = first_command(&program);
+        let IrWordPart::DoubleQuoted(quoted_parts) = &command.args[0].parts[0] else {
+            panic!("expected double-quoted word: {:?}", command.args[0].parts);
+        };
+        let IrWordPart::Variable(variable) = &quoted_parts[0] else {
+            panic!("expected variable expansion: {quoted_parts:?}");
+        };
+        let Some(VarModifier::Default(parts)) = &variable.modifier else {
+            panic!("expected default modifier: {variable:?}");
+        };
+        let IrWordPart::CommandSub(inner) = &parts[0] else {
+            panic!("expected command substitution: {parts:?}");
+        };
+        assert_eq!(
+            collect_commands(inner),
+            vec![vec!["echo".to_string(), "hello".to_string()]]
+        );
+        assert!(program
+            .collect_dynamic_expressions()
+            .iter()
+            .any(|expr| { matches!(&expr.kind, DynamicKind::CommandSubstitution) }));
     }
 
     #[test]

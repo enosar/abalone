@@ -292,10 +292,12 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--password",
             "--http-user",
             "--http-password",
+            "--http-passwd",
             "--ftp-user",
             "--ftp-password",
             "--proxy-user",
             "--proxy-password",
+            "--proxy-passwd",
             "--post-data",
             "--post-file",
             "--body-data",
@@ -587,7 +589,7 @@ const WGET_LONG_OPTIONS: &[(&str, bool)] = &[
     ("auth-no-challenge", false),
     ("background", false),
     ("backup-converted", false),
-    ("backups", true),
+    ("backups", false),
     ("base", true),
     ("bind-address", true),
     ("body-data", true),
@@ -630,6 +632,7 @@ const WGET_LONG_OPTIONS: &[(&str, bool)] = &[
     ("help", false),
     ("hsts-file", true),
     ("http-password", true),
+    ("http-passwd", true),
     ("http-user", true),
     ("https-only", false),
     ("ignore-case", false),
@@ -665,6 +668,7 @@ const WGET_LONG_OPTIONS: &[(&str, bool)] = &[
     ("no-passive-ftp", false),
     ("no-proxy", false),
     ("no-remove-listing", false),
+    ("no-spider", false),
     ("no-use-server-timestamps", false),
     ("no-verbose", false),
     ("no-warc-compression", false),
@@ -685,6 +689,7 @@ const WGET_LONG_OPTIONS: &[(&str, bool)] = &[
     ("progress", true),
     ("protocol-directories", false),
     ("proxy-password", true),
+    ("proxy-passwd", true),
     ("proxy-user", true),
     ("quiet", false),
     ("quota", true),
@@ -1898,7 +1903,7 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
                 i += 1;
                 continue;
             }
-            if flag == "--doh-url" {
+            if flag == "--doh-url" || flag == "--ipfs-gateway" {
                 push_curl_resolved_endpoint(&mut endpoints, raw_arg, value, &variables, false);
                 i += 1;
                 continue;
@@ -1911,7 +1916,7 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
             i += 2;
             continue;
         }
-        if arg == "--doh-url" {
+        if arg == "--doh-url" || arg == "--ipfs-gateway" {
             if let Some(value) = raw_args.get(i + 1) {
                 push_curl_resolved_endpoint(&mut endpoints, raw_arg, value, &variables, false);
             }
@@ -3145,5 +3150,67 @@ mod tests {
                 "{reassignment}: {values:?}"
             );
         }
+    }
+
+    #[test]
+    fn curl_ipfs_gateway_registers_explicit_endpoint() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let gateway = "http://gateway.example:8080";
+        for raw in [
+            args(&["--ipfs-gateway", gateway, "ipfs://bafybeigagd5nmnn2iys2f3"]),
+            args(&[
+                "--ipfs-gateway=http://gateway.example:8080",
+                "ipfs://bafybeigagd5nmnn2iys2f3",
+            ]),
+            args(&[
+                "--expand-ipfs-gateway",
+                gateway,
+                "ipfs://bafybeigagd5nmnn2iys2f3",
+            ]),
+            args(&[
+                "--variable",
+                "gw=http://gateway.example:8080",
+                "--expand-ipfs-gateway",
+                "{{gw}}",
+                "ipfs://bafybeigagd5nmnn2iys2f3",
+            ]),
+        ] {
+            let endpoints = curl_explicit_endpoints(&raw);
+            assert_eq!(endpoints.len(), 1, "{raw:?}: {endpoints:?}");
+            assert_eq!(endpoints[0].value, gateway, "{raw:?}");
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"gateway.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8080),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+        }
+
+        let credentialed = args(&[
+            "--ipfs-gateway",
+            "http://s3cr3t:p4ss@gateway.example:8080",
+            "ipfs://bafybeigagd5nmnn2iys2f3",
+        ]);
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &credentialed,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.domains.contains(&"gateway.example".to_string()));
+        assert!(analysis.ports.contains(&8080));
+        assert!(!analysis
+            .domains
+            .iter()
+            .any(|domain| domain.contains("s3cr3t") || domain.contains("p4ss")));
     }
 }

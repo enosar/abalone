@@ -4855,3 +4855,143 @@ fn review16_round16_fix_rows() {
     assert!(cmd.has_file_write());
     assert!(cmd.affected_paths().contains(&"sessions.txt".to_string()));
 }
+
+#[test]
+fn review16_round17_fix_rows() {
+    // Process substitution inside double-quoted modifier stays literal.
+    let literal = lower("echo \"${v:-<(echo hello)}\"", ShellDialect::Bash);
+    assert_eq!(literal.intents.len(), 1);
+    let active = lower("echo \"${v:-$(echo hello)}\"", ShellDialect::Bash);
+    assert!(active.intents.len() >= 2);
+
+    // Git clone --naked aliases --bare including negation.
+    for (script, expected) in [
+        (
+            "git clone --naked https://files.example/project.git",
+            "project.git",
+        ),
+        (
+            "git clone --naked --no-naked https://files.example/project.git",
+            "project",
+        ),
+        (
+            "git clone --no-naked --naked https://files.example/project.git",
+            "project.git",
+        ),
+        (
+            "git clone --bare --no-naked https://files.example/project.git",
+            "project",
+        ),
+        (
+            "git clone --naked --no-bare https://files.example/project.git",
+            "project",
+        ),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(paths.contains(&expected.to_string()), "{script}: {paths:?}");
+        assert!(cmd.network_domains().contains(&"files.example".to_string()));
+    }
+
+    // Curl --ipfs-gateway explicit endpoints including expanded value.
+    for script in [
+        "curl --ipfs-gateway http://gateway.example:8080 ipfs://bafybeigagd5nmnn2iys2f3",
+        "curl --variable gw=http://gateway.example:8080 --expand-ipfs-gateway '{{gw}}' ipfs://bafybeigagd5nmnn2iys2f3",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"gateway.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(cmd.affected_ports().contains(&8080), "{script}");
+    }
+
+    // Wget password aliases consume and redact values.
+    for script in [
+        "wget --http-passwd secret.example https://files.example/report",
+        "wget --proxy-passwd secret.example https://files.example/report",
+        "wget --http-passwd --secret.example https://files.example/report",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"files.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            !domains.contains(&"secret.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(!cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("secret.example")));
+        assert!(cmd.affected_paths().contains(&"report".to_string()));
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains("secret.example"), "{script}: {actions}");
+    }
+
+    // Wget --backups optional inline does not consume URL.
+    for script in [
+        "wget --backups https://files.example/report",
+        "wget --backups=3 https://files.example/report",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.network_domains().contains(&"files.example".to_string()));
+        assert!(cmd.affected_paths().contains(&"report".to_string()));
+    }
+
+    // Wget spider negation last-wins.
+    let spider_off = lower(
+        "wget --spider --no-spider https://files.example/report",
+        ShellDialect::Sh,
+    );
+    assert!(spider_off.intents[0].has_file_write());
+    assert!(spider_off.intents[0]
+        .affected_paths()
+        .contains(&"report".to_string()));
+    let spider = lower(
+        "wget --spider https://files.example/report",
+        ShellDialect::Sh,
+    );
+    assert!(!spider.intents[0].has_file_write());
+    let spider_on = lower(
+        "wget --no-spider --spider https://files.example/report",
+        ShellDialect::Sh,
+    );
+    assert!(!spider_on.intents[0].has_file_write());
+    let spider_eq_off = lower(
+        "wget --spider=off https://files.example/report",
+        ShellDialect::Sh,
+    );
+    assert!(spider_eq_off.intents[0].has_file_write());
+
+    // Curl write-out backslash-percent escape leaves following directive visible.
+    let escaped = lower(
+        "curl -w '\\%%output{report.txt}' https://example.com",
+        ShellDialect::Sh,
+    );
+    let cmd = &escaped.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"report.txt".to_string()));
+    let literal_percent = lower("curl -w '%%literal' https://example.com", ShellDialect::Sh);
+    assert!(!literal_percent.intents[0].has_file_write());
+
+    // Valid write-out directive deduplication preserves order and scales.
+    let mut write_out = String::new();
+    for index in 0..5000 {
+        write_out.push_str(&format!("%output{{f{index}.txt}}"));
+    }
+    write_out.push_str("%output{f0.txt}");
+    let stress_script = format!("curl -w '{write_out}' https://example.com");
+    let stress = lower(&stress_script, ShellDialect::Sh);
+    let paths = stress.intents[0].affected_paths();
+    assert_eq!(paths.len(), 5000);
+    assert_eq!(paths.first().map(String::as_str), Some("f0.txt"));
+    assert_eq!(paths.last().map(String::as_str), Some("f4999.txt"));
+}

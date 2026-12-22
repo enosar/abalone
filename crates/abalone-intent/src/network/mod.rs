@@ -161,6 +161,9 @@ const GIT_CLONE_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
     ("ref-storage-format", RequiredValue),
     ("object-storage-format", RequiredValue),
     ("bare", Flag),
+    ("naked", Flag),
+    ("no-bare", Flag),
+    ("no-naked", Flag),
     ("mirror", Flag),
     ("local", Flag),
     ("no-hardlinks", Flag),
@@ -1683,6 +1686,45 @@ mod tests {
             );
             assert!(
                 !paths.iter().any(|path| path == "files"),
+                "{script}: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_clone_naked_alias_and_negation_resolve_bare_destination() {
+        for flag in ["--naked", "--no-naked", "--no-bare", "--bare"] {
+            let resolved = git_resolve_long_option(Some("clone"), flag).unwrap();
+            assert!(!resolved.takes_value, "{flag}");
+            assert!(resolved.inline_value.is_none(), "{flag}");
+        }
+
+        let remote = "https://files.example/project.git";
+        for (flags, expected_path) in [
+            ("--naked", "project.git"),
+            ("--naked --no-naked", "project"),
+            ("--no-naked --naked", "project.git"),
+            ("--bare --no-naked", "project"),
+            ("--naked --no-bare", "project"),
+        ] {
+            let script = format!("git clone {flags} {remote}");
+            let syntax =
+                abalone_syntax::parse_script(&script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.network_domains(),
+                vec!["files.example".to_string()],
+                "{script}"
+            );
+            assert_eq!(
+                command.network_targets(),
+                vec![remote.to_string()],
+                "{script}"
+            );
+            let paths = command.affected_paths();
+            assert!(
+                paths.contains(&expected_path.to_string()),
                 "{script}: {paths:?}"
             );
         }

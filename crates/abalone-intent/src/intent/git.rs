@@ -126,7 +126,7 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
             non_options.extend(args[i + 1..].iter().cloned());
             break;
         }
-        if arg == "--no-bare" {
+        if matches!(arg.as_str(), "--no-bare" | "--no-naked") {
             bare = false;
             i += 1;
             continue;
@@ -138,7 +138,8 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
         }
         if let Some(option) = crate::network::git_resolve_long_option(Some("clone"), arg) {
             match option.option {
-                "bare" => bare = true,
+                "bare" | "naked" => bare = true,
+                "no-bare" | "no-naked" => bare = false,
                 "mirror" => mirror = true,
                 _ => {}
             }
@@ -444,6 +445,51 @@ mod tests {
         ] {
             assert_eq!(git_clone_targets(&args(items)), vec![expected], "{items:?}");
         }
+    }
+
+    #[test]
+    fn git_clone_naked_alias_uses_bare_suffix_and_negation_last_wins() {
+        for (items, expected) in [
+            (
+                &["--naked", "https://example.com/project.git"][..],
+                "project.git",
+            ),
+            (
+                &["--naked", "--no-naked", "https://example.com/project.git"][..],
+                "project",
+            ),
+            (
+                &["--no-naked", "--naked", "https://example.com/project.git"][..],
+                "project.git",
+            ),
+            (
+                &["--bare", "--no-naked", "https://example.com/project.git"][..],
+                "project",
+            ),
+            (
+                &["--naked", "--no-bare", "https://example.com/project.git"][..],
+                "project",
+            ),
+            (
+                &["--no-naked", "https://example.com/project"][..],
+                "project",
+            ),
+            (
+                &["--naked", "https://example.com/project"][..],
+                "project.git",
+            ),
+        ] {
+            assert_eq!(git_clone_targets(&args(items)), vec![expected], "{items:?}");
+        }
+
+        assert_eq!(
+            git_clone_targets(&args(&[
+                "--naked",
+                "https://example.com/project.git",
+                "custom.git"
+            ])),
+            vec!["custom.git"]
+        );
     }
 
     #[test]
