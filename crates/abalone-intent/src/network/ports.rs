@@ -607,6 +607,7 @@ fn apply_ssh_option(
             };
             let combined = match parts.next() {
                 Some(destination) => format!("{listen}:{destination}"),
+                None if key.eq_ignore_ascii_case("remoteforward") => listen.to_string(),
                 None if listen.contains(':') => listen.to_string(),
                 None => return,
             };

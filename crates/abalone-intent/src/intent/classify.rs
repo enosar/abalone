@@ -509,13 +509,30 @@ pub(super) fn classify_intents(
         intents.push(IntentKind::ExternalCommand);
     }
 
-    let output_targets = download_output_targets(name, raw_args);
+    let mut output_targets = Vec::new();
+    let mut append_targets = Vec::new();
+    for target in download_output_target_details(name, raw_args) {
+        if target.append {
+            push_unique(&mut append_targets, target.path);
+        } else {
+            push_unique(&mut output_targets, target.path);
+        }
+    }
     if !output_targets.is_empty() {
         push_unique(
             &mut intents,
             IntentKind::WriteFiles {
                 targets: output_targets,
                 append: false,
+            },
+        );
+    }
+    if !append_targets.is_empty() {
+        push_unique(
+            &mut intents,
+            IntentKind::WriteFiles {
+                targets: append_targets,
+                append: true,
             },
         );
     }
@@ -740,7 +757,10 @@ fn git_execution_override(raw_args: &[String]) -> bool {
     let Some(subcommand) = subcommand else {
         return false;
     };
-    if subcommand != "clone" {
+    if !matches!(
+        subcommand,
+        "clone" | "fetch" | "ls-remote" | "pull" | "push"
+    ) {
         return false;
     }
     while i < raw_args.len() {
@@ -748,18 +768,46 @@ fn git_execution_override(raw_args: &[String]) -> bool {
         if arg == "--" {
             break;
         }
-        if arg == "--config"
-            || arg.starts_with("--config=")
-            || arg == "--upload-pack"
-            || arg.starts_with("--upload-pack=")
-            || arg == "-u"
-            || (arg.starts_with("-u") && arg.len() > 2 && !arg.starts_with("--"))
-            || arg == "-c"
-            || (arg.starts_with("-c") && arg.len() > 2 && !arg.starts_with("--"))
-        {
+        let is_override = match subcommand {
+            "clone" => {
+                arg == "--config"
+                    || arg.starts_with("--config=")
+                    || arg == "--upload-pack"
+                    || arg.starts_with("--upload-pack=")
+                    || arg == "-u"
+                    || (arg.starts_with("-u") && arg.len() > 2 && !arg.starts_with("--"))
+                    || arg == "-c"
+                    || (arg.starts_with("-c") && arg.len() > 2 && !arg.starts_with("--"))
+            }
+            "fetch" | "ls-remote" | "pull" => {
+                arg == "--upload-pack" || arg.starts_with("--upload-pack=")
+            }
+            "push" => {
+                arg == "--receive-pack"
+                    || arg.starts_with("--receive-pack=")
+                    || arg == "--exec"
+                    || arg.starts_with("--exec=")
+            }
+            _ => false,
+        };
+        if is_override {
             return true;
         }
-        if matches!(
+        if git_subcommand_option_takes_value(subcommand, arg) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn git_subcommand_option_takes_value(subcommand: &str, arg: &str) -> bool {
+    if arg.contains('=') {
+        return false;
+    }
+    match subcommand {
+        "clone" => matches!(
             arg,
             "--depth"
                 | "-b"
@@ -778,13 +826,24 @@ fn git_execution_override(raw_args: &[String]) -> bool {
                 | "--bundle-uri"
                 | "--server-option"
                 | "--negotiation-tip"
-        ) {
-            i += 2;
-            continue;
-        }
-        i += 1;
+        ),
+        "fetch" | "ls-remote" | "pull" => matches!(
+            arg,
+            "--depth"
+                | "--deepen"
+                | "--shallow-since"
+                | "--shallow-exclude"
+                | "--filter"
+                | "--jobs"
+                | "-j"
+                | "--refmap"
+                | "--server-option"
+                | "--negotiation-tip"
+                | "--bundle-uri"
+        ),
+        "push" => matches!(arg, "--repo" | "--push-option" | "-o"),
+        _ => false,
     }
-    false
 }
 
 fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
@@ -837,25 +896,25 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
             skip_next = false;
             continue;
         }
-        if let Some((flag, _)) = arg.split_once('=') {
-            if sensitive.contains(&flag) {
+        if name == "openssl" {
+            match openssl_sensitive_operand(arg) {
+                Some(OpenSslSensitiveOperand::Inline) => continue,
+                Some(OpenSslSensitiveOperand::Separated) => {
+                    skip_next = true;
+                    continue;
+                }
+                None => {}
+            }
+        } else {
+            if let Some((flag, _)) = arg.split_once('=') {
+                if sensitive.contains(&flag) {
+                    continue;
+                }
+            }
+            if sensitive.contains(&arg.as_str()) {
+                skip_next = true;
                 continue;
             }
-        }
-        if sensitive.contains(&arg.as_str()) {
-            skip_next = true;
-            continue;
-        }
-        if name == "openssl" && openssl_attached_sensitive_option(arg) {
-            continue;
-        }
-        if sensitive.iter().any(|option| {
-            !option.starts_with("--")
-                && !matches!(*option, "-k" | "-K")
-                && arg.starts_with(option)
-                && arg.len() > option.len()
-        }) {
-            continue;
         }
         if !arg.starts_with('-') || arg == "-" {
             filtered.push(arg.clone());
@@ -864,16 +923,45 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
     filtered
 }
 
-fn openssl_attached_sensitive_option(arg: &str) -> bool {
-    // Long OpenSSL options beginning with `-k` are not attached `-k` password
-    // values (for example `-key`, `-keyform`, or `-kdf`).
-    if ["-key", "-kdf", "-keepalive"]
-        .iter()
-        .any(|prefix| arg.starts_with(prefix))
-    {
-        return false;
+enum OpenSslSensitiveOperand {
+    Inline,
+    Separated,
+}
+
+fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
+    // OpenSSL accepts both single- and double-dash spellings for its options.
+    let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    let (flag, has_equals) = match option.split_once('=') {
+        Some((flag, _)) => (flag, true),
+        None => (option, false),
+    };
+    if matches!(flag, "passin" | "passout" | "pass" | "k" | "K") {
+        return Some(if has_equals {
+            OpenSslSensitiveOperand::Inline
+        } else {
+            OpenSslSensitiveOperand::Separated
+        });
     }
-    (arg.starts_with("-k") || arg.starts_with("-K")) && arg.len() > 2
+    if has_equals {
+        return None;
+    }
+    if ["passin", "passout", "pass"]
+        .iter()
+        .any(|prefix| flag.starts_with(prefix) && flag.len() > prefix.len())
+    {
+        return Some(OpenSslSensitiveOperand::Inline);
+    }
+    // Long OpenSSL options beginning with `k` are not attached `-k` password
+    // values (for example `-key`, `-keyform`, `-kdf`, or `-keepalive`).
+    if !["key", "kdf", "keepalive"]
+        .iter()
+        .any(|prefix| flag.starts_with(prefix))
+        && (flag.starts_with('k') || flag.starts_with('K'))
+        && flag.len() > 1
+    {
+        return Some(OpenSslSensitiveOperand::Inline);
+    }
+    None
 }
 
 fn socat_exec_runner(raw_args: &[String]) -> Option<String> {
@@ -915,6 +1003,25 @@ mod tests {
             &args(&["enc", "plain.txt"]),
         );
         assert_eq!(filtered, args(&["enc", "plain.txt"]));
+
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "enc",
+                "--k",
+                "s3cret",
+                "--K=deadbeef",
+                "--passin",
+                "pass:secret",
+                "--passout=pass:out",
+                "--kattached",
+                "--Kattached",
+                "-in",
+                "plain.txt",
+            ]),
+            &args(&["enc", "plain.txt"]),
+        );
+        assert_eq!(filtered, args(&["enc", "plain.txt"]));
     }
 
     #[test]
@@ -925,6 +1032,39 @@ mod tests {
             &args(&["req", "server.key", "PBKDF2", "req.cnf"]),
         );
         assert_eq!(filtered, args(&["req", "server.key", "PBKDF2", "req.cnf"]));
+
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "req",
+                "--key",
+                "server.key",
+                "--keyform",
+                "PEM",
+                "--kdf",
+                "PBKDF2",
+                "--keepalive",
+                "req.cnf",
+            ]),
+            &args(&["req", "server.key", "PEM", "PBKDF2", "req.cnf"]),
+        );
+        assert_eq!(
+            filtered,
+            args(&["req", "server.key", "PEM", "PBKDF2", "req.cnf"])
+        );
+
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "req",
+                "--key=server.key",
+                "--keyform=PEM",
+                "--kdf=PBKDF2",
+                "req.cnf",
+            ]),
+            &args(&["req", "req.cnf"]),
+        );
+        assert_eq!(filtered, args(&["req", "req.cnf"]));
     }
 
     #[test]
@@ -1021,6 +1161,14 @@ mod tests {
                 "x=y",
                 "status",
             ][..],
+            &["fetch", "--upload-pack=/tmp/helper", "/local/repo"][..],
+            &["fetch", "--upload-pack", "/tmp/helper", "/local/repo"][..],
+            &["pull", "--upload-pack=/tmp/helper", "origin"][..],
+            &["ls-remote", "--upload-pack", "/tmp/helper", "origin"][..],
+            &["push", "--receive-pack=/tmp/helper", "origin", "main"][..],
+            &["push", "--receive-pack", "/tmp/helper", "origin", "main"][..],
+            &["push", "--exec=/tmp/helper", "origin", "main"][..],
+            &["push", "--exec", "/tmp/helper", "origin", "main"][..],
         ];
         for case in overrides {
             assert!(
@@ -1033,6 +1181,9 @@ mod tests {
             &["status", "-uno"][..],
             &["push", "-u", "origin", "main"][..],
             &["fetch", "-u", "origin"][..],
+            &["pull", "-u", "origin"][..],
+            &["fetch", "-u", "--depth", "1", "origin"][..],
+            &["push", "--", "--receive-pack=/tmp/helper", "origin", "main"][..],
             &[
                 "clone",
                 "--depth",
@@ -1070,6 +1221,54 @@ mod tests {
                 "expected no execution override for {case:?}"
             );
         }
+    }
+
+    #[test]
+    fn openssl_double_dash_credentials_do_not_leak_into_actions_or_paths() {
+        for script in [
+            "openssl enc --k secret -in input.txt -out output.enc",
+            "openssl enc --k=secret -in input.txt -out output.enc",
+            "openssl enc --passin pass:secret -in input.txt -out output.enc",
+            "openssl enc --passout=pass:secret -in input.txt -out output.enc",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+
+            assert!(
+                command
+                    .describe_actions()
+                    .iter()
+                    .all(|action| !action.contains("secret")),
+                "secret leaked in action description for {script:?}"
+            );
+            assert!(
+                command
+                    .affected_paths()
+                    .iter()
+                    .all(|path| !path.contains("secret")),
+                "secret leaked in affected paths for {script:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains("secret")),
+                "secret leaked in effects for {script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_fetch_upload_pack_override_becomes_arbitrary_exec() {
+        let script = "git fetch --upload-pack=/tmp/helper /local/repo";
+        let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+        let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+        let command = lowered.intents.first().expect("lowered command intent");
+        assert!(matches!(
+            command.primary_intent(),
+            Some(IntentKind::ArbitraryExec { runner }) if runner == "git execution override"
+        ));
     }
 
     #[test]

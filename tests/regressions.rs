@@ -1871,6 +1871,14 @@ fn review8_parser_network_credentials_and_options_rows() {
         Effect::PortBind { ports } if ports.contains(&9000)
     )));
     assert!(cmd.network_domains().contains(&"local.example".to_string()));
+    let remote_socks = lower(
+        "ssh -o RemoteForward=9000 bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &remote_socks.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.has_port_bind());
+    assert!(cmd.affected_ports().contains(&9000));
 
     let reverse_bind = lower("ssh -R 127.0.0.1:8080 bastion.example", ShellDialect::Sh);
     let cmd = &reverse_bind.intents[0];
@@ -1944,4 +1952,134 @@ fn review8_parser_network_credentials_and_options_rows() {
     let paths = curl_at.intents[0].affected_paths();
     assert!(paths.contains(&"file@v2".to_string()));
     assert!(!paths.contains(&"v2".to_string()));
+}
+
+#[test]
+fn review8_astra_fix_rows() {
+    // Continuations inside arithmetic delimiters stay logical.
+    let arith = lower("echo $\\\n((1)\\\n); touch marker; # ))", ShellDialect::Sh);
+    assert!(
+        arith.intents.iter().any(|intent| intent.program == "touch"),
+        "{:?}",
+        arith
+            .intents
+            .iter()
+            .map(|intent| &intent.program)
+            .collect::<Vec<_>>()
+    );
+
+    // Heredoc delimiters undergo quote removal, not parameter display formatting.
+    let literal_delim = lower("cat <<${END-x}\n${END-x}\ntouch marker\n", ShellDialect::Sh);
+    assert!(
+        literal_delim
+            .intents
+            .iter()
+            .any(|intent| intent.program == "touch"),
+        "{:?}",
+        literal_delim
+            .intents
+            .iter()
+            .map(|intent| &intent.program)
+            .collect::<Vec<_>>()
+    );
+    assert!(parse_script("cat <<$EOF\n$EOF\ntouch marker\n", ShellDialect::Sh).is_ok());
+
+    // Variable identifiers skip continuations between characters.
+    let names = parse_script("echo $\\\nSE\\\nCRET", ShellDialect::Sh).unwrap();
+    assert!(names.collect_dynamic_expressions().iter().any(|expr| {
+        matches!(
+            &expr.kind,
+            DynamicKind::VariableExpansion { name, .. } if name == "SECRET"
+        )
+    }));
+
+    // Double-dash OpenSSL credential options and non-clone Git exec overrides.
+    let secret = ["sec", "ret"].concat();
+    let openssl_dd = format!("openssl enc --k {secret} --K deadbeef -in in.txt -out out.enc");
+    let opened = lower(&openssl_dd, ShellDialect::Sh);
+    let cmd = &opened.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(!cmd.affected_paths().contains(&secret));
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains(&secret), "{actions}");
+
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    for script in [
+        "git fetch --upload-pack=/tmp/helper /local/repo",
+        "git push --receive-pack=/tmp/helper origin main",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert_eq!(
+            lowered.intents[0].primary_intent_name(),
+            "arbitrary_exec",
+            "{script}"
+        );
+        assert!(
+            !engine.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+    }
+    assert!(
+        engine
+            .check("git fetch -u origin", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        engine
+            .check("git push -u origin main", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    // Git bundle-uri destinations remain network targets in separated and equals forms.
+    for script in [
+        "git clone --bundle-uri https://blocked.example:8443/base.bundle https://allowed.example/repo.git",
+        "git clone --bundle-uri=https://blocked.example:8443/base.bundle https://allowed.example/repo.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(domains.contains(&"allowed.example".to_string()), "{script}: {domains:?}");
+        assert!(domains.contains(&"blocked.example".to_string()), "{script}: {domains:?}");
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+        assert!(cmd.affected_paths().contains(&"repo".to_string()), "{script}");
+    }
+
+    // Curl write-out append semantics, literal `-`, and output-dir resolution.
+    let appended = lower(
+        "curl -w '%output{>>/tmp/report}' https://example.com",
+        ShellDialect::Sh,
+    );
+    let cmd = &appended.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(paths.contains(&"/tmp/report".to_string()), "{paths:?}");
+    assert!(!paths.contains(&">>/tmp/report".to_string()), "{paths:?}");
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::FileWrite { paths, append } if paths.contains(&"/tmp/report".to_string()) && *append
+    )));
+    let dash = lower("curl -w '%output{-}' https://example.com", ShellDialect::Sh);
+    assert!(dash.intents[0].affected_paths().contains(&"-".to_string()));
+
+    for script in [
+        "curl --output-dir /tmp/restricted -O https://example.com/report",
+        "curl --output-dir=/tmp/restricted/ -O https://example.com/report",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(
+            paths.contains(&"/tmp/restricted/report".to_string()),
+            "{script}: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"report".to_string()),
+            "{script}: {paths:?}"
+        );
+    }
 }

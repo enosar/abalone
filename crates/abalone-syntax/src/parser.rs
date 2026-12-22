@@ -977,7 +977,6 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 let second = skip_line_continuations(input, i + 1);
                 if bytes.get(second) == Some(&b'(') && dialect.supports_bash_extensions() {
                     let (expr, next_i) = read_arith_cmd(input, second + 1)?;
-                    let expr = expr.replace("\\\n", "");
                     if expr.contains("$(") || expr.contains("${") || expr.contains('`') {
                         return Err(ParseError::new(
                             "dynamic arithmetic command is not supported",
@@ -1042,11 +1041,11 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                         i += 1;
                     }
                     let delimiter_start = i;
-                    let (delim_word, after_delim) = read_word(input, i, dialect, false)?;
+                    let (_delim_word, after_delim) = read_word(input, i, dialect, false)?;
                     let delimiter_raw = &input[delimiter_start..after_delim];
                     let expand = !heredoc_delimiter_is_quoted(delimiter_raw);
-                    let delim = delim_word.display_text();
-                    tokens.push(Token::Word(delim_word));
+                    let delim = heredoc_delimiter_literal(delimiter_raw)?;
+                    tokens.push(Token::Word(IrWord::literal(delim.clone())));
                     pending_heredocs.push((
                         tokens.len(),
                         delim,
@@ -1100,6 +1099,127 @@ fn heredoc_delimiter_is_quoted(raw: &str) -> bool {
         }
     }
     false
+}
+
+// Perform shell quote removal on a here-document delimiter word. Delimiter
+// words undergo quote removal but no parameter expansion, so literal text such
+// as `${END-x}` or `$EOF` must be preserved exactly apart from quotes and
+// unquoted escapes.
+fn heredoc_delimiter_literal(raw: &str) -> Result<String, ParseError> {
+    let bytes = raw.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        charge_parse_work(1)?;
+        match bytes[i] {
+            b'\0' => return Err(ParseError::new("NUL byte is not allowed", Some(i))),
+            b'\'' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    charge_parse_work(1)?;
+                    if bytes[i] == b'\0' {
+                        return Err(ParseError::new("NUL byte is not allowed", Some(i)));
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(ParseError::new(
+                        "unterminated single-quoted string",
+                        Some(start),
+                    ));
+                }
+                out.push_str(&raw[start..i]);
+                i += 1;
+            }
+            b'"' => {
+                let quote_start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    charge_parse_work(1)?;
+                    match bytes[i] {
+                        b'\0' => {
+                            return Err(ParseError::new("NUL byte is not allowed", Some(i)));
+                        }
+                        b'\\' => {
+                            i += 1;
+                            if i >= bytes.len() {
+                                return Err(ParseError::new(
+                                    "unterminated escape in double quotes",
+                                    Some(i),
+                                ));
+                            }
+                            if bytes[i] == b'\n' {
+                                i += 1;
+                                continue;
+                            }
+                            let ch = raw[i..].chars().next().unwrap();
+                            if !matches!(ch, '"' | '\\' | '$' | '`' | '\n') {
+                                out.push('\\');
+                            }
+                            out.push(ch);
+                            i += ch.len_utf8();
+                        }
+                        _ => {
+                            let ch = raw[i..].chars().next().unwrap();
+                            out.push(ch);
+                            i += ch.len_utf8();
+                        }
+                    }
+                }
+                if i >= bytes.len() {
+                    return Err(ParseError::new(
+                        "unterminated double-quoted string",
+                        Some(quote_start),
+                    ));
+                }
+                i += 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                let start = i + 2;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != b'\'' {
+                    charge_parse_work(1)?;
+                    if bytes[j] == b'\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return Err(ParseError::new("unterminated `$'...'` string", Some(i)));
+                }
+                let decoded = decode_ansi_c(&raw[start..j])?;
+                out.push_str(&decoded);
+                i = j + 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'"') => {
+                // `$"..."` is quote removal of a double-quoted word.
+                i += 1;
+            }
+            b'\\' => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if i >= bytes.len() {
+                    return Err(ParseError::new("trailing backslash", Some(i)));
+                }
+                if bytes[i] == b'\0' {
+                    return Err(ParseError::new("NUL byte is not allowed", Some(i)));
+                }
+                let ch = raw[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            _ => {
+                let ch = raw[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Ok(out)
 }
 
 // Read one logical line, removing backslash-newline continuations. Backslash
@@ -1192,25 +1312,56 @@ fn read_heredoc_body(
     ))
 }
 
-// Read balanced `(( ... ))` arithmetic expression text.
+// Read balanced `(( ... ))` arithmetic expression text. Backslash-newline
+// continuations are removed while scanning so logical `((` opens and `))`
+// closes still pair across a continuation, and the returned expression is
+// normalized with continuations removed.
 fn read_arith_cmd(input: &str, start: usize) -> Result<(String, usize), ParseError> {
     let bytes = input.as_bytes();
     let mut i = start;
     let mut depth = 1usize;
+    let mut expr = String::new();
     while i < bytes.len() {
         charge_parse_work(1)?;
-        if bytes[i] == b'(' && bytes.get(i + 1) == Some(&b'(') {
-            depth += 1;
-            i += 2;
-        } else if bytes[i] == b')' && bytes.get(i + 1) == Some(&b')') {
-            depth -= 1;
-            if depth == 0 {
-                return Ok((input[start..i].trim().to_string(), i + 2));
+        if bytes[i] == b'\\' {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
             }
-            i += 2;
-        } else {
+            expr.push('\\');
             i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            let ch = input[i..].chars().next().unwrap();
+            expr.push(ch);
+            i += ch.len_utf8();
+            continue;
         }
+        if bytes[i] == b'(' {
+            let next = skip_line_continuations(input, i + 1);
+            if bytes.get(next) == Some(&b'(') {
+                depth += 1;
+                expr.push_str("((");
+                i = next + 1;
+                continue;
+            }
+        }
+        if bytes[i] == b')' {
+            let next = skip_line_continuations(input, i + 1);
+            if bytes.get(next) == Some(&b')') {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((expr.trim().to_string(), next + 1));
+                }
+                expr.push_str("))");
+                i = next + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        expr.push(ch);
+        i += ch.len_utf8();
     }
     Err(ParseError::new("unterminated `(( ... ))`", Some(start)))
 }
@@ -1669,7 +1820,6 @@ fn read_dollar(
             let third = skip_line_continuations(input, look + 1);
             if bytes.get(third) == Some(&b'(') {
                 let (expr, next_i) = read_arith_cmd(input, third + 1)?;
-                let expr = expr.replace("\\\n", "");
                 if expr.contains("$(") || expr.contains("${") || expr.contains('`') {
                     return Err(ParseError::new(
                         "dynamic arithmetic expansion is not supported",
@@ -1720,14 +1870,23 @@ fn read_dollar(
             look + 1,
         )),
         Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
+            let mut name = String::new();
+            name.push(c as char);
             let mut j = look + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                charge_parse_work(1)?;
-                j += 1;
+            loop {
+                let next = skip_line_continuations(input, j);
+                match bytes.get(next) {
+                    Some(&ch) if ch.is_ascii_alphanumeric() || ch == b'_' => {
+                        charge_parse_work(1)?;
+                        name.push(ch as char);
+                        j = next + 1;
+                    }
+                    _ => break,
+                }
             }
             Ok((
                 IrWordPart::Variable(VarExpansion {
-                    name: input[look..j].to_string(),
+                    name,
                     braced: false,
                     modifier: None,
                 }),
@@ -1960,10 +2119,12 @@ fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::parse_script;
-    use crate::ir::{IrPipelineElement, IrRedirect, IrStatement, RedirectKind, ShellDialect};
+    use crate::ir::{
+        DynamicKind, IrCommand, IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrStatement,
+        IrWordPart, RedirectKind, ShellDialect, VarExpansion, VarModifier,
+    };
 
-    fn first_redirect(script: &str) -> IrRedirect {
-        let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+    fn first_redirect_of(program: &IrProgram) -> IrRedirect {
         let IrStatement::List(list) = &program.statements[0] else {
             panic!("expected a command list");
         };
@@ -1975,6 +2136,93 @@ mod tests {
             .first()
             .cloned()
             .expect("expected a redirect")
+    }
+
+    fn first_redirect(script: &str) -> IrRedirect {
+        let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+        first_redirect_of(&program)
+    }
+
+    fn first_command(program: &IrProgram) -> IrCommand {
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        let IrPipelineElement::Command(command) = &list.first.elements[0] else {
+            panic!("expected a simple command");
+        };
+        command.clone()
+    }
+
+    fn visit_pipeline_commands(pipeline: &IrPipeline, out: &mut Vec<Vec<String>>) {
+        for element in &pipeline.elements {
+            match element {
+                IrPipelineElement::Command(command) => {
+                    let mut words = Vec::new();
+                    if let Some(program) = &command.program {
+                        words.push(program.display_text());
+                    }
+                    words.extend(command.args.iter().map(|arg| arg.display_text()));
+                    out.push(words);
+                }
+                IrPipelineElement::Compound { stmt, .. } => visit_statement_commands(stmt, out),
+            }
+        }
+    }
+
+    fn visit_statement_commands(stmt: &IrStatement, out: &mut Vec<Vec<String>>) {
+        match stmt {
+            IrStatement::List(list) => {
+                visit_pipeline_commands(&list.first, out);
+                for (_, pipeline) in &list.rest {
+                    visit_pipeline_commands(pipeline, out);
+                }
+            }
+            IrStatement::Subshell(program) | IrStatement::BraceGroup(program) => {
+                for stmt in &program.statements {
+                    visit_statement_commands(stmt, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_commands(program: &IrProgram) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        for stmt in &program.statements {
+            visit_statement_commands(stmt, &mut out);
+        }
+        out
+    }
+
+    fn visit_statement_arithmetic(stmt: &IrStatement, out: &mut Vec<String>) {
+        match stmt {
+            IrStatement::List(list) => {
+                for pipeline in std::iter::once(&list.first)
+                    .chain(list.rest.iter().map(|(_, pipeline)| pipeline))
+                {
+                    for element in &pipeline.elements {
+                        if let IrPipelineElement::Compound { stmt, .. } = element {
+                            visit_statement_arithmetic(stmt, out);
+                        }
+                    }
+                }
+            }
+            IrStatement::Arithmetic(expr) => out.push(expr.clone()),
+            IrStatement::Subshell(program) | IrStatement::BraceGroup(program) => {
+                for stmt in &program.statements {
+                    visit_statement_arithmetic(stmt, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_arithmetic_commands(program: &IrProgram) -> Vec<String> {
+        let mut out = Vec::new();
+        for stmt in &program.statements {
+            visit_statement_arithmetic(stmt, &mut out);
+        }
+        out
     }
 
     #[test]
@@ -2055,5 +2303,241 @@ mod tests {
         );
 
         assert!(parse_script("cat <<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    }
+
+    #[test]
+    fn arithmetic_continuation_terminates_at_logical_closing_parens() {
+        // A continuation inside `))` still terminates the arithmetic expansion,
+        // so `touch marker` is parsed as a separate command instead of being
+        // swallowed into arithmetic up to the `))` in the comment.
+        let script = "echo $\\\n((1)\\\n); touch marker; # ))\n";
+        let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["echo".to_string(), "$((1))".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
+        assert!(collect_arithmetic_commands(&program).is_empty());
+        let dynamic = program.collect_dynamic_expressions();
+        assert!(dynamic.iter().any(|expr| matches!(
+            &expr.kind,
+            DynamicKind::ArithmeticExpansion { expr } if expr == "1"
+        )));
+        assert!(!dynamic.iter().any(|expr| matches!(
+            &expr.kind,
+            DynamicKind::CommandSubstitution | DynamicKind::ProcessSubstitution { .. }
+        )));
+
+        // The same continuation rule applies to a plain `(( ... ))` command.
+        let program = parse_script("((1)\\\n); touch marker; # ))\n", ShellDialect::Bash)
+            .expect("script should parse");
+        assert_eq!(collect_arithmetic_commands(&program), vec!["1".to_string()]);
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["touch".to_string(), "marker".to_string()]]
+        );
+    }
+
+    #[test]
+    fn arithmetic_continuations_and_nesting_remain_supported() {
+        let program = parse_script("echo $\\\n((1 + 2))\n", ShellDialect::Bash)
+            .expect("continued arithmetic expansion should parse");
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["echo".to_string(), "$((1 + 2))".to_string()]]
+        );
+
+        let program = parse_script("echo $((1 + \\\n2))\n", ShellDialect::Bash)
+            .expect("continued arithmetic content should parse");
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["echo".to_string(), "$((1 + 2))".to_string()]]
+        );
+
+        let program = parse_script("echo $((1 + ((2))))\n", ShellDialect::Bash)
+            .expect("nested arithmetic should parse");
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["echo".to_string(), "$((1 + ((2))))".to_string()]]
+        );
+
+        let program = parse_script("((1 + 2))\n", ShellDialect::Bash)
+            .expect("arithmetic command should parse");
+        assert_eq!(
+            collect_arithmetic_commands(&program),
+            vec!["1 + 2".to_string()]
+        );
+    }
+
+    #[test]
+    fn heredoc_literal_delimiter_does_not_expand_parameter_syntax() {
+        // Bash quote-removes the delimiter to the literal `${END-x}` and ends
+        // the here-document on that line, so `touch marker` runs as a command.
+        let script = "cat <<${END-x}\n${END-x}\ntouch marker\n$END\n";
+        let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(
+            redirect.target.parts,
+            vec![IrWordPart::Literal("${END-x}".to_string())]
+        );
+        assert!(redirect.target.is_fully_static());
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+                vec!["$END".to_string()],
+            ]
+        );
+        assert!(!program
+            .collect_dynamic_expressions()
+            .iter()
+            .any(|expr| expr.role == "redirect_target"));
+
+        // Unquoted `${END-x}` keeps the body expanding, while quoted or escaped
+        // parameter-like delimiters keep the body literal.
+        assert!(parse_script(
+            "cat <<${END-x}\n$(touch marker)\n${END-x}\n",
+            ShellDialect::Bash
+        )
+        .is_err());
+        let program = parse_script(
+            "cat <<'${END-x}'\n$(touch marker)\n${END-x}\n",
+            ShellDialect::Bash,
+        )
+        .expect("quoted delimiter body should stay literal");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.target.display_text(), "${END-x}");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
+        let redirect = first_redirect("cat <<\"${END-x}\"\n$(touch marker)\n${END-x}\n");
+        assert_eq!(redirect.target.display_text(), "${END-x}");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
+    }
+
+    #[test]
+    fn heredoc_delimiter_quote_removal_and_expansion_rules() {
+        // Unquoted `$EOF` is a literal delimiter, not a variable expansion.
+        let redirect = first_redirect("cat <<$EOF\n$HOME\n$EOF\n");
+        assert_eq!(
+            redirect.target.parts,
+            vec![IrWordPart::Literal("$EOF".to_string())]
+        );
+        assert!(redirect.target.is_fully_static());
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$HOME\n"));
+
+        // Expanding bodies reject dynamic content; quoted or escaped delimiters do not.
+        assert!(parse_script("cat <<$EOF\n$(touch marker)\n$EOF\n", ShellDialect::Bash).is_err());
+        let redirect = first_redirect("cat <<'$EOF'\n$(touch marker)\n$EOF\n");
+        assert_eq!(redirect.target.display_text(), "$EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
+        let redirect = first_redirect("cat <<\\$EOF\n$(touch marker)\n$EOF\n");
+        assert_eq!(redirect.target.display_text(), "$EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
+
+        // Double quotes apply Bash backslash rules to the delimiter.
+        let redirect = first_redirect("cat <<\"a\\b\"\na\\b\n");
+        assert_eq!(redirect.target.display_text(), "a\\b");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+        let redirect = first_redirect("cat <<\"a\\$b\"\na$b\n");
+        assert_eq!(redirect.target.display_text(), "a$b");
+        let redirect = first_redirect("cat <<\"a\\\\b\"\na\\b\n");
+        assert_eq!(redirect.target.display_text(), "a\\b");
+
+        // Unquoted and single-quoted delimiters remove quotes and escapes.
+        let redirect = first_redirect("cat <<a\\b\nab\n");
+        assert_eq!(redirect.target.display_text(), "ab");
+        let redirect = first_redirect("cat <<\\EOF\nhi\nEOF\n");
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+        let redirect = first_redirect("cat <<'a\\b'\na\\b\n");
+        assert_eq!(redirect.target.display_text(), "a\\b");
+        let redirect = first_redirect("cat <<$'E\\x4fF'\nhi\nEOF\n");
+        assert_eq!(redirect.target.display_text(), "EOF");
+        let redirect = first_redirect("cat <<$'EOF'\nhi\nEOF\n");
+        assert_eq!(redirect.target.display_text(), "EOF");
+    }
+
+    #[test]
+    fn variable_identifier_continuations_join_logical_name() {
+        let program = parse_script("echo $\\\nSE\\\nCRET\n", ShellDialect::Bash)
+            .expect("continued variable name should parse");
+        let command = first_command(&program);
+        assert_eq!(
+            command.args[0].parts,
+            vec![IrWordPart::Variable(VarExpansion {
+                name: "SECRET".to_string(),
+                braced: false,
+                modifier: None,
+            })]
+        );
+        assert_eq!(command.args[0].display_text(), "$SECRET");
+        let dynamic = program.collect_dynamic_expressions();
+        assert_eq!(dynamic.len(), 1);
+        assert!(matches!(
+            &dynamic[0].kind,
+            DynamicKind::VariableExpansion { name, has_modifier }
+                if name == "SECRET" && !has_modifier
+        ));
+
+        // Inside double quotes the continuation also joins the identifier.
+        let program = parse_script("echo \"$SE\\\nCRET\"\n", ShellDialect::Bash)
+            .expect("continued double-quoted variable name should parse");
+        let command = first_command(&program);
+        assert_eq!(command.args[0].display_text(), "$SECRET");
+        assert_eq!(
+            command.args[0].parts,
+            vec![IrWordPart::DoubleQuoted(vec![IrWordPart::Variable(
+                VarExpansion {
+                    name: "SECRET".to_string(),
+                    braced: false,
+                    modifier: None,
+                }
+            )])]
+        );
+    }
+
+    #[test]
+    fn dollar_forms_remain_supported() {
+        let program = parse_script("echo $VAR $1 ${VAR:-x} $'hi' $", ShellDialect::Bash)
+            .expect("dollar forms should parse");
+        let command = first_command(&program);
+        assert_eq!(
+            command.args[0].parts,
+            vec![IrWordPart::Variable(VarExpansion {
+                name: "VAR".to_string(),
+                braced: false,
+                modifier: None,
+            })]
+        );
+        assert_eq!(command.args[0].display_text(), "$VAR");
+        assert_eq!(
+            command.args[1].parts,
+            vec![IrWordPart::Variable(VarExpansion {
+                name: "1".to_string(),
+                braced: false,
+                modifier: None,
+            })]
+        );
+        assert_eq!(
+            command.args[2].parts,
+            vec![IrWordPart::Variable(VarExpansion {
+                name: "VAR".to_string(),
+                braced: true,
+                modifier: Some(VarModifier::Default(vec![IrWordPart::Literal(
+                    "x".to_string()
+                )])),
+            })]
+        );
+        assert_eq!(
+            command.args[3].parts,
+            vec![IrWordPart::AnsiCQuoted("hi".to_string())]
+        );
+        assert_eq!(
+            command.args[4].parts,
+            vec![IrWordPart::Literal("$".to_string())]
+        );
     }
 }

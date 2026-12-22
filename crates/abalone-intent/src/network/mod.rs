@@ -86,6 +86,22 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
             operands.extend(raw_args[i + 1..].iter().cloned());
             break;
         }
+        if arg == "--bundle-uri" {
+            if let Some(value) = raw_args.get(i + 1) {
+                if !value.is_empty() {
+                    operands.push(value.clone());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--bundle-uri=") {
+            if !value.is_empty() {
+                operands.push(value.to_string());
+            }
+            i += 1;
+            continue;
+        }
         if matches!(
             arg.as_str(),
             "-C" | "-c"
@@ -111,7 +127,6 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
                 | "--filter"
                 | "--jobs"
                 | "-j"
-                | "--bundle-uri"
                 | "--server-option"
                 | "--negotiation-tip"
         ) || (arg == "-u" && subcommand.as_deref() == Some("clone"))
@@ -684,6 +699,96 @@ mod tests {
         );
         assert!(push.domains.contains(&"host.example".to_string()));
         assert!(push.ports.contains(&22));
+    }
+
+    #[test]
+    fn git_bundle_uri_is_a_network_destination_without_reviving_other_option_values() {
+        assert_eq!(
+            git_remote_operands(&args(&[
+                "clone",
+                "--bundle-uri",
+                "https://blocked.example:8443/base.bundle",
+                "https://allowed.example/repo.git",
+            ])),
+            vec![
+                "clone",
+                "https://blocked.example:8443/base.bundle",
+                "https://allowed.example/repo.git",
+            ]
+        );
+        assert_eq!(
+            git_remote_operands(&args(&[
+                "clone",
+                "--server-option",
+                "https://blocked.example:8443",
+                "--bundle-uri=https://bundle.example/base.bundle",
+                "https://allowed.example/repo.git",
+            ])),
+            vec![
+                "clone",
+                "https://bundle.example/base.bundle",
+                "https://allowed.example/repo.git",
+            ]
+        );
+        assert_eq!(
+            git_remote_operands(&args(&[
+                "clone",
+                "--upload-pack",
+                "https://blocked.example:8443/upload-pack",
+                "--bundle-uri=https://bundle.example/base.bundle",
+            ])),
+            vec!["clone", "https://bundle.example/base.bundle"]
+        );
+
+        let analysis = analyze_network(
+            "git",
+            &[],
+            &[],
+            &args(&[
+                "clone",
+                "--bundle-uri",
+                "https://blocked.example:8443/base.bundle",
+                "https://allowed.example/repo.git",
+            ]),
+            &[NetworkOperation::Send, NetworkOperation::Receive],
+            None,
+        );
+        assert!(analysis.domains.contains(&"allowed.example".to_string()));
+        assert!(analysis.domains.contains(&"blocked.example".to_string()));
+        assert!(analysis.ports.contains(&8443));
+        assert!(analysis
+            .targets
+            .contains(&"https://allowed.example/repo.git".to_string()));
+        assert!(analysis
+            .targets
+            .contains(&"https://blocked.example:8443/base.bundle".to_string()));
+
+        for script in [
+            "git clone --bundle-uri https://blocked.example:8443/base.bundle https://allowed.example/repo.git",
+            "git clone --bundle-uri=https://blocked.example:8443/base.bundle https://allowed.example/repo.git",
+        ] {
+            let syntax = abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh)
+                .unwrap();
+            let lowered =
+                crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            let domains = command.network_domains();
+            assert!(
+                domains.contains(&"allowed.example".to_string()),
+                "{script}: {domains:?}"
+            );
+            assert!(
+                domains.contains(&"blocked.example".to_string()),
+                "{script}: {domains:?}"
+            );
+            assert!(
+                command.affected_ports().contains(&8443),
+                "{script}: {:?}",
+                command.affected_ports()
+            );
+            let paths = command.affected_paths();
+            assert!(paths.contains(&"repo".to_string()), "{script}: {paths:?}");
+        }
     }
 
     #[test]

@@ -83,7 +83,7 @@ pub(super) fn rewrite_output_targets(
     targets
 }
 
-pub(super) fn derive_download_target(candidate: &str, targets: &mut Vec<String>) {
+fn derive_download_target_name(candidate: &str) -> String {
     let no_query = candidate.split(['?', '#']).next().unwrap_or(candidate);
     let rest = crate::network::split_url_scheme(no_query)
         .map(|(_, rest)| rest)
@@ -92,15 +92,47 @@ pub(super) fn derive_download_target(candidate: &str, targets: &mut Vec<String>)
     let path = rest.split_once('/').map(|(_, path)| path).unwrap_or("");
     let file = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     if !file.is_empty() && !path.is_empty() {
-        push_unique(targets, file.to_string());
+        file.to_string()
     } else {
-        push_unique(targets, ".".to_string());
+        ".".to_string()
     }
+}
+
+#[cfg(test)]
+fn derive_download_target(candidate: &str, targets: &mut Vec<String>) {
+    push_unique(targets, derive_download_target_name(candidate));
 }
 
 fn push_output_file(value: &str, targets: &mut Vec<String>) {
     if !value.is_empty() && value != "-" {
         push_unique(targets, value.to_string());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DownloadOutputTarget {
+    pub(super) path: String,
+    pub(super) append: bool,
+}
+
+fn push_download_target(targets: &mut Vec<DownloadOutputTarget>, path: &str, append: bool) {
+    if path.is_empty() {
+        return;
+    }
+    if !targets
+        .iter()
+        .any(|target| target.path == path && target.append == append)
+    {
+        targets.push(DownloadOutputTarget {
+            path: path.to_string(),
+            append,
+        });
+    }
+}
+
+fn push_curl_output_file(value: &str, targets: &mut Vec<DownloadOutputTarget>) {
+    if !value.is_empty() && value != "-" {
+        push_download_target(targets, value, false);
     }
 }
 
@@ -117,7 +149,7 @@ const CURL_AUX_LONG: &[&str] = &[
 ];
 const CURL_AUX_SHORT: &[char] = &['D', 'c'];
 
-fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut Vec<String>) {
+fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut Vec<DownloadOutputTarget>) {
     let mut rest = value;
     while let Some(pos) = rest.find('%') {
         let after_percent = &rest[pos + 1..];
@@ -127,7 +159,15 @@ fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut Vec<String>) {
         }
         if let Some(after_open) = after_percent.strip_prefix("output{") {
             if let Some(close) = after_open.find('}') {
-                push_output_file(&after_open[..close], auxiliary);
+                let directive = &after_open[..close];
+                if let Some(path) = directive.strip_prefix(">>") {
+                    if !path.is_empty() {
+                        push_download_target(auxiliary, path, true);
+                    }
+                } else if !directive.is_empty() {
+                    // `%output{-}` is a literal file named `-`, not stdout.
+                    push_download_target(auxiliary, directive, false);
+                }
                 rest = &after_open[close + 1..];
                 continue;
             }
@@ -140,10 +180,11 @@ fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut Vec<String>) {
 struct CurlSegment {
     urls: Vec<String>,
     outputs: Vec<Option<String>>,
+    output_dir: Option<String>,
     remote_all: bool,
 }
 
-fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<String>) {
+fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOutputTarget>) {
     use crate::network::{short_option_takes_arg, value_flags_for};
     let value_flags = value_flags_for("curl");
     let mut segments = Vec::new();
@@ -177,6 +218,22 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<String>) {
         if let Some(value) = arg.strip_prefix("--url=") {
             if !value.is_empty() {
                 current.urls.push(value.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--output-dir" {
+            if let Some(value) = raw_args.get(i + 1) {
+                if !value.is_empty() {
+                    current.output_dir = Some(value.clone());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--output-dir=") {
+            if !value.is_empty() {
+                current.output_dir = Some(value.to_string());
             }
             i += 1;
             continue;
@@ -217,14 +274,14 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<String>) {
         }
         if let Some((flag, value)) = arg.split_once('=') {
             if CURL_AUX_LONG.contains(&flag) {
-                push_output_file(value, &mut auxiliary);
+                push_curl_output_file(value, &mut auxiliary);
                 i += 1;
                 continue;
             }
         }
         if CURL_AUX_LONG.contains(&arg.as_str()) {
             if let Some(value) = raw_args.get(i + 1) {
-                push_output_file(value, &mut auxiliary);
+                push_curl_output_file(value, &mut auxiliary);
             }
             i += 2;
             continue;
@@ -250,7 +307,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<String>) {
                     i += 1;
                 } else if CURL_AUX_SHORT.contains(&ch) {
                     if let Some(value) = raw_args.get(i + 1) {
-                        push_output_file(value, &mut auxiliary);
+                        push_curl_output_file(value, &mut auxiliary);
                     }
                     i += 2;
                 } else {
@@ -302,7 +359,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<String>) {
                         Some(rest)
                     };
                     if let Some(value) = value {
-                        push_output_file(&value, &mut auxiliary);
+                        push_curl_output_file(&value, &mut auxiliary);
                     }
                     break;
                 }
@@ -635,35 +692,65 @@ fn has_unresolved_download_source(name: &str, raw_args: &[String]) -> bool {
     false
 }
 
-pub(super) fn download_output_targets(name: &str, raw_args: &[String]) -> Vec<String> {
+fn resolve_curl_output_path(output_dir: Option<&str>, file: &str) -> String {
+    match output_dir {
+        // curl prepends --output-dir to both -o and -O names, including
+        // absolute paths and directory components, without normalizing them.
+        Some(dir) if !file.is_empty() => format!("{}/{}", dir.trim_end_matches('/'), file),
+        _ => file.to_string(),
+    }
+}
+
+fn push_curl_explicit_output(
+    path: &str,
+    output_dir: Option<&str>,
+    targets: &mut Vec<DownloadOutputTarget>,
+) {
+    if path.is_empty() || path == "-" {
+        return;
+    }
+    let resolved = resolve_curl_output_path(output_dir, path);
+    push_download_target(targets, &resolved, false);
+}
+
+pub(super) fn download_output_target_details(
+    name: &str,
+    raw_args: &[String],
+) -> Vec<DownloadOutputTarget> {
     let mut targets = Vec::new();
     match name {
         "curl" => {
             let (segments, auxiliary) = scan_curl_segments(raw_args);
             for target in auxiliary {
-                push_unique(&mut targets, target);
+                push_download_target(&mut targets, &target.path, target.append);
             }
             for segment in segments {
+                let output_dir = segment.output_dir.as_deref();
                 for path in segment.outputs.iter().flatten() {
-                    push_output_file(path, &mut targets);
+                    push_curl_explicit_output(path, output_dir, &mut targets);
                 }
                 for (index, url) in segment.urls.iter().enumerate() {
-                    match segment.outputs.get(index) {
-                        Some(Some(_)) => {}
-                        Some(None) => derive_download_target(url, &mut targets),
-                        None if segment.remote_all => derive_download_target(url, &mut targets),
-                        None => {}
+                    let derived = match segment.outputs.get(index) {
+                        Some(Some(_)) => None,
+                        Some(None) => Some(derive_download_target_name(url)),
+                        None if segment.remote_all => Some(derive_download_target_name(url)),
+                        None => None,
+                    };
+                    if let Some(file) = derived {
+                        let resolved = resolve_curl_output_path(output_dir, &file);
+                        push_download_target(&mut targets, &resolved, false);
                     }
                 }
                 if segment.urls.is_empty() && segment.outputs.iter().any(Option::is_none) {
-                    push_unique(&mut targets, ".".to_string());
+                    let resolved = resolve_curl_output_path(output_dir, ".");
+                    push_download_target(&mut targets, &resolved, false);
                 }
             }
         }
         "wget" | "wget2" => {
             let (explicit_targets, explicit) = scan_wget_outputs(raw_args);
             for target in explicit_targets {
-                push_unique(&mut targets, target);
+                push_download_target(&mut targets, &target, false);
             }
             let auxiliary = scan_auxiliary_outputs(
                 name,
@@ -678,22 +765,23 @@ pub(super) fn download_output_targets(name: &str, raw_args: &[String]) -> Vec<St
                 &['o', 'a'],
             );
             for target in auxiliary {
-                push_unique(&mut targets, target);
+                push_download_target(&mut targets, &target, false);
             }
             if !explicit {
                 let urls = crate::network::download_url_candidates(name, raw_args);
                 for url in &urls {
-                    derive_download_target(url, &mut targets);
+                    let target = derive_download_target_name(url);
+                    push_download_target(&mut targets, &target, false);
                 }
                 if urls.is_empty() && has_unresolved_download_source(name, raw_args) {
-                    push_unique(&mut targets, ".".to_string());
+                    push_download_target(&mut targets, ".", false);
                 }
             }
         }
         "aria2c" => {
             let (explicit_targets, explicit) = scan_aria2c_outputs(raw_args);
             for target in explicit_targets {
-                push_unique(&mut targets, target);
+                push_download_target(&mut targets, &target, false);
             }
             let auxiliary = scan_auxiliary_outputs(
                 name,
@@ -702,15 +790,16 @@ pub(super) fn download_output_targets(name: &str, raw_args: &[String]) -> Vec<St
                 &[],
             );
             for target in auxiliary {
-                push_unique(&mut targets, target);
+                push_download_target(&mut targets, &target, false);
             }
             if !explicit {
                 let urls = crate::network::download_url_candidates(name, raw_args);
                 for url in &urls {
-                    derive_download_target(url, &mut targets);
+                    let target = derive_download_target_name(url);
+                    push_download_target(&mut targets, &target, false);
                 }
                 if urls.is_empty() && has_unresolved_download_source(name, raw_args) {
-                    push_unique(&mut targets, ".".to_string());
+                    push_download_target(&mut targets, ".", false);
                 }
             }
         }
@@ -812,5 +901,123 @@ mod tests {
         let mut targets = Vec::new();
         derive_download_target("example.com/releases/file@v2", &mut targets);
         assert_eq!(targets, vec!["file@v2".to_string()]);
+    }
+
+    #[test]
+    fn curl_write_out_append_and_dash_outputs_are_preserved() {
+        let appended = lower("curl -w '%output{>>/tmp/report}' https://example.com");
+        let paths = appended.intents[0].affected_paths();
+        assert!(paths.contains(&"/tmp/report".to_string()), "{paths:?}");
+        assert!(!paths.contains(&">>/tmp/report".to_string()), "{paths:?}");
+
+        let dash = lower("curl -w '%output{-}' https://example.com");
+        let paths = dash.intents[0].affected_paths();
+        assert!(paths.contains(&"-".to_string()), "{paths:?}");
+
+        let details = download_output_target_details(
+            "curl",
+            &args(&[
+                "-w",
+                "%output{>>report.log}%output{plain.log}%output{>>}%output{}%output{-}%%output{escaped.log}",
+                "https://example.com",
+            ]),
+        );
+        assert_eq!(
+            details,
+            vec![
+                DownloadOutputTarget {
+                    path: "report.log".to_string(),
+                    append: true,
+                },
+                DownloadOutputTarget {
+                    path: "plain.log".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "-".to_string(),
+                    append: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn curl_output_dir_applies_to_output_paths_per_segment() {
+        for script in [
+            "curl --output-dir /tmp/restricted -O https://example.com/report",
+            "curl --output-dir=/tmp/restricted -O https://example.com/report",
+        ] {
+            let lowered = lower(script);
+            let paths = lowered.intents[0].affected_paths();
+            assert!(
+                paths.contains(&"/tmp/restricted/report".to_string()),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                !paths.contains(&"report".to_string()),
+                "{script}: {paths:?}"
+            );
+        }
+
+        for script in [
+            "curl --output-dir /tmp/restricted -o report.txt https://example.com/source",
+            "curl --output-dir=/tmp/restricted --output report.txt https://example.com/source",
+        ] {
+            let lowered = lower(script);
+            let paths = lowered.intents[0].affected_paths();
+            assert!(
+                paths.contains(&"/tmp/restricted/report.txt".to_string()),
+                "{script}: {paths:?}"
+            );
+        }
+
+        // curl prepends --output-dir to the destination name even when it is absolute.
+        let absolute = lower(
+            "curl --output-dir /tmp/restricted -o /var/tmp/report.txt https://example.com/source",
+        );
+        let paths = absolute.intents[0].affected_paths();
+        assert!(
+            paths.contains(&"/tmp/restricted//var/tmp/report.txt".to_string()),
+            "{paths:?}"
+        );
+
+        // --output-dir is local to a --next segment, and the last value wins.
+        let next = lower(
+            "curl --output-dir /tmp/first -O https://example.com/a --next -O https://example.com/b",
+        );
+        let paths = next.intents[0].affected_paths();
+        assert!(paths.contains(&"/tmp/first/a".to_string()), "{paths:?}");
+        assert!(paths.contains(&"b".to_string()), "{paths:?}");
+        assert!(!paths.contains(&"/tmp/first/b".to_string()), "{paths:?}");
+
+        let last = lower(
+            "curl --output-dir /tmp/first --output-dir=/tmp/second -O https://example.com/report",
+        );
+        let paths = last.intents[0].affected_paths();
+        assert!(
+            paths.contains(&"/tmp/second/report".to_string()),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.contains(&"/tmp/first/report".to_string()),
+            "{paths:?}"
+        );
+
+        // -o - remains stdout, and %output{} is not relocated by --output-dir.
+        let stdout = lower("curl --output-dir /tmp/restricted -o - https://example.com/source");
+        assert!(!stdout.intents[0].has_file_write());
+        assert!(!stdout.intents[0]
+            .affected_paths()
+            .contains(&"-".to_string()));
+
+        let writeout = lower(
+            "curl --output-dir /tmp/restricted -o - -w '%output{note.txt}' https://example.com",
+        );
+        let paths = writeout.intents[0].affected_paths();
+        assert!(paths.contains(&"note.txt".to_string()), "{paths:?}");
+        assert!(
+            !paths.contains(&"/tmp/restricted/note.txt".to_string()),
+            "{paths:?}"
+        );
     }
 }
