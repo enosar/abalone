@@ -218,6 +218,7 @@ impl CommandIntent {
     #[must_use]
     pub fn affected_paths(&self) -> Vec<String> {
         let mut paths = Vec::new();
+        let mut seen = HashSet::new();
         for eff in &self.effects {
             match eff {
                 Effect::FileRead { paths: ps }
@@ -225,7 +226,7 @@ impl CommandIntent {
                 | Effect::FileDelete { paths: ps, .. }
                 | Effect::FileMetadata { paths: ps } => {
                     for p in ps {
-                        if !paths.contains(p) {
+                        if seen.insert(p.as_str()) {
                             paths.push(p.clone());
                         }
                     }

@@ -1092,36 +1092,82 @@ fn curl_fail_closed_target(value: &str) -> String {
     format!("{scheme}://unknown.invalid{CURL_UNRESOLVED_PATH}")
 }
 
+/// Split a URL authority's userinfo at the last `@` that is not part of an
+/// unresolved `{{...}}` placeholder. Returns the host portion and the userinfo
+/// prefix when present so recovered destinations can omit credentials.
+fn authority_host_part(authority: &str) -> (&str, Option<&str>) {
+    let bytes = authority.as_bytes();
+    let mut depth = 0usize;
+    let mut last_at = None;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                depth += 1;
+                index += 2;
+                continue;
+            }
+            b'}' if bytes.get(index + 1) == Some(&b'}') && depth > 0 => {
+                depth -= 1;
+                index += 2;
+                continue;
+            }
+            b'@' if depth == 0 => last_at = Some(index),
+            _ => {}
+        }
+        index += 1;
+    }
+    match last_at {
+        Some(index) => (&authority[index + 1..], Some(&authority[..index])),
+        None => (authority, None),
+    }
+}
+
 /// Preserve a static `scheme://authority` prefix from a partially expanded
 /// value while its path/query contains an unresolved placeholder. The known
-/// host and port stay visible next to an explicit unresolved marker. A
-/// scheme-less value keeps its validated authority when it is terminated by a
-/// path/query/fragment delimiter, so `files.example:8443/{{missing}}` still
-/// reports the known host and port.
+/// host and port stay visible next to an explicit unresolved marker. Userinfo
+/// is split off and omitted so unresolved userinfo placeholders or credentials
+/// are never exposed, while a static `host:port` after the delimiter is kept.
+/// A scheme-less value keeps its validated authority when it is terminated by
+/// a path/query/fragment delimiter, or when unresolved userinfo precedes a
+/// complete static `host:port` authority.
 fn curl_static_partial_target(value: &str) -> Option<String> {
     if let Some((scheme, rest)) = super::targets::split_url_scheme(value) {
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..end];
-        if authority.is_empty() || authority.contains("{{") || authority.contains("}}") {
+        if authority.is_empty() {
             return None;
         }
-        let target = format!("{scheme}://{authority}{CURL_UNRESOLVED_PATH}");
+        let (host_part, _) = authority_host_part(authority);
+        if host_part.is_empty() || host_part.contains("{{") || host_part.contains("}}") {
+            return None;
+        }
+        let target = format!("{scheme}://{host_part}{CURL_UNRESOLVED_PATH}");
         let (host, _) = super::targets::parse_url_host_port(&target)?;
         super::targets::classify_host(&host)?;
         return Some(target);
     }
-    let end = value.find(['/', '?', '#'])?;
+    let delimiter = value.find(['/', '?', '#']);
+    let end = delimiter.unwrap_or(value.len());
     let authority = &value[..end];
-    if authority.is_empty() || authority.contains("{{") || authority.contains("}}") {
+    if authority.is_empty() {
         return None;
     }
     // Match the destination collector: strip userinfo from a scheme-less
-    // authority before validating the host, while keeping the original
-    // authority in the reported target.
-    let host_part = super::targets::userinfo_authority(authority).unwrap_or(authority);
+    // authority before validating the host, while omitting it from the
+    // reported target. Without a path delimiter, only an unresolved userinfo
+    // prefix can leave a complete static host:port behind.
+    let (host_part, userinfo) = authority_host_part(authority);
+    let unresolved_userinfo = userinfo.is_some_and(|user| user.contains("{{"));
+    if delimiter.is_none() && !unresolved_userinfo {
+        return None;
+    }
+    if host_part.is_empty() || host_part.contains("{{") || host_part.contains("}}") {
+        return None;
+    }
     let (host, _) = super::targets::parse_host_port(host_part);
     super::targets::classify_host(&host)?;
-    Some(format!("{authority}{CURL_UNRESOLVED_PATH}"))
+    Some(format!("{host_part}{CURL_UNRESOLVED_PATH}"))
 }
 
 /// Extract a static authority from a prefix emitted before an expansion
@@ -1177,6 +1223,21 @@ fn curl_resolved_targets(resolved: &CurlExpansion, source: &str) -> Vec<String> 
     }
 }
 
+/// `curl --url @file` and `--url @-` load an unknown URL list whose contents
+/// are unavailable to static analysis.
+fn is_curl_url_list_operand(value: &str) -> bool {
+    value.starts_with('@') && value.len() > 1
+}
+
+/// Return destination targets for a curl URL option operand, keeping the
+/// unresolved fail-closed marker for external URL lists (`@file`/`@-`).
+fn curl_url_operand_targets(resolved: &CurlExpansion, source: &str) -> Vec<String> {
+    if is_curl_url_list_operand(&resolved.value) {
+        return vec![curl_fail_closed_target(&resolved.value)];
+    }
+    curl_resolved_targets(resolved, source)
+}
+
 pub(crate) fn long_option_takes_value(name: &str, value_flags: &[&str], arg: &str) -> bool {
     if arg.contains('=') {
         return false;
@@ -1215,6 +1276,34 @@ fn cluster_takes_next(name: &str, arg: &str) -> bool {
         }
     }
     false
+}
+
+/// Walk a curl short-option cluster, calling `on_separator` for each `:`
+/// transfer separator encountered before any value-taking option consumes the
+/// remainder of the argument. Returns whether the final cluster segment
+/// consumes the following argument as its option value.
+fn walk_curl_short_cluster(arg: &str, on_separator: &mut dyn FnMut()) -> bool {
+    let mut rest = arg.strip_prefix('-').unwrap_or(arg);
+    loop {
+        if rest.is_empty() {
+            return false;
+        }
+        let mut split = None;
+        for (index, ch) in rest.char_indices() {
+            if ch == ':' {
+                split = Some(index);
+                break;
+            }
+            if short_option_takes_arg("curl", ch) {
+                return rest[index + ch.len_utf8()..].is_empty();
+            }
+        }
+        let Some(index) = split else {
+            return false;
+        };
+        on_separator();
+        rest = &rest[index + 1..];
+    }
 }
 
 fn protocol_default_port(protocol: &str) -> Option<u16> {
@@ -1327,14 +1416,14 @@ pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Optio
         if arg == "--url" {
             if let Some(value) = raw_args.get(i + 1) {
                 let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-                pending.extend(curl_resolved_targets(&resolved, value));
+                pending.extend(curl_url_operand_targets(&resolved, value));
             }
             i += 2;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--url=") {
             let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-            pending.extend(curl_resolved_targets(&resolved, value));
+            pending.extend(curl_url_operand_targets(&resolved, value));
             i += 1;
             continue;
         }
@@ -1347,24 +1436,10 @@ pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Optio
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
-            if arg.len() == 2 {
-                let ch = arg[1..].chars().next().unwrap();
-                i += if short_option_takes_arg("curl", ch) {
-                    2
-                } else {
-                    1
-                };
-                continue;
-            }
-            let mut chars = arg[1..].chars().peekable();
-            let mut consumes_next = false;
-            while let Some(ch) = chars.next() {
-                if short_option_takes_arg("curl", ch) {
-                    let rest: String = chars.collect();
-                    consumes_next = rest.is_empty();
-                    break;
-                }
-            }
+            let consumes_next = walk_curl_short_cluster(arg, &mut || {
+                flush_curl_destinations(&mut pending, proto_default, &mut out);
+                proto_default = None;
+            });
             i += if consumes_next { 2 } else { 1 };
             continue;
         }
@@ -1428,16 +1503,18 @@ pub(super) fn curl_positional_destination_values(
             i += 1;
             continue;
         }
-        if arg.starts_with('-') && arg != "-" {
-            let takes_next = if arg.starts_with("--") {
-                long_option_takes_value("curl", value_flags, raw_arg)
-                    || (!raw_arg.contains('=') && matches!(arg, "--port" | "--dport" | "--sport"))
-            } else if arg.len() == 2 {
-                value_flags.contains(&arg)
-            } else {
-                cluster_takes_next("curl", arg)
-            };
+        if arg.starts_with("--") {
+            let takes_next = long_option_takes_value("curl", value_flags, raw_arg)
+                || (!raw_arg.contains('=') && matches!(arg, "--port" | "--dport" | "--sport"));
             i += if takes_next { 2 } else { 1 };
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let consumes_next = walk_curl_short_cluster(arg, &mut || {
+                flush_curl_destinations(&mut pending, proto_default, &mut out);
+                proto_default = None;
+            });
+            i += if consumes_next { 2 } else { 1 };
             continue;
         }
         pending.push(raw_arg.clone());
@@ -1490,24 +1567,9 @@ pub(super) fn curl_proto_default_port(raw_args: &[String]) -> Option<u16> {
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
-            if arg.len() == 2 {
-                let ch = arg[1..].chars().next().unwrap();
-                i += if short_option_takes_arg("curl", ch) {
-                    2
-                } else {
-                    1
-                };
-                continue;
-            }
-            let mut chars = arg[1..].chars().peekable();
-            let mut consumes_next = false;
-            while let Some(ch) = chars.next() {
-                if short_option_takes_arg("curl", ch) {
-                    let rest: String = chars.collect();
-                    consumes_next = rest.is_empty();
-                    break;
-                }
-            }
+            let consumes_next = walk_curl_short_cluster(arg, &mut || {
+                protocol = None;
+            });
             i += if consumes_next { 2 } else { 1 };
             continue;
         }
@@ -1617,7 +1679,7 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
         if arg == "--url" && name == "curl" {
             if let Some(value) = raw_args.get(i + 1) {
                 let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-                values.extend(curl_resolved_targets(&resolved, value));
+                values.extend(curl_url_operand_targets(&resolved, value));
             }
             i += 2;
             continue;
@@ -1663,7 +1725,7 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
                 if name == "curl" {
                     let resolved =
                         resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-                    values.extend(curl_resolved_targets(&resolved, value));
+                    values.extend(curl_url_operand_targets(&resolved, value));
                 } else {
                     values.push(value.to_string());
                 }
@@ -3212,5 +3274,298 @@ mod tests {
             .domains
             .iter()
             .any(|domain| domain.contains("s3cr3t") || domain.contains("p4ss")));
+    }
+
+    #[test]
+    fn curl_url_list_operands_keep_unresolved_network_evidence() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for items in [
+            &["--url", "@urls.txt"][..],
+            &["--url=@urls.txt"][..],
+            &["--url", "@-"][..],
+            &["--url=@-"][..],
+        ] {
+            let raw = args(items);
+            let values = curl_destination_values(&raw);
+            assert!(
+                values.iter().any(|(value, _)| {
+                    value.contains("unknown.invalid") && value.contains("unresolved")
+                }),
+                "{items:?}: {values:?}"
+            );
+            let option_values = destination_option_values(&raw, "curl");
+            assert!(
+                option_values
+                    .iter()
+                    .any(|value| value.contains("unknown.invalid")),
+                "{items:?}: {option_values:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                !analysis.targets.is_empty(),
+                "{items:?}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{items:?}: {:?}",
+                analysis.domains
+            );
+        }
+
+        let literal = args(&["--url", "https://example.com/report"]);
+        assert_eq!(
+            curl_destination_values(&literal),
+            vec![("https://example.com/report".to_string(), None)]
+        );
+        assert_eq!(
+            destination_option_values(&literal, "curl"),
+            vec!["https://example.com/report".to_string()]
+        );
+    }
+
+    #[test]
+    fn curl_clustered_colon_resets_transfer_proto_default() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for separator in ["-s:", "-sO:", "-O:"] {
+            let raw = args(&[
+                "--proto-default",
+                "https",
+                "first.example/a",
+                separator,
+                "second.example/b",
+            ]);
+            assert_eq!(
+                curl_positional_destination_values(&raw),
+                vec![
+                    ("first.example/a".to_string(), Some(443)),
+                    ("second.example/b".to_string(), None),
+                ],
+                "{separator}"
+            );
+            assert_eq!(curl_proto_default_port(&raw), None, "{separator}");
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"first.example".to_string()),
+                "{separator}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"second.example".to_string()),
+                "{separator}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{separator}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&80),
+                "{separator}: {:?}",
+                analysis.ports
+            );
+        }
+
+        let urls = args(&[
+            "--proto-default",
+            "https",
+            "--url",
+            "first.example/a",
+            "-s:",
+            "--url",
+            "second.example/b",
+        ]);
+        assert_eq!(
+            curl_destination_values(&urls),
+            vec![
+                ("first.example/a".to_string(), Some(443)),
+                ("second.example/b".to_string(), None),
+            ]
+        );
+
+        let attached = args(&[
+            "--proto-default",
+            "https",
+            "first.example/a",
+            "-w%output{a:b}",
+            "second.example/b",
+        ]);
+        assert_eq!(
+            curl_positional_destination_values(&attached),
+            vec![
+                ("first.example/a".to_string(), Some(443)),
+                ("second.example/b".to_string(), Some(443)),
+            ]
+        );
+    }
+
+    #[test]
+    fn curl_unresolved_userinfo_preserves_static_host_and_port() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for raw in [
+            args(&[
+                "--variable",
+                "u=alice",
+                "--expand-url",
+                "https://{{u:url}}@files.example:8443/report",
+            ]),
+            args(&[
+                "--variable",
+                "u=alice",
+                "--proto-default",
+                "https",
+                "--expand-url",
+                "{{u:url}}@files.example:8443/report",
+            ]),
+            args(&[
+                "--expand-url",
+                "https://alice@files.example:8443/{{missing}}",
+            ]),
+        ] {
+            let values = curl_destination_values(&raw);
+            assert!(
+                values.iter().any(|(value, _)| {
+                    value.contains("files.example:8443/unresolved-curl-expansion")
+                }),
+                "{raw:?}: {values:?}"
+            );
+            assert!(
+                values.iter().any(|(value, _)| {
+                    value.contains("unknown.invalid") && value.contains("unresolved")
+                }),
+                "{raw:?}: {values:?}"
+            );
+            for (value, _) in &values {
+                assert!(
+                    !value.contains("u:url") && !value.contains("alice"),
+                    "{raw:?}: {value}"
+                );
+            }
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"files.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.iter().any(|target| {
+                    target.contains("files.example")
+                        && target.contains("8443")
+                        && target.contains("unresolved")
+                }),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                analysis
+                    .targets
+                    .iter()
+                    .any(|target| target.contains("unknown.invalid")),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                analysis
+                    .targets
+                    .iter()
+                    .all(|target| !target.contains("u:url") && !target.contains("alice")),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                analysis
+                    .domains
+                    .iter()
+                    .all(|domain| !domain.contains("u:url") && !domain.contains("alice")),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+        }
+    }
+
+    #[test]
+    fn curl_unresolved_userinfo_ipfs_gateway_preserves_static_host_and_port() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for gateway in [
+            "http://{{u:url}}@gateway.example:8443",
+            "{{u:url}}@gateway.example:8443",
+        ] {
+            let raw = args(&[
+                "--variable",
+                "u=alice",
+                "--expand-ipfs-gateway",
+                gateway,
+                "ipfs://bafybeigagd5nmnn2iys2f3",
+            ]);
+            let endpoints = curl_explicit_endpoints(&raw);
+            assert!(
+                endpoints.iter().any(|endpoint| {
+                    endpoint
+                        .value
+                        .contains("gateway.example:8443/unresolved-curl-expansion")
+                }),
+                "{gateway}: {endpoints:?}"
+            );
+            assert!(
+                endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.value.contains("unknown.invalid")),
+                "{gateway}: {endpoints:?}"
+            );
+            assert!(
+                endpoints
+                    .iter()
+                    .all(|endpoint| !endpoint.value.contains("u:url")
+                        && !endpoint.value.contains("alice")),
+                "{gateway}: {endpoints:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"gateway.example".to_string()),
+                "{gateway}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{gateway}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.iter().any(|target| {
+                    target.contains("gateway.example")
+                        && target.contains("8443")
+                        && target.contains("unresolved")
+                }),
+                "{gateway}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                analysis
+                    .targets
+                    .iter()
+                    .all(|target| !target.contains("u:url") && !target.contains("alice")),
+                "{gateway}: {:?}",
+                analysis.targets
+            );
+        }
     }
 }

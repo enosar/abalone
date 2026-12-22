@@ -970,6 +970,11 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
     (bind, remote, hosts)
 }
 
+/// Tokenize an OpenSSH configuration value, honoring quotes and escapes.
+///
+/// Matching OpenSSH's `argv_split`, an unquoted `#` at the start of a token
+/// begins a comment and ends tokenization, while `#` inside a token or quotes
+/// is preserved literally.
 fn tokenize_ssh_config_value(value: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -990,6 +995,7 @@ fn tokenize_ssh_config_value(value: &str) -> Vec<String> {
                 }
             }
             None => match ch {
+                '#' if !in_token => break,
                 '"' | '\'' => {
                     quote = Some(ch);
                     in_token = true;
@@ -1483,4 +1489,141 @@ fn ssh_has_forward(raw_args: &[String]) -> bool {
         i += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn ssh_config_value_tokenizer_stops_at_unquoted_comments() {
+        assert_eq!(
+            tokenize_ssh_config_value("actual.example # route"),
+            vec!["actual.example"]
+        );
+        assert_eq!(
+            tokenize_ssh_config_value("actual.example\t# route"),
+            vec!["actual.example"]
+        );
+        assert_eq!(
+            tokenize_ssh_config_value("8080 db.example:5432 # comment"),
+            vec!["8080", "db.example:5432"]
+        );
+        assert!(tokenize_ssh_config_value("# whole line comment").is_empty());
+        assert_eq!(
+            tokenize_ssh_config_value("actual.example #"),
+            vec!["actual.example"]
+        );
+    }
+
+    #[test]
+    fn ssh_config_value_tokenizer_preserves_hashes_inside_tokens_and_quotes() {
+        assert_eq!(
+            tokenize_ssh_config_value("actual.example#literal"),
+            vec!["actual.example#literal"]
+        );
+        assert_eq!(
+            tokenize_ssh_config_value("\"actual.example#literal\""),
+            vec!["actual.example#literal"]
+        );
+        assert_eq!(tokenize_ssh_config_value("'#literal'"), vec!["#literal"]);
+        assert_eq!(
+            tokenize_ssh_config_value("\"actual.example # route\""),
+            vec!["actual.example # route"]
+        );
+        assert_eq!(
+            tokenize_ssh_config_value("first 'second # third' # comment"),
+            vec!["first", "second # third"]
+        );
+    }
+
+    #[test]
+    fn ssh_config_comments_do_not_pollute_hostnames_and_ports() {
+        assert_eq!(
+            ssh_option_value("HostName=actual.example # route", "hostname"),
+            Some("actual.example".to_string())
+        );
+        assert_eq!(
+            ssh_option_value("HostName actual.example # route", "hostname"),
+            Some("actual.example".to_string())
+        );
+        assert_eq!(
+            ssh_option_value("HostName=\"actual.example#literal\"", "hostname"),
+            Some("actual.example#literal".to_string())
+        );
+        assert_eq!(ssh_option_value("HostName= # comment", "hostname"), None);
+        assert_eq!(ssh_option_port("Port=2222 # comment"), Some(2222));
+        assert_eq!(ssh_option_port("Port \"2222\" # comment"), Some(2222));
+
+        let raw = args(&["-o", "HostName=actual.example # route", "alias"]);
+        assert_eq!(ssh_config_hostnames(&raw), vec!["actual.example"]);
+        assert_eq!(ssh_transport_port(&raw), 22);
+    }
+
+    #[test]
+    fn ssh_config_comments_do_not_break_forwarding_options() {
+        let local = args(&[
+            "-o",
+            "LocalForward 8080 db.example:5432 # comment",
+            "bastion.example",
+        ]);
+        assert!(ssh_option_is_forward(
+            "LocalForward 8080 db.example:5432 # comment"
+        ));
+        assert_eq!(
+            ssh_forward_ports(&local),
+            (vec![8080], vec![5432], vec!["db.example".to_string()])
+        );
+        assert_eq!(ssh_transport_port(&local), 22);
+
+        let remote = args(&[
+            "-o",
+            "RemoteForward \"9000\" \"localhost:22\" # comment",
+            "bastion.example",
+        ]);
+        assert_eq!(
+            ssh_forward_ports(&remote),
+            (vec![9000], vec![22], vec!["localhost".to_string()])
+        );
+
+        let dynamic = args(&["-o", "DynamicForward \"1080\" # comment", "bastion.example"]);
+        assert_eq!(ssh_forward_ports(&dynamic), (vec![1080], vec![], vec![]));
+    }
+
+    #[test]
+    fn ssh_quoted_config_values_and_forwarding_still_tokenize() {
+        for spec in ["HostName=\"host.example\"", "HostName \"host.example\""] {
+            assert_eq!(
+                ssh_option_value(spec, "hostname"),
+                Some("host.example".to_string()),
+                "{spec}"
+            );
+        }
+        for spec in ["Port=\"2222\"", "Port \"2222\""] {
+            assert_eq!(ssh_option_port(spec), Some(2222), "{spec}");
+        }
+        let raw = args(&[
+            "-o",
+            "HostName=\"host.example\"",
+            "-o",
+            "Port=\"2222\"",
+            "bastion.example",
+        ]);
+        assert_eq!(ssh_config_hostnames(&raw), vec!["host.example"]);
+        assert_eq!(ssh_transport_port(&raw), 2222);
+
+        let quoted_forward = args(&[
+            "-o",
+            "LocalForward \"8080\" \"db.example:5432\"",
+            "bastion.example",
+        ]);
+        assert_eq!(
+            ssh_forward_ports(&quoted_forward),
+            (vec![8080], vec![5432], vec!["db.example".to_string()])
+        );
+    }
 }

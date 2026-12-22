@@ -485,6 +485,12 @@ fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut DownloadOutputTar
             continue;
         }
         let after_percent = &rest[pos + 1..];
+        if let Some(after_escape) = after_percent.strip_prefix('\\') {
+            // Curl pairs `%\` together as well; continue scanning after the
+            // pair so a following `%output{...}` is still recognized.
+            rest = after_escape;
+            continue;
+        }
         if let Some(after_escape) = after_percent.strip_prefix('%') {
             rest = after_escape;
             continue;
@@ -508,6 +514,46 @@ fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut DownloadOutputTar
             return;
         }
         rest = after_percent;
+    }
+}
+
+fn is_curl_url_list_operand(value: &str) -> bool {
+    value.starts_with('@') && value.len() > 1
+}
+
+/// Split a curl short-option cluster at `:` transfer separators, stopping at
+/// value-taking options because the rest of the argument is their value.
+struct CurlShortClusterParts<'a> {
+    rest: &'a str,
+}
+
+impl<'a> CurlShortClusterParts<'a> {
+    fn new(arg: &'a str) -> Self {
+        Self {
+            rest: arg.strip_prefix('-').unwrap_or(arg),
+        }
+    }
+
+    /// Return the next flag chunk and whether a `:` separator follows it.
+    fn next_chunk(&mut self) -> Option<(&'a str, bool)> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        for (index, ch) in self.rest.char_indices() {
+            if ch == ':' {
+                let chunk = &self.rest[..index];
+                self.rest = &self.rest[index + 1..];
+                return Some((chunk, true));
+            }
+            if crate::network::short_option_takes_arg("curl", ch) {
+                let chunk = self.rest;
+                self.rest = "";
+                return Some((chunk, false));
+            }
+        }
+        let chunk = self.rest;
+        self.rest = "";
+        Some((chunk, false))
     }
 }
 
@@ -569,7 +615,9 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
                     if let Some(value) = value {
                         let resolved = resolve_curl_value(value, expanded, &variables);
-                        if !resolved.value.is_empty() {
+                        if is_curl_url_list_operand(&resolved.value) {
+                            push_download_target(&mut auxiliary, ".", false);
+                        } else if !resolved.value.is_empty() {
                             current.urls.push(resolved.value);
                         }
                     }
@@ -676,81 +724,63 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
-            if arg.len() == 2 {
-                let ch = arg[1..].chars().next().unwrap();
-                if ch == 'o' {
-                    current.outputs.push(CurlOutput::File(
-                        raw_args.get(i + 1).cloned().unwrap_or_default(),
-                    ));
-                    i += 2;
-                } else if ch == 'O' {
-                    current.outputs.push(CurlOutput::RemoteName);
-                    i += 1;
-                } else if CURL_AUX_SHORT.contains(&ch) {
-                    if let Some(value) = raw_args.get(i + 1) {
-                        push_curl_output_file(value, &mut auxiliary);
-                    }
-                    i += 2;
-                } else {
-                    i += if short_option_takes_arg("curl", ch) {
-                        2
-                    } else {
-                        1
-                    };
-                }
-                continue;
-            }
-            let mut chars = arg[1..].chars().peekable();
+            let mut chunks = CurlShortClusterParts::new(arg);
             let mut consumes_next = false;
-            while let Some(ch) = chars.next() {
-                if ch == 'o' {
-                    let rest: String = chars.collect();
-                    let value = if rest.is_empty() {
-                        consumes_next = true;
-                        raw_args.get(i + 1).cloned()
-                    } else {
-                        Some(rest)
-                    };
-                    current
-                        .outputs
-                        .push(CurlOutput::File(value.unwrap_or_default()));
-                    break;
-                }
-                if ch == 'O' {
-                    current.outputs.push(CurlOutput::RemoteName);
-                    continue;
-                }
-                if ch == 'w' {
-                    let rest: String = chars.collect();
-                    let value = if rest.is_empty() {
-                        consumes_next = true;
-                        raw_args.get(i + 1).cloned()
-                    } else {
-                        Some(rest)
-                    };
-                    if let Some(value) = value {
-                        current.write_out = Some(value);
-                        current.write_out_unresolved = false;
+            while let Some((chunk, separator)) = chunks.next_chunk() {
+                let mut chars = chunk.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == 'o' {
+                        let rest: String = chars.collect();
+                        let value = if rest.is_empty() {
+                            consumes_next = true;
+                            raw_args.get(i + 1).cloned()
+                        } else {
+                            Some(rest)
+                        };
+                        current
+                            .outputs
+                            .push(CurlOutput::File(value.unwrap_or_default()));
+                        break;
                     }
-                    break;
-                }
-                if CURL_AUX_SHORT.contains(&ch) {
-                    let rest: String = chars.collect();
-                    let value = if rest.is_empty() {
-                        consumes_next = true;
-                        raw_args.get(i + 1).cloned()
-                    } else {
-                        Some(rest)
-                    };
-                    if let Some(value) = value {
-                        push_curl_output_file(&value, &mut auxiliary);
+                    if ch == 'O' {
+                        current.outputs.push(CurlOutput::RemoteName);
+                        continue;
                     }
-                    break;
+                    if ch == 'w' {
+                        let rest: String = chars.collect();
+                        let value = if rest.is_empty() {
+                            consumes_next = true;
+                            raw_args.get(i + 1).cloned()
+                        } else {
+                            Some(rest)
+                        };
+                        if let Some(value) = value {
+                            current.write_out = Some(value);
+                            current.write_out_unresolved = false;
+                        }
+                        break;
+                    }
+                    if CURL_AUX_SHORT.contains(&ch) {
+                        let rest: String = chars.collect();
+                        let value = if rest.is_empty() {
+                            consumes_next = true;
+                            raw_args.get(i + 1).cloned()
+                        } else {
+                            Some(rest)
+                        };
+                        if let Some(value) = value {
+                            push_curl_output_file(&value, &mut auxiliary);
+                        }
+                        break;
+                    }
+                    if short_option_takes_arg("curl", ch) {
+                        let rest: String = chars.collect();
+                        consumes_next = rest.is_empty();
+                        break;
+                    }
                 }
-                if short_option_takes_arg("curl", ch) {
-                    let rest: String = chars.collect();
-                    consumes_next = rest.is_empty();
-                    break;
+                if separator {
+                    segments.push(std::mem::take(&mut current));
                 }
             }
             i += if consumes_next { 2 } else { 1 };
@@ -4752,5 +4782,139 @@ mod tests {
         assert_eq!(non_append.last(), Some(&"zzzz".to_string()));
         assert_eq!(append.first(), Some(&"0001".to_string()));
         assert_eq!(append.last(), Some(&short_path(49_750)));
+
+        let paths = command.affected_paths();
+        assert_eq!(paths.len(), 50_001);
+        assert_eq!(paths.first(), Some(&"0000".to_string()));
+        assert_eq!(paths.iter().filter(|path| *path == "0000").count(), 1);
+        let position = |needle: &str| paths.iter().position(|path| path == needle).unwrap();
+        assert!(position("0000") < position("0002"));
+        assert!(position("0002") < position("zzzz"));
+        assert!(position("zzzz") < position("0001"));
+    }
+
+    #[test]
+    fn curl_url_list_operands_emit_unresolved_remote_name_write() {
+        for script in [
+            "curl --url @urls.txt",
+            "curl --url=@urls.txt",
+            "curl --url @-",
+            "curl --url=@-",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert!(command.has_file_write(), "{script}");
+            assert_eq!(command.affected_paths(), vec![".".to_string()], "{script}");
+            assert!(
+                !command.network_targets().is_empty(),
+                "{script}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"unknown.invalid".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+        }
+
+        let literal = lower("curl --url https://example.com/report");
+        assert!(!literal.intents[0].has_file_write());
+        assert!(literal.intents[0].affected_paths().is_empty());
+        assert_eq!(
+            literal.intents[0].network_domains(),
+            vec!["example.com".to_string()]
+        );
+        assert!(literal.intents[0]
+            .network_targets()
+            .contains(&"https://example.com/report".to_string()));
+
+        let combined = lower(
+            "curl --url @urls.txt -w '%output{report}' --next --url https://example.com/report",
+        );
+        assert_eq!(
+            combined.intents[0].affected_paths(),
+            vec![".".to_string(), "report".to_string()]
+        );
+        assert!(combined.intents[0]
+            .network_domains()
+            .contains(&"unknown.invalid".to_string()));
+        assert!(combined.intents[0]
+            .network_domains()
+            .contains(&"example.com".to_string()));
+
+        let remote = lower("curl -O --url @urls.txt");
+        assert_eq!(remote.intents[0].affected_paths(), vec![".".to_string()]);
+    }
+
+    #[test]
+    fn curl_write_out_percent_backslash_escape_keeps_following_directive() {
+        for format in [r"%\%output{report.txt}", r"\%%output{report.txt}"] {
+            let lowered = lower(&format!("curl -w '{format}' https://example.com"));
+            let command = &lowered.intents[0];
+            assert!(command.has_file_write(), "{format}");
+            assert_eq!(
+                command.affected_paths(),
+                vec!["report.txt".to_string()],
+                "{format}"
+            );
+            assert_eq!(
+                download_output_target_details(
+                    "curl",
+                    &args(&["-w", format, "https://example.com"]),
+                ),
+                vec![DownloadOutputTarget {
+                    path: "report.txt".to_string(),
+                    append: false,
+                }],
+                "{format}"
+            );
+        }
+
+        let literal = lower(r"curl -w '%%literal' https://example.com");
+        assert!(!literal.intents[0].has_file_write());
+        assert!(literal.intents[0].affected_paths().is_empty());
+    }
+
+    #[test]
+    fn curl_clustered_colon_separates_transfers() {
+        let script =
+            "curl -w '%output{report}' https://a.example -s: -w '%{http_code}' https://b.example";
+        let lowered = lower(script);
+        let command = &lowered.intents[0];
+        assert!(command.has_file_write(), "{:?}", command.affected_paths());
+        assert_eq!(command.affected_paths(), vec!["report".to_string()]);
+        assert_eq!(
+            command.network_domains(),
+            vec!["a.example".to_string(), "b.example".to_string()]
+        );
+
+        let details =
+            download_output_target_details("curl", &args(&["https://a.example/report", "-O:"]));
+        assert_eq!(
+            details,
+            vec![DownloadOutputTarget {
+                path: "report".to_string(),
+                append: false,
+            }]
+        );
+
+        let attached = download_output_target_details(
+            "curl",
+            &args(&[
+                "-w%output{a:b}",
+                "https://a.example",
+                "-s:",
+                "https://b.example",
+            ]),
+        );
+        assert_eq!(
+            attached,
+            vec![DownloadOutputTarget {
+                path: "a:b".to_string(),
+                append: false,
+            }]
+        );
     }
 }

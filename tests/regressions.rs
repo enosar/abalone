@@ -4995,3 +4995,93 @@ fn review16_round17_fix_rows() {
     assert_eq!(paths.first().map(String::as_str), Some("f0.txt"));
     assert_eq!(paths.last().map(String::as_str), Some("f4999.txt"));
 }
+
+#[test]
+fn review16_round18_fix_rows() {
+    // Numeric prefix before process substitution is a word, not fd redirect.
+    let numeric_ps = lower("printf '%s' 12<(echo hi)", ShellDialect::Bash);
+    assert!(
+        numeric_ps.intents.len() >= 2,
+        "{:?}",
+        numeric_ps.intents.len()
+    );
+
+    // SSH config unquoted comments stop at #.
+    let ssh_comment = lower(
+        "ssh -o 'HostName=actual.example # route' alias",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_comment.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"actual.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(!domains.iter().any(|d| d.contains("route")));
+    assert!(!domains.iter().any(|d| d.contains('#')));
+
+    // Curl --url @file / @- imply remote-name writes and unresolved network.
+    for script in ["curl --url @urls.txt", "curl --url @-"] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_file_write(), "{script}");
+        assert!(cmd.affected_paths().contains(&".".to_string()), "{script}");
+        assert!(
+            !cmd.network_targets().is_empty(),
+            "{script}: unresolved network evidence missing"
+        );
+    }
+
+    // Write-out %\ and \% escape pairs leave following directive visible.
+    for script in [
+        "curl -w '%\\%output{report.txt}' https://example.com",
+        "curl -w '\\%%output{report.txt}' https://example.com",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_file_write(), "{script}");
+        assert!(
+            cmd.affected_paths().contains(&"report.txt".to_string()),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+    }
+
+    // Clustered colon short option starts a new transfer.
+    let clustered = lower(
+        "curl -w '%output{report}' https://a.example -s: -w '%{http_code}' https://b.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &clustered.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"report".to_string()));
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"a.example".to_string()), "{domains:?}");
+    assert!(domains.contains(&"b.example".to_string()), "{domains:?}");
+
+    // Unresolved userinfo keeps static host/port visible and hides userinfo.
+    let userinfo_script =
+        "curl --variable u=alice --expand-url 'https://{{u:url}}@files.example:8443/report'";
+    let userinfo = lower(userinfo_script, ShellDialect::Sh);
+    let cmd = &userinfo.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"files.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&8443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+    let eval = Abalone::from_cedar_policy("permit(principal, action, resource);")
+        .unwrap()
+        .evaluate(userinfo_script, ShellDialect::Sh)
+        .unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains("alice"), "{all_actions}");
+}

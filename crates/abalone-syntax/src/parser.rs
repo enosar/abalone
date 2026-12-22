@@ -1841,6 +1841,11 @@ fn parse_fd_redirect(input: &str, i: usize) -> Result<Option<(u32, usize)>, Pars
     if !matches!(bytes.get(j), Some(b'<' | b'>')) {
         return Ok(None);
     }
+    // A descriptor prefix before a process substitution opener is part of the
+    // word (`12<(...)`, `12>(...)`), not a numeric redirection.
+    if bytes.get(skip_line_continuations(input, j + 1)?) == Some(&b'(') {
+        return Ok(None);
+    }
     if overflow {
         return Err(ParseError::new("file descriptor is out of range", Some(i)));
     }
@@ -2678,7 +2683,7 @@ mod tests {
     use super::parse_script;
     use crate::ir::{
         DynamicKind, IrCommand, IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrStatement,
-        IrWordPart, RedirectKind, ShellDialect, VarExpansion, VarModifier,
+        IrWord, IrWordPart, RedirectKind, ShellDialect, VarExpansion, VarModifier,
     };
 
     fn first_redirect_of(program: &IrProgram) -> IrRedirect {
@@ -4179,6 +4184,52 @@ mod tests {
         for script in ["echo 4294967296>log\n", "echo 99999999999999999999>>log\n"] {
             assert!(
                 parse_script(script, ShellDialect::Bash).is_err(),
+                "{script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_descriptor_prefix_before_process_substitution_is_a_word() {
+        for (script, is_output) in [
+            ("printf '%s' 12<(echo hi)\n", false),
+            ("printf '%s' 12<\\\n(echo hi)\n", false),
+            ("printf '%s' 12>(echo hi)\n", true),
+            ("printf '%s' 12>\\\n(echo hi)\n", true),
+        ] {
+            let program = parse_script(script, ShellDialect::Bash)
+                .expect("numeric prefix before process substitution should parse as a word");
+            let command = first_command(&program);
+            assert!(command.redirects.is_empty(), "{script:?}");
+            assert_eq!(
+                command
+                    .program
+                    .as_ref()
+                    .map(IrWord::display_text)
+                    .as_deref(),
+                Some("printf"),
+                "{script:?}"
+            );
+            assert_eq!(command.args.len(), 2, "{script:?}");
+            assert_eq!(command.args[0].display_text(), "%s", "{script:?}");
+            let parts = &command.args[1].parts;
+            assert_eq!(parts.len(), 2, "{script:?}: {parts:?}");
+            assert_eq!(
+                parts[0],
+                IrWordPart::Literal("12".to_string()),
+                "{script:?}"
+            );
+            let IrWordPart::ProcessSub {
+                is_output: actual_output,
+                program: nested,
+            } = &parts[1]
+            else {
+                panic!("expected process substitution: {script:?}: {parts:?}");
+            };
+            assert_eq!(*actual_output, is_output, "{script:?}");
+            assert_eq!(
+                collect_commands(nested),
+                vec![vec!["echo".to_string(), "hi".to_string()]],
                 "{script:?}"
             );
         }
