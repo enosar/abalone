@@ -7040,3 +7040,48 @@ fn review43_interleaved_invalidation_and_rebinding_stays_conservative() {
     let reads = intent_reads(&lowered.intents[0]);
     assert!(reads.contains(&".".to_string()), "{reads:?}");
 }
+
+#[test]
+fn review44_expanded_assignment_range_and_explicit_filename_credentials() {
+    // Expanded assignment separator is parsed before ranged-name detection.
+    let expanded = lower(
+        "curl --variable 'def=spec=body@report[0]' --expand-variable '{{def}}' --expand-variable '{{spec}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    let reads = intent_reads(&expanded.intents[0]);
+    assert!(reads.contains(&"report[0]".to_string()), "{reads:?}");
+
+    // Unresolved URL scheme derived remote filename must not leak credentials
+    // through paths or human-readable actions.
+    let derived = lower(
+        "curl -O --variable '%S=s' --expand-url 'http{{S}}://alice:SECRET@example.org/'",
+        ShellDialect::Sh,
+    );
+    let cmd = &derived.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(!cmd
+        .affected_paths()
+        .iter()
+        .any(|p| p.contains("SECRET") || p.contains("alice")));
+    for effect in &cmd.effects {
+        let description = effect.describe();
+        assert!(
+            !description.contains("SECRET") && !description.contains("alice"),
+            "{description}"
+        );
+    }
+
+    // Explicit -o filename with unresolved URL scheme is sanitized in actions.
+    let explicit = lower(
+        "curl --variable '%S=s' -o 'http{{S}}://alice:SECRET@example.org/' --expand-url 'http{{S}}://example.org/'",
+        ShellDialect::Sh,
+    );
+    let cmd = &explicit.intents[0];
+    for effect in &cmd.effects {
+        let description = effect.describe();
+        assert!(
+            !description.contains("SECRET") && !description.contains("alice"),
+            "{description}"
+        );
+    }
+}

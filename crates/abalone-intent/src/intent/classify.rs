@@ -116,10 +116,11 @@ pub(super) fn classify_intents(
             });
         }
         let mut write_targets = Vec::new();
+        let mut write_targets_seen: HashSet<&str> = HashSet::new();
         for (index, arg) in raw_args.iter().enumerate() {
             if matches!(arg.as_str(), "-fprint" | "-fprint0" | "-fprintf" | "-fls") {
                 if let Some(target) = raw_args.get(index + 1) {
-                    push_unique(&mut write_targets, target.clone());
+                    push_unique_str(&mut write_targets, &mut write_targets_seen, target);
                 }
             }
         }
@@ -359,8 +360,12 @@ pub(super) fn classify_intents(
                 if targets.is_empty() {
                     targets = output_targets;
                 } else {
+                    let mut targets_seen: HashSet<String> = targets.iter().cloned().collect();
                     for target in output_targets {
-                        push_unique(&mut targets, target);
+                        if !targets_seen.contains(&target) {
+                            targets_seen.insert(target.clone());
+                            targets.push(target);
+                        }
                     }
                 }
                 if targets.is_empty() {
@@ -566,7 +571,10 @@ pub(super) fn classify_intents(
     }
     if name == "ssh" {
         for path in crate::network::ssh_log_targets(raw_args) {
-            push_unique(&mut append_targets, path);
+            if !append_seen.contains(&path) {
+                append_seen.insert(path.clone());
+                append_targets.push(path);
+            }
         }
     }
     if !output_targets.is_empty() {

@@ -87,7 +87,34 @@ pub(super) fn rewrite_output_targets(
     targets
 }
 
+/// Whether `candidate` has a URL scheme that cannot be established safely.
+/// An unresolved placeholder in scheme position (for example
+/// `http{{S}}://alice:SECRET@example.org/`) prevents URL recognition, so the
+/// following `//authority` text must not be reinterpreted as a path component
+/// that could leak userinfo into a derived filename. A `://` delimiter with an
+/// invalid scheme is treated the same way.
+fn derive_url_scheme_unresolved(candidate: &str) -> bool {
+    if candidate.starts_with("//") {
+        // A scheme-relative URL carries an authority after `//`; do not treat
+        // it as a path or derive a filename from its userinfo.
+        return true;
+    }
+    let Some(colon) = candidate.find(':') else {
+        return false;
+    };
+    let prefix = &candidate[..colon];
+    if prefix.contains("{{") {
+        return true;
+    }
+    !prefix.contains(['/', '?', '#'])
+        && candidate[colon..].starts_with("://")
+        && crate::network::split_url_scheme(candidate).is_none()
+}
+
 fn derive_download_target_name(candidate: &str) -> String {
+    if derive_url_scheme_unresolved(candidate) {
+        return ".".to_string();
+    }
     let normalized = crate::network::normalize_curl_url(candidate);
     let candidate = normalized.as_deref().unwrap_or(candidate);
     let no_query = candidate.split(['?', '#']).next().unwrap_or(candidate);
@@ -281,13 +308,11 @@ impl CurlVariables {
         if effective_name.is_empty() {
             return;
         }
-        if curl_variable_ranged_base(effective_name).is_some() {
-            // A ranged assignment modifies part of the base variable; its
-            // updated value is not statically known here, so drop both the
-            // range key and the underlying base value.
-            self.mark_dynamic(effective_name);
-            return;
-        }
+        // `effective_name` can itself be a whole resolved assignment (for
+        // example `{{def}}` expanding to `spec=body@report[0]`). Defer range
+        // detection until the assignment has been split at its earliest
+        // `=`/`@`/`<<` separator so a bracketed filename is not mistaken for
+        // a ranged variable name.
         let normalized;
         let assignment = if resolved_name.is_some() {
             let prefix = if assignment.starts_with('%') { "%" } else { "" };
@@ -2727,6 +2752,112 @@ mod tests {
     }
 
     #[test]
+    fn curl_unresolved_scheme_remote_name_does_not_leak_credentials() {
+        let raw = args(&[
+            "-O",
+            "--variable",
+            "%S=s",
+            "--expand-url",
+            "http{{S}}://alice:SECRET@example.org/",
+        ]);
+        assert_eq!(
+            download_output_target_details("curl", &raw),
+            vec![DownloadOutputTarget {
+                path: ".".to_string(),
+                append: false,
+            }]
+        );
+
+        let lowered =
+            lower("curl -O --variable '%S=s' --expand-url 'http{{S}}://alice:SECRET@example.org/'");
+        let command = &lowered.intents[0];
+        let paths = command.affected_paths();
+        assert!(command.has_file_write(), "{paths:?}");
+        assert_eq!(paths, vec![".".to_string()]);
+        assert!(command.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileWrite { paths, .. } if paths.contains(&".".to_string())
+        )));
+        assert!(
+            paths
+                .iter()
+                .all(|path| !path.contains("SECRET") && !path.contains("alice")),
+            "{paths:?}"
+        );
+        let actions = command.describe_actions().join(" ");
+        assert!(
+            !actions.contains("SECRET") && !actions.contains("alice"),
+            "{actions}"
+        );
+        assert!(!command
+            .network_targets()
+            .iter()
+            .any(|target| target.contains("SECRET") || target.contains("alice")));
+
+        let mut targets = Vec::new();
+        derive_download_target("http{{S}}://alice:SECRET@example.org/", &mut targets);
+        assert_eq!(targets, vec![".".to_string()]);
+
+        // Known URLs still strip userinfo and derive the host or path name.
+        for (script, expected) in [
+            ("curl -O https://alice:password@example.org/", "example.org"),
+            ("curl -O https://alice:SECRET@example.org/report", "report"),
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert!(command.has_file_write(), "{script}");
+            assert_eq!(
+                command.affected_paths(),
+                vec![expected.to_string()],
+                "{script}"
+            );
+            let actions = command.describe_actions().join(" ");
+            assert!(
+                !actions.contains("SECRET")
+                    && !actions.contains("alice")
+                    && !actions.contains("password"),
+                "{script}: {actions}"
+            );
+        }
+
+        // Other unresolved shapes remain conservative and never leak userinfo.
+        for (raw, expected) in [
+            (
+                args(&[
+                    "-O",
+                    "--expand-url",
+                    "{{missing}}://alice:SECRET@example.org/",
+                ]),
+                ".",
+            ),
+            (args(&["-O", "//alice:SECRET@example.org/"]), "."),
+            (
+                args(&[
+                    "-O",
+                    "--variable",
+                    "%H=example.org",
+                    "--expand-url",
+                    "https://alice:SECRET@{{H}}/{{missing}}",
+                ]),
+                "{{missing}}",
+            ),
+        ] {
+            let details = download_output_target_details("curl", &raw);
+            assert_eq!(
+                details,
+                vec![DownloadOutputTarget {
+                    path: expected.to_string(),
+                    append: false,
+                }],
+                "{raw:?}"
+            );
+            assert!(details
+                .iter()
+                .all(|target| !target.path.contains("SECRET") && !target.path.contains("alice")));
+        }
+    }
+
+    #[test]
     fn curl_remote_filename_keeps_at_sign_after_authority() {
         for (script, expected) in [
             ("curl -O https://example.com/releases/file@v2", "file@v2"),
@@ -4889,6 +5020,36 @@ mod tests {
             paths == vec![".".to_string()] || paths == vec!["report".to_string()],
             "{paths:?}"
         );
+
+        let expanded_name = lower(
+            "curl --variable name='fmt[0-]' --variable fmt=quiet --expand-variable '{{name}}=%output{report.txt}' --expand-write-out '{{fmt}}' https://files.example/",
+        );
+        let command = &expanded_name.intents[0];
+        assert!(command.has_file_write());
+        assert_eq!(command.affected_paths(), vec![".".to_string()]);
+    }
+
+    #[test]
+    fn curl_expanded_assignment_bracketed_filename_reads_file() {
+        let raw = args(&[
+            "--variable",
+            "def=spec=body@report[0]",
+            "--expand-variable",
+            "{{def}}",
+            "--expand-variable",
+            "{{spec}}",
+        ]);
+        assert_eq!(curl_input_read_paths(&raw), vec!["report[0]".to_string()]);
+
+        let lowered = lower(
+            "curl --variable 'def=spec=body@report[0]' --expand-variable '{{def}}' --expand-variable '{{spec}}'",
+        );
+        let command = &lowered.intents[0];
+        assert_eq!(command.affected_paths(), vec!["report[0]".to_string()]);
+        assert!(command.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileRead { paths } if paths.contains(&"report[0]".to_string())
+        )));
     }
 
     #[test]

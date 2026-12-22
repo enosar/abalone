@@ -211,18 +211,35 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
     }
 
     // curl accepts `scheme:/authority/path`, which `split_url_scheme` does not
-    // recognize because it has no `://`.
+    // recognize because it has no `://`. An unresolved scheme template
+    // (`http{{S}}://...`) is URL-like too; sanitize it so userinfo cannot leak
+    // through an explicit output filename.
     let colon = raw.find(':')?;
     let scheme = &raw[..colon];
+    let template_scheme = scheme.contains("{{") || scheme.contains("}}");
     let mut chars = scheme.chars();
     let first = chars.next()?;
-    if !first.is_ascii_alphabetic()
-        || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
-        || scheme.eq_ignore_ascii_case("file")
+    if !template_scheme
+        && (!first.is_ascii_alphabetic()
+            || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
     {
         return None;
     }
-    let rest = raw[colon + 1..].strip_prefix('/')?;
+    if scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let after_colon = &raw[colon + 1..];
+    if template_scheme {
+        if let Some(rest) = after_colon.strip_prefix("//") {
+            return (!rest.is_empty()).then_some((scheme, rest));
+        }
+        let rest = after_colon.strip_prefix('/')?;
+        if rest.is_empty() || rest.starts_with('/') {
+            return None;
+        }
+        return Some((scheme, rest));
+    }
+    let rest = after_colon.strip_prefix('/')?;
     if rest.is_empty() || rest.starts_with('/') {
         return None;
     }
@@ -262,7 +279,10 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
 }
 
 pub(super) fn sanitize_file_target(raw: &str) -> String {
-    if crate::network::has_url_scheme(raw) {
+    if crate::network::has_url_scheme(raw)
+        || raw.contains("://")
+        || (raw.contains(":/") && raw.contains("{{"))
+    {
         sanitize_network_target(raw)
     } else {
         raw.to_string()
@@ -394,15 +414,21 @@ pub(super) fn redirect_intents_only(redirects: &[RedirectIntent]) -> Vec<IntentK
 }
 
 fn push_redirect_intents(intents: &mut Vec<IntentKind>, redirects: &[RedirectIntent]) {
+    let mut seen: HashSet<IntentKind> = intents.iter().cloned().collect();
     for redirect in redirects {
         if let Some(operation) = redirect.network_operation {
-            push_unique(intents, dev_network_intent(&redirect.target, operation));
+            push_unique_intent(
+                intents,
+                &mut seen,
+                dev_network_intent(&redirect.target, operation),
+            );
             continue;
         }
         match redirect.kind {
             RedirectKind::Stdin => {
-                push_unique(
+                push_unique_intent(
                     intents,
+                    &mut seen,
                     IntentKind::ReadFiles {
                         targets: vec![redirect.target.clone()],
                     },
@@ -422,9 +448,10 @@ fn push_redirect_intents(intents: &mut Vec<IntentKind>, redirects: &[RedirectInt
                     )
                 });
                 if write_primary {
+                    seen.insert(write.clone());
                     intents.insert(0, write);
                 } else {
-                    push_unique(intents, write);
+                    push_unique_intent(intents, &mut seen, write);
                 }
             }
             RedirectKind::StdoutAppend | RedirectKind::StdoutStderrAppend => {
@@ -441,9 +468,10 @@ fn push_redirect_intents(intents: &mut Vec<IntentKind>, redirects: &[RedirectInt
                     )
                 });
                 if write_primary {
+                    seen.insert(write.clone());
                     intents.insert(0, write);
                 } else {
-                    push_unique(intents, write);
+                    push_unique_intent(intents, &mut seen, write);
                 }
             }
             RedirectKind::DupIn
@@ -534,13 +562,13 @@ pub(super) fn effects_from_intents(
                 ports,
             } => {
                 for target in targets {
-                    push_unique_string(&mut net_targets, &mut net_targets_seen, target);
+                    push_unique_str(&mut net_targets, &mut net_targets_seen, target);
                 }
                 for domain in domains {
-                    push_unique_string(&mut net_domains, &mut net_domains_seen, domain);
+                    push_unique_str(&mut net_domains, &mut net_domains_seen, domain);
                 }
                 for ip in ip_addresses {
-                    push_unique_string(&mut net_ip_addresses, &mut net_ip_addresses_seen, ip);
+                    push_unique_str(&mut net_ip_addresses, &mut net_ip_addresses_seen, ip);
                 }
                 for &port in ports {
                     if net_ports_seen.insert(port) {
@@ -563,12 +591,12 @@ pub(super) fn effects_from_intents(
                 ports,
             } => {
                 for domain in domains {
-                    push_unique_string(&mut net_domains, &mut net_domains_seen, domain);
-                    push_unique_string(&mut net_targets, &mut net_targets_seen, domain);
+                    push_unique_str(&mut net_domains, &mut net_domains_seen, domain);
+                    push_unique_str(&mut net_targets, &mut net_targets_seen, domain);
                 }
                 for ip in ip_addresses {
-                    push_unique_string(&mut net_ip_addresses, &mut net_ip_addresses_seen, ip);
-                    push_unique_string(&mut net_targets, &mut net_targets_seen, ip);
+                    push_unique_str(&mut net_ip_addresses, &mut net_ip_addresses_seen, ip);
+                    push_unique_str(&mut net_targets, &mut net_targets_seen, ip);
                 }
                 for &port in ports {
                     if net_ports_seen.insert(port) {
@@ -636,6 +664,7 @@ pub(super) fn effects_from_intents(
     }
 
     let mut keys = env_keys.to_vec();
+    let mut keys_seen: HashSet<&str> = env_keys.iter().map(String::as_str).collect();
     let declaration_builtin = matches!(
         effective_name,
         "export"
@@ -671,8 +700,8 @@ pub(super) fn effects_from_intents(
                 continue;
             }
             let key = arg.split('=').next().unwrap_or(arg);
-            if !key.is_empty() && !keys.contains(&key.to_string()) {
-                keys.push(key.to_string());
+            if !key.is_empty() {
+                push_unique_str(&mut keys, &mut keys_seen, key);
             }
         }
     }
@@ -682,14 +711,6 @@ pub(super) fn effects_from_intents(
 
     let _ = flags;
     effects
-}
-
-fn push_unique_string(values: &mut Vec<String>, seen: &mut HashSet<String>, value: &str) {
-    if !seen.contains(value) {
-        let owned = value.to_string();
-        seen.insert(owned.clone());
-        values.push(owned);
-    }
 }
 
 #[cfg(test)]

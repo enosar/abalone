@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 
 pub(super) fn flags_from_raw(raw_args: &[String]) -> Vec<String> {
@@ -55,6 +57,7 @@ pub(super) struct EnvParse {
 
 pub(super) fn parse_env_raw(raw_args: &[String]) -> EnvParse {
     let mut keys = Vec::new();
+    let mut keys_seen: HashSet<&str> = HashSet::new();
     let mut has_split = false;
     let mut ambiguous = false;
     let mut end_options = false;
@@ -138,7 +141,7 @@ pub(super) fn parse_env_raw(raw_args: &[String]) -> EnvParse {
         if arg.contains('=') {
             let key = arg.split('=').next().unwrap_or(arg);
             if is_valid_assignment_name(key) {
-                push_unique(&mut keys, key.to_string());
+                push_unique_str(&mut keys, &mut keys_seen, key);
             }
             i += 1;
             continue;
@@ -193,6 +196,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     let mut current_name = name.to_string();
     let mut current: &[String] = raw_args;
     let mut env_keys = Vec::new();
+    let mut env_keys_seen: HashSet<String> = HashSet::new();
     let mut resolved = false;
     let mut unresolved_runner = None;
     loop {
@@ -208,7 +212,10 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
         if current_name == "env" {
             let parsed = parse_env_raw(current);
             for key in parsed.keys {
-                push_unique(&mut env_keys, key);
+                if !env_keys_seen.contains(&key) {
+                    env_keys_seen.insert(key.clone());
+                    env_keys.push(key);
+                }
             }
             if parsed.has_split {
                 unresolved_runner = Some("env -S".to_string());

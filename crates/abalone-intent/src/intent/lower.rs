@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 
 pub fn lower_to_intent(program: &IrProgram, dialect: ShellDialect) -> IntentProgram {
@@ -159,11 +161,13 @@ impl LowerCtx {
                     self.lower_statement(stmt, in_cond, in_sub, in_bg);
                     if !redirects.is_empty() {
                         let mut variables_used = Vec::new();
+                        let mut variables_seen = HashSet::new();
                         let mut has_command_sub = false;
                         for r in redirects {
                             collect_word_effects(
                                 &r.target,
                                 &mut variables_used,
+                                &mut variables_seen,
                                 &mut has_command_sub,
                             );
                             self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
@@ -226,6 +230,7 @@ impl LowerCtx {
         let mut positional_args = extract_positional_args(&cmd.args);
         let mut raw_args: Vec<String> = cmd.args.iter().map(IrWord::display_text).collect();
         let mut env_keys: Vec<String> = cmd.env_assignments.iter().map(|e| e.key.clone()).collect();
+        let mut env_keys_seen: HashSet<String> = env_keys.iter().cloned().collect();
         let mut wrapper_env_assignments = false;
         let base_name = program.rsplit('/').next().unwrap_or(&program).to_string();
         if cmd.program.is_some() && base_name == "env" {
@@ -234,7 +239,10 @@ impl LowerCtx {
                 wrapper_env_assignments = true;
             }
             for key in parsed.keys {
-                push_unique(&mut env_keys, key);
+                if !env_keys_seen.contains(&key) {
+                    env_keys_seen.insert(key.clone());
+                    env_keys.push(key);
+                }
             }
         }
         let mut delegated_program = None;
@@ -248,7 +256,10 @@ impl LowerCtx {
                     wrapper_env_assignments = true;
                 }
                 for key in resolved.env_keys {
-                    push_unique(&mut env_keys, key);
+                    if !env_keys_seen.contains(&key) {
+                        env_keys_seen.insert(key.clone());
+                        env_keys.push(key);
+                    }
                 }
                 delegated_program = resolved.delegated_program;
                 wrapper_unresolved_runner = resolved.unresolved_runner;
@@ -256,21 +267,42 @@ impl LowerCtx {
         }
 
         let mut variables_used = Vec::new();
+        let mut variables_seen = HashSet::new();
         let mut has_command_sub = false;
 
         if let Some(prog) = &cmd.program {
-            collect_word_effects(prog, &mut variables_used, &mut has_command_sub);
+            collect_word_effects(
+                prog,
+                &mut variables_used,
+                &mut variables_seen,
+                &mut has_command_sub,
+            );
         }
         for env in &cmd.env_assignments {
-            collect_word_effects(&env.value, &mut variables_used, &mut has_command_sub);
+            collect_word_effects(
+                &env.value,
+                &mut variables_used,
+                &mut variables_seen,
+                &mut has_command_sub,
+            );
         }
         for arg in &cmd.args {
-            collect_word_effects(arg, &mut variables_used, &mut has_command_sub);
+            collect_word_effects(
+                arg,
+                &mut variables_used,
+                &mut variables_seen,
+                &mut has_command_sub,
+            );
         }
 
         let mut redirects = Vec::with_capacity(cmd.redirects.len());
         for r in &cmd.redirects {
-            collect_word_effects(&r.target, &mut variables_used, &mut has_command_sub);
+            collect_word_effects(
+                &r.target,
+                &mut variables_used,
+                &mut variables_seen,
+                &mut has_command_sub,
+            );
             redirects.push(lower_redirect(r, self.dialect));
         }
 

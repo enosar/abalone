@@ -7,8 +7,20 @@ use super::options::{
     candidate_target_args, canonical_curl_option, docker_value_flags, long_option_takes_value,
     short_option_takes_arg, value_flags_for, walk_curl_short_cluster,
 };
-use super::push_unique;
 use super::targets::{has_url_scheme, parse_host_port, parse_url_host_port, split_url_scheme};
+
+fn push_unique_string(values: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
+    if !seen.contains(&value) {
+        seen.insert(value.clone());
+        values.push(value);
+    }
+}
+
+fn push_unique_port(values: &mut Vec<u16>, seen: &mut HashSet<u16>, port: u16) {
+    if seen.insert(port) {
+        values.push(port);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DockerPublication {
@@ -835,6 +847,7 @@ pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
     let mut hostnames = Vec::new();
+    let mut hostnames_seen = HashSet::new();
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -857,7 +870,7 @@ pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
                         .get(i + 1)
                         .and_then(|spec| ssh_option_value(spec, "hostname"));
                     if let Some(hostname) = hostname {
-                        push_unique(&mut hostnames, hostname);
+                        push_unique_string(&mut hostnames, &mut hostnames_seen, hostname);
                     }
                     i += 2;
                     continue;
@@ -880,10 +893,10 @@ pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
                             .get(i + 1)
                             .and_then(|spec| ssh_option_value(spec, "hostname"));
                         if let Some(hostname) = hostname {
-                            push_unique(&mut hostnames, hostname);
+                            push_unique_string(&mut hostnames, &mut hostnames_seen, hostname);
                         }
                     } else if let Some(hostname) = ssh_option_value(&rest, "hostname") {
-                        push_unique(&mut hostnames, hostname);
+                        push_unique_string(&mut hostnames, &mut hostnames_seen, hostname);
                     }
                     break;
                 }
@@ -901,13 +914,13 @@ pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
     hostnames
 }
 
-fn push_ssh_jump_spec(jumps: &mut Vec<String>, spec: &str) {
+fn push_ssh_jump_spec(jumps: &mut Vec<String>, jumps_seen: &mut HashSet<String>, spec: &str) {
     for entry in spec.split(',') {
         let entry = entry.trim();
         if entry.is_empty() || entry.eq_ignore_ascii_case("none") {
             continue;
         }
-        push_unique(jumps, entry.to_string());
+        push_unique_string(jumps, jumps_seen, entry.to_string());
     }
 }
 
@@ -915,6 +928,7 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
     let mut jumps = Vec::new();
+    let mut jumps_seen = HashSet::new();
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -934,7 +948,7 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'J' {
                     if let Some(spec) = raw_args.get(i + 1) {
-                        push_ssh_jump_spec(&mut jumps, spec);
+                        push_ssh_jump_spec(&mut jumps, &mut jumps_seen, spec);
                     }
                     i += 2;
                     continue;
@@ -942,7 +956,7 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                 if ch == 'o' {
                     if let Some(spec) = raw_args.get(i + 1) {
                         if let Some(value) = ssh_option_value(spec, "proxyjump") {
-                            push_ssh_jump_spec(&mut jumps, &value);
+                            push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &value);
                         }
                     }
                     i += 2;
@@ -963,10 +977,10 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                     if rest.is_empty() {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
-                            push_ssh_jump_spec(&mut jumps, spec);
+                            push_ssh_jump_spec(&mut jumps, &mut jumps_seen, spec);
                         }
                     } else {
-                        push_ssh_jump_spec(&mut jumps, &rest);
+                        push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &rest);
                     }
                     break;
                 }
@@ -976,11 +990,11 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
                             if let Some(value) = ssh_option_value(spec, "proxyjump") {
-                                push_ssh_jump_spec(&mut jumps, &value);
+                                push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &value);
                             }
                         }
                     } else if let Some(value) = ssh_option_value(&rest, "proxyjump") {
-                        push_ssh_jump_spec(&mut jumps, &value);
+                        push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &value);
                     }
                     break;
                 }
@@ -1000,6 +1014,7 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
 
 pub(super) fn socat_listen_ports(positional: &[String]) -> Vec<u16> {
     let mut ports = Vec::new();
+    let mut ports_seen = HashSet::new();
     for arg in positional {
         for part in arg.split(',') {
             let lower = part.to_ascii_lowercase();
@@ -1014,7 +1029,7 @@ pub(super) fn socat_listen_ports(positional: &[String]) -> Vec<u16> {
                 if let Some(rest) = lower.strip_prefix(prefix) {
                     if let Some(port) = rest.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
                     {
-                        push_unique(&mut ports, port);
+                        push_unique_port(&mut ports, &mut ports_seen, port);
                     }
                 }
             }
@@ -1023,12 +1038,45 @@ pub(super) fn socat_listen_ports(positional: &[String]) -> Vec<u16> {
     ports
 }
 
+#[derive(Default)]
+struct SshForwardCollector {
+    bind: Vec<u16>,
+    bind_seen: HashSet<u16>,
+    remote: Vec<u16>,
+    remote_seen: HashSet<u16>,
+    hosts: Vec<String>,
+    hosts_seen: HashSet<String>,
+}
+
+impl SshForwardCollector {
+    fn push_bind(&mut self, port: u16) {
+        push_unique_port(&mut self.bind, &mut self.bind_seen, port);
+    }
+
+    fn push_remote(&mut self, port: u16) {
+        push_unique_port(&mut self.remote, &mut self.remote_seen, port);
+    }
+
+    fn push_host_unique(&mut self, host: &str) {
+        if !self.hosts_seen.contains(host) {
+            self.hosts_seen.insert(host.to_string());
+            self.hosts.push(host.to_string());
+        }
+    }
+
+    fn push_host(&mut self, host: &str) {
+        // Destination hosts have historically been appended without dedup;
+        // mirror every entry in the membership set to preserve later checks.
+        let owned = host.to_string();
+        self.hosts_seen.insert(owned.clone());
+        self.hosts.push(owned);
+    }
+}
+
 pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec<String>) {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
-    let mut bind = Vec::new();
-    let mut remote = Vec::new();
-    let mut hosts = Vec::new();
+    let mut collector = SshForwardCollector::default();
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -1048,14 +1096,14 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'o' {
                     if let Some(spec) = raw_args.get(i + 1) {
-                        apply_ssh_option(spec, &mut bind, &mut remote, &mut hosts);
+                        apply_ssh_option(spec, &mut collector);
                     }
                     i += 2;
                     continue;
                 }
                 if matches!(ch, 'L' | 'R' | 'D' | 'W') {
                     if let Some(spec) = raw_args.get(i + 1) {
-                        apply_ssh_forward(ch, spec, &mut bind, &mut remote, &mut hosts);
+                        apply_ssh_forward(ch, spec, &mut collector);
                     }
                     i += 2;
                     continue;
@@ -1075,10 +1123,10 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
                     if rest.is_empty() {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
-                            apply_ssh_option(spec, &mut bind, &mut remote, &mut hosts);
+                            apply_ssh_option(spec, &mut collector);
                         }
                     } else {
-                        apply_ssh_option(&rest, &mut bind, &mut remote, &mut hosts);
+                        apply_ssh_option(&rest, &mut collector);
                     }
                     break;
                 }
@@ -1087,10 +1135,10 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
                     if rest.is_empty() {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
-                            apply_ssh_forward(ch, spec, &mut bind, &mut remote, &mut hosts);
+                            apply_ssh_forward(ch, spec, &mut collector);
                         }
                     } else {
-                        apply_ssh_forward(ch, &rest, &mut bind, &mut remote, &mut hosts);
+                        apply_ssh_forward(ch, &rest, &mut collector);
                     }
                     break;
                 }
@@ -1105,7 +1153,7 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
         }
         i += 1;
     }
-    (bind, remote, hosts)
+    (collector.bind, collector.remote, collector.hosts)
 }
 
 /// Tokenize an OpenSSH configuration value, honoring quotes and escapes.
@@ -1192,12 +1240,7 @@ fn ssh_option_is_forward(spec: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn apply_ssh_option(
-    spec: &str,
-    bind: &mut Vec<u16>,
-    remote: &mut Vec<u16>,
-    hosts: &mut Vec<String>,
-) {
+fn apply_ssh_option(spec: &str, collector: &mut SshForwardCollector) {
     let Some((key, tokens)) = split_ssh_option(spec) else {
         return;
     };
@@ -1217,11 +1260,11 @@ fn apply_ssh_option(
             } else {
                 'R'
             };
-            apply_ssh_forward(option, &combined, bind, remote, hosts);
+            apply_ssh_forward(option, &combined, collector);
         }
         "dynamicforward" => {
             if let Some(listen) = tokens.first() {
-                apply_ssh_forward('D', listen, bind, remote, hosts);
+                apply_ssh_forward('D', listen, collector);
             }
         }
         _ => {}
@@ -1235,13 +1278,7 @@ fn is_unix_socket_path(field: &str) -> bool {
     field.trim().contains('/')
 }
 
-fn apply_ssh_forward(
-    option: char,
-    spec: &str,
-    bind: &mut Vec<u16>,
-    remote: &mut Vec<u16>,
-    hosts: &mut Vec<String>,
-) {
+fn apply_ssh_forward(option: char, spec: &str, collector: &mut SshForwardCollector) {
     let (fields, len, has_tail) = split_colon_fields(spec);
     if has_tail {
         return;
@@ -1252,17 +1289,17 @@ fn apply_ssh_forward(
         if fields.len() >= 2 {
             let host = fields[fields.len() - 2].trim_matches(['[', ']']);
             if !host.is_empty() {
-                push_unique(hosts, host.to_string());
+                collector.push_host_unique(host);
             }
             if let Ok(port) = fields[fields.len() - 1].parse::<u16>() {
-                push_unique(remote, port);
+                collector.push_remote(port);
             }
         }
         return;
     }
     if option == 'D' {
         if let Some(port) = fields.last().and_then(|p| p.parse::<u16>().ok()) {
-            push_unique(bind, port);
+            collector.push_bind(port);
         }
     } else if fields.len() >= 2
         && fields
@@ -1273,31 +1310,31 @@ fn apply_ssh_forward(
             .get(fields.len() - 2)
             .and_then(|field| field.trim().parse::<u16>().ok())
         {
-            push_unique(bind, port);
+            collector.push_bind(port);
         }
     } else if fields.len() >= 3 {
         if let Ok(port) = fields[fields.len() - 3].parse::<u16>() {
-            push_unique(bind, port);
+            collector.push_bind(port);
         }
         let host = fields[fields.len() - 2].trim_matches(['[', ']']);
         if !host.is_empty() {
-            hosts.push(host.to_string());
+            collector.push_host(host);
         }
         if let Ok(port) = fields[fields.len() - 1].parse::<u16>() {
-            push_unique(remote, port);
+            collector.push_remote(port);
         }
     } else if fields.len() == 2 {
         if let Ok(port) = fields[0].parse::<u16>() {
-            push_unique(bind, port);
+            collector.push_bind(port);
             if let Ok(port) = fields[1].parse::<u16>() {
-                push_unique(remote, port);
+                collector.push_remote(port);
             }
         } else if let Ok(port) = fields[1].parse::<u16>() {
-            push_unique(bind, port);
+            collector.push_bind(port);
         }
     } else if fields.len() == 1 {
         if let Ok(port) = fields[0].parse::<u16>() {
-            push_unique(bind, port);
+            collector.push_bind(port);
         }
     }
 }
@@ -1327,9 +1364,10 @@ pub(super) fn extract_ports(
         value_flags_for(name)
     };
     let mut ports = Vec::new();
+    let mut ports_seen = HashSet::new();
     let mut push_port = |port: u16| {
         if port > 0 {
-            push_unique(&mut ports, port);
+            push_unique_port(&mut ports, &mut ports_seen, port);
         }
     };
     let mut has_port_flag = false;
@@ -1906,6 +1944,42 @@ mod tests {
                 "{raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn ssh_jump_hosts_deduplicate_in_insertion_order_at_scale() {
+        use std::fmt::Write as _;
+
+        let count = 50_000;
+        let mut jump_spec = String::with_capacity(count * 22);
+        for index in 0..count {
+            if index > 0 {
+                jump_spec.push(',');
+            }
+            write!(jump_spec, "jump{index}.example:22").unwrap();
+        }
+        let raw = args(&[
+            "-J",
+            &jump_spec,
+            "-o",
+            "ProxyJump=dup.example, jump0.example:22",
+            "bastion.example",
+        ]);
+        let destinations = ssh_jump_destinations(&raw);
+        assert_eq!(destinations.len(), count + 1);
+        assert_eq!(destinations[0], "jump0.example:22");
+        assert_eq!(
+            destinations[count - 1],
+            format!("jump{}.example:22", count - 1)
+        );
+        assert_eq!(destinations[count], "dup.example");
+        assert_eq!(
+            destinations
+                .iter()
+                .filter(|entry| entry.as_str() == "jump0.example:22")
+                .count(),
+            1
+        );
     }
 
     #[test]

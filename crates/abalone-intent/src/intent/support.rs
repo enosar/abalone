@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+
 use super::*;
 
 pub(super) fn extract_positional_args(args: &[IrWord]) -> Vec<String> {
@@ -17,22 +20,33 @@ pub(super) fn extract_positional_args(args: &[IrWord]) -> Vec<String> {
 }
 
 // Collect variable names and substitution presence from an `IrWord`.
-pub(super) fn collect_word_effects(word: &IrWord, vars: &mut Vec<String>, has_sub: &mut bool) {
+pub(super) fn collect_word_effects(
+    word: &IrWord,
+    vars: &mut Vec<String>,
+    vars_seen: &mut HashSet<String>,
+    has_sub: &mut bool,
+) {
     for part in &word.parts {
-        collect_part_effects(part, vars, has_sub);
+        collect_part_effects(part, vars, vars_seen, has_sub);
     }
 }
 
 // Recursively collect variable names and substitution presence from an `IrWordPart`.
-pub(super) fn collect_part_effects(part: &IrWordPart, vars: &mut Vec<String>, has_sub: &mut bool) {
+pub(super) fn collect_part_effects(
+    part: &IrWordPart,
+    vars: &mut Vec<String>,
+    vars_seen: &mut HashSet<String>,
+    has_sub: &mut bool,
+) {
     match part {
         IrWordPart::Variable(v) => {
-            if !vars.contains(&v.name) {
+            if !vars_seen.contains(&v.name) {
+                vars_seen.insert(v.name.clone());
                 vars.push(v.name.clone());
             }
             if let Some(modifier) = &v.modifier {
                 for p in modifier.parts() {
-                    collect_part_effects(p, vars, has_sub);
+                    collect_part_effects(p, vars, vars_seen, has_sub);
                 }
             }
         }
@@ -41,7 +55,7 @@ pub(super) fn collect_part_effects(part: &IrWordPart, vars: &mut Vec<String>, ha
         }
         IrWordPart::DoubleQuoted(parts) => {
             for p in parts {
-                collect_part_effects(p, vars, has_sub);
+                collect_part_effects(p, vars, vars_seen, has_sub);
             }
         }
         IrWordPart::Literal(_)
@@ -56,6 +70,96 @@ pub(super) fn collect_part_effects(part: &IrWordPart, vars: &mut Vec<String>, ha
 pub(super) fn push_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
     if !values.contains(&value) {
         values.push(value);
+    }
+}
+
+/// Append `value` to `values` unless an equal string is already in `seen`.
+///
+/// The set borrows the caller-owned string so unique values allocate only the
+/// owned copy stored in the output vector.
+pub(super) fn push_unique_str<'a>(
+    values: &mut Vec<String>,
+    seen: &mut HashSet<&'a str>,
+    value: &'a str,
+) {
+    if seen.insert(value) {
+        values.push(value.to_string());
+    }
+}
+
+/// Append `intent` to `intents` in insertion order unless it was already seen.
+pub(super) fn push_unique_intent(
+    intents: &mut Vec<IntentKind>,
+    seen: &mut HashSet<IntentKind>,
+    intent: IntentKind,
+) {
+    if !seen.contains(&intent) {
+        seen.insert(intent.clone());
+        intents.push(intent);
+    }
+}
+
+impl Hash for IntentKind {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            IntentKind::ReadFiles { targets } => targets.hash(state),
+            IntentKind::WriteFiles { targets, append } => {
+                targets.hash(state);
+                append.hash(state);
+            }
+            IntentKind::ModifyFiles { targets, recursive } => {
+                targets.hash(state);
+                recursive.hash(state);
+            }
+            IntentKind::DeleteFiles {
+                targets,
+                recursive,
+                force,
+            } => {
+                targets.hash(state);
+                recursive.hash(state);
+                force.hash(state);
+            }
+            IntentKind::NetworkSend {
+                targets,
+                domains,
+                ip_addresses,
+                ports,
+            }
+            | IntentKind::NetworkReceive {
+                targets,
+                domains,
+                ip_addresses,
+                ports,
+            } => {
+                targets.hash(state);
+                domains.hash(state);
+                ip_addresses.hash(state);
+                ports.hash(state);
+            }
+            IntentKind::DnsResolve {
+                domains,
+                ip_addresses,
+                ports,
+            } => {
+                domains.hash(state);
+                ip_addresses.hash(state);
+                ports.hash(state);
+            }
+            IntentKind::NetworkListen { ports } => ports.hash(state),
+            IntentKind::ProcessControl { targets, signal } => {
+                targets.hash(state);
+                signal.hash(state);
+            }
+            IntentKind::PrivilegeEscalation => {}
+            IntentKind::ArbitraryExec { runner } => runner.hash(state),
+            IntentKind::SystemInspect => {}
+            IntentKind::TextOutput => {}
+            IntentKind::ControlFlowCheck => {}
+            IntentKind::VariableAssignment => {}
+            IntentKind::ExternalCommand => {}
+        }
     }
 }
 

@@ -835,16 +835,11 @@ impl CurlVariables {
         if effective_name.is_empty() {
             return;
         }
-        if let Some(base) = curl_variable_ranged_base(effective_name) {
-            // A ranged assignment modifies part of the base variable; its
-            // updated value is not statically known here, so drop both the
-            // range key and the underlying base value.
-            self.invalidate_name(effective_name);
-            if base != effective_name {
-                self.values.remove(base);
-            }
-            return;
-        }
+        // `effective_name` can itself be a whole resolved assignment (for
+        // example `{{def}}` expanding to `url=https://[2001:db8::1]/report[0]`).
+        // Defer range detection until the assignment has been split at its
+        // earliest `=`/`@`/`<<` separator so brackets in the value are not
+        // mistaken for a ranged variable name.
         let normalized;
         let assignment = if resolved_name.is_some() {
             let prefix = if assignment.starts_with('%') { "%" } else { "" };
@@ -3584,6 +3579,60 @@ mod tests {
         let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
         assert!(analysis.domains.contains(&"unknown.invalid".to_string()));
         assert!(!analysis.domains.contains(&"allowed.example".to_string()));
+
+        let expanded_name = args(&[
+            "--variable",
+            "name=url[0-]",
+            "--variable",
+            "url=https://allowed.example",
+            "--expand-variable",
+            "{{name}}=https://blocked.example:8443",
+            "--expand-url",
+            "{{url}}",
+        ]);
+        let values = curl_destination_values(&expanded_name);
+        assert_eq!(values.len(), 1, "{values:?}");
+        assert!(values[0].0.contains("unknown.invalid"), "{values:?}");
+        assert!(
+            !values
+                .iter()
+                .any(|(value, _)| value.contains("allowed.example")),
+            "{values:?}"
+        );
+
+        let bracketed = args(&[
+            "--variable",
+            "def=url=https://[2001:db8::1]/report[0]",
+            "--expand-variable",
+            "{{def}}",
+            "--expand-url",
+            "{{url}}",
+        ]);
+        assert_eq!(
+            curl_destination_values(&bracketed),
+            vec![("https://[2001:db8::1]/report[0]".to_string(), None)]
+        );
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &bracketed,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(
+            analysis
+                .targets
+                .contains(&"https://[2001:db8::1]/report[0]".to_string()),
+            "{:?}",
+            analysis.targets
+        );
+        assert!(
+            analysis.ip_addresses.contains(&"2001:db8::1".to_string()),
+            "{:?}",
+            analysis.ip_addresses
+        );
+        assert!(!analysis.domains.contains(&"unknown.invalid".to_string()));
     }
 
     #[test]
