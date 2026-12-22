@@ -1,0 +1,1725 @@
+use abalone::catalog::lookup_catalog_entry;
+use abalone::{
+    classify_network_target, lower_to_intent, parse_script, score_intent_program, Abalone,
+    DynamicKind, Effect, IntentKind, NetworkTargetKind, ShellDialect, ValidationSpec,
+};
+
+fn lower(script: &str, dialect: ShellDialect) -> abalone::IntentProgram {
+    let syntax = parse_script(script, dialect).unwrap();
+    lower_to_intent(&syntax, dialect)
+}
+
+#[test]
+fn parser_hardening_and_structural_parameter_modifiers() {
+    for bad in [
+        "[[ -n x ; ]]",
+        "[[ foo ; bar ]]",
+        "repeat \"$COUNT\" do echo hi; done",
+        "repeat $COUNT do echo hi; done",
+    ] {
+        assert!(
+            parse_script(bad, ShellDialect::Bash).is_err(),
+            "expected Bash parse error for {bad:?}"
+        );
+    }
+    for bad in [
+        "repeat \"$COUNT\" do echo hi; done",
+        "repeat $COUNT do echo hi; done",
+    ] {
+        assert!(
+            parse_script(bad, ShellDialect::Sh).is_err(),
+            "expected POSIX parse error for {bad:?}"
+        );
+    }
+    assert!(parse_script("repeat \"$COUNT\" do echo hi; done", ShellDialect::Zsh).is_ok());
+
+    let modified = parse_script("echo ${VAR:-$(rm /tmp/x)}", ShellDialect::Bash).unwrap();
+    let dynamic = modified.collect_dynamic_expressions();
+    assert!(dynamic
+        .iter()
+        .any(|d| matches!(d.kind, DynamicKind::CommandSubstitution)));
+    let lowered = lower_to_intent(&modified, ShellDialect::Bash);
+    assert!(lowered.intents.iter().any(|intent| {
+        intent.program == "rm"
+            && intent
+                .intents
+                .iter()
+                .any(|kind| matches!(kind, IntentKind::DeleteFiles { .. }))
+    }));
+
+    let deny_delete = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("delete_files")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(deny_delete)).unwrap();
+    assert!(
+        !engine
+            .check("echo ${VAR:-$(rm /tmp/x)}", ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        engine
+            .check("echo ${VAR:-fallback}", ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+
+    let forbid_sub = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        forbid(principal, action == Abalone::Action::"syntax", resource) when {
+            context.has_command_sub
+        };
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(forbid_sub)).unwrap();
+    assert!(
+        !engine
+            .check("echo ${VAR:-$(echo hi)}", ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        engine
+            .check("echo ${VAR:-fallback}", ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+}
+
+#[test]
+fn wrapper_delegation_and_redirect_semantics() {
+    let env_u = lower("env -u echo rm /tmp/x", ShellDialect::Sh);
+    assert_eq!(env_u.intents[0].primary_intent_name(), "delete_files");
+    assert!(env_u.intents[0].env_keys.is_empty());
+    assert!(!env_u.intents[0]
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::EnvMutation { .. })));
+
+    let env_sed = lower("env -- sed -i 's/a/b/' file.txt", ShellDialect::Sh);
+    assert!(env_sed.intents[0].has_file_write());
+    assert!(env_sed.intents[0].flags.contains(&"-i".to_string()));
+
+    let env_assigned = lower("env FOO=1 rm /tmp/x", ShellDialect::Sh);
+    let cmd = &env_assigned.intents[0];
+    assert!(cmd.has_file_delete());
+    assert_eq!(cmd.env_keys, vec!["FOO"]);
+    assert!(cmd
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::VariableAssignment)));
+    let env_keys: Vec<&String> = cmd
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::EnvMutation { keys } => Some(keys.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(env_keys, vec!["FOO"]);
+
+    let env_split = lower("env -S \"rm -rf /tmp/x\"", ShellDialect::Sh);
+    assert!(env_split.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. })));
+
+    let direct = score_intent_program(&lower("rm -rf /tmp/x", ShellDialect::Sh));
+    let wrapped = score_intent_program(&lower("busybox rm -rf /tmp/x", ShellDialect::Sh));
+    assert_eq!(wrapped.score(), direct.score());
+    assert_eq!(wrapped.score(), 99);
+
+    let combined = lower("echo hi >& out.txt", ShellDialect::Bash);
+    let cmd = &combined.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"out.txt".to_string()));
+    let dup = lower("echo hi 2>&1", ShellDialect::Bash);
+    assert!(!dup.intents[0].has_file_write());
+    let close = lower("echo hi >&-", ShellDialect::Bash);
+    assert!(!close.intents[0].has_file_write());
+
+    let read_only = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            ["read_files"].containsAll(context.intents)
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(read_only)).unwrap();
+    let redirect_only_read = engine
+        .check("{ cat; } < in.txt", ShellDialect::Bash)
+        .unwrap();
+    assert!(
+        redirect_only_read.allowed,
+        "{:?}",
+        redirect_only_read.violations
+    );
+    let lowered = lower("{ cat; } < in.txt", ShellDialect::Bash);
+    let synthetic = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .unwrap();
+    assert_eq!(synthetic.family, abalone::CoreutilFamily::ShellBuiltin);
+    assert!(synthetic
+        .intents
+        .iter()
+        .all(|kind| matches!(kind, IntentKind::ReadFiles { .. })));
+
+    let case_sub = lower("case x in $(rm /tmp/x)) echo ok;; esac", ShellDialect::Bash);
+    assert!(case_sub.intents.iter().any(|intent| {
+        intent.program == "rm"
+            && intent
+                .intents
+                .iter()
+                .any(|kind| matches!(kind, IntentKind::DeleteFiles { .. }))
+    }));
+    let no_delete = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("delete_files")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(no_delete)).unwrap();
+    assert!(
+        !engine
+            .check("case x in $(rm /tmp/x)) echo ok;; esac", ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+}
+
+#[test]
+fn git_network_options_and_catalog_classification() {
+    let git_show = lower("git remote show origin", ShellDialect::Sh);
+    assert!(git_show.intents[0].has_network_effect());
+    let git_show_offline = lower("git remote show -n origin", ShellDialect::Sh);
+    assert!(!git_show_offline.intents[0].has_network_effect());
+
+    let git_add_fetch = lower(
+        "git remote add -f origin https://example.com/repo.git",
+        ShellDialect::Sh,
+    );
+    assert!(git_add_fetch.intents[0].has_network_effect());
+    assert!(git_add_fetch.intents[0].has_file_write());
+    assert!(git_add_fetch.intents[0]
+        .network_domains()
+        .contains(&"example.com".to_string()));
+
+    let git_diff_out = lower("git diff --output=/tmp/result", ShellDialect::Sh);
+    assert!(git_diff_out.intents[0].has_file_write());
+    assert!(git_diff_out.intents[0]
+        .affected_paths()
+        .contains(&"/tmp/result".to_string()));
+
+    let git_credentialed = lower(
+        "git clone https://user:password@example.com/repo.git?token=secret",
+        ShellDialect::Sh,
+    );
+    let cmd = &git_credentialed.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.network_domains().contains(&"example.com".to_string()));
+    let engine = Abalone::from_cedar_policy("permit(principal, action, resource);").unwrap();
+    let eval = engine
+        .evaluate(
+            "git clone https://user:password@example.com/repo.git?token=secret",
+            ShellDialect::Sh,
+        )
+        .unwrap();
+    let actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!actions.contains("user:password"));
+    assert!(!actions.contains("token=secret"));
+
+    let url_opt = lower("curl --url https://blocked.example/file", ShellDialect::Sh);
+    assert!(url_opt.intents[0]
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    let url_opt_eq = lower("curl --url=https://blocked.example/file", ShellDialect::Sh);
+    assert!(url_opt_eq.intents[0]
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+
+    let dig_q = lower("dig -q blocked.example", ShellDialect::Sh);
+    assert!(dig_q.intents[0]
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    let dig_x = lower("dig -x 192.0.2.1", ShellDialect::Sh);
+    assert!(dig_x.intents[0]
+        .network_ip_addresses()
+        .contains(&"192.0.2.1".to_string()));
+
+    let duplicate = lower("curl -o blocked.example blocked.example", ShellDialect::Sh);
+    assert!(duplicate.intents[0].has_file_write());
+    assert!(duplicate.intents[0]
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+
+    let cluster_o = lower(
+        "curl -sLo out.txt https://example.com/file",
+        ShellDialect::Sh,
+    );
+    assert!(cluster_o.intents[0].has_file_write());
+    assert!(cluster_o.intents[0]
+        .affected_paths()
+        .contains(&"out.txt".to_string()));
+    let cluster_o_remote = lower("curl -sLO https://example.com/file.txt", ShellDialect::Sh);
+    assert!(cluster_o_remote.intents[0].has_file_write());
+    assert!(cluster_o_remote.intents[0]
+        .affected_paths()
+        .contains(&"file.txt".to_string()));
+
+    let sort_out = lower("sort -o out.txt input.txt", ShellDialect::Sh);
+    assert!(sort_out.intents[0].has_file_write());
+    assert!(sort_out.intents[0]
+        .affected_paths()
+        .contains(&"out.txt".to_string()));
+    let shuf_out = lower("shuf --output=out.txt input.txt", ShellDialect::Sh);
+    assert!(shuf_out.intents[0].has_file_write());
+    let uniq_out = lower("uniq input.txt out.txt", ShellDialect::Sh);
+    assert!(uniq_out.intents[0].has_file_write());
+    assert!(uniq_out.intents[0]
+        .affected_paths()
+        .contains(&"out.txt".to_string()));
+
+    for (script, dialect) in [
+        ("add-shell /etc/shells", ShellDialect::Sh),
+        ("remove-shell /etc/shells", ShellDialect::Sh),
+    ] {
+        assert!(lower(script, dialect).intents[0].has_file_write());
+    }
+    for (script, dialect) in [
+        ("pscan blocked.example", ShellDialect::Sh),
+        ("ztcp blocked.example", ShellDialect::Zsh),
+        ("certbot --standalone", ShellDialect::Sh),
+        ("apt-get update", ShellDialect::Sh),
+    ] {
+        assert!(lower(script, dialect).intents[0].has_network_effect());
+    }
+
+    let ssh_bind = lower(
+        "ssh -L 127.0.0.1:8080:internal.example:80 bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_bind.intents[0];
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&80) && ports.contains(&22) && !ports.contains(&8080)
+    )));
+    assert!(cmd
+        .network_domains()
+        .contains(&"internal.example".to_string()));
+    assert!(cmd
+        .network_domains()
+        .contains(&"bastion.example".to_string()));
+
+    for script in [
+        "docker run -p 127.0.0.1:8080:80 nginx",
+        "docker run --publish=8080:80 nginx",
+    ] {
+        let docker = lower(script, ShellDialect::Sh);
+        let cmd = &docker.intents[0];
+        assert!(cmd.has_network_listen(), "{script}");
+        assert!(cmd.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::PortBind { ports } if ports == &vec![8080]
+        )));
+        assert!(cmd.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Network { ports, .. } if ports == &vec![80]
+        )));
+    }
+
+    let socat = lower("socat TCP-LISTEN:8080 TCP:example.com:80", ShellDialect::Sh);
+    assert_eq!(socat.intents[0].network_domains(), vec!["example.com"]);
+    assert!(socat.intents[0].effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(socat.intents[0].effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports == &vec![80]
+    )));
+
+    for script in ["nmap blocked.example", "ssh-keyscan blocked.example"] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(
+            lowered.intents[0]
+                .network_domains()
+                .contains(&"blocked.example".to_string()),
+            "{script}"
+        );
+    }
+    let curl_bare = lower("curl example.com/path", ShellDialect::Sh);
+    assert!(curl_bare.intents[0].affected_ports().contains(&80));
+
+    assert_eq!(lookup_catalog_entry("mkfs.minix").unwrap().base_risk, 85);
+    assert_eq!(lookup_catalog_entry("mkfs.vfat").unwrap().base_risk, 85);
+}
+
+#[test]
+fn final_review_parser_wrappers_redirects_and_cedar_fixes() {
+    // UTF-8 modifier error positions are safely rebased and never split a scalar.
+    let err = parse_script("echo ${X:-é'}", ShellDialect::Bash).unwrap_err();
+    if let Some(span) = err.span {
+        assert!("echo ${X:-é'}".is_char_boundary(span.start));
+        assert!("echo ${X:-é'}".is_char_boundary(span.end));
+    }
+    if let Some(pos) = err.position {
+        assert!("echo ${X:-é'}".is_char_boundary(pos));
+    }
+
+    // Outer modifier operator is recognized immediately after the parameter name,
+    // and POSIX non-colon operators expose nested changes.
+    let nested = lower("echo ${X:+$(rm /tmp/a)${Y:-fallback}}", ShellDialect::Bash);
+    assert!(nested.intents.iter().any(|intent| intent.program == "rm"
+        && intent
+            .intents
+            .iter()
+            .any(|kind| matches!(kind, IntentKind::DeleteFiles { .. }))));
+    let non_colon = lower("echo ${VAR-$(rm /tmp/b)}", ShellDialect::Bash);
+    assert!(non_colon.intents.iter().any(|intent| intent.program == "rm"
+        && intent
+            .intents
+            .iter()
+            .any(|kind| matches!(kind, IntentKind::DeleteFiles { .. }))));
+
+    // Assignments after `--` are consumed, nested and attached -S are arbitrary exec,
+    // busybox-mediated env assignments preserve VariableAssignment, and credentials
+    // from env assignments do not enter risk reasons.
+    let env_dd = lower("env -- KEY=marker printf ok", ShellDialect::Sh);
+    let cmd = &env_dd.intents[0];
+    assert_eq!(cmd.env_keys, vec!["KEY"]);
+    assert!(cmd
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::VariableAssignment)));
+    assert!(!score_intent_program(&env_dd)
+        .factors
+        .iter()
+        .any(|factor| factor.reason.contains("marker")));
+
+    let env_after_dd = lower("env -- FOO=1 rm /tmp/x", ShellDialect::Sh);
+    assert!(env_after_dd.intents[0].has_file_delete());
+    assert_eq!(env_after_dd.intents[0].env_keys, vec!["FOO"]);
+
+    for script in [
+        "env -S'rm -rf /'",
+        "env env -S \"rm -rf /\"",
+        "busybox env -S \"rm -rf /\"",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.intents
+                .iter()
+                .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. })),
+            "{script}: {:?}",
+            cmd.intents
+        );
+        assert!(score_intent_program(&lowered).score() >= 50, "{script}");
+    }
+
+    let busybox_env = lower("busybox env FOO=1 printf ok", ShellDialect::Sh);
+    assert_eq!(busybox_env.intents[0].env_keys, vec!["FOO"]);
+    assert!(busybox_env.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::VariableAssignment)));
+
+    // Cedar context exposes delegated program identity explicitly.
+    let delegated_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.program == "env" && context.delegated_program == "rm"
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(delegated_policy)).unwrap();
+    assert!(
+        engine
+            .check("env rm /tmp/x", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !engine
+            .check("env printf ok", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(!engine.check("rm /tmp/x", ShellDialect::Sh).unwrap().allowed);
+
+    // Literal executable named :redirect is not privileged as synthetic.
+    let literal_redirect = lower("./:redirect < in.txt", ShellDialect::Sh);
+    let cmd = &literal_redirect.intents[0];
+    assert_eq!(cmd.family, abalone::CoreutilFamily::External);
+    assert!(cmd
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ExternalCommand)));
+    assert!(score_intent_program(&literal_redirect).score() >= 40);
+    let read_only = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            ["read_files"].containsAll(context.intents)
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(read_only)).unwrap();
+    assert!(
+        !engine
+            .check("./:redirect < in.txt", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    for script in ["{ cat; } 2>&1", "{ cat; } >&-"] {
+        let lowered = lower(script, ShellDialect::Bash);
+        assert!(lowered
+            .intents
+            .iter()
+            .all(|intent| intent.program != ":redirect"));
+        assert!(lowered.intents.iter().all(|intent| !intent
+            .intents
+            .iter()
+            .any(|kind| matches!(kind, IntentKind::ExternalCommand))));
+    }
+    let closed_stdout = Abalone::new(ValidationSpec::from_policy(read_only)).unwrap();
+    assert!(
+        closed_stdout
+            .check("{ cat; } 2>&1", ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+}
+
+#[test]
+fn final_review_download_options_network_and_catalog_fixes() {
+    // Download target derivation never treats credential option values as paths.
+    let credentials = ["alice", "secret.example"].join(":");
+    let credential_script = format!(
+        "curl {} {credentials} -O https://example.com/file.txt",
+        "-u"
+    );
+    let curl_cred = lower(&credential_script, ShellDialect::Sh);
+    let cmd = &curl_cred.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"file.txt".to_string()));
+    assert!(!cmd.affected_paths().contains(&credentials));
+    let engine = Abalone::from_cedar_policy("permit(principal, action, resource);").unwrap();
+    let eval = engine
+        .evaluate(&credential_script, ShellDialect::Sh)
+        .unwrap();
+    let actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!actions.contains("alice"));
+    assert!(!actions.contains("secret.example"));
+
+    let curl_url_remote = lower("curl --url=https://example.com/file -O", ShellDialect::Sh);
+    assert!(curl_url_remote.intents[0].has_file_write());
+    let pass_script = format!("curl {} {credentials} -O example.com", "-u");
+    let curl_pass_remote = lower(&pass_script, ShellDialect::Sh);
+    assert!(!curl_pass_remote.intents[0]
+        .affected_paths()
+        .contains(&credentials));
+
+    // Clustered sort/shuf output options are recognized.
+    let sort_cluster = lower("sort -ro out.txt input.txt", ShellDialect::Sh);
+    assert!(sort_cluster.intents[0].has_file_write());
+    assert!(sort_cluster.intents[0]
+        .affected_paths()
+        .contains(&"out.txt".to_string()));
+    let shuf_cluster = lower("shuf -ro out.txt input.txt", ShellDialect::Sh);
+    assert!(shuf_cluster.intents[0].has_file_write());
+    assert!(shuf_cluster.intents[0]
+        .affected_paths()
+        .contains(&"out.txt".to_string()));
+
+    // Boolean -p on wget/scp must not consume the following destination.
+    let wget_page = lower("wget -p https://blocked.example/file", ShellDialect::Sh);
+    assert!(wget_page.intents[0]
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(wget_page.intents[0].affected_ports().contains(&443));
+    let scp_preserve = lower("scp -p file.txt user@host.example:/tmp/", ShellDialect::Sh);
+    assert!(scp_preserve.intents[0]
+        .network_domains()
+        .contains(&"host.example".to_string()));
+
+    // --url without scheme retains host/domain and default port.
+    let url_bare = lower("curl --url=blocked.example/path", ShellDialect::Sh);
+    assert!(url_bare.intents[0]
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(url_bare.intents[0].affected_ports().contains(&80));
+    let bare_ip = lower("curl 192.0.2.10", ShellDialect::Sh);
+    assert!(bare_ip.intents[0]
+        .network_ip_addresses()
+        .contains(&"192.0.2.10".to_string()));
+    assert!(bare_ip.intents[0].affected_ports().contains(&80));
+
+    // Socat TCP4-LISTEN and Docker global options still detect bind/remote ports.
+    let socat4 = lower(
+        "socat TCP4-LISTEN:8080 TCP:blocked.example:443",
+        ShellDialect::Sh,
+    );
+    let cmd = &socat4.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports == &vec![443]
+    )));
+    let docker_global = lower(
+        "docker --host tcp://daemon.example:2375 run -p 127.0.0.1:8080:80 nginx",
+        ShellDialect::Sh,
+    );
+    let cmd = &docker_global.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports == &vec![80]
+    )));
+
+    // Git pathspecs containing @ after -- are local delete targets.
+    let git_rm = lower("git rm -- report@2026.txt", ShellDialect::Sh);
+    assert!(git_rm.intents[0].has_file_delete());
+    assert!(git_rm.intents[0]
+        .affected_paths()
+        .contains(&"report@2026.txt".to_string()));
+
+    // Catalog: strings/stat read files; setcap modifies metadata with privilege risk.
+    let strings = lookup_catalog_entry("strings").unwrap();
+    assert!(strings
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, abalone::catalog::CatalogIntent::ReadFiles)));
+    let stat = lookup_catalog_entry("stat").unwrap();
+    assert!(stat
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, abalone::catalog::CatalogIntent::ReadFiles)));
+    let setcap = lookup_catalog_entry("setcap").unwrap();
+    assert!(setcap.base_risk >= 50);
+    assert!(setcap
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, abalone::catalog::CatalogIntent::ModifyFiles)));
+    assert!(setcap
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, abalone::catalog::CatalogIntent::PrivilegeEscalation)));
+}
+
+#[test]
+fn review3_parser_env_download_and_find_fixes() {
+    // Nested substitution errors rebase through modifiers with correct spans.
+    let nested_err_input = "echo ${X:-é$(x<<<y)}";
+    let err = parse_script(nested_err_input, ShellDialect::Sh).unwrap_err();
+    let span = err.span.expect("nested parse error span");
+    assert!(nested_err_input.is_char_boundary(span.start));
+    assert!(nested_err_input.is_char_boundary(span.end));
+    assert!(span.start > "echo ${X:-é".len());
+    assert_eq!(span.column as usize, span.start + 1);
+
+    // Multi-digit positional parameter names parse modifiers and expose nested commands.
+    let positional_mod = "echo ${10:-$(rm /tmp/x)}";
+    let parsed = parse_script(positional_mod, ShellDialect::Bash).unwrap();
+    assert!(parsed
+        .collect_dynamic_expressions()
+        .iter()
+        .any(|d| matches!(d.kind, DynamicKind::CommandSubstitution)));
+    let lowered = lower(positional_mod, ShellDialect::Bash);
+    assert!(lowered.intents.iter().any(|intent| intent.program == "rm"
+        && intent
+            .intents
+            .iter()
+            .any(|kind| matches!(kind, IntentKind::DeleteFiles { .. }))));
+    assert!(parse_script("echo ${10}", ShellDialect::Bash).is_ok());
+    let forbid_sub = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        forbid(principal, action == Abalone::Action::"syntax", resource) when {
+            context.has_command_sub
+        };
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(forbid_sub)).unwrap();
+    assert!(
+        !engine
+            .check(positional_mod, ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+
+    // Deeply nested modifier expansions are rejected by the parser budget.
+    let deep = format!("echo {}{}{}", "${X:-".repeat(100), "v", "}".repeat(100));
+    assert!(parse_script(&deep, ShellDialect::Bash).is_err());
+
+    // Clustered env options consume operands correctly and ambiguous clusters are
+    // conservatively classified as arbitrary execution.
+    let env_cluster = lower("env -iu printf /bin/rm /tmp/x", ShellDialect::Sh);
+    let cmd = &env_cluster.intents[0];
+    assert_eq!(cmd.delegated_program.as_deref(), Some("rm"));
+    assert!(cmd.has_file_delete());
+    assert!(cmd.env_keys.is_empty());
+
+    for script in ["env -iS'rm /tmp/x' echo", "env -Z echo"] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.intents
+                .iter()
+                .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. })),
+            "{script}: {:?}",
+            cmd.intents
+        );
+        assert!(score_intent_program(&lowered).score() >= 50, "{script}");
+    }
+    let delegated_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.delegated_program == "rm"
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(delegated_policy)).unwrap();
+    assert!(
+        engine
+            .check("env -iu printf /bin/rm /tmp/x", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !engine
+            .check("env printf ok", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    // Implicit download filenames use parsed URL operands and preserve mixed writes.
+    let credentials = ["alice", "secret.example"].join(":");
+    let url_credential_script = format!(
+        "curl -O --url=https://example.test/file.txt {} {credentials}",
+        "-u"
+    );
+    let curl_url = lower(&url_credential_script, ShellDialect::Sh);
+    let cmd = &curl_url.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"file.txt".to_string()));
+    assert!(!cmd.affected_paths().contains(&credentials));
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains("alice"));
+    assert!(!actions.contains("secret.example"));
+
+    let mixed = lower(
+        "curl -o - https://one.example/a -O https://two.example/b.txt",
+        ShellDialect::Sh,
+    );
+    let cmd = &mixed.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"b.txt".to_string()));
+    assert!(!cmd.affected_paths().contains(&".".to_string()));
+
+    let numeric_credentials = ["alice", "1234"].join(":");
+    let numeric_script = format!("curl {} {} https://example.com", "-u", numeric_credentials);
+    let numeric = lower(&numeric_script, ShellDialect::Sh);
+    let cmd = &numeric.intents[0];
+    assert!(cmd.network_domains().contains(&"example.com".to_string()));
+    assert!(!cmd.affected_ports().contains(&1234));
+
+    // BusyBox-mediated env assignments stay assignment-only in mutation effects.
+    let user = ["al", "ice"].concat();
+    let secret = ["sec", "ret"].concat();
+    let secret_url = format!("https://{user}:{secret}@example.com/file.txt");
+    let busybox_env_script = format!("busybox env FOO=1 wget {secret_url}");
+    let busybox_env = lower(&busybox_env_script, ShellDialect::Sh);
+    let cmd = &busybox_env.intents[0];
+    assert_eq!(cmd.env_keys, vec!["FOO"]);
+    let env_keys: Vec<&String> = cmd
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::EnvMutation { keys } => Some(keys.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(env_keys, vec!["FOO"]);
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains(&user));
+    assert!(!actions.contains(&secret));
+
+    // Output option terminators are respected.
+    let sort_term = lower("sort -- -o out.txt", ShellDialect::Sh);
+    assert!(!sort_term.intents[0].has_file_write());
+
+    // Find predicates remain effective after `--` and include write/exec predicates.
+    for script in [
+        "find . -- -delete",
+        "find . -- -okdir rm",
+        "find . -fprintf out.txt %p",
+        "find . -- -fprint report.txt",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.intents
+                .iter()
+                .any(|kind| !matches!(kind, IntentKind::ReadFiles { .. })),
+            "{script}: {:?}",
+            cmd.intents
+        );
+    }
+    let read_only = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            ["read_files"].containsAll(context.intents)
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(read_only)).unwrap();
+    assert!(
+        engine
+            .check("find . -name '*.txt'", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    for script in [
+        "find . -- -delete",
+        "find . -- -okdir rm",
+        "find . -fprintf out.txt %p",
+    ] {
+        assert!(
+            !engine.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn review3_network_git_catalog_and_redirect_fixes() {
+    // Special Bash network redirects are network intents, not file writes.
+    let dev_tcp = lower("echo hi > /dev/tcp/blocked.example/443", ShellDialect::Bash);
+    let cmd = &dev_tcp.intents[0];
+    assert!(cmd.has_network_send());
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.affected_ports().contains(&443));
+    assert!(!cmd.has_file_write());
+    let dev_udp = lower("cat < /dev/udp/192.0.2.1/53", ShellDialect::Bash);
+    let cmd = &dev_udp.intents[0];
+    assert!(cmd.has_network_receive());
+    assert!(cmd
+        .network_ip_addresses()
+        .contains(&"192.0.2.1".to_string()));
+    assert!(cmd.affected_ports().contains(&53));
+    let no_network_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_network
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(no_network_policy)).unwrap();
+    for script in [
+        "echo hi > /dev/tcp/blocked.example/443",
+        "{ echo hi; } > /dev/tcp/blocked.example/80",
+    ] {
+        assert!(
+            !engine.check(script, ShellDialect::Bash).unwrap().allowed,
+            "{script}"
+        );
+    }
+    assert!(
+        engine
+            .check("echo hi > out.txt", ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+
+    // url authority wins over at-signs in paths.
+    let path_at = lower(
+        "curl blocked.example/path@allowed.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &path_at.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(!cmd
+        .network_domains()
+        .contains(&"allowed.example".to_string()));
+    assert_eq!(
+        classify_network_target("[2001:db8::1]:443"),
+        NetworkTargetKind::IpAddress
+    );
+
+    // Listener bind ports stay separate from destination ports.
+    let httpd = lower("httpd -p 8080", ShellDialect::Sh);
+    let cmd = &httpd.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(cmd.effects.iter().all(|effect| !matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&8080)
+    )));
+
+    // Clustered SSH forwarding and Docker publication options are recognized.
+    let ssh_cluster = lower(
+        "ssh -NL 8080:internal.example:80 bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_cluster.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&80) && ports.contains(&22) && !ports.contains(&8080)
+    )));
+    assert!(cmd
+        .network_domains()
+        .contains(&"internal.example".to_string()));
+    assert!(cmd
+        .network_domains()
+        .contains(&"bastion.example".to_string()));
+
+    let docker_cluster = lower("docker run -dp 8080:80 nginx", ShellDialect::Sh);
+    let cmd = &docker_cluster.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports == &vec![80]
+    )));
+    let docker_all = lower("docker run -P nginx", ShellDialect::Sh);
+    let cmd = &docker_all.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { listen, .. } if *listen
+    )));
+    let docker_after_image = lower("docker run nginx -p 9999:80", ShellDialect::Sh);
+    assert!(!docker_after_image.intents[0].has_network_listen());
+
+    let socat_udp = lower(
+        "socat UDP4-LISTEN:8080 UDP:blocked.example:53",
+        ShellDialect::Sh,
+    );
+    let cmd = &socat_udp.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&53) && !ports.contains(&8080)
+    )));
+
+    // Git commands preserve remote-vs-local semantics and redaction.
+    let git_ls = lower("git ls-remote -- report.txt", ShellDialect::Sh);
+    let cmd = &git_ls.intents[0];
+    assert!(!cmd.affected_paths().contains(&"report.txt".to_string()));
+    assert!(cmd.intents.iter().all(|kind| !matches!(
+        kind,
+        IntentKind::ReadFiles { .. } | IntentKind::WriteFiles { .. }
+    )));
+    let user = ["al", "ice"].concat();
+    let secret = ["sec", "ret"].concat();
+    let clone_script = format!("git clone https://{user}:{secret}@example.com");
+    let clone = lower(&clone_script, ShellDialect::Sh);
+    let cmd = &clone.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&".".to_string()));
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains(&user));
+    assert!(!actions.contains(&secret));
+    let git_diff_term = lower("git diff -- --output=report", ShellDialect::Sh);
+    assert!(!git_diff_term.intents[0].has_file_write());
+    let submodule = lower(
+        "git submodule add https://blocked.example/repo.git",
+        ShellDialect::Sh,
+    );
+    let cmd = &submodule.intents[0];
+    assert!(cmd.has_network_effect());
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+
+    let git_rm = lower("git rm -- report@2026.txt", ShellDialect::Sh);
+    assert!(git_rm.intents[0]
+        .describe_actions()
+        .join(" ")
+        .contains("report@2026.txt"));
+
+    // Execution-capable and mutating utilities are not read/inspect-only.
+    for name in ["awk", "gawk", "enable", "zmodload"] {
+        let entry = lookup_catalog_entry(name).unwrap();
+        assert!(entry
+            .intents
+            .iter()
+            .any(|intent| matches!(intent, abalone::catalog::CatalogIntent::ArbitraryExec)));
+    }
+    let sysctl = lookup_catalog_entry("sysctl").unwrap();
+    assert!(sysctl
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, abalone::catalog::CatalogIntent::ModifyFiles)));
+    assert!(sysctl
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, abalone::catalog::CatalogIntent::PrivilegeEscalation)));
+}
+
+#[test]
+fn final_review_parser_download_and_settlement_fixes() {
+    // Alternate Zsh repeat bodies are depth-bounded.
+    let deep_repeat = format!("{}echo hi", "repeat 1 ".repeat(100));
+    assert!(parse_script(&deep_repeat, ShellDialect::Zsh).is_err());
+
+    // Modifiers inside double quotes preserve enclosing quote context.
+    let quoted_modifier = r#"echo "${X:-'$(touch marker)'}""#;
+    let parsed = parse_script(quoted_modifier, ShellDialect::Bash).unwrap();
+    assert!(parsed
+        .collect_dynamic_expressions()
+        .iter()
+        .any(|d| matches!(d.kind, DynamicKind::CommandSubstitution)));
+    let lowered = lower(quoted_modifier, ShellDialect::Bash);
+    assert!(lowered
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+    let forbid_sub = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        forbid(principal, action == Abalone::Action::"syntax", resource) when {
+            context.has_command_sub
+        };
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(forbid_sub)).unwrap();
+    assert!(
+        !engine
+            .check(quoted_modifier, ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+
+    // Unsupported dynamic braced forms are rejected instead of hiding substitutions.
+    for rejected in [
+        "echo ${arr[$(rm /tmp/x)]}",
+        "echo ${VAR/$(rm /tmp/x)/replacement}",
+    ] {
+        assert!(
+            parse_script(rejected, ShellDialect::Bash).is_err(),
+            "{rejected}"
+        );
+    }
+
+    // Curl credential-bearing options never enter targets, ports, or action text.
+    let token = ["sec", "ret.example"].concat();
+    let credentials = ["alice", "secret.example"].join(":");
+    let curl_secret_script = format!(
+        "curl --oauth2-bearer {token} --proxy-user {credentials} -O https://example.com/file.txt"
+    );
+    let curl_secret = lower(&curl_secret_script, ShellDialect::Sh);
+    let cmd = &curl_secret.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"file.txt".to_string()));
+    assert_eq!(cmd.network_domains(), vec!["example.com"]);
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains(&token));
+    assert!(!actions.contains("alice"));
+    assert!(!actions.contains("secret"));
+
+    // Userinfo is isolated to the authority before any path at-sign.
+    let path_at_userinfo = lower(
+        "curl user@blocked.example/path@allowed.example",
+        ShellDialect::Sh,
+    );
+    let domains = path_at_userinfo.intents[0].network_domains();
+    assert!(domains.contains(&"blocked.example".to_string()));
+    assert!(!domains.contains(&"allowed.example".to_string()));
+
+    // Option operands are consumed before output switch scanning.
+    let dash_operand = lower("curl -A -- -o result https://example.com", ShellDialect::Sh);
+    assert!(dash_operand.intents[0].has_file_write());
+    assert!(dash_operand.intents[0]
+        .affected_paths()
+        .contains(&"result".to_string()));
+    let crafted = format!("{}{}", "-oalice", ":secret");
+    let crafted_script = format!("curl {} '{}' https://example.com", "-u", crafted);
+    let crafted_lower = lower(&crafted_script, ShellDialect::Sh);
+    assert!(!crafted_lower.intents[0].has_file_write());
+    let actions = crafted_lower.intents[0].describe_actions().join(" ");
+    assert!(!actions.contains("alice"));
+    assert!(!actions.contains("secret"));
+
+    // Bare-host wget transfers still emit writes.
+    let bare_wget = lower("wget example.com", ShellDialect::Sh);
+    assert!(bare_wget.intents[0].has_file_write());
+
+    // Duplicate and per-transfer curl output modes are preserved.
+    let duplicate = lower(
+        "curl -o out https://example.com/a.txt -O https://example.com/a.txt",
+        ShellDialect::Sh,
+    );
+    let paths = duplicate.intents[0].affected_paths();
+    assert!(paths.contains(&"out".to_string()));
+    assert!(paths.contains(&"a.txt".to_string()));
+
+    let single_o = lower(
+        "curl -O https://example.com/a.txt https://example.com/b.txt",
+        ShellDialect::Sh,
+    );
+    let paths = single_o.intents[0].affected_paths();
+    assert!(paths.contains(&"a.txt".to_string()));
+    assert!(!paths.contains(&"b.txt".to_string()));
+
+    let all_o = lower(
+        "curl --remote-name-all https://example.com/a.txt https://example.com/b.txt",
+        ShellDialect::Sh,
+    );
+    let paths = all_o.intents[0].affected_paths();
+    assert!(paths.contains(&"a.txt".to_string()));
+    assert!(paths.contains(&"b.txt".to_string()));
+
+    // Other option operands cannot become ports or listener destinations.
+    let wget_prefix = lower("wget -P 1234 https://example.com/file", ShellDialect::Sh);
+    assert!(!wget_prefix.intents[0].affected_ports().contains(&1234));
+    let httpd_addr = lower("httpd -p 127.0.0.1:8080", ShellDialect::Sh);
+    let cmd = &httpd_addr.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(cmd.effects.iter().all(|effect| !matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&8080)
+    )));
+    assert!(!cmd
+        .network_targets()
+        .iter()
+        .any(|target| target.contains("8080")));
+
+    // Clustered SSH transport options and Docker publication edge cases.
+    let ssh_port = lower("ssh -Np2222 bastion.example", ShellDialect::Sh);
+    assert!(ssh_port.intents[0].affected_ports().contains(&2222));
+    assert!(!ssh_port.intents[0].affected_ports().contains(&22));
+
+    for (script, expect_listen) in [
+        ("docker container run -p 8080:80 nginx", true),
+        ("docker run --runtime runc -p 8080:80 nginx", true),
+        ("docker run --publish-all=false nginx", false),
+        ("docker run --publish-all=true nginx", true),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert_eq!(
+            lowered.intents[0].has_network_listen(),
+            expect_listen,
+            "{script}"
+        );
+    }
+    let docker_range = lower("docker run -p 8080-8081:80-81 nginx", ShellDialect::Sh);
+    let cmd = &docker_range.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080, 8081]
+    )));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports == &vec![80, 81]
+    )));
+
+    let socat_udp = lower(
+        "socat UDP4-LISTEN:8080 UDP4:blocked.example:53",
+        ShellDialect::Sh,
+    );
+    let cmd = &socat_udp.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&53) && !ports.contains(&8080)
+    )));
+}
+
+#[test]
+fn final_review_find_sed_git_and_redirect_settlement() {
+    // GNU find `-fprint -` creates a file named "-" and is a write.
+    let find_dash = lower("find . -fprint -", ShellDialect::Sh);
+    assert!(find_dash.intents[0].has_file_write());
+    assert!(find_dash.intents[0]
+        .affected_paths()
+        .contains(&"-".to_string()));
+
+    // Non-sandboxed GNU sed scripts may execute or write; sandbox keeps reads.
+    let sed_exec = lower("sed 's/a/b/e' file.txt", ShellDialect::Sh);
+    assert!(sed_exec.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. })));
+    assert!(sed_exec.intents[0].has_file_write());
+    let sed_write = lower("sed -n 'w out.txt' file.txt", ShellDialect::Sh);
+    assert!(sed_write.intents[0].has_file_write());
+    let sed_sandbox = lower("sed --sandbox 's/a/b/' file.txt", ShellDialect::Sh);
+    assert!(sed_sandbox.intents[0]
+        .intents
+        .iter()
+        .all(|kind| matches!(kind, IntentKind::ReadFiles { .. })));
+    let read_only = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            ["read_files"].containsAll(context.intents)
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(read_only)).unwrap();
+    assert!(
+        !engine
+            .check("sed 's/a/b/e' file.txt", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !engine
+            .check("sed -n 'w out.txt' file.txt", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        engine
+            .check("sed --sandbox 's/a/b/' file.txt", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !engine
+            .check("find . -fprint -", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    assert!(
+        !engine
+            .check("git submodule foreach 'touch marker'", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        lower("git submodule foreach 'touch marker'", ShellDialect::Sh).intents[0]
+            .intents
+            .iter()
+            .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. }))
+    );
+
+    let zpty = lookup_catalog_entry("zpty").unwrap();
+    assert!(zpty
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, abalone::catalog::CatalogIntent::ArbitraryExec)));
+
+    // Git clone consumes --filter's operand before repository/destination.
+    let clone_filter = lower(
+        "git clone --filter blob:none https://example.com/repo.git dst",
+        ShellDialect::Sh,
+    );
+    let paths = clone_filter.intents[0].affected_paths();
+    assert!(paths.contains(&"dst".to_string()));
+    assert!(!paths.contains(&"blob:none".to_string()));
+
+    // Here-strings and heredoc delimiters are not network redirections.
+    let here_string = lower("cat <<< /dev/tcp/example.com/443", ShellDialect::Bash);
+    assert!(!here_string.intents[0].has_network_effect());
+}
+
+#[test]
+fn review5_parser_credentials_and_download_rows() {
+    let token = ["sec", "ret.example"].concat();
+
+    // ANSI-C quoting inside ordinary double quotes still exposes substitutions.
+    let dq_ansi = r#"echo "$'$(printf x)'""#;
+    let parsed = parse_script(dq_ansi, ShellDialect::Bash).unwrap();
+    assert!(parsed
+        .collect_dynamic_expressions()
+        .iter()
+        .any(|d| matches!(d.kind, DynamicKind::CommandSubstitution)));
+    let lowered = lower(dq_ansi, ShellDialect::Bash);
+    assert!(lowered
+        .intents
+        .iter()
+        .any(|intent| intent.program == "printf"));
+    let forbid_sub = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        forbid(principal, action == Abalone::Action::"syntax", resource) when {
+            context.has_command_sub
+        };
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(forbid_sub)).unwrap();
+    assert!(!engine.check(dq_ansi, ShellDialect::Bash).unwrap().allowed);
+
+    // Unsupported executable braced syntax is rejected; special PID parameter is kept.
+    assert!(parse_script("echo ${ echo hi; }", ShellDialect::Bash).is_err());
+    assert!(parse_script("echo ${touch;}", ShellDialect::Bash).is_err());
+    assert!(parse_script("echo ${$}", ShellDialect::Bash).is_ok());
+
+    // Dynamic arithmetic and expanding heredocs are rejected; quoted heredoc stays literal.
+    assert!(parse_script("echo $(( $(touch marker) ))", ShellDialect::Bash).is_err());
+    assert!(parse_script("(( $(touch marker) ))", ShellDialect::Bash).is_err());
+    assert!(parse_script("cat <<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    assert!(parse_script("cat <<'EOF'\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_ok());
+
+    // Additional credential options never enter targets, ports, or action text.
+    let curl_secret = format!("curl --proxy-pass {token} https://example.com/file.txt");
+    let wget_secret = format!("wget --ftp-password {token} ftp://example.com/file.txt");
+    let aria_secret = format!("aria2c --rpc-secret {token} https://example.com/file.txt");
+    for (script, domain) in [
+        (curl_secret, "example.com"),
+        (wget_secret, "example.com"),
+        (aria_secret, "example.com"),
+    ] {
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_domains().contains(&domain.to_string()),
+            "{script}"
+        );
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains(&token), "{script}: {actions}");
+    }
+
+    // Embedded scheme text in paths stays part of the actual authority target.
+    let embedded = lower(
+        "curl 'blocked.example/file?next=https://allowed.example'",
+        ShellDialect::Sh,
+    );
+    let cmd = &embedded.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(!cmd
+        .network_domains()
+        .contains(&"allowed.example".to_string()));
+
+    // Unresolved download inputs still conservatively emit writes.
+    for script in ["wget -i urls.txt", "aria2c -i urls.txt"] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(lowered.intents[0].has_file_write(), "{script}");
+    }
+    let wget_var = lower("wget \"$URL\"", ShellDialect::Sh);
+    assert!(wget_var.intents[0].has_file_write());
+
+    // Auxiliary curl file outputs emit writes.
+    for (script, target) in [
+        (
+            "curl --dump-header headers.txt https://example.com",
+            "headers.txt",
+        ),
+        (
+            "curl --cookie-jar cookies.txt https://example.com",
+            "cookies.txt",
+        ),
+        ("curl -D headers.txt https://example.com", "headers.txt"),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(lowered.intents[0].has_file_write(), "{script}");
+        assert!(
+            lowered.intents[0]
+                .affected_paths()
+                .contains(&target.to_string()),
+            "{script}"
+        );
+    }
+
+    // Curl --next resets output pairing.
+    let next = lower(
+        "curl https://one.example/a.txt --next -O https://two.example/b.txt",
+        ShellDialect::Sh,
+    );
+    let paths = next.intents[0].affected_paths();
+    assert!(paths.contains(&"b.txt".to_string()));
+    assert!(!paths.contains(&"a.txt".to_string()));
+
+    // Scheme-less user-qualified URLs use HTTP default and authority-only descriptions.
+    let user_url = lower(
+        "curl user@blocked.example/path@allowed.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &user_url.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.affected_ports().contains(&80));
+    assert!(!cmd.affected_ports().contains(&443));
+    let actions = cmd.describe_actions().join(" ");
+    assert!(actions.contains("blocked.example"), "{actions}");
+    assert!(!actions.contains("allowed.example"), "{actions}");
+
+    // Semantics of sed sandbox operand, dedup, and auxiliary flags.
+    let sed_sandbox_operand = lower(
+        "sed -f --sandbox -e 'w out.txt' input.txt",
+        ShellDialect::Sh,
+    );
+    assert!(sed_sandbox_operand.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. })));
+    let sed_dedup = lower("sed -i 's/a/b/' file.txt", ShellDialect::Sh);
+    let write_count = sed_dedup.intents[0]
+        .intents
+        .iter()
+        .filter(|kind| matches!(kind, IntentKind::WriteFiles { .. }))
+        .count();
+    assert_eq!(write_count, 1);
+
+    // Docker large ranges preserve interiors; health operands do not hide publishing.
+    let docker_range = lower("docker run -p 8000-8300:8000-8300 nginx", ShellDialect::Sh);
+    assert!(docker_range.intents[0].affected_ports().contains(&8080));
+    let docker_health = lower(
+        "docker run --health-interval 10s -p 8080:80 nginx",
+        ShellDialect::Sh,
+    );
+    assert!(docker_health.intents[0].has_network_listen());
+    let docker_bool = lower("docker run --publish-all=t nginx", ShellDialect::Sh);
+    assert!(docker_bool.intents[0].has_network_listen());
+    let docker_short_false = lower("docker run -P=false nginx", ShellDialect::Sh);
+    assert!(!docker_short_false.intents[0].has_network_listen());
+}
+
+#[test]
+fn review5_network_git_and_execution_rows() {
+    // ncat/socat execution options become arbitrary execution intents.
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    for script in [
+        "ncat --exec /bin/cat example.com 443",
+        "socat TCP-LISTEN:8080,fork EXEC:/bin/cat",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert_eq!(cmd.primary_intent_name(), "arbitrary_exec", "{script}");
+        assert!(!engine.check(script, ShellDialect::Sh).unwrap().allowed);
+    }
+
+    // Clone consumes -u alias and recognizes userless SCP-style remotes.
+    let clone_u = lower(
+        "git clone -u /usr/bin/upload-pack https://example.com/repo.git dst",
+        ShellDialect::Sh,
+    );
+    let paths = clone_u.intents[0].affected_paths();
+    assert!(paths.contains(&"dst".to_string()));
+    assert!(!paths.contains(&"/usr/bin/upload-pack".to_string()));
+    let scp_style = lower("git clone host.example:repo.git dst", ShellDialect::Sh);
+    let cmd = &scp_style.intents[0];
+    assert!(cmd.network_domains().contains(&"host.example".to_string()));
+    assert!(cmd.affected_ports().contains(&22));
+
+    // Same-port bind and destination ports are both preserved.
+    let ssh_same = lower(
+        "ssh -L 8080:internal.example:8080 bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_same.intents[0];
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports.contains(&8080)
+    )));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&8080)
+    )));
+    let socat_same = lower(
+        "socat TCP-LISTEN:8080 TCP:blocked.example:8080",
+        ShellDialect::Sh,
+    );
+    let cmd = &socat_same.intents[0];
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports.contains(&8080)
+    )));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&8080)
+    )));
+
+    // SSH option operands are not mistaken for forwarding switches.
+    for script in [
+        "ssh -oLogLevel=DEBUG bastion.example",
+        "ssh -o LogLevel=DEBUG bastion.example",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(!lowered.intents[0].has_network_listen(), "{script}");
+    }
+}
+
+#[test]
+fn review6_parser_credentials_authority_and_download_rows() {
+    let token = ["sec", "ret.example"].concat();
+
+    // Lexically unquoted $END delimiter expands; backslash-quoted remains literal;
+    // backslash-newline joins dynamic heredoc content.
+    assert!(parse_script("cat <<$EOF\n$(touch marker)\n$EOF\n", ShellDialect::Bash).is_err());
+    assert!(parse_script("cat <<\\EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_ok());
+    assert!(parse_script("cat <<EOF\n$\\\n(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+
+    // Executable braced expansion inside arithmetic is rejected.
+    assert!(parse_script("echo $(( ${ printf 1; } ))", ShellDialect::Bash).is_err());
+    assert!(parse_script("(( ${ printf 1; } ))", ShellDialect::Bash).is_err());
+
+    // Remaining proxy credential options never enter targets or descriptions.
+    let curl_proxy = format!("curl --proxy-tlspassword {token} https://example.com");
+    let aria_proxy = format!("aria2c --http-proxy-passwd {token} https://example.com");
+    for (script, domain) in [(curl_proxy, "example.com"), (aria_proxy, "example.com")] {
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_domains().contains(&domain.to_string()),
+            "{script}"
+        );
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains(&token), "{script}: {actions}");
+    }
+
+    // GPG and OpenSSL sensitive operands are excluded from file effects.
+    let gpg_script = format!("gpg --passphrase {token} --output out.gpg file.txt");
+    let gpg = lower(&gpg_script, ShellDialect::Sh);
+    let cmd = &gpg.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(!cmd.affected_paths().contains(&token));
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains(&token), "{actions}");
+
+    let openssl_script = format!("openssl -passin pass:{token} -in in.txt -out out.enc");
+    let openssl = lower(&openssl_script, ShellDialect::Sh);
+    let cmd = &openssl.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(!cmd.affected_paths().contains(&token));
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains(&token), "{actions}");
+
+    // Scheme-less authorities terminate at query markers; scheme defaults are case-insensitive.
+    let bare_query = lower(
+        "curl 'blocked.example?next=https://allowed.example'",
+        ShellDialect::Sh,
+    );
+    let domains = bare_query.intents[0].network_domains();
+    assert!(domains.contains(&"blocked.example".to_string()));
+    assert!(!domains.contains(&"allowed.example".to_string()));
+    let upper_scheme = lower("curl HTTP://example.com/file", ShellDialect::Sh);
+    assert!(upper_scheme.intents[0].affected_ports().contains(&80));
+    let upper_url_opt = lower("curl --url=HTTP://example.com/file", ShellDialect::Sh);
+    assert!(upper_url_opt.intents[0].affected_ports().contains(&80));
+
+    // Unresolved curl transfer positions and known non-dot filenames.
+    let mixed_unresolved = lower(
+        "curl -o - \"$URL\" -O https://example.com/b.txt",
+        ShellDialect::Sh,
+    );
+    let paths = mixed_unresolved.intents[0].affected_paths();
+    assert!(paths.contains(&"b.txt".to_string()));
+    let remote_all_dynamic = lower("curl --remote-name-all \"$URL\"", ShellDialect::Sh);
+    assert!(remote_all_dynamic.intents[0].has_file_write());
+    let makefile = lower("curl -O https://example.com/Makefile", ShellDialect::Sh);
+    assert!(makefile.intents[0]
+        .affected_paths()
+        .contains(&"Makefile".to_string()));
+    let dash_colon = lower(
+        "curl https://one.example/a.txt -: -O https://two.example/b.txt",
+        ShellDialect::Sh,
+    );
+    let paths = dash_colon.intents[0].affected_paths();
+    assert!(paths.contains(&"b.txt".to_string()));
+    assert!(!paths.contains(&"a.txt".to_string()));
+
+    // Attached input-file options and stdin forms remain conservative writes.
+    for script in [
+        "wget --input-file=urls.txt",
+        "wget -iurls.txt",
+        "wget -i -",
+        "aria2c --input-file=urls.txt",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(lowered.intents[0].has_file_write(), "{script}");
+    }
+}
+
+#[test]
+fn review6_ssh_git_launcher_and_docker_rows() {
+    // SSH attached identity operand does not consume the following -L forward.
+    let ssh_identity = lower(
+        "ssh -iD -L 8080:internal.example:80 bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_identity.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(cmd
+        .network_domains()
+        .contains(&"internal.example".to_string()));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&80)
+    )));
+
+    // Git user@host:repo gets port 22; clone option operands are not flagged as remotes.
+    let git_scp_user = lower("git clone git@host.example:repo.git", ShellDialect::Sh);
+    let cmd = &git_scp_user.intents[0];
+    assert!(cmd.network_domains().contains(&"host.example".to_string()));
+    assert!(cmd.affected_ports().contains(&22));
+    let git_filter = lower(
+        "git clone --filter blob:none https://example.com/repo.git dst",
+        ShellDialect::Sh,
+    );
+    let cmd = &git_filter.intents[0];
+    assert!(!cmd.network_domains().contains(&"blob".to_string()));
+    assert!(!cmd.affected_ports().contains(&22));
+
+    // Git execution overrides and common launchers are arbitrary execution.
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    for script in [
+        "git -c core.sshCommand=echo clone https://example.com/repo.git",
+        "nice -n 5 echo ok",
+        "nohup echo ok",
+        "setsid echo ok",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert_eq!(
+            lowered.intents[0].primary_intent_name(),
+            "arbitrary_exec",
+            "{script}"
+        );
+        assert!(!engine.check(script, ShellDialect::Sh).unwrap().allowed);
+    }
+    assert!(
+        engine
+            .check("git status", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    // Docker short publish equals syntax and detach-keys operand.
+    let docker_eq = lower("docker run -p=8080:80 nginx", ShellDialect::Sh);
+    let cmd = &docker_eq.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    let docker_eq_single = lower("docker run -p=80 nginx", ShellDialect::Sh);
+    assert!(docker_eq_single.intents[0].affected_ports().contains(&80));
+    let docker_detach = lower(
+        "docker run --detach-keys ctrl-x -p 8080:80 nginx",
+        ShellDialect::Sh,
+    );
+    assert!(docker_detach.intents[0].has_network_listen());
+
+    // Large overlapping ranges keep interiors without quadratic membership scans.
+    let large_range = lower(
+        "docker run -p 1-65535:1-65535 -p 8000-8300:8000-8300 nginx",
+        ShellDialect::Sh,
+    );
+    let ports = large_range.intents[0].affected_ports();
+    assert_eq!(ports.len(), 65535);
+    assert!(ports.contains(&8080));
+    assert!(ports.contains(&65535));
+}
+
+#[test]
+fn review7_static_quote_and_continuation_rows() {
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    for script in [r#"find . $'-\x65xec' echo ok"#, "find . -exe\\\nc echo ok"] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(
+            lowered.intents[0]
+                .intents
+                .iter()
+                .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. })),
+            "{script}"
+        );
+        assert!(
+            !engine.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+    }
+
+    let read_only = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            ["read_files"].containsAll(context.intents)
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(read_only)).unwrap();
+    let delete_ansi = lower(r#"find . $'-\x64elete'"#, ShellDialect::Sh);
+    assert!(delete_ansi.intents[0].has_file_delete());
+    assert!(
+        !engine
+            .check(r#"find . $'-\x64elete'"#, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    for (script, target) in [
+        (
+            r#"curl $'--out\x70ut=result' https://example.com"#,
+            "result",
+        ),
+        (
+            "curl -O https://example.com/a.txt --remote-na\\\nme-all",
+            "a.txt",
+        ),
+        (r#"curl $'-O' https://example.com/Makefile"#, "Makefile"),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(lowered.intents[0].has_file_write(), "{script}");
+        assert!(
+            lowered.intents[0]
+                .affected_paths()
+                .contains(&target.to_string()),
+            "{script}: {:?}",
+            lowered.intents[0].affected_paths()
+        );
+    }
+}

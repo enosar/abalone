@@ -2,7 +2,12 @@
 
 > **Experiment Warning:** `abalone` is an early-stage experiment and **cannot be relied upon for security yet**.
 
-A multi-instance Rust library for coding harnesses that parses `sh`, `bash`, and `zsh` scripts into a two-layer Intermediate Representation (Syntax IR + Intent IR), annotates per-command effects (files, ports, network), scores risk (`0..=99`), and validates commands against [Cedar](https://www.cedarpolicy.com/) policies to determine whether they are safe to execute.
+A multi-instance Rust library for coding harnesses that parses `sh`, `bash`, `zsh`, `dash`, and `ash` scripts into a two-layer Intermediate Representation (Syntax IR + Intent IR), attaches standardized semantic intents and per-command effects (files, ports, network, domains/IP addresses), scores risk (`0..=99`), and validates commands against [Cedar](https://www.cedarpolicy.com/) policies to determine whether they are safe to execute.
+
+The library models two independent flavor hints:
+
+- **Shell flavor (Layer 1):** `ShellDialect` selects `sh`/`dash`/`ash` POSIX syntax or `bash`/`zsh` extensions. Every flavor parses the full syntax tree (functions, variables, conditionals, loops, pipelines, redirections, substitutions); bash/zsh add `function`, `[[ ... ]]`, `(( ... ))`, process substitutions, here-strings, and `select`; `zsh` alone adds `repeat`.
+- **Environment flavor (Layer 2):** `IntentHints { flavor }` selects `Auto`, `Gnu`, `Bsd`, or `BusyBox` catalog resolution. The resolved command flavor and the hint are exposed to Cedar as `context.flavor` and `context.environment_flavor`.
 
 `abalone` is a static safety checker only: it does not generate, escape, assemble, or execute shell commands.
 
@@ -12,15 +17,15 @@ This project is an experiment: I wanted a way to secure shell execution from mod
 
 ## Pipeline
 
-1. **Layer 1 — Syntax IR (`abalone::parse_script`)**: Parses `sh`, `bash`, and `zsh` scripts into `IrProgram`, covering pipelines (`|`, `|&`, `!`), conditionals (`if/elif/else/fi`, `case/in/esac`, `&&`, `||`, `[ ... ]`, `[[ ... ]]`), loops (`for`, `while`, `until`), functions, arithmetic (`(( ... ))`, `$(( ... ))`), variables (`$VAR`, `${VAR:-default}`), command/process substitutions (`$(...)`, `<(...)`), ANSI-C quotes (`$'...'`), and redirections (`<`, `>`, `>>`, `2>&1`, `&>`, `<<<`, `<<`).
-2. **Layer 2 — Intent IR (`abalone::lower_to_intent`)**: Lowers Syntax IR into `IntentProgram`, classifying GNU/BSD coreutils, shell builtins, and 500+ common non-coreutils CLI tools (`crates/abalone-intent/src/catalog.rs`) into semantic intents and annotating structured `Effect`s (`FileRead`, `FileWrite`, `FileDelete`, `FileMetadata`, `Network`, `PortBind`, `ProcessSignal`, `ProcessExec`, `PrivilegeChange`, `EnvMutation`, `SystemRead`).
+1. **Layer 1 — Syntax IR (`abalone::parse_script`)**: Parses scripts for the requested `ShellDialect` into `IrProgram`, covering pipelines (`|`, `|&`, `!`), lists (`;`, `&&`, `||`, `&`), conditionals (`if/elif/else/fi`, `case/in/esac`, `[ ... ]`, and bash/zsh `[[ ... ]]`), loops (`for`, `while`, `until`, bash/zsh `select`, zsh `repeat`), functions (`name() { ... }` and bash/zsh `function`), arithmetic (`(( ... ))` in bash/zsh, `$(( ... ))` everywhere), variables and assignments (`$VAR`, `${VAR:-default}`, prefixes), command/process substitutions (`$(...)`, backticks, bash/zsh `<(...)`/`>(...)`), ANSI-C quotes (`$'...'`), and redirections (`<`, `>`, `>>`, `2>&1`, `&>`, bash/zsh `<<<`, `<<`).
+2. **Layer 2 — Intent IR (`abalone::lower_to_intent` / `lower_to_intent_with_hints`)**: Lowers Syntax IR into `IntentProgram` using source-inventory catalogs for GNU coreutils (107), BSD coreutils (321), BusyBox applets (307), shell built-ins (119 unique across `sh`/`bash`/`zsh`/`ash`), plus an additional top-150 external list (`crates/abalone-intent/src/catalog/`). Resolves the command's environment flavor from `IntentHints`, attaches a primary-first list of standardized `IntentKind`s and `IntentVerb`s (file `read`/`write`/`modify`/`delete`, network `send`/`receive`/`resolve` DNS/`listen`, process/privilege/exec/inspect/output/check/assign), and annotates structured `Effect`s (`FileRead`, `FileWrite`, `FileDelete`, `FileMetadata`, `Network` with domains/IP addresses/ports/operations, `PortBind`, `ProcessSignal`, `ProcessExec`, `PrivilegeChange`, `EnvMutation`, `SystemRead`).
 3. **Risk Scoring (`abalone::score_intent_program`)**: Computes a deterministic `0..=99` risk score (`RiskScore`) from intents, flags, effects, variables, substitutions, pipes, and redirections.
-4. **Cedar Validation (`abalone::Abalone`)**: Evaluates Cedar policies against both **Layer 1 Syntax IR** (`Abalone::Action::"syntax"`) and **Layer 2 Intent IR** (`Abalone::Action::"execute"`), plus optional max risk thresholds. `Abalone::check` returns the overall allow/deny decision and violations, `Abalone::evaluate` returns per-command actions, effects, and decisions, and `Abalone::score` returns the risk score alone.
+4. **Cedar Validation (`abalone::Abalone`)**: Evaluates Cedar policies against both **Layer 1 Syntax IR** (`Abalone::Action::"syntax"`) and **Layer 2 Intent IR** (`Abalone::Action::"execute"`), plus optional max risk thresholds. `Abalone::check` returns the overall allow/deny decision and violations, `Abalone::evaluate` returns per-command actions, effects, and decisions, and `Abalone::score` returns the risk score alone. `check_with_hints`, `evaluate_with_hints`, and `score_with_hints` accept `IntentHints` for environment flavor resolution.
 
 ## Usage
 
 ```rust
-use abalone::{Abalone, ShellDialect, ValidationSpec};
+use abalone::{Abalone, EnvironmentFlavor, IntentHints, ShellDialect, ValidationSpec};
 
 let policy = r#"
     permit(
@@ -28,7 +33,7 @@ let policy = r#"
         action == Abalone::Action::"execute",
         resource
     ) when {
-        ["read_files", "text_output"].contains(context.intent) &&
+        ["read_files", "text_output"].containsAll(context.intents) &&
         context.risk_score < 50
     };
     forbid(
@@ -49,7 +54,16 @@ assert!(allowed.violations.is_empty());
 let denied = engine.check("rm -rf /tmp/x", ShellDialect::Bash)?;
 assert!(!denied.allowed);
 
-// Inspect per-command actions & effects:
+// Resolve commands against an explicit environment flavor:
+let bsd = engine.check_with_hints(
+    "ls -la",
+    ShellDialect::Bash,
+    IntentHints::new().with_flavor(EnvironmentFlavor::Bsd),
+)?;
+assert!(bsd.allowed);
+assert_eq!(bsd.intent_ir.intents[0].flavor, EnvironmentFlavor::Bsd);
+
+// Inspect per-command standardized intents, actions & effects:
 let eval = engine.evaluate("ls -la | grep Cargo", ShellDialect::Bash)?;
 assert!(eval.commands[0].actions.iter().any(|a| a.contains("read file(s)")));
 # Ok::<(), abalone::AbaloneError>(())
@@ -58,13 +72,13 @@ assert!(eval.commands[0].actions.iter().any(|a| a.contains("read file(s)")));
 ## Repository Layout
 
 - `src/` — Root `abalone` facade crate (`lib.rs` public API/re-exports, `error.rs`, `Abalone` engine)
-- `crates/abalone-syntax/` — Layer 1 Syntax IR (`ir.rs`), shell parser (`parser.rs`), and parse errors
-- `crates/abalone-intent/` — Layer 2 Intent IR (`intent.rs`), command catalog (`catalog.rs`), and coreutils classification (`coreutils.rs`)
+- `crates/abalone-syntax/` — Layer 1 Syntax IR (`ir.rs`, `ShellDialect` feature matrix), shell parser (`parser.rs`), and parse errors
+- `crates/abalone-intent/` — Layer 2 Intent IR (`intent/{mod,types,lower,classify,effects,git,options,support,wrappers}.rs`), standardized vocabulary (`vocab.rs`), network analysis (`network/{mod,targets,options,ports}.rs`), source-inventory catalog (`catalog/{mod,specs/,sources/}`), and coreutils classification (`coreutils.rs`)
 - `crates/abalone-scorer/` — Deterministic `0..=99` risk scoring for Intent IR
 - `crates/abalone-policy/` — Cedar policy validation (`cedar_engine.rs`) and validation violations
-- `tests/` — Integration tests (`pipeline.rs` and the 1,000-command/script `corpus_1000.rs`)
-- `docs/` — Specifications, architecture notes, alpha security model, decision log, and [`top-500-commands.md`](docs/top-500-commands.md)
-- `lean/` — Lean 4 formal model and proofs for the retained safety-check rules
+- `tests/` — Integration tests (`pipeline.rs`, `edge_cases.rs`, `regressions.rs`, and the 1,000-command/script `corpus_1000.rs`)
+- `docs/` — Specifications, architecture notes, alpha security model, decision log, and [`top-150-commands.md`](docs/top-150-commands.md)
+- `lean/` — Lean 4 formal models and proofs for standardized intents, environment flavor selection, shell flavor features, and retained safety-check rules
 
 ## Development
 

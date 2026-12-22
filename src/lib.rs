@@ -4,9 +4,11 @@
 //! security yet**.
 //!
 //! `abalone` is a multi-instance Rust library for coding harnesses that:
-//! 1. Parses `sh`, `bash`, and `zsh` scripts into **Layer 1 Syntax IR** ([`IrProgram`]).
-//! 2. Lowers Syntax IR into **Layer 2 Intent IR** ([`IntentProgram`]), classifying GNU/BSD
-//!    coreutils, flags, redirections, variables, conditionals, and pipes.
+//! 1. Parses `sh`, `bash`, `zsh`, and `ash` scripts (with an environment/generic dialect
+//!    hint) into **Layer 1 Syntax IR** ([`IrProgram`]).
+//! 2. Lowers Syntax IR into **Layer 2 Intent IR** ([`IntentProgram`]), resolving built-ins,
+//!    GNU/BSD coreutils, BusyBox applets, and external tools into standardized intents,
+//!    effects, and normalized network targets.
 //! 3. Scores command risk on a deterministic `0..=99` scale ([`RiskScore`]).
 //! 4. Validates syntax and Intent IR against a Cedar policy specification ([`ValidationSpec`]).
 //!
@@ -30,14 +32,19 @@ pub use abalone_syntax::{ir, parser};
 
 use abalone_policy::CedarValidator;
 
+pub use abalone_intent::{
+    classify_network_target, EnvironmentFlavor, IntentHints, IntentVerb, NetworkOperation,
+    NetworkTargetKind,
+};
 pub use coreutils::{classify_command, CommandProfile, CoreutilFamily};
 pub use error::{AbaloneError, ParseError, ValidationViolation};
 pub use intent::{
-    lower_to_intent, CommandIntent, Effect, IntentKind, IntentProgram, RedirectIntent,
+    lower_to_intent, lower_to_intent_with_hints, CommandIntent, Effect, IntentKind, IntentProgram,
+    RedirectIntent,
 };
 pub use ir::{
     DynamicExpression, DynamicKind, EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction,
-    IrIf, IrList, IrListOp, IrLoop, IrPipeline, IrPipelineElement, IrProgram, IrRedirect,
+    IrIf, IrList, IrListOp, IrLoop, IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrRepeat,
     IrStatement, IrWord, IrWordPart, RedirectKind, ShellDialect, SourceSpan, VarExpansion,
     VarModifier, IR_VERSION,
 };
@@ -61,7 +68,8 @@ pub struct CheckResult {
 pub struct CommandEvaluation {
     pub program: String,
     pub family: CoreutilFamily,
-    pub intent: IntentKind,
+    pub intents: Vec<IntentKind>,
+    pub flavor: EnvironmentFlavor,
     pub effects: Vec<Effect>,
     pub actions: Vec<String>,
     pub affected_paths: Vec<String>,
@@ -77,6 +85,7 @@ pub struct CommandEvaluation {
 pub struct ScriptEvaluation {
     pub allowed: bool,
     pub dialect: ShellDialect,
+    pub hints: IntentHints,
     pub risk: RiskScore,
     pub commands: Vec<CommandEvaluation>,
     pub all_actions: Vec<String>,
@@ -115,8 +124,18 @@ impl Abalone {
     /// Parse `script` into Syntax IR and Intent IR, score it (0–99), and evaluate
     /// whether it is safe to run under this instance's Cedar [`ValidationSpec`].
     pub fn check(&self, script: &str, dialect: ShellDialect) -> Result<CheckResult, AbaloneError> {
+        self.check_with_hints(script, dialect, IntentHints::default())
+    }
+
+    /// Check `script` using explicit Layer 1/Layer 2 hints.
+    pub fn check_with_hints(
+        &self,
+        script: &str,
+        dialect: ShellDialect,
+        hints: IntentHints,
+    ) -> Result<CheckResult, AbaloneError> {
         let syntax_ir = parse_script(script, dialect)?;
-        let intent_ir = lower_to_intent(&syntax_ir, dialect);
+        let intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
         let risk = score_intent_program(&intent_ir);
 
         let mut violations = match self.validator.evaluate(&syntax_ir, &intent_ir, &risk) {
@@ -147,8 +166,18 @@ impl Abalone {
 
     /// Score `script` on a `0..=99` risk scale without enforcing Cedar policies.
     pub fn score(&self, script: &str, dialect: ShellDialect) -> Result<RiskScore, AbaloneError> {
+        self.score_with_hints(script, dialect, IntentHints::default())
+    }
+
+    /// Score `script` using explicit Layer 1/Layer 2 hints.
+    pub fn score_with_hints(
+        &self,
+        script: &str,
+        dialect: ShellDialect,
+        hints: IntentHints,
+    ) -> Result<RiskScore, AbaloneError> {
         let syntax_ir = parse_script(script, dialect)?;
-        let intent_ir = lower_to_intent(&syntax_ir, dialect);
+        let intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
         Ok(score_intent_program(&intent_ir))
     }
 
@@ -160,8 +189,18 @@ impl Abalone {
         script: &str,
         dialect: ShellDialect,
     ) -> Result<ScriptEvaluation, AbaloneError> {
+        self.evaluate_with_hints(script, dialect, IntentHints::default())
+    }
+
+    /// Evaluate `script` using explicit Layer 1/Layer 2 hints.
+    pub fn evaluate_with_hints(
+        &self,
+        script: &str,
+        dialect: ShellDialect,
+        hints: IntentHints,
+    ) -> Result<ScriptEvaluation, AbaloneError> {
         let syntax_ir = parse_script(script, dialect)?;
-        let intent_ir = lower_to_intent(&syntax_ir, dialect);
+        let intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
         let risk = score_intent_program(&intent_ir);
 
         let syntax_violations = self.validator.evaluate_syntax_only(&syntax_ir, dialect);
@@ -185,7 +224,8 @@ impl Abalone {
             commands.push(CommandEvaluation {
                 program: intent.program.clone(),
                 family: intent.family,
-                intent: intent.kind.clone(),
+                intents: intent.intents.clone(),
+                flavor: intent.flavor,
                 effects: intent.effects.clone(),
                 actions,
                 affected_paths: intent.affected_paths(),
@@ -204,6 +244,7 @@ impl Abalone {
         Ok(ScriptEvaluation {
             allowed: syntax_violations.is_empty() && !any_cmd_denied && risk_ok,
             dialect,
+            hints,
             risk,
             commands,
             all_actions,

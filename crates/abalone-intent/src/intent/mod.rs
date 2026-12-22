@@ -1,0 +1,32 @@
+//! Semantic Layer 2 intent types, lowering, classification, and effects.
+
+use crate::catalog::{self, CatalogEntry, CatalogIntent};
+use crate::coreutils::CoreutilFamily;
+pub use crate::network::classify_network_target;
+use crate::network::{analyze_network, NetworkAnalysis};
+use crate::vocab::{EnvironmentFlavor, IntentHints, IntentVerb, NetworkOperation};
+use abalone_syntax::ir::{
+    IrCommand, IrList, IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrStatement, IrWord,
+    IrWordPart, RedirectKind, ShellDialect,
+};
+mod classify;
+mod effects;
+mod git;
+mod lower;
+mod options;
+mod support;
+mod types;
+mod wrappers;
+
+use classify::*;
+use effects::{
+    apply_redirect_intents, effects_from_intents, lower_redirect, redirect_intents_only,
+};
+use git::*;
+use options::*;
+use support::*;
+use wrappers::*;
+
+pub use effects::Effect;
+pub use lower::{lower_to_intent, lower_to_intent_with_hints};
+pub use types::{CommandIntent, IntentKind, IntentProgram, RedirectIntent};

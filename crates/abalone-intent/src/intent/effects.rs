@@ -1,0 +1,613 @@
+use std::collections::HashSet;
+
+use super::*;
+/// Semantic effect annotated on a [`CommandIntent`] during Layer 2 lowering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+
+pub enum Effect {
+    FileRead {
+        paths: Vec<String>,
+    },
+    FileWrite {
+        paths: Vec<String>,
+        append: bool,
+    },
+    FileDelete {
+        paths: Vec<String>,
+        recursive: bool,
+    },
+    FileMetadata {
+        paths: Vec<String>,
+    },
+    Network {
+        targets: Vec<String>,
+        domains: Vec<String>,
+        ip_addresses: Vec<String>,
+        ports: Vec<u16>,
+        operations: Vec<NetworkOperation>,
+        outbound: bool,
+        listen: bool,
+    },
+    PortBind {
+        ports: Vec<u16>,
+    },
+    ProcessSignal {
+        targets: Vec<String>,
+        signal: Option<String>,
+    },
+    ProcessExec {
+        runner: String,
+    },
+    PrivilegeChange,
+    EnvMutation {
+        keys: Vec<String>,
+    },
+    SystemRead,
+}
+
+impl Effect {
+    /// Return the canonical snake_case category name of this effect.
+    #[must_use]
+    pub fn category(&self) -> &'static str {
+        match self {
+            Effect::FileRead { .. } => "file_read",
+            Effect::FileWrite { .. } => "file_write",
+            Effect::FileDelete { .. } => "file_delete",
+            Effect::FileMetadata { .. } => "file_metadata",
+            Effect::Network { .. } => "network",
+            Effect::PortBind { .. } => "port_bind",
+            Effect::ProcessSignal { .. } => "process_signal",
+            Effect::ProcessExec { .. } => "process_exec",
+            Effect::PrivilegeChange => "privilege_change",
+            Effect::EnvMutation { .. } => "env_mutation",
+            Effect::SystemRead => "system_read",
+        }
+    }
+
+    /// Human-readable description of the action this effect represents.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Effect::FileRead { paths } => {
+                if paths.is_empty() {
+                    "read file(s) / stdin".to_string()
+                } else {
+                    format!(
+                        "read file(s): {}",
+                        paths
+                            .iter()
+                            .map(|path| sanitize_file_target(path))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+            Effect::FileWrite { paths, append } => {
+                let mode = if *append { "append" } else { "write" };
+                if paths.is_empty() {
+                    format!("{mode} file(s)")
+                } else {
+                    format!(
+                        "{mode} file(s): {}",
+                        paths
+                            .iter()
+                            .map(|path| sanitize_file_target(path))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+            Effect::FileDelete { paths, recursive } => {
+                let rec = if *recursive { " (recursive)" } else { "" };
+                if paths.is_empty() {
+                    format!("delete file(s){rec}")
+                } else {
+                    format!(
+                        "delete file(s){rec}: {}",
+                        paths
+                            .iter()
+                            .map(|path| sanitize_file_target(path))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+            Effect::FileMetadata { paths } => {
+                if paths.is_empty() {
+                    "modify file permissions/metadata".to_string()
+                } else {
+                    format!(
+                        "modify file permissions/metadata: {}",
+                        paths
+                            .iter()
+                            .map(|path| sanitize_file_target(path))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+            Effect::Network {
+                targets,
+                domains,
+                ip_addresses,
+                ports,
+                operations,
+                outbound,
+                listen,
+            } => {
+                let direction = match (*outbound, *listen) {
+                    (true, true) => "outbound+listen",
+                    (true, false) => "outbound",
+                    (false, true) => "listen",
+                    (false, false) => "network",
+                };
+                let ops = if operations.is_empty() {
+                    direction.to_string()
+                } else {
+                    operations
+                        .iter()
+                        .map(NetworkOperation::as_str)
+                        .collect::<Vec<_>>()
+                        .join("+")
+                };
+                let t = if targets.is_empty() {
+                    "unspecified target".to_string()
+                } else {
+                    targets
+                        .iter()
+                        .map(|target| sanitize_network_target(target))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let mut out = if ports.is_empty() {
+                    format!("network ({ops}) to {t}")
+                } else {
+                    let p_str: Vec<String> = ports.iter().map(|p| p.to_string()).collect();
+                    format!("network ({ops}) to {t} on port(s) {}", p_str.join(", "))
+                };
+                if !domains.is_empty() {
+                    out.push_str(&format!(" [domains: {}]", domains.join(", ")));
+                }
+                if !ip_addresses.is_empty() {
+                    out.push_str(&format!(" [ip addresses: {}]", ip_addresses.join(", ")));
+                }
+                out
+            }
+            Effect::PortBind { ports } => {
+                let p_str: Vec<String> = ports.iter().map(|p| p.to_string()).collect();
+                format!("bind local port(s): {}", p_str.join(", "))
+            }
+            Effect::ProcessSignal { targets, signal } => {
+                let sig = signal.as_deref().unwrap_or("SIGTERM");
+                if targets.is_empty() {
+                    format!("send signal {sig} to process(es)")
+                } else {
+                    format!("send signal {sig} to process(es): {}", targets.join(", "))
+                }
+            }
+            Effect::ProcessExec { runner } => format!("execute subcommand via `{runner}`"),
+            Effect::PrivilegeChange => "elevate or switch privileges".to_string(),
+            Effect::EnvMutation { keys } => {
+                format!("set/unset environment variable(s): {}", keys.join(", "))
+            }
+            Effect::SystemRead => "inspect system/process state".to_string(),
+        }
+    }
+}
+
+/// Sanitize a raw network target for human-readable action descriptions.
+///
+/// Raw targets remain available for policy evaluation, but action strings must
+/// not leak URL userinfo or query/fragment data.
+pub(super) fn sanitize_network_target(raw: &str) -> String {
+    let without_fragment = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    if let Some((scheme, rest)) = crate::network::split_url_scheme(without_query) {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, host)| host)
+            .unwrap_or(authority);
+        let path = &rest[authority_end..];
+        return format!("{scheme}://{host}{path}");
+    }
+    if !without_query.starts_with('@') {
+        let authority_end = without_query.find('/').unwrap_or(without_query.len());
+        let authority = &without_query[..authority_end];
+        if let Some((user, host)) = authority.rsplit_once('@') {
+            if !user.is_empty() {
+                return host.to_string();
+            }
+        }
+    }
+    without_query.to_string()
+}
+
+pub(super) fn sanitize_file_target(raw: &str) -> String {
+    if crate::network::has_url_scheme(raw) {
+        sanitize_network_target(raw)
+    } else {
+        raw.to_string()
+    }
+}
+
+fn dev_network_operation(
+    target: &str,
+    kind: RedirectKind,
+    dialect: ShellDialect,
+) -> Option<NetworkOperation> {
+    let file_open = matches!(
+        kind,
+        RedirectKind::Stdin
+            | RedirectKind::StdoutTruncate
+            | RedirectKind::StdoutAppend
+            | RedirectKind::StdoutStderrTruncate
+            | RedirectKind::StdoutStderrAppend
+    );
+    if !file_open
+        || !dialect.supports_bash_extensions()
+        || !(target.starts_with("/dev/tcp/") || target.starts_with("/dev/udp/"))
+    {
+        return None;
+    }
+    Some(if kind == RedirectKind::Stdin {
+        NetworkOperation::Receive
+    } else {
+        NetworkOperation::Send
+    })
+}
+
+fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
+    let rest = target
+        .strip_prefix("/dev/tcp/")
+        .or_else(|| target.strip_prefix("/dev/udp/"))
+        .unwrap_or(target);
+    let (host, port) = rest
+        .rsplit_once('/')
+        .map(|(host, port)| (host, port.parse::<u16>().ok()))
+        .unwrap_or((rest, None));
+    let clean_host = host.trim_matches(['[', ']']);
+    let mut domains = Vec::new();
+    let mut ip_addresses = Vec::new();
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        ip_addresses.push(ip.to_string());
+    } else if !clean_host.is_empty() {
+        domains.push(clean_host.trim_end_matches('.').to_ascii_lowercase());
+    }
+    let ports = port.into_iter().collect();
+    match operation {
+        NetworkOperation::Receive => IntentKind::NetworkReceive {
+            targets: vec![target.to_string()],
+            domains,
+            ip_addresses,
+            ports,
+        },
+        _ => IntentKind::NetworkSend {
+            targets: vec![target.to_string()],
+            domains,
+            ip_addresses,
+            ports,
+        },
+    }
+}
+
+pub(super) fn lower_redirect(r: &IrRedirect, dialect: ShellDialect) -> RedirectIntent {
+    let target = r.target.display_text();
+    let mut kind = r.kind;
+    if kind == RedirectKind::DupOut
+        && r.fd.is_none()
+        && dialect.supports_bash_extensions()
+        && target != "-"
+        && target.parse::<u32>().is_err()
+    {
+        kind = RedirectKind::StdoutStderrTruncate;
+    }
+    let is_write = matches!(
+        kind,
+        RedirectKind::StdoutTruncate
+            | RedirectKind::StdoutAppend
+            | RedirectKind::StdoutStderrTruncate
+            | RedirectKind::StdoutStderrAppend
+    );
+    let network_operation = dev_network_operation(&target, kind, dialect);
+    RedirectIntent {
+        fd: r.fd,
+        kind,
+        target,
+        is_write,
+        network_operation,
+    }
+}
+
+pub(super) fn redirect_intents_only(redirects: &[RedirectIntent]) -> Vec<IntentKind> {
+    let mut intents = Vec::new();
+    push_redirect_intents(&mut intents, redirects);
+    intents
+}
+
+fn push_redirect_intents(intents: &mut Vec<IntentKind>, redirects: &[RedirectIntent]) {
+    for redirect in redirects {
+        if let Some(operation) = redirect.network_operation {
+            push_unique(intents, dev_network_intent(&redirect.target, operation));
+            continue;
+        }
+        match redirect.kind {
+            RedirectKind::Stdin => {
+                push_unique(
+                    intents,
+                    IntentKind::ReadFiles {
+                        targets: vec![redirect.target.clone()],
+                    },
+                );
+            }
+            RedirectKind::StdoutTruncate | RedirectKind::StdoutStderrTruncate => {
+                let write = IntentKind::WriteFiles {
+                    targets: vec![redirect.target.clone()],
+                    append: false,
+                };
+                let write_primary = intents.first().is_none_or(|kind| {
+                    matches!(
+                        kind,
+                        IntentKind::ReadFiles { .. }
+                            | IntentKind::TextOutput
+                            | IntentKind::SystemInspect
+                    )
+                });
+                if write_primary {
+                    intents.insert(0, write);
+                } else {
+                    push_unique(intents, write);
+                }
+            }
+            RedirectKind::StdoutAppend | RedirectKind::StdoutStderrAppend => {
+                let write = IntentKind::WriteFiles {
+                    targets: vec![redirect.target.clone()],
+                    append: true,
+                };
+                let write_primary = intents.first().is_none_or(|kind| {
+                    matches!(
+                        kind,
+                        IntentKind::ReadFiles { .. }
+                            | IntentKind::TextOutput
+                            | IntentKind::SystemInspect
+                    )
+                });
+                if write_primary {
+                    intents.insert(0, write);
+                } else {
+                    push_unique(intents, write);
+                }
+            }
+            RedirectKind::DupIn
+            | RedirectKind::DupOut
+            | RedirectKind::HereString
+            | RedirectKind::HereDoc
+            | RedirectKind::HereDocStrip => {}
+        }
+    }
+}
+
+pub(super) fn apply_redirect_intents(
+    mut intents: Vec<IntentKind>,
+    redirects: &[RedirectIntent],
+) -> Vec<IntentKind> {
+    push_redirect_intents(&mut intents, redirects);
+    if intents.is_empty() {
+        intents.push(IntentKind::ExternalCommand);
+    }
+    intents
+}
+
+pub(super) fn effects_from_intents(
+    program: &str,
+    delegated_program: Option<&str>,
+    env_wrapper_assignments: bool,
+    intents: &[IntentKind],
+    flags: &[String],
+    positional: &[String],
+    env_keys: &[String],
+) -> Vec<Effect> {
+    let name = program.rsplit('/').next().unwrap_or(program);
+    let effective_name = delegated_program
+        .map(|delegated| delegated.rsplit('/').next().unwrap_or(delegated))
+        .unwrap_or(name);
+    let mut effects = Vec::new();
+    let mut net_targets = Vec::new();
+    let mut net_domains = Vec::new();
+    let mut net_ip_addresses = Vec::new();
+    let mut net_ports = Vec::new();
+    let mut net_ports_seen = HashSet::new();
+    let mut net_bind_ports = Vec::new();
+    let mut net_bind_ports_seen = HashSet::new();
+    let mut net_operations = Vec::new();
+    let mut net_outbound = false;
+    let mut net_listen = false;
+
+    for intent in intents {
+        match intent {
+            IntentKind::ReadFiles { targets } => {
+                effects.push(Effect::FileRead {
+                    paths: targets.clone(),
+                });
+            }
+            IntentKind::WriteFiles { targets, append } => {
+                effects.push(Effect::FileWrite {
+                    paths: targets.clone(),
+                    append: *append,
+                });
+            }
+            IntentKind::ModifyFiles { targets, .. } => {
+                effects.push(Effect::FileMetadata {
+                    paths: targets.clone(),
+                });
+            }
+            IntentKind::DeleteFiles {
+                targets, recursive, ..
+            } => {
+                effects.push(Effect::FileDelete {
+                    paths: targets.clone(),
+                    recursive: *recursive,
+                });
+            }
+            IntentKind::NetworkSend {
+                targets,
+                domains,
+                ip_addresses,
+                ports,
+            }
+            | IntentKind::NetworkReceive {
+                targets,
+                domains,
+                ip_addresses,
+                ports,
+            } => {
+                for target in targets {
+                    push_unique(&mut net_targets, target.clone());
+                }
+                for domain in domains {
+                    push_unique(&mut net_domains, domain.clone());
+                }
+                for ip in ip_addresses {
+                    push_unique(&mut net_ip_addresses, ip.clone());
+                }
+                for &port in ports {
+                    if net_ports_seen.insert(port) {
+                        net_ports.push(port);
+                    }
+                }
+                push_unique(
+                    &mut net_operations,
+                    if matches!(intent, IntentKind::NetworkSend { .. }) {
+                        NetworkOperation::Send
+                    } else {
+                        NetworkOperation::Receive
+                    },
+                );
+                net_outbound = true;
+            }
+            IntentKind::DnsResolve {
+                domains,
+                ip_addresses,
+                ports,
+            } => {
+                for domain in domains {
+                    push_unique(&mut net_domains, domain.clone());
+                    push_unique(&mut net_targets, domain.clone());
+                }
+                for ip in ip_addresses {
+                    push_unique(&mut net_ip_addresses, ip.clone());
+                    push_unique(&mut net_targets, ip.clone());
+                }
+                for &port in ports {
+                    if net_ports_seen.insert(port) {
+                        net_ports.push(port);
+                    }
+                }
+                push_unique(&mut net_operations, NetworkOperation::Resolve);
+                net_outbound = true;
+            }
+            IntentKind::NetworkListen { ports } => {
+                for &port in ports {
+                    if net_bind_ports_seen.insert(port) {
+                        net_bind_ports.push(port);
+                    }
+                }
+                push_unique(&mut net_operations, NetworkOperation::Listen);
+                net_listen = true;
+            }
+            IntentKind::ProcessControl { targets, signal } => {
+                effects.push(Effect::ProcessSignal {
+                    targets: targets.clone(),
+                    signal: signal.clone(),
+                });
+            }
+            IntentKind::PrivilegeEscalation => {
+                effects.push(Effect::PrivilegeChange);
+                effects.push(Effect::ProcessExec {
+                    runner: name.to_string(),
+                });
+            }
+            IntentKind::ArbitraryExec { runner } => {
+                effects.push(Effect::ProcessExec {
+                    runner: runner.clone(),
+                });
+            }
+            IntentKind::SystemInspect => {
+                effects.push(Effect::SystemRead);
+            }
+            IntentKind::VariableAssignment
+            | IntentKind::TextOutput
+            | IntentKind::ControlFlowCheck
+            | IntentKind::ExternalCommand => {}
+        }
+    }
+
+    if !net_operations.is_empty() {
+        effects.push(Effect::Network {
+            targets: net_targets,
+            domains: net_domains,
+            ip_addresses: net_ip_addresses,
+            ports: net_ports,
+            operations: net_operations,
+            outbound: net_outbound,
+            listen: net_listen,
+        });
+    }
+    if !net_bind_ports.is_empty() {
+        effects.push(Effect::PortBind {
+            ports: net_bind_ports,
+        });
+    }
+
+    let mut keys = env_keys.to_vec();
+    let declaration_builtin = matches!(
+        effective_name,
+        "export"
+            | "unset"
+            | "declare"
+            | "local"
+            | "readonly"
+            | "typeset"
+            | "read"
+            | "integer"
+            | "float"
+            | "set"
+            | "setopt"
+            | "unsetopt"
+            | "let"
+            | "mapfile"
+            | "readarray"
+            | "getln"
+            | "getopts"
+            | "shift"
+            | "vared"
+    );
+    if !env_wrapper_assignments
+        && effective_name != "env"
+        && (matches!(effective_name, "export" | "unset")
+            || (declaration_builtin
+                && intents
+                    .iter()
+                    .any(|intent| matches!(intent, IntentKind::VariableAssignment))))
+    {
+        for arg in positional {
+            if arg.starts_with('-') || (!arg.contains('=') && !declaration_builtin) {
+                continue;
+            }
+            let key = arg.split('=').next().unwrap_or(arg);
+            if !key.is_empty() && !keys.contains(&key.to_string()) {
+                keys.push(key.to_string());
+            }
+        }
+    }
+    if !keys.is_empty() {
+        effects.push(Effect::EnvMutation { keys });
+    }
+
+    let _ = flags;
+    effects
+}

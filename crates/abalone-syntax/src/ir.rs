@@ -19,8 +19,14 @@ impl SourceSpan {
     /// Compute a [`SourceSpan`] from byte offsets in `input`.
     #[must_use]
     pub fn from_offsets(input: &str, start: usize, end: usize) -> Self {
-        let clamped_start = start.min(input.len());
-        let clamped_end = end.min(input.len()).max(clamped_start);
+        let mut clamped_start = start.min(input.len());
+        while clamped_start > 0 && !input.is_char_boundary(clamped_start) {
+            clamped_start -= 1;
+        }
+        let mut clamped_end = end.min(input.len()).max(clamped_start);
+        while clamped_end < input.len() && !input.is_char_boundary(clamped_end) {
+            clamped_end += 1;
+        }
         let prefix = &input[..clamped_start];
         let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
         let last_nl = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -69,7 +75,73 @@ impl ShellDialect {
     /// (`[[ ... ]]`, `(( ... ))`, `<<<`, `&>`, `|&`, `<(...)`, `function` keyword).
     #[must_use]
     pub fn supports_bash_extensions(&self) -> bool {
+        self.supports_function_keyword()
+    }
+
+    /// Returns `true` if POSIX shell functions (`name() { ... }`) are supported.
+    #[must_use]
+    pub fn supports_posix_functions(&self) -> bool {
+        self.is_posix_compatible()
+    }
+
+    /// Returns `true` if shell variable assignments and expansions are supported.
+    #[must_use]
+    pub fn supports_variables(&self) -> bool {
+        self.is_posix_compatible()
+    }
+
+    /// Returns `true` if conditional statements are supported.
+    #[must_use]
+    pub fn supports_conditionals(&self) -> bool {
+        self.is_posix_compatible()
+    }
+
+    /// Returns `true` if loop statements are supported.
+    #[must_use]
+    pub fn supports_loops(&self) -> bool {
+        self.is_posix_compatible()
+    }
+
+    /// Returns `true` if the `function` keyword is supported.
+    #[must_use]
+    pub fn supports_function_keyword(&self) -> bool {
         matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+    }
+
+    /// Returns `true` if `[[ ... ]]` extended test expressions are supported.
+    #[must_use]
+    pub fn supports_extended_test(&self) -> bool {
+        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+    }
+
+    /// Returns `true` if `(( ... ))` arithmetic commands are supported.
+    #[must_use]
+    pub fn supports_arithmetic_commands(&self) -> bool {
+        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+    }
+
+    /// Returns `true` if process substitutions (`<(...)`, `>(...)`) are supported.
+    #[must_use]
+    pub fn supports_process_substitution(&self) -> bool {
+        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+    }
+
+    /// Returns `true` if here-strings (`<<<`) are supported.
+    #[must_use]
+    pub fn supports_here_strings(&self) -> bool {
+        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+    }
+
+    /// Returns `true` if `select` loops are supported.
+    #[must_use]
+    pub fn supports_select(&self) -> bool {
+        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+    }
+
+    /// Returns `true` if Zsh `repeat` loops are supported.
+    #[must_use]
+    pub fn supports_repeat(&self) -> bool {
+        matches!(self, ShellDialect::Zsh)
     }
 }
 
@@ -154,10 +226,14 @@ pub enum IrStatement {
     If(IrIf),
     /// A `for <var> [in <words...>] do ... done` loop.
     For(IrFor),
+    /// A `select <var> [in <words...>] do ... done` loop (bash/zsh).
+    Select(IrFor),
     /// A `while <cond> do ... done` loop.
     While(IrLoop),
     /// An `until <cond> do ... done` loop.
     Until(IrLoop),
+    /// A Zsh `repeat <count> do ... done` loop.
+    Repeat(IrRepeat),
     /// A `case <word> in ... esac` conditional.
     Case(IrCase),
     /// A shell function definition (`name() ...` or `function name ...`).
@@ -177,6 +253,13 @@ pub enum IrStatement {
 pub struct IrFor {
     pub var: String,
     pub items: Option<Vec<IrWord>>,
+    pub body: IrProgram,
+}
+
+/// A Zsh `repeat` loop (`repeat count do body done`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrRepeat {
+    pub count: IrWord,
     pub body: IrProgram,
 }
 
@@ -392,6 +475,10 @@ impl IrWordPart {
     pub fn has_command_sub(&self) -> bool {
         match self {
             IrWordPart::CommandSub(_) | IrWordPart::ProcessSub { .. } => true,
+            IrWordPart::Variable(v) => v
+                .modifier
+                .as_ref()
+                .is_some_and(|m| m.parts().iter().any(IrWordPart::has_command_sub)),
             IrWordPart::DoubleQuoted(parts) => parts.iter().any(|p| p.has_command_sub()),
             _ => false,
         }
@@ -429,6 +516,11 @@ impl IrWordPart {
                     role: role.to_string(),
                     quoted,
                 });
+                if let Some(modifier) = &v.modifier {
+                    for p in modifier.parts() {
+                        p.collect_dynamic(role, quoted, out);
+                    }
+                }
             }
             IrWordPart::Arithmetic(expr) => {
                 out.push(DynamicExpression {
@@ -487,13 +579,19 @@ impl IrStatement {
                     }
                 }
             }
-            IrStatement::For(ir_for) => {
+            IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
                 if let Some(items) = &ir_for.items {
                     for item in items {
                         item.collect_dynamic("for_item", out);
                     }
                 }
                 for s in &ir_for.body.statements {
+                    s.collect_dynamic(out);
+                }
+            }
+            IrStatement::Repeat(rep) => {
+                rep.count.collect_dynamic("repeat_count", out);
+                for s in &rep.body.statements {
                     s.collect_dynamic(out);
                 }
             }
@@ -579,6 +677,19 @@ pub enum VarModifier {
     Assign(Vec<IrWordPart>),
     Error(Vec<IrWordPart>),
     Alt(Vec<IrWordPart>),
+}
+
+impl VarModifier {
+    /// Return the structured word parts of this modifier operand.
+    #[must_use]
+    pub fn parts(&self) -> &[IrWordPart] {
+        match self {
+            VarModifier::Default(parts)
+            | VarModifier::Assign(parts)
+            | VarModifier::Error(parts)
+            | VarModifier::Alt(parts) => parts,
+        }
+    }
 }
 
 /// I/O redirection attached to a command.

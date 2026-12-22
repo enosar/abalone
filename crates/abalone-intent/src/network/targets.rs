@@ -1,0 +1,308 @@
+//! Network target parsing, classification, and target collection.
+use std::net::IpAddr;
+use std::str::FromStr;
+
+use super::options::url_scheme_port;
+use super::push_unique;
+use crate::vocab::NetworkTargetKind;
+
+pub(super) const DNS_RECORD_TYPES: &[&str] = &[
+    "A", "AAAA", "AFSDB", "ANY", "CAA", "CNAME", "DNSKEY", "DS", "HINFO", "HTTPS", "MX", "NAPTR",
+    "NS", "NSEC", "NSEC3", "PTR", "RRSIG", "SOA", "SRV", "SVCB", "TLSA", "TXT", "TYPE33",
+];
+
+pub(super) const HOST_FIRST_TOOLS: &[&str] = &[
+    "ssh",
+    "mosh",
+    "telnet",
+    "ftp",
+    "lftp",
+    "nc",
+    "ncat",
+    "netcat",
+    "socat",
+    "ping",
+    "ping6",
+    "fping",
+    "traceroute",
+    "traceroute6",
+    "tracepath",
+    "mtr",
+    "whois",
+    "sftp",
+    "rcp",
+    "rlogin",
+    "rsh",
+    "nmap",
+    "masscan",
+    "rustscan",
+    "ssh-keyscan",
+];
+
+pub(super) const URL_TOOLS: &[&str] = &["curl", "wget", "http", "https", "xh", "aria2c"];
+pub(super) const TRANSFER_TOOLS: &[&str] = &["scp", "sftp", "rsync", "rclone"];
+
+pub(super) fn parse_ip_literal(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let without_zone = bracketed.split('%').next().unwrap_or(bracketed);
+    IpAddr::from_str(without_zone)
+        .ok()
+        .map(|addr| addr.to_string())
+}
+
+pub(super) fn is_domain_name(raw: &str) -> bool {
+    let name = raw.trim().trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 || name.starts_with('-') || name.ends_with('-') {
+        return false;
+    }
+    let mut has_alpha = false;
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        for ch in label.chars() {
+            if ch.is_ascii_alphabetic() {
+                has_alpha = true;
+            } else if !(ch.is_ascii_digit() || ch == '-') {
+                return false;
+            }
+        }
+    }
+    has_alpha
+}
+
+pub(super) fn parse_host_port(raw: &str) -> (String, Option<u16>) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (host.to_string(), port);
+        }
+    }
+    if parse_ip_literal(trimmed).is_some() {
+        return (trimmed.to_string(), None);
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if !host.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(p) = port.parse::<u16>() {
+                return (host.to_string(), Some(p));
+            }
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+// Split `host[:port][/path]` from a user-qualified destination, honoring
+// bracketed IPv6 hosts and scp-style `:/path` suffixes.
+pub(super) fn parse_user_host(raw: &str) -> (String, Option<u16>) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.split('/').next())
+                .and_then(|p| p.parse::<u16>().ok());
+            return (host.to_string(), port);
+        }
+    }
+    if parse_ip_literal(trimmed).is_some() {
+        return (trimmed.to_string(), None);
+    }
+    if let Some((host, rest)) = trimmed.split_once(':') {
+        let port = rest.split('/').next().and_then(|p| p.parse::<u16>().ok());
+        return (host.to_string(), port);
+    }
+    (
+        trimmed.split('/').next().unwrap_or(trimmed).to_string(),
+        None,
+    )
+}
+/// Split a URL with a valid leading scheme (`scheme://...`); embedded `://` in
+/// paths or queries is not treated as a scheme.
+pub(crate) fn split_url_scheme(raw: &str) -> Option<(&str, &str)> {
+    let index = raw.find("://")?;
+    let scheme = &raw[..index];
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some((scheme, &raw[index + 3..]))
+}
+
+pub(crate) fn has_url_scheme(raw: &str) -> bool {
+    split_url_scheme(raw).is_some()
+}
+
+pub(super) fn parse_url_host_port(raw: &str) -> Option<(String, Option<u16>)> {
+    let (_, rest) = split_url_scheme(raw)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_part = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    Some(parse_host_port(host_part))
+}
+
+pub(super) fn classify_host(host: &str) -> Option<(NetworkTargetKind, String)> {
+    let clean = host.trim_matches(['[', ']']);
+    if let Some(ip) = parse_ip_literal(clean) {
+        return Some((NetworkTargetKind::IpAddress, ip));
+    }
+    if is_domain_name(clean) {
+        return Some((
+            NetworkTargetKind::Domain,
+            clean.trim_end_matches('.').to_ascii_lowercase(),
+        ));
+    }
+    None
+}
+
+/// Return the host portion after userinfo within the authority/path prefix.
+pub(super) fn userinfo_authority(raw: &str) -> Option<&str> {
+    let end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
+    let prefix = &raw[..end];
+    let (user, host) = prefix.rsplit_once('@')?;
+    if user.is_empty() || host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Return true when `raw` has URL/scp-style userinfo before any path slash.
+pub(super) fn has_userinfo_prefix(raw: &str) -> bool {
+    !raw.starts_with('@') && userinfo_authority(raw).is_some()
+}
+
+/// Classify a raw network target value into a standardized target kind.
+#[must_use]
+pub fn classify_network_target(raw: &str) -> NetworkTargetKind {
+    let trimmed = raw.trim();
+    if has_url_scheme(trimmed) {
+        return NetworkTargetKind::Url;
+    }
+    let (host, _) = parse_host_port(trimmed);
+    if let Some((kind, _)) = classify_host(&host) {
+        return kind;
+    }
+    if trimmed.contains('@') {
+        return NetworkTargetKind::Host;
+    }
+    NetworkTargetKind::Host
+}
+
+pub(super) fn is_dns_record_type(arg: &str) -> bool {
+    DNS_RECORD_TYPES
+        .iter()
+        .any(|record| record.eq_ignore_ascii_case(arg))
+}
+
+pub(super) fn is_getent_database(arg: &str) -> bool {
+    matches!(
+        arg,
+        "hosts" | "passwd" | "group" | "services" | "protocols" | "networks" | "aliases" | "ethers"
+    )
+}
+
+pub(super) struct TargetCollector {
+    pub(super) targets: Vec<String>,
+    pub(super) domains: Vec<String>,
+    pub(super) ip_addresses: Vec<String>,
+    pub(super) ports: Vec<u16>,
+}
+
+impl TargetCollector {
+    pub(super) fn new() -> Self {
+        Self {
+            targets: Vec::new(),
+            domains: Vec::new(),
+            ip_addresses: Vec::new(),
+            ports: Vec::new(),
+        }
+    }
+
+    pub(super) fn add_host(&mut self, host: &str) {
+        if let Some((kind, value)) = classify_host(host) {
+            match kind {
+                NetworkTargetKind::IpAddress => push_unique(&mut self.ip_addresses, value),
+                NetworkTargetKind::Domain => push_unique(&mut self.domains, value),
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn add_target(&mut self, raw: &str) {
+        push_unique(&mut self.targets, raw.to_string());
+    }
+
+    pub(super) fn add_url(&mut self, raw: &str) {
+        if let Some((host, port)) = parse_url_host_port(raw) {
+            self.add_target(raw);
+            self.add_host(&host);
+            if let Some(port) = port {
+                push_unique(&mut self.ports, port);
+            } else if let Some(port) = url_scheme_port(raw) {
+                push_unique(&mut self.ports, port);
+            }
+        }
+    }
+
+    pub(super) fn add_user_host(&mut self, raw: &str) {
+        if let Some(authority) = userinfo_authority(raw) {
+            let (host, port) = parse_user_host(authority);
+            if classify_host(&host).is_some() {
+                self.add_target(raw);
+                self.add_host(&host);
+                if let Some(port) = port {
+                    push_unique(&mut self.ports, port);
+                }
+            }
+        }
+    }
+
+    pub(super) fn add_host_port(&mut self, raw: &str) {
+        let (host, port) = parse_host_port(raw);
+        if let Some(port) = port {
+            if classify_host(&host).is_some() {
+                self.add_target(raw);
+                self.add_host(&host);
+                push_unique(&mut self.ports, port);
+            }
+        }
+    }
+
+    pub(super) fn add_argument(&mut self, raw: &str) {
+        if has_url_scheme(raw) {
+            self.add_url(raw);
+        } else if has_userinfo_prefix(raw) {
+            self.add_user_host(raw);
+        } else if parse_ip_literal(raw).is_some() {
+            self.add_target(raw);
+            self.add_host(raw);
+        } else {
+            let end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
+            let authority = &raw[..end];
+            let (host, port) = parse_host_port(authority);
+            if let Some(port) = port {
+                if classify_host(&host).is_some() {
+                    self.add_target(raw);
+                    self.add_host(&host);
+                    push_unique(&mut self.ports, port);
+                }
+            } else if classify_host(authority).is_some() {
+                self.add_target(raw);
+                self.add_host(authority);
+            }
+        }
+    }
+}

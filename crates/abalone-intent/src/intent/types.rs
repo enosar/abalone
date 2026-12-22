@@ -1,0 +1,403 @@
+use std::collections::HashSet;
+
+use super::*;
+
+/// Layer 2 IR: Semantic intent representation lowered from Layer 1 syntax IR (`IrProgram`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentProgram {
+    pub dialect: ShellDialect,
+    pub hints: IntentHints,
+    pub intents: Vec<CommandIntent>,
+    pub has_pipes: bool,
+    pub has_conditionals: bool,
+    pub has_subshells: bool,
+    pub has_background: bool,
+}
+
+/// Standardized semantic intent kind for a lowered command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntentKind {
+    ReadFiles {
+        targets: Vec<String>,
+    },
+    WriteFiles {
+        targets: Vec<String>,
+        append: bool,
+    },
+    ModifyFiles {
+        targets: Vec<String>,
+        recursive: bool,
+    },
+    DeleteFiles {
+        targets: Vec<String>,
+        recursive: bool,
+        force: bool,
+    },
+    NetworkSend {
+        targets: Vec<String>,
+        domains: Vec<String>,
+        ip_addresses: Vec<String>,
+        ports: Vec<u16>,
+    },
+    NetworkReceive {
+        targets: Vec<String>,
+        domains: Vec<String>,
+        ip_addresses: Vec<String>,
+        ports: Vec<u16>,
+    },
+    DnsResolve {
+        domains: Vec<String>,
+        ip_addresses: Vec<String>,
+        ports: Vec<u16>,
+    },
+    NetworkListen {
+        ports: Vec<u16>,
+    },
+    ProcessControl {
+        targets: Vec<String>,
+        signal: Option<String>,
+    },
+    PrivilegeEscalation,
+    ArbitraryExec {
+        runner: String,
+    },
+    SystemInspect,
+    TextOutput,
+    ControlFlowCheck,
+    VariableAssignment,
+    ExternalCommand,
+}
+
+impl IntentKind {
+    /// Return the canonical snake_case name of this intent kind.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IntentKind::ReadFiles { .. } => "read_files",
+            IntentKind::WriteFiles { .. } => "write_files",
+            IntentKind::ModifyFiles { .. } => "modify_files",
+            IntentKind::DeleteFiles { .. } => "delete_files",
+            IntentKind::NetworkSend { .. } => "network_send",
+            IntentKind::NetworkReceive { .. } => "network_receive",
+            IntentKind::DnsResolve { .. } => "dns_resolve",
+            IntentKind::NetworkListen { .. } => "network_listen",
+            IntentKind::ProcessControl { .. } => "process_control",
+            IntentKind::PrivilegeEscalation => "privilege_escalation",
+            IntentKind::ArbitraryExec { .. } => "arbitrary_exec",
+            IntentKind::SystemInspect => "system_inspect",
+            IntentKind::TextOutput => "text_output",
+            IntentKind::ControlFlowCheck => "control_flow_check",
+            IntentKind::VariableAssignment => "variable_assignment",
+            IntentKind::ExternalCommand => "external_command",
+        }
+    }
+
+    /// Return the standardized verb for this intent kind.
+    #[must_use]
+    pub fn verb(&self) -> IntentVerb {
+        match self {
+            IntentKind::ReadFiles { .. } => IntentVerb::Read,
+            IntentKind::WriteFiles { .. } => IntentVerb::Write,
+            IntentKind::ModifyFiles { .. } => IntentVerb::Modify,
+            IntentKind::DeleteFiles { .. } => IntentVerb::Delete,
+            IntentKind::NetworkSend { .. } => IntentVerb::Send,
+            IntentKind::NetworkReceive { .. } => IntentVerb::Receive,
+            IntentKind::DnsResolve { .. } => IntentVerb::Resolve,
+            IntentKind::NetworkListen { .. } => IntentVerb::Listen,
+            IntentKind::ProcessControl { .. } => IntentVerb::Signal,
+            IntentKind::PrivilegeEscalation => IntentVerb::Elevate,
+            IntentKind::ArbitraryExec { .. } | IntentKind::ExternalCommand => IntentVerb::Execute,
+            IntentKind::SystemInspect => IntentVerb::Inspect,
+            IntentKind::TextOutput => IntentVerb::Output,
+            IntentKind::ControlFlowCheck => IntentVerb::Check,
+            IntentKind::VariableAssignment => IntentVerb::Assign,
+        }
+    }
+
+    /// Return the network operation carried by this intent kind, if any.
+    #[must_use]
+    pub fn network_operation(&self) -> Option<NetworkOperation> {
+        match self {
+            IntentKind::NetworkSend { .. } => Some(NetworkOperation::Send),
+            IntentKind::NetworkReceive { .. } => Some(NetworkOperation::Receive),
+            IntentKind::DnsResolve { .. } => Some(NetworkOperation::Resolve),
+            IntentKind::NetworkListen { .. } => Some(NetworkOperation::Listen),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectIntent {
+    pub fd: Option<u32>,
+    pub kind: RedirectKind,
+    pub target: String,
+    pub is_write: bool,
+    /// Network operation carried by special `/dev/tcp` or `/dev/udp` targets.
+    pub network_operation: Option<NetworkOperation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandIntent {
+    pub program: String,
+    pub family: CoreutilFamily,
+    /// Standardized intents with the primary intent first.
+    pub intents: Vec<IntentKind>,
+    /// Resolved environment flavor for this command.
+    pub flavor: EnvironmentFlavor,
+    /// Delegated command name for wrappers such as `busybox` and `env`.
+    pub delegated_program: Option<String>,
+    pub effects: Vec<Effect>,
+    pub flags: Vec<String>,
+    pub positional_args: Vec<String>,
+    pub env_keys: Vec<String>,
+    pub redirects: Vec<RedirectIntent>,
+    pub variables_used: Vec<String>,
+    pub has_command_sub: bool,
+    pub in_pipeline: bool,
+    pub in_conditional: bool,
+    pub in_subshell: bool,
+    pub in_background: bool,
+}
+
+impl CommandIntent {
+    /// Return the primary standardized intent, if any.
+    #[must_use]
+    pub fn primary_intent(&self) -> Option<&IntentKind> {
+        self.intents.first()
+    }
+
+    /// Return the primary intent name, defaulting to `external_command`.
+    #[must_use]
+    pub fn primary_intent_name(&self) -> &'static str {
+        self.primary_intent()
+            .map(IntentKind::as_str)
+            .unwrap_or("external_command")
+    }
+
+    /// Return deduplicated standardized intent names in primary-first order.
+    #[must_use]
+    pub fn intent_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for intent in &self.intents {
+            let name = intent.as_str();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// Return deduplicated standardized verbs in intent order.
+    #[must_use]
+    pub fn verbs(&self) -> Vec<IntentVerb> {
+        let mut verbs = Vec::new();
+        for intent in &self.intents {
+            let verb = intent.verb();
+            if !verbs.contains(&verb) {
+                verbs.push(verb);
+            }
+        }
+        verbs
+    }
+
+    /// Return deduplicated effect category names for this command.
+    #[must_use]
+    pub fn effect_categories(&self) -> Vec<&'static str> {
+        let mut cats = Vec::new();
+        for eff in &self.effects {
+            let c = eff.category();
+            if !cats.contains(&c) {
+                cats.push(c);
+            }
+        }
+        cats
+    }
+
+    /// Return all deduplicated file paths read, written, deleted, or modified.
+    #[must_use]
+    pub fn affected_paths(&self) -> Vec<String> {
+        let mut paths = Vec::new();
+        for eff in &self.effects {
+            match eff {
+                Effect::FileRead { paths: ps }
+                | Effect::FileWrite { paths: ps, .. }
+                | Effect::FileDelete { paths: ps, .. }
+                | Effect::FileMetadata { paths: ps } => {
+                    for p in ps {
+                        if !paths.contains(p) {
+                            paths.push(p.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        paths
+    }
+
+    /// Return all deduplicated network/bind port numbers targeted by this command.
+    #[must_use]
+    pub fn affected_ports(&self) -> Vec<u16> {
+        let mut ports = Vec::new();
+        let mut seen = HashSet::new();
+        for eff in &self.effects {
+            match eff {
+                Effect::Network { ports: ps, .. } | Effect::PortBind { ports: ps } => {
+                    for &p in ps {
+                        if seen.insert(p) {
+                            ports.push(p);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ports
+    }
+
+    /// Return all deduplicated raw network host or URL targets for this command.
+    #[must_use]
+    pub fn network_targets(&self) -> Vec<String> {
+        let mut targets = Vec::new();
+        for eff in &self.effects {
+            if let Effect::Network { targets: ts, .. } = eff {
+                for t in ts {
+                    if !targets.contains(t) {
+                        targets.push(t.clone());
+                    }
+                }
+            }
+        }
+        targets
+    }
+
+    /// Return deduplicated DNS domain names associated with network effects.
+    #[must_use]
+    pub fn network_domains(&self) -> Vec<String> {
+        let mut domains = Vec::new();
+        for eff in &self.effects {
+            if let Effect::Network { domains: ds, .. } = eff {
+                for d in ds {
+                    if !domains.contains(d) {
+                        domains.push(d.clone());
+                    }
+                }
+            }
+        }
+        domains
+    }
+
+    /// Return deduplicated IP addresses associated with network effects.
+    #[must_use]
+    pub fn network_ip_addresses(&self) -> Vec<String> {
+        let mut ips = Vec::new();
+        for eff in &self.effects {
+            if let Effect::Network {
+                ip_addresses: addrs,
+                ..
+            } = eff
+            {
+                for addr in addrs {
+                    if !ips.contains(addr) {
+                        ips.push(addr.clone());
+                    }
+                }
+            }
+        }
+        ips
+    }
+
+    /// Return deduplicated standardized network operations for this command.
+    #[must_use]
+    pub fn network_operations(&self) -> Vec<NetworkOperation> {
+        let mut ops = Vec::new();
+        for eff in &self.effects {
+            if let Effect::Network {
+                operations: eff_ops,
+                ..
+            } = eff
+            {
+                for &op in eff_ops {
+                    if !ops.contains(&op) {
+                        ops.push(op);
+                    }
+                }
+            }
+        }
+        ops
+    }
+
+    /// Returns `true` if this command has any network effect.
+    #[must_use]
+    pub fn has_network_effect(&self) -> bool {
+        self.effects
+            .iter()
+            .any(|e| matches!(e, Effect::Network { .. }))
+    }
+
+    /// Returns `true` if this command writes or appends to files.
+    #[must_use]
+    pub fn has_file_write(&self) -> bool {
+        self.effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::FileWrite { .. }))
+    }
+
+    /// Returns `true` if this command deletes files.
+    #[must_use]
+    pub fn has_file_delete(&self) -> bool {
+        self.effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::FileDelete { .. }))
+    }
+
+    /// Returns `true` if this command binds a local network port.
+    #[must_use]
+    pub fn has_port_bind(&self) -> bool {
+        self.effects
+            .iter()
+            .any(|e| matches!(e, Effect::PortBind { .. }))
+    }
+
+    /// Returns `true` if this command performs a DNS resolution.
+    #[must_use]
+    pub fn has_dns_resolve(&self) -> bool {
+        self.network_operations()
+            .contains(&NetworkOperation::Resolve)
+    }
+
+    /// Returns `true` if this command sends network data.
+    #[must_use]
+    pub fn has_network_send(&self) -> bool {
+        self.network_operations().contains(&NetworkOperation::Send)
+    }
+
+    /// Returns `true` if this command receives network data.
+    #[must_use]
+    pub fn has_network_receive(&self) -> bool {
+        self.network_operations()
+            .contains(&NetworkOperation::Receive)
+    }
+
+    /// Returns `true` if this command listens for incoming network connections.
+    #[must_use]
+    pub fn has_network_listen(&self) -> bool {
+        self.network_operations()
+            .contains(&NetworkOperation::Listen)
+    }
+
+    /// Return human-readable descriptions of all actions this command will take.
+    #[must_use]
+    pub fn describe_actions(&self) -> Vec<String> {
+        let mut actions: Vec<String> = self.effects.iter().map(Effect::describe).collect();
+        if actions.is_empty() {
+            actions.push(format!(
+                "run `{}` ({})",
+                self.program,
+                self.primary_intent_name()
+            ));
+        }
+        actions
+    }
+}

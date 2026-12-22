@@ -1,6 +1,12 @@
+use abalone::catalog::{
+    lookup_catalog_entry, lookup_catalog_entry_with_flavor, BSD_COREUTILS, BUSYBOX_APPLETS,
+    GNU_COREUTILS, SHELL_ASH_BUILTINS, SHELL_BASH_BUILTINS, SHELL_BUILTINS, SHELL_SH_BUILTINS,
+    SHELL_ZSH_BUILTINS, TOP_150_COMMANDS,
+};
 use abalone::{
-    lower_to_intent, parse_script, Abalone, CoreutilFamily, IntentKind, IrProgram, ShellDialect,
-    ValidationSpec, IR_VERSION,
+    classify_network_target, lower_to_intent, lower_to_intent_with_hints, parse_script, Abalone,
+    CoreutilFamily, EnvironmentFlavor, IntentHints, IntentKind, IntentVerb, IrProgram, IrStatement,
+    NetworkOperation, NetworkTargetKind, ShellDialect, ValidationSpec, IR_VERSION,
 };
 
 #[test]
@@ -77,17 +83,17 @@ fn parses_two_ir_layers_for_gnu_bsd_coreutils_and_flags() {
     assert_eq!(intent.intents[0].family, CoreutilFamily::GnuCoreutils);
     assert!(intent.intents[0].flags.contains(&"--binary".to_string()));
     assert!(intent.intents[0].flags.contains(&"-z".to_string()));
-    assert!(matches!(
-        intent.intents[0].kind,
-        IntentKind::ReadFiles { .. }
-    ));
+    assert!(intent.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ReadFiles { .. })));
 
     assert_eq!(intent.intents[1].program, "md5");
     assert_eq!(intent.intents[1].family, CoreutilFamily::BsdCoreutils);
-    assert!(matches!(
-        intent.intents[1].kind,
-        IntentKind::ReadFiles { .. }
-    ));
+    assert!(intent.intents[1]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ReadFiles { .. })));
 }
 
 #[test]
@@ -208,10 +214,10 @@ fn cedar_detects_find_exec_as_arbitrary_exec_intent() {
         .check("find . -exec rm {} ;", ShellDialect::Sh)
         .unwrap();
     assert!(!res.allowed);
-    assert!(matches!(
-        res.intent_ir.intents[0].kind,
-        IntentKind::ArbitraryExec { .. }
-    ));
+    assert!(res.intent_ir.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. })));
 }
 
 #[test]
@@ -450,4 +456,459 @@ fn parser_and_checker_never_panic_on_arbitrary_ascii() {
             let _ = permissive.check(&s, dialect);
         }
     }
+}
+
+#[test]
+fn standardized_file_and_network_intents_attach_argument_meaning() {
+    let lower = |script: &str, dialect: ShellDialect| {
+        let syntax = parse_script(script, dialect).unwrap();
+        lower_to_intent(&syntax, dialect)
+    };
+
+    let cp = lower("cp src.txt dst.txt", ShellDialect::Sh);
+    let cp_cmd = &cp.intents[0];
+    assert!(matches!(
+        cp_cmd.intents.first(),
+        Some(IntentKind::WriteFiles { .. })
+    ));
+    assert!(cp_cmd.intents.iter().any(|kind| matches!(
+        kind,
+        IntentKind::ReadFiles { targets } if targets.contains(&"src.txt".to_string())
+    )));
+    assert!(cp_cmd.intents.iter().any(|kind| matches!(
+        kind,
+        IntentKind::WriteFiles { targets, .. } if targets.contains(&"dst.txt".to_string())
+    )));
+
+    let chmod = lower("chmod 600 file.txt", ShellDialect::Sh);
+    let chmod_kind = &chmod.intents[0].intents[0];
+    assert!(matches!(
+        chmod_kind,
+        IntentKind::ModifyFiles { targets, .. } if targets.contains(&"file.txt".to_string())
+    ));
+    assert_eq!(chmod_kind.verb(), IntentVerb::Modify);
+    assert_eq!(chmod_kind.as_str(), "modify_files");
+
+    let dig = lower("dig example.com MX @9.9.9.9", ShellDialect::Sh);
+    let dig_cmd = &dig.intents[0];
+    assert!(matches!(dig_cmd.intents[0], IntentKind::DnsResolve { .. }));
+    assert!(dig_cmd
+        .network_domains()
+        .contains(&"example.com".to_string()));
+    assert!(!dig_cmd.network_domains().contains(&"MX".to_string()));
+    assert!(dig_cmd
+        .network_ip_addresses()
+        .contains(&"9.9.9.9".to_string()));
+    assert!(dig_cmd
+        .network_operations()
+        .contains(&NetworkOperation::Resolve));
+    assert!(dig_cmd.affected_ports().contains(&53));
+
+    let curl = lower("curl https://api.example.com:8443/path", ShellDialect::Bash);
+    let curl_cmd = &curl.intents[0];
+    assert!(curl_cmd.has_network_send());
+    assert!(curl_cmd.has_network_receive());
+    assert!(curl_cmd
+        .network_domains()
+        .contains(&"api.example.com".to_string()));
+    assert!(curl_cmd.affected_ports().contains(&8443));
+
+    let ip_curl = lower("curl http://192.0.2.10:8080/x", ShellDialect::Bash);
+    assert!(ip_curl.intents[0]
+        .network_ip_addresses()
+        .contains(&"192.0.2.10".to_string()));
+    assert!(ip_curl.intents[0].affected_ports().contains(&8080));
+
+    let ssh = lower("ssh user@prod uname -a", ShellDialect::Bash);
+    assert!(ssh.intents[0]
+        .network_targets()
+        .contains(&"user@prod".to_string()));
+    assert!(ssh.intents[0]
+        .network_domains()
+        .contains(&"prod".to_string()));
+    assert!(ssh.intents[0].affected_ports().contains(&22));
+    assert!(ssh.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. })));
+
+    let ping = lower("ping 2001:db8::1", ShellDialect::Bash);
+    assert!(ping.intents[0]
+        .network_ip_addresses()
+        .contains(&"2001:db8::1".to_string()));
+    assert!(ping.intents[0].has_network_send());
+    assert!(ping.intents[0].has_network_receive());
+
+    let nc = lower("nc -l -p 8080", ShellDialect::Sh);
+    assert!(nc.intents[0].has_network_listen());
+    assert!(nc.intents[0].has_port_bind());
+    assert!(nc.intents[0].affected_ports().contains(&8080));
+
+    let tcpdump = lower("tcpdump -i eth0", ShellDialect::Sh);
+    assert!(tcpdump.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::NetworkReceive { .. })));
+    assert!(tcpdump.intents[0].has_network_receive());
+
+    let git_status = lower("git status", ShellDialect::Sh);
+    assert!(git_status.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ReadFiles { .. })));
+    let git_clone = lower("git clone https://example.com/repo.git", ShellDialect::Sh);
+    assert!(git_clone.intents[0].has_network_send());
+    assert!(git_clone.intents[0]
+        .network_domains()
+        .contains(&"example.com".to_string()));
+    assert!(git_clone.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::WriteFiles { .. })));
+    assert!(git_clone.intents[0].has_file_write());
+
+    let sed = lower("sed -i 's/a/b/' file.txt", ShellDialect::Sh);
+    assert!(sed.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::WriteFiles { .. })));
+
+    let redirect = lower("echo hi > out.txt", ShellDialect::Sh);
+    assert_eq!(redirect.intents[0].primary_intent_name(), "write_files");
+    assert!(redirect.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::TextOutput)));
+
+    assert_eq!(
+        classify_network_target("https://example.com/x"),
+        NetworkTargetKind::Url
+    );
+    assert_eq!(
+        classify_network_target("192.0.2.1"),
+        NetworkTargetKind::IpAddress
+    );
+    assert_eq!(
+        classify_network_target("example.com"),
+        NetworkTargetKind::Domain
+    );
+}
+
+#[test]
+fn environment_flavor_hints_select_catalog_flavor_and_reach_cedar_context() {
+    let gnu = lookup_catalog_entry_with_flavor("ls", EnvironmentFlavor::Gnu).unwrap();
+    let bsd = lookup_catalog_entry_with_flavor("ls", EnvironmentFlavor::Bsd).unwrap();
+    let busy = lookup_catalog_entry_with_flavor("ls", EnvironmentFlavor::BusyBox).unwrap();
+    assert_eq!(gnu.flavor, EnvironmentFlavor::Gnu);
+    assert_eq!(bsd.flavor, EnvironmentFlavor::Bsd);
+    assert_eq!(busy.flavor, EnvironmentFlavor::BusyBox);
+    assert_eq!(gnu.family, CoreutilFamily::SharedCoreutils);
+
+    let syntax = parse_script("ls -la", ShellDialect::Bash).unwrap();
+    let default = lower_to_intent(&syntax, ShellDialect::Bash);
+    assert_eq!(default.hints.flavor, EnvironmentFlavor::Auto);
+    assert_eq!(default.intents[0].flavor, EnvironmentFlavor::Gnu);
+
+    let hints = IntentHints::new().with_flavor(EnvironmentFlavor::Bsd);
+    let bsd_ir = lower_to_intent_with_hints(&syntax, ShellDialect::Bash, hints);
+    assert_eq!(bsd_ir.hints.flavor, EnvironmentFlavor::Bsd);
+    assert_eq!(bsd_ir.intents[0].flavor, EnvironmentFlavor::Bsd);
+
+    let busy_ir = lower_to_intent_with_hints(
+        &syntax,
+        ShellDialect::Bash,
+        IntentHints::new().with_flavor(EnvironmentFlavor::BusyBox),
+    );
+    assert_eq!(busy_ir.intents[0].flavor, EnvironmentFlavor::BusyBox);
+    assert_eq!(busy_ir.intents[0].family, CoreutilFamily::SharedCoreutils);
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.intent == "read_files" &&
+            context.flavor == "bsd" &&
+            context.environment_flavor == "bsd"
+        };
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+    assert!(
+        engine
+            .check_with_hints(
+                "ls -la",
+                ShellDialect::Bash,
+                IntentHints::new().with_flavor(EnvironmentFlavor::Bsd)
+            )
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !engine
+            .check_with_hints(
+                "ls -la",
+                ShellDialect::Bash,
+                IntentHints::new().with_flavor(EnvironmentFlavor::Gnu)
+            )
+            .unwrap()
+            .allowed
+    );
+}
+
+#[test]
+fn catalog_inventories_cover_coreutils_busybox_builtins_and_top150() {
+    assert_eq!(GNU_COREUTILS.len(), 107);
+    assert_eq!(BSD_COREUTILS.len(), 321);
+    assert_eq!(BUSYBOX_APPLETS.len(), 307);
+    assert_eq!(SHELL_BUILTINS.len(), 119);
+    assert_eq!(TOP_150_COMMANDS.len(), 150);
+
+    for name in GNU_COREUTILS
+        .iter()
+        .chain(BSD_COREUTILS.iter())
+        .chain(BUSYBOX_APPLETS.iter())
+        .chain(SHELL_BUILTINS.iter())
+        .chain(TOP_150_COMMANDS.iter())
+    {
+        let entry = lookup_catalog_entry(name)
+            .unwrap_or_else(|| panic!("catalog missing source command `{name}`"));
+        assert!(!entry.intents.is_empty(), "no intents for `{name}`");
+        assert!(
+            !entry.common_flags.is_empty(),
+            "no common flags for `{name}`"
+        );
+    }
+
+    assert!(GNU_COREUTILS.contains(&"sha256sum"));
+    assert!(BSD_COREUTILS.contains(&"chflags"));
+    assert!(BUSYBOX_APPLETS.contains(&"ash"));
+    assert!(SHELL_SH_BUILTINS.contains(&"trap"));
+    assert!(SHELL_BASH_BUILTINS.contains(&"mapfile"));
+    assert!(SHELL_ZSH_BUILTINS.contains(&"print"));
+    assert!(SHELL_ASH_BUILTINS.contains(&"local"));
+    assert!(TOP_150_COMMANDS.contains(&"nc"));
+    assert!(TOP_150_COMMANDS.contains(&"git"));
+    assert!(TOP_150_COMMANDS.contains(&"tcpdump"));
+
+    assert_eq!(
+        lookup_catalog_entry("nc").unwrap().family,
+        CoreutilFamily::BsdCoreutils
+    );
+    assert_eq!(
+        lookup_catalog_entry("ash").unwrap().family,
+        CoreutilFamily::BusyBox
+    );
+    assert_eq!(
+        lookup_catalog_entry("git").unwrap().family,
+        CoreutilFamily::External
+    );
+    assert_eq!(
+        lookup_catalog_entry("echo").unwrap().family,
+        CoreutilFamily::ShellBuiltin
+    );
+}
+
+fn statement_contains(program: &IrProgram, predicate: &dyn Fn(&IrStatement) -> bool) -> bool {
+    program
+        .statements
+        .iter()
+        .any(|stmt| statement_contains_single(stmt, predicate))
+}
+
+fn statement_contains_single(stmt: &IrStatement, predicate: &dyn Fn(&IrStatement) -> bool) -> bool {
+    if predicate(stmt) {
+        return true;
+    }
+    match stmt {
+        IrStatement::List(list) => {
+            pipeline_contains(&list.first, predicate)
+                || list
+                    .rest
+                    .iter()
+                    .any(|(_, pipeline)| pipeline_contains(pipeline, predicate))
+        }
+        IrStatement::If(ir_if) => {
+            ir_if.branches.iter().any(|(cond, body)| {
+                statement_contains(cond, predicate) || statement_contains(body, predicate)
+            }) || ir_if
+                .else_branch
+                .as_ref()
+                .is_some_and(|body| statement_contains(body, predicate))
+        }
+        IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
+            statement_contains(&ir_for.body, predicate)
+        }
+        IrStatement::While(lp) | IrStatement::Until(lp) => {
+            statement_contains(&lp.condition, predicate) || statement_contains(&lp.body, predicate)
+        }
+        IrStatement::Repeat(rep) => statement_contains(&rep.body, predicate),
+        IrStatement::Case(ir_case) => ir_case
+            .arms
+            .iter()
+            .any(|arm| statement_contains(&arm.body, predicate)),
+        IrStatement::Function(func) => statement_contains_single(&func.body, predicate),
+        IrStatement::Subshell(prog) | IrStatement::BraceGroup(prog) => {
+            statement_contains(prog, predicate)
+        }
+        IrStatement::Arithmetic(_) | IrStatement::ExtendedTest(_) => false,
+    }
+}
+
+fn pipeline_contains(
+    pipeline: &abalone::IrPipeline,
+    predicate: &dyn Fn(&IrStatement) -> bool,
+) -> bool {
+    pipeline.elements.iter().any(|element| match element {
+        abalone::IrPipelineElement::Compound { stmt, .. } => {
+            statement_contains_single(stmt, predicate)
+        }
+        abalone::IrPipelineElement::Command(_) => false,
+    })
+}
+
+#[test]
+fn layer1_parses_full_syntax_tree_for_sh_bash_zsh_and_ash() {
+    let base_script = r#"
+        NAME=world
+        greet() { echo "hello $NAME"; }
+        if [ -n "$NAME" ]; then cat "$NAME"; elif false; then :; else echo no; fi
+        for item in a b; do echo "$item"; done
+        while false; do :; done
+        until true; do :; done
+        case "$NAME" in world) echo hi ;; *) echo no ;; esac
+        (echo sub)
+        { echo brace; }
+        echo "$(uname)" `hostname`
+        cat <<EOF
+hello
+EOF
+    "#;
+
+    for dialect in [
+        ShellDialect::Sh,
+        ShellDialect::Bash,
+        ShellDialect::Zsh,
+        ShellDialect::Ash,
+        ShellDialect::Dash,
+    ] {
+        let ir = parse_script(base_script, dialect)
+            .unwrap_or_else(|err| panic!("{dialect} failed to parse: {err}"));
+        assert!(!ir.statements.is_empty(), "{dialect} produced empty IR");
+        assert!(
+            statement_contains(&ir, &|stmt| matches!(stmt, IrStatement::Function(_))),
+            "{dialect} missing function statement"
+        );
+        assert!(
+            statement_contains(&ir, &|stmt| matches!(stmt, IrStatement::If(_))),
+            "{dialect} missing if statement"
+        );
+        assert!(
+            statement_contains(&ir, &|stmt| matches!(stmt, IrStatement::For(_))),
+            "{dialect} missing for statement"
+        );
+        assert!(
+            statement_contains(&ir, &|stmt| matches!(stmt, IrStatement::While(_))),
+            "{dialect} missing while statement"
+        );
+        assert!(
+            statement_contains(&ir, &|stmt| matches!(stmt, IrStatement::Until(_))),
+            "{dialect} missing until statement"
+        );
+        assert!(
+            statement_contains(&ir, &|stmt| matches!(stmt, IrStatement::Case(_))),
+            "{dialect} missing case statement"
+        );
+        assert!(
+            statement_contains(&ir, &|stmt| matches!(stmt, IrStatement::Subshell(_))),
+            "{dialect} missing subshell statement"
+        );
+        assert!(
+            statement_contains(&ir, &|stmt| matches!(stmt, IrStatement::BraceGroup(_))),
+            "{dialect} missing brace group"
+        );
+        let json = ir.canonical_serialize();
+        let roundtrip = IrProgram::from_canonical_json(&json).unwrap();
+        assert_eq!(ir, roundtrip);
+    }
+
+    // Bash/Zsh-only extensions and Zsh-only repeat loops.
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        let ext = "function f() { [[ -f x ]] && (( count += 1 )); }\n\
+                   select pick in a b; do echo \"$pick\"; done\n\
+                   cat <<< hi\n\
+                   cat <(printf hi)";
+        let ir = parse_script(ext, dialect).unwrap();
+        assert!(statement_contains(&ir, &|stmt| matches!(
+            stmt,
+            IrStatement::Function(_)
+        )));
+        assert!(statement_contains(&ir, &|stmt| matches!(
+            stmt,
+            IrStatement::Select(_)
+        )));
+        if dialect == ShellDialect::Bash {
+            assert!(parse_script("repeat 3 do echo hi; done", dialect).is_err());
+        }
+    }
+
+    for dialect in [ShellDialect::Sh, ShellDialect::Ash, ShellDialect::Dash] {
+        for unsupported in [
+            "function f { echo hi; }",
+            "[[ -f x ]]",
+            "cat <<< hi",
+            "cat <(echo hi)",
+            "select x in a b; do echo \"$x\"; done",
+            "repeat 3 do echo hi; done",
+        ] {
+            assert!(
+                parse_script(unsupported, dialect).is_err(),
+                "{dialect} should reject `{unsupported}`"
+            );
+        }
+        // In POSIX shells `(( ... ))` is two nested subshells, not an arithmetic command.
+        let nested = parse_script("(( x += 1 ))", dialect).unwrap();
+        assert!(!statement_contains(&nested, &|stmt| matches!(
+            stmt,
+            IrStatement::Arithmetic(_)
+        )));
+        assert!(statement_contains(&nested, &|stmt| matches!(
+            stmt,
+            IrStatement::Subshell(_)
+        )));
+    }
+
+    let repeat = parse_script("repeat 3 do echo hi; done", ShellDialect::Zsh).unwrap();
+    assert!(statement_contains(&repeat, &|stmt| matches!(
+        stmt,
+        IrStatement::Repeat(_)
+    )));
+    assert!(parse_script("repeat 3 do echo hi; done", ShellDialect::Bash).is_err());
+}
+
+#[test]
+fn shell_dialect_supports_flavor_feature_matrix() {
+    for dialect in [ShellDialect::Sh, ShellDialect::Ash, ShellDialect::Dash] {
+        assert!(dialect.supports_posix_functions());
+        assert!(dialect.supports_variables());
+        assert!(dialect.supports_conditionals());
+        assert!(dialect.supports_loops());
+        assert!(!dialect.supports_function_keyword());
+        assert!(!dialect.supports_extended_test());
+        assert!(!dialect.supports_arithmetic_commands());
+        assert!(!dialect.supports_process_substitution());
+        assert!(!dialect.supports_here_strings());
+        assert!(!dialect.supports_select());
+        assert!(!dialect.supports_repeat());
+    }
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        assert!(dialect.supports_posix_functions());
+        assert!(dialect.supports_variables());
+        assert!(dialect.supports_conditionals());
+        assert!(dialect.supports_loops());
+        assert!(dialect.supports_function_keyword());
+        assert!(dialect.supports_extended_test());
+        assert!(dialect.supports_arithmetic_commands());
+        assert!(dialect.supports_process_substitution());
+        assert!(dialect.supports_here_strings());
+        assert!(dialect.supports_select());
+    }
+    assert!(!ShellDialect::Bash.supports_repeat());
+    assert!(ShellDialect::Zsh.supports_repeat());
 }

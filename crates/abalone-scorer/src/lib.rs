@@ -1,6 +1,6 @@
 //! Deterministic risk scoring for `abalone` Intent IR.
 
-use abalone_intent::coreutils::classify_command;
+use abalone_intent::coreutils::{classify_command, CoreutilFamily};
 use abalone_intent::intent::{CommandIntent, IntentKind, IntentProgram};
 
 /// Qualitative risk tier corresponding to a 0–99 numeric score.
@@ -96,12 +96,12 @@ pub fn score_intent_program(intent_prog: &IntentProgram) -> RiskScore {
         }
     }
 
-    total += max_cmd_risk;
+    total = total.saturating_add(max_cmd_risk).min(99);
 
     // Multi-command complexity penalty
     if intent_prog.intents.len() > 1 {
         let extra = ((intent_prog.intents.len() - 1) * 3).min(15) as u8;
-        total += u16::from(extra);
+        total = total.saturating_add(u16::from(extra)).min(99);
         factors.push(RiskFactor {
             category: "complexity".to_string(),
             points: extra,
@@ -110,7 +110,7 @@ pub fn score_intent_program(intent_prog: &IntentProgram) -> RiskScore {
     }
 
     if intent_prog.has_pipes {
-        total += 5;
+        total = total.saturating_add(5).min(99);
         factors.push(RiskFactor {
             category: "pipe".to_string(),
             points: 5,
@@ -119,7 +119,7 @@ pub fn score_intent_program(intent_prog: &IntentProgram) -> RiskScore {
     }
 
     if intent_prog.has_conditionals {
-        total += 5;
+        total = total.saturating_add(5).min(99);
         factors.push(RiskFactor {
             category: "conditional".to_string(),
             points: 5,
@@ -128,7 +128,7 @@ pub fn score_intent_program(intent_prog: &IntentProgram) -> RiskScore {
     }
 
     if intent_prog.has_subshells {
-        total += 10;
+        total = total.saturating_add(10).min(99);
         factors.push(RiskFactor {
             category: "subshell".to_string(),
             points: 10,
@@ -137,7 +137,7 @@ pub fn score_intent_program(intent_prog: &IntentProgram) -> RiskScore {
     }
 
     if intent_prog.has_background {
-        total += 15;
+        total = total.saturating_add(15).min(99);
         factors.push(RiskFactor {
             category: "background".to_string(),
             points: 15,
@@ -155,65 +155,92 @@ pub fn score_intent_program(intent_prog: &IntentProgram) -> RiskScore {
 
 // Compute the risk contribution (0..=99) for a single lowered command intent.
 fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -> u16 {
-    let profile = classify_command(&intent.program);
+    let scoring_program = intent
+        .delegated_program
+        .as_deref()
+        .unwrap_or(&intent.program);
+    let profile = if intent.family == CoreutilFamily::ShellBuiltin
+        && intent.delegated_program.is_none()
+        && matches!(intent.program.as_str(), ":assign" | ":redirect")
+    {
+        abalone_intent::coreutils::CommandProfile {
+            family: CoreutilFamily::ShellBuiltin,
+            base_risk: 2,
+            dangerous_flags: &[],
+        }
+    } else {
+        classify_command(scoring_program)
+    };
     let mut risk = u16::from(profile.base_risk);
 
+    let program_label = if intent.delegated_program.is_some() {
+        format!("{} -> {scoring_program}", intent.program)
+    } else {
+        intent.program.clone()
+    };
     factors.push(RiskFactor {
         category: "command".to_string(),
         points: profile.base_risk,
         reason: format!(
-            "`{}` ({}, intent: {})",
-            intent.program,
+            "`{program_label}` ({}, intent: {})",
             intent.family.as_str(),
-            intent.kind.as_str()
+            intent.primary_intent_name()
         ),
     });
 
     // Intent-specific escalations
-    match &intent.kind {
-        IntentKind::DeleteFiles {
-            recursive, force, ..
-        } => {
-            if *recursive {
-                risk += 15;
-                factors.push(RiskFactor {
-                    category: "flag".to_string(),
-                    points: 15,
-                    reason: format!("recursive deletion in `{}`", intent.program),
-                });
+    let mut delete_escalated = false;
+    let mut exec_escalated = false;
+    let mut privilege_escalated = false;
+    for kind in &intent.intents {
+        match kind {
+            IntentKind::DeleteFiles {
+                recursive, force, ..
+            } if !delete_escalated => {
+                if *recursive {
+                    risk = risk.saturating_add(15).min(99);
+                    factors.push(RiskFactor {
+                        category: "flag".to_string(),
+                        points: 15,
+                        reason: format!("recursive deletion in `{}`", intent.program),
+                    });
+                }
+                if *force {
+                    risk = risk.saturating_add(10).min(99);
+                    factors.push(RiskFactor {
+                        category: "flag".to_string(),
+                        points: 10,
+                        reason: format!("forced deletion in `{}`", intent.program),
+                    });
+                }
+                delete_escalated = true;
             }
-            if *force {
-                risk += 10;
+            IntentKind::ArbitraryExec { runner } if !exec_escalated => {
+                risk = risk.saturating_add(25).min(99);
                 factors.push(RiskFactor {
-                    category: "flag".to_string(),
+                    category: "arbitrary_exec".to_string(),
+                    points: 25,
+                    reason: format!("arbitrary command execution via `{runner}`"),
+                });
+                exec_escalated = true;
+            }
+            IntentKind::PrivilegeEscalation if !privilege_escalated => {
+                risk = risk.saturating_add(10).min(99);
+                factors.push(RiskFactor {
+                    category: "privilege".to_string(),
                     points: 10,
-                    reason: format!("forced deletion in `{}`", intent.program),
+                    reason: format!("privilege escalation via `{}`", intent.program),
                 });
+                privilege_escalated = true;
             }
+            _ => {}
         }
-        IntentKind::ArbitraryExec { runner } => {
-            risk += 25;
-            factors.push(RiskFactor {
-                category: "arbitrary_exec".to_string(),
-                points: 25,
-                reason: format!("arbitrary command execution via `{runner}`"),
-            });
-        }
-        IntentKind::PrivilegeEscalation => {
-            risk += 10;
-            factors.push(RiskFactor {
-                category: "privilege".to_string(),
-                points: 10,
-                reason: format!("privilege escalation via `{}`", intent.program),
-            });
-        }
-        _ => {}
     }
 
     // Dangerous flag check from coreutils profile
     for flag in &intent.flags {
         if profile.dangerous_flags.contains(&flag.as_str()) {
-            risk += 8;
+            risk = risk.saturating_add(8).min(99);
             factors.push(RiskFactor {
                 category: "dangerous_flag".to_string(),
                 points: 8,
@@ -224,7 +251,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
 
     // Variables & command substitutions
     if !intent.variables_used.is_empty() {
-        risk += 8;
+        risk = risk.saturating_add(8).min(99);
         factors.push(RiskFactor {
             category: "variable".to_string(),
             points: 8,
@@ -233,7 +260,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
     }
 
     if intent.has_command_sub {
-        risk += 25;
+        risk = risk.saturating_add(25).min(99);
         factors.push(RiskFactor {
             category: "command_substitution".to_string(),
             points: 25,
@@ -243,7 +270,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
 
     // Network & port-binding effects
     if intent.has_network_effect() {
-        risk += 10;
+        risk = risk.saturating_add(10).min(99);
         factors.push(RiskFactor {
             category: "network".to_string(),
             points: 10,
@@ -252,7 +279,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
     }
 
     if intent.has_port_bind() {
-        risk += 15;
+        risk = risk.saturating_add(15).min(99);
         factors.push(RiskFactor {
             category: "port_bind".to_string(),
             points: 15,
@@ -262,7 +289,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
 
     // Write redirects
     if intent.redirects.iter().any(|r| r.is_write) {
-        risk += 12;
+        risk = risk.saturating_add(12).min(99);
         factors.push(RiskFactor {
             category: "redirect_write".to_string(),
             points: 12,

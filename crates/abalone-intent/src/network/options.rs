@@ -1,0 +1,577 @@
+//! Command option scanning and scheme defaults for network analysis.
+
+pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
+    match name {
+        "curl" => &[
+            "-o",
+            "--output",
+            "-d",
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "--data-urlencode",
+            "--data-ascii",
+            "-H",
+            "--header",
+            "-u",
+            "--user",
+            "-U",
+            "--proxy-user",
+            "--proxy-pass",
+            "--proxy-password",
+            "--proxy-tlsuser",
+            "--proxy-tlspassword",
+            "--oauth2-bearer",
+            "--netrc-file",
+            "--libcurl",
+            "--hsts",
+            "--alt-svc",
+            "-X",
+            "--request",
+            "-A",
+            "--user-agent",
+            "-e",
+            "--referer",
+            "-b",
+            "--cookie",
+            "-c",
+            "--cookie-jar",
+            "-F",
+            "--form",
+            "--form-string",
+            "-T",
+            "--upload-file",
+            "-x",
+            "--proxy",
+            "--preproxy",
+            "-K",
+            "--config",
+            "-m",
+            "--max-time",
+            "-w",
+            "--write-out",
+            "-r",
+            "--range",
+            "-E",
+            "--cert",
+            "--cert-type",
+            "--key",
+            "--key-type",
+            "--pass",
+            "--cacert",
+            "--capath",
+            "-C",
+            "--continue-at",
+            "-D",
+            "--dump-header",
+            "-Q",
+            "--quote",
+            "-t",
+            "--telnet-option",
+            "-Y",
+            "--speed-limit",
+            "-y",
+            "--speed-time",
+            "-z",
+            "--time-cond",
+            "-P",
+            "--ftp-port",
+            "--url",
+            "--resolve",
+            "--connect-to",
+            "--connect-timeout",
+            "--max-redirs",
+            "--max-filesize",
+            "--retry",
+            "--retry-delay",
+            "--retry-max-time",
+            "--limit-rate",
+            "--local-port",
+            "--interface",
+            "--dns-servers",
+            "--doh-url",
+            "--unix-socket",
+            "--abstract-unix-socket",
+            "--ciphers",
+            "--tls-max",
+            "--pinnedpubkey",
+            "--pubkey",
+            "--engine",
+            "--proxy-cacert",
+            "--proxy-cert",
+            "--proxy-key",
+            "--proxy-header",
+            "--socks4",
+            "--socks4a",
+            "--socks5",
+            "--socks5-hostname",
+            "--socks5-gssapi-service",
+            "--aws-sigv4",
+            "--login-options",
+            "--mail-auth",
+            "--mail-from",
+            "--mail-rcpt",
+            "--ftp-account",
+            "--ftp-alternative-to-user",
+            "--ftp-method",
+            "--hostpubmd5",
+            "--hostpubsha256",
+            "--krb",
+            "--delegation",
+            "--service-name",
+            "--proxy-service-name",
+            "--variable",
+            "--haproxy-clientip",
+            "--tlsuser",
+            "--tlspassword",
+            "--tlsauthtype",
+            "--trace",
+            "--trace-ascii",
+            "--stderr",
+            "--output-dir",
+            "--etag-save",
+            "--etag-compare",
+            "--create-file-mode",
+            "--expect100-timeout",
+            "--happy-eyeballs-timeout-ms",
+            "--keepalive-time",
+            "--tftp-blksize",
+            "--json",
+            "--http-version",
+        ],
+        "wget" | "wget2" => &[
+            "-O",
+            "--output-document",
+            "-P",
+            "--directory-prefix",
+            "-o",
+            "--output-file",
+            "-a",
+            "--append-output",
+            "--header",
+            "-U",
+            "--user-agent",
+            "-e",
+            "--execute",
+            "--user",
+            "--password",
+            "--http-user",
+            "--http-password",
+            "--ftp-user",
+            "--ftp-password",
+            "--proxy-user",
+            "--proxy-password",
+            "--post-data",
+            "--post-file",
+            "--body-data",
+            "--body-file",
+            "--method",
+            "--referer",
+            "-i",
+            "--input-file",
+            "--load-cookies",
+            "--save-cookies",
+            "--ca-certificate",
+            "--certificate",
+            "--private-key",
+            "--ca-directory",
+            "-t",
+            "--tries",
+            "-T",
+            "--timeout",
+            "-w",
+            "--wait",
+            "--waitretry",
+            "--limit-rate",
+            "-Q",
+            "--quota",
+            "-l",
+            "--level",
+            "-A",
+            "--accept",
+            "-R",
+            "--reject",
+            "-D",
+            "--domains",
+            "--exclude-domains",
+            "-I",
+            "--include-directories",
+            "-X",
+            "--exclude-directories",
+            "--bind-address",
+            "--dns-timeout",
+            "--connect-timeout",
+            "--read-timeout",
+            "-B",
+            "--base",
+            "--restrict-file-names",
+            "--local-encoding",
+            "--remote-encoding",
+            "--hsts-file",
+            "--warc-file",
+            "--warc-header",
+            "--warc-max-size",
+            "--warc-dedup",
+            "--progress",
+            "--config",
+        ],
+        "aria2c" => &[
+            "-o",
+            "--out",
+            "-d",
+            "--dir",
+            "-i",
+            "--input-file",
+            "-s",
+            "--split",
+            "-x",
+            "--max-connection-per-server",
+            "-j",
+            "--max-concurrent-downloads",
+            "--header",
+            "--user",
+            "--password",
+            "--http-user",
+            "--http-passwd",
+            "--ftp-user",
+            "--ftp-passwd",
+            "--checksum",
+            "--log",
+            "--save-session",
+            "--load-cookies",
+            "--save-cookies",
+            "--referer",
+            "--user-agent",
+            "--proxy",
+            "--all-proxy",
+            "--http-proxy",
+            "--https-proxy",
+            "--ftp-proxy",
+            "--listen-port",
+            "--max-overall-download-limit",
+            "--max-download-limit",
+            "--rpc-secret",
+            "--rpc-user",
+            "--rpc-passwd",
+            "--all-proxy-user",
+            "--all-proxy-passwd",
+            "--http-proxy-user",
+            "--http-proxy-passwd",
+            "--https-proxy-user",
+            "--https-proxy-passwd",
+            "--ftp-proxy-user",
+            "--ftp-proxy-passwd",
+        ],
+        "http" | "https" | "xh" => &[
+            "-o",
+            "--output",
+            "-d",
+            "--data",
+            "-H",
+            "--header",
+            "-u",
+            "--user",
+            "-a",
+            "--auth",
+            "-A",
+            "--auth-type",
+            "-b",
+            "--body",
+            "-f",
+            "--form",
+        ],
+        "ssh" | "mosh" => &[
+            "-p", "-i", "-l", "-o", "-F", "-L", "-R", "-D", "-J", "-b", "-c", "-e", "-m", "-E",
+            "-S", "-w", "-Q",
+        ],
+        "nc" | "ncat" | "netcat" => &[
+            "-p", "-s", "-w", "-x", "-X", "-e", "-c", "-i", "-O", "-T", "-I", "-q",
+        ],
+        "ping" | "ping6" => &["-c", "-i", "-w", "-W", "-s", "-t", "-T", "-l", "-Q", "-p"],
+        "dig" | "host" | "nslookup" => &["-p", "-P", "-t", "-c", "-b", "-q", "-x"],
+        "scp" | "sftp" => &["-P", "-i", "-o", "-F", "-l", "-S", "-c", "-J", "-b"],
+        "rsync" | "rclone" => &[
+            "-e",
+            "--rsh",
+            "--exclude",
+            "--include",
+            "--filter",
+            "--files-from",
+            "--password-file",
+            "--port",
+            "--config",
+        ],
+        "tcpdump" | "tshark" => &["-i", "-r", "-w", "-c", "-s", "-f", "-F", "-T", "-Y"],
+        "docker" => &["-p", "--publish", "-v", "--volume", "-e", "--env"],
+        "kubectl" => &[
+            "-n",
+            "--namespace",
+            "--context",
+            "--kubeconfig",
+            "--token",
+            "-o",
+            "--output",
+        ],
+        _ => &[],
+    }
+}
+
+pub(super) fn url_scheme_port(raw: &str) -> Option<u16> {
+    let (scheme, _) = super::targets::split_url_scheme(raw)?;
+    if scheme.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else if scheme.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else {
+        None
+    }
+}
+
+pub(super) fn curl_short_char_takes_arg(ch: char) -> bool {
+    matches!(
+        ch,
+        'o' | 'd'
+            | 'H'
+            | 'u'
+            | 'U'
+            | 'X'
+            | 'A'
+            | 'e'
+            | 'b'
+            | 'c'
+            | 'F'
+            | 'T'
+            | 'x'
+            | 'K'
+            | 'm'
+            | 'w'
+            | 'r'
+            | 'E'
+            | 'C'
+            | 'D'
+            | 'Q'
+            | 't'
+            | 'Y'
+            | 'y'
+            | 'z'
+            | 'P'
+    )
+}
+
+pub(crate) fn short_option_takes_arg(name: &str, ch: char) -> bool {
+    match name {
+        "curl" => curl_short_char_takes_arg(ch),
+        "wget" | "wget2" => matches!(
+            ch,
+            'O' | 'P'
+                | 'o'
+                | 'a'
+                | 'U'
+                | 'e'
+                | 't'
+                | 'T'
+                | 'w'
+                | 'Q'
+                | 'l'
+                | 'A'
+                | 'R'
+                | 'D'
+                | 'I'
+                | 'X'
+                | 'B'
+                | 'i'
+        ),
+        "aria2c" => matches!(ch, 'o' | 'd' | 'i' | 's' | 'x' | 'j'),
+        "ssh" | "mosh" => matches!(
+            ch,
+            'p' | 'i'
+                | 'l'
+                | 'o'
+                | 'F'
+                | 'L'
+                | 'R'
+                | 'D'
+                | 'J'
+                | 'b'
+                | 'c'
+                | 'e'
+                | 'm'
+                | 'E'
+                | 'S'
+                | 'w'
+                | 'Q'
+        ),
+        "nc" | "ncat" | "netcat" => matches!(
+            ch,
+            'p' | 's' | 'w' | 'x' | 'X' | 'e' | 'c' | 'i' | 'O' | 'T' | 'I' | 'q'
+        ),
+        "scp" | "sftp" => matches!(ch, 'P' | 'i' | 'o' | 'F' | 'l' | 'S' | 'c' | 'J' | 'b'),
+        "dig" | "host" | "nslookup" => matches!(ch, 'p' | 'P' | 't' | 'c' | 'b' | 'q' | 'x'),
+        "ping" | "ping6" => matches!(
+            ch,
+            'c' | 'i' | 'w' | 'W' | 's' | 't' | 'T' | 'l' | 'Q' | 'p'
+        ),
+        "docker" => matches!(
+            ch,
+            'p' | 'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H'
+        ),
+        "httpd" => matches!(ch, 'p' | 'f' | 'C' | 'e'),
+        "rsync" | "rclone" => matches!(ch, 'e' | 'f' | 'T' | 'B'),
+        _ => false,
+    }
+}
+
+fn cluster_takes_next(name: &str, arg: &str) -> bool {
+    if !arg.starts_with('-') || arg.starts_with("--") || arg.len() <= 2 {
+        return false;
+    }
+    let mut chars = arg[1..].chars().peekable();
+    while let Some(ch) = chars.next() {
+        if short_option_takes_arg(name, ch) {
+            return chars.peek().is_none();
+        }
+    }
+    false
+}
+
+pub(super) fn bare_url_port(name: &str, default_port: Option<u16>) -> Option<u16> {
+    match name {
+        "curl" | "wget" | "wget2" | "aria2c" | "http" => Some(80),
+        "https" => Some(443),
+        _ => default_port,
+    }
+}
+
+pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> Vec<&'a str> {
+    let value_flags = value_flags_for(name);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            for value in &raw_args[i + 1..] {
+                out.push(value.as_str());
+            }
+            break;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let takes_next = if arg.starts_with("--") {
+                !arg.contains('=')
+                    && (value_flags.contains(&arg.as_str())
+                        || matches!(arg.as_str(), "--port" | "--dport" | "--sport"))
+            } else if arg.len() == 2 {
+                value_flags.contains(&arg.as_str())
+            } else {
+                cluster_takes_next(name, arg)
+            };
+            i += if takes_next { 2 } else { 1 };
+            continue;
+        }
+        out.push(arg.as_str());
+        i += 1;
+    }
+    out
+}
+
+pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<String> {
+    let value_flags = value_flags_for(name);
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--url" && name == "curl" {
+            if let Some(value) = raw_args.get(i + 1) {
+                values.push(value.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if arg == "--server" && name == "kubectl" {
+            if let Some(value) = raw_args.get(i + 1) {
+                values.push(value.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if arg == "--host" && name == "docker" {
+            if let Some(value) = raw_args.get(i + 1) {
+                values.push(value.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(name, "dig" | "host" | "nslookup") && (arg == "-q" || arg == "-x") {
+            if let Some(value) = raw_args.get(i + 1) {
+                values.push(value.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((flag, value)) = arg.split_once('=') {
+            let captured = match (name, flag) {
+                ("curl", "--url") => Some(value),
+                ("kubectl", "--server") => Some(value),
+                ("docker", "--host") => Some(value),
+                ("dig" | "host" | "nslookup", "--query") => Some(value),
+                _ => None,
+            };
+            if let Some(value) = captured {
+                values.push(value.to_string());
+                i += 1;
+                continue;
+            }
+        }
+        if matches!(name, "dig" | "host" | "nslookup")
+            && !arg.starts_with("--")
+            && arg.len() > 2
+            && (arg.starts_with("-q") || arg.starts_with("-x"))
+        {
+            values.push(arg[2..].to_string());
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                i += if short_option_takes_arg(name, ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if short_option_takes_arg(name, ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    values
+}
+
+pub(super) fn scheme_default_port(name: &str, raw_args: &[String]) -> Option<u16> {
+    match name {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => raw_args.iter().find_map(|arg| url_scheme_port(arg)),
+    }
+}

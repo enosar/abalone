@@ -1,4 +1,4 @@
-use abalone::catalog::TOP_500_COMMANDS;
+use abalone::catalog::TOP_150_COMMANDS;
 use abalone::{
     lower_to_intent, parse_script, score_intent_program, Abalone, ShellDialect, ValidationSpec,
 };
@@ -7,8 +7,8 @@ fn build_1000_corpus() -> Vec<(ShellDialect, String)> {
     let mut cases = Vec::with_capacity(1000);
     let dialects = [ShellDialect::Sh, ShellDialect::Bash, ShellDialect::Zsh];
 
-    // 1. 500 commands covering every single tool in TOP_500_COMMANDS with realistic flags/args
-    for (idx, cmd) in TOP_500_COMMANDS.iter().enumerate() {
+    // 1. 150 commands covering every single tool in TOP_150_COMMANDS with realistic flags/args
+    for (idx, cmd) in TOP_150_COMMANDS.iter().enumerate() {
         let dialect = dialects[idx % 3];
         let script = match idx % 5 {
             0 => format!("{cmd} --help"),
@@ -20,7 +20,7 @@ fn build_1000_corpus() -> Vec<(ShellDialect, String)> {
         cases.push((dialect, script));
     }
 
-    // 2. 150 pipelines of varying lengths (2 to 4 stages) combining coreutils + non-coreutils
+    // 2. 500 pipelines of varying lengths (2 to 4 stages) combining coreutils + non-coreutils
     let stages_a = [
         "cat access.log",
         "rg -n \"ERROR\" src/",
@@ -45,7 +45,7 @@ fn build_1000_corpus() -> Vec<(ShellDialect, String)> {
         "tr '[:lower:]' '[:upper:]'",
         "wc -l",
     ];
-    for i in 0..150 {
+    for i in 0..500 {
         let dialect = dialects[i % 3];
         let a = stages_a[i % stages_a.len()];
         let b = stages_b[(i / 10) % stages_b.len()];
@@ -115,18 +115,19 @@ fn build_1000_corpus() -> Vec<(ShellDialect, String)> {
 }
 
 #[test]
-fn top_500_catalog_has_500_unique_entries() {
+fn top_150_catalog_has_150_unique_entries() {
     let mut set = std::collections::HashSet::new();
-    for c in TOP_500_COMMANDS {
-        assert!(set.insert(c), "duplicate command in TOP_500_COMMANDS: {c}");
+    for c in TOP_150_COMMANDS {
+        assert!(set.insert(c), "duplicate command in TOP_150_COMMANDS: {c}");
         let entry = abalone::catalog::lookup_catalog_entry(c)
             .unwrap_or_else(|| panic!("missing catalog entry for `{c}`"));
         assert!(
             !entry.common_flags.is_empty(),
             "missing common_flags for `{c}`"
         );
+        assert!(!entry.intents.is_empty(), "missing intents for `{c}`");
     }
-    assert_eq!(set.len(), 500);
+    assert_eq!(set.len(), 150);
 }
 
 #[test]

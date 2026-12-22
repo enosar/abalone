@@ -1,47 +1,142 @@
-# Abalone Lean 4 Safety-Check Model
+# Abalone Lean 4 Formal Models
 
 This directory contains the Lean 4 formal specification of the retained
-`abalone` static safety-check pipeline. It models only the check path:
+`abalone` static safety-check pipeline, the standardized Layer 2 command intent
+and environment flavor models, and the Layer 1 shell flavor feature matrix.
+
+The models are deterministic specifications, not mechanically extracted from
+Rust.  Each definition maps to the retained source paths documented below.
+
+## Files
+
+- `AbaloneProofs/Invariants.lean`: standardized Layer 2 intents, network
+  target semantics, catalog flavor selection, and the static safety-check
+  model.
+- `AbaloneProofs/ShellSyntax.lean`: Layer 1 shell flavor hints and syntax
+  feature support matrix for `sh`, `bash`, `zsh`, and `ash`.
+- `AbaloneProofs.lean`: library root importing both modules.
+
+## Model (`AbaloneProofs/Invariants.lean`)
+
+### Standardized Layer 2 intents
+
+- `IntentVerb`: standardized command verbs `read`, `write`, `modify`,
+  `delete`, `send`, `receive`, `resolve`, `listen`, `execute`, `signal`,
+  `elevate`, `inspect`, `output`, `check`, and `assign`.
+- `IntentKind`: `readFiles`, `writeFiles`, `modifyFiles`, `deleteFiles`,
+  `networkSend`, `networkReceive`, `dnsResolve`, `networkListen`,
+  `processControl`, `privilegeEscalation`, `arbitraryExec`, `systemInspect`,
+  `textOutput`, `controlFlowCheck`, `variableAssignment`, and
+  `externalCommand`.  `modifyFiles` replaces the old `changePermissions`
+  variant.
+- `intentVerb`: deterministic mapping from every `IntentKind` to its
+  `IntentVerb`; `externalCommand` and `arbitraryExec` both map to `execute`.
+- `NetworkOperation`: `send`, `receive`, `resolve`, and `listen`.
+- `NetworkTargetKind`: raw target kinds `domain`, `ipAddress`, `url`, and
+  `host`.  `NetworkTargetKind.isDnsResolveTarget` accepts only `domain` and
+  `ipAddress`.
+- `NetworkTarget`: a classified target value with kind and string value.
+- `CommandIntent`: carries `program : String`, `intents : List IntentKind`
+  (primary intent first), and `networkTargets : List NetworkTarget`.  A
+  well-formed cataloged command has a nonempty `intents` list
+  (`CommandIntent.IsWellFormed`); `CommandIntent.wellFormedCheck` is its
+  Boolean decision procedure and `primaryIntentVerb?` returns the primary
+  verb when defined.
+- `dnsResolveTargetsValid`: when `.dnsResolve` appears in `intents`, every
+  exposed `NetworkTarget` must be classified as `domain` or `ipAddress`.
+
+### Environment flavor hints and catalog selection
+
+- `EnvironmentFlavor`: `auto`, `gnu`, `bsd`, and `busyBox`.
+- `IntentHints`: carries `flavor : EnvironmentFlavor` with default `auto`.
+- `IntentProgram`: carries `commands : List CommandIntent` and `hints :
+  IntentHints` (default empty hints, i.e. `auto`).
+- `CatalogEntry`: candidate command name, flavor, and standardized intent
+  list.
+- `autoFlavorOrder`: fallback order `gnu -> bsd -> busyBox`.
+- `preferredFlavorOrder`: concrete hints try their own flavor first and then
+  fall back to `autoFlavorOrder`; `auto` uses `autoFlavorOrder` directly.
+- `selectCatalogEntry`: filters candidate entries by command name, prefers an
+  entry matching the hinted flavor when present, and otherwise falls back in
+  flavor order.  `firstMatching` preserves candidate order within one flavor;
+  `selectInOrder` tries preferred flavors in order.
+
+### Static safety-check pipeline
+
+The check model corresponds to:
 
 `parse_script` -> `lower_to_intent` -> `score_intent_program` -> Cedar
 validation of `Action::"syntax"` and each `Action::"execute"`, plus the optional
 maximum risk threshold.
 
-The removed command-generation and execution-plan model
-(`ExecutionPlan`, `AuthorizationReceipt`, receipt verification, and contract
-rules) is not part of this specification.
-
-## Model
-
-`AbaloneProofs/Invariants.lean` defines:
-
-- `RiskScore` as `Fin 100`, representing the deterministic `0..=99` score from
-  `score_intent_program`.
-- `IntentKind` and `CommandIntent`, mirroring the lowered intent IR in
-  `crates/abalone-intent/src/intent.rs` (`program` plus semantic intent kind).
-- `IrPipeline`, a simplified command sequence; the Rust library's full syntax
-  IR and multi-statement program are abstracted into one pipeline per script.
-- `Policy`, the static policy abstraction:
+- `RiskScore` as `Fin 100` (`0..=99`).
+- `IrPipeline`: simplified command sequence (one pipeline per script).
+- `Policy`:
   - `allowCommands` / `denyCommands`: permit/forbid decisions on the
     `Abalone::Command::"<program>"` resource for `Action::"execute"`;
-  - `allowIntents`: allowed `context.intent` kinds;
-  - `allowPipe`: whether multi-command pipelines are permitted, abstracting the
-    `has_pipe` condition in Cedar execute/syntax policies;
-  - `maxRiskScore`: optional threshold from
-    `ValidationSpec::max_risk_score` (clamped to `0..=99` by
-    `with_max_risk_score`).
+  - `allowIntents`: allowed `context.intent` kinds; every intent in a
+    command's standardized intent list must be allowed;
+  - `allowPipe`: whether multi-command pipelines are permitted, abstracting
+    `has_pipe`;
+  - `maxRiskScore`: optional threshold from `ValidationSpec::max_risk_score`.
   `Policy.empty` is fail-closed (default-deny), and `denyCommands` overrides
   `allowCommands`.
-- `commandAllowed`, `pipelineAllowed`, and `riskWithinThreshold`, combined by
-  `checkScript`. `checkScript` returns `true` exactly when syntax is valid,
-  every command intent is permitted (with pipe permission for multi-command
-  pipelines), and risk is within the optional threshold. This corresponds to
-  `Abalone::check` returning `allowed = violations.is_empty()` and to
-  `Abalone::evaluate`'s `syntax_violations.is_empty() && !any_cmd_denied &&
-  risk_ok` decision.
+- `commandAllowed`: requires a well-formed intent list, no explicit program
+  deny, an allowed program, all standardized intents allowed, and valid DNS
+  resolve targets.
+- `pipelineAllowed`: every command permitted, with pipe permission for
+  multi-command pipelines.
+- `riskWithinThreshold` and `checkScript`: combined deterministic decision
+  matching `Abalone::check` and `Abalone::evaluate`.
 
-## Theorems
+## Theorems (`AbaloneProofs/Invariants.lean`)
 
+### Intent and network semantics
+
+- `well_formed_has_standard_intent`: a well-formed `CommandIntent` has a
+  nonempty intent list, a primary intent, and a defined primary verb.
+- `well_formed_check_eq_true_iff`: the Boolean well-formedness check agrees
+  with `IsWellFormed`.
+- `read_files_has_read_verb`, `write_files_has_write_verb`,
+  `modify_files_has_modify_verb`, `delete_files_has_delete_verb`, and
+  `file_verb_mapping_sound`: file intent verbs map soundly.
+- `network_send_has_send_operation`,
+  `network_receive_has_receive_operation`,
+  `dns_resolve_has_resolve_operation`,
+  `network_listen_has_listen_operation`, and
+  `network_operation_mapping_sound`: standardized network intents carry their
+  network operations.
+- `dns_resolve_target_kind_sound`: a target kind accepted by the DNS filter is
+  a domain or IP address.
+- `dns_resolve_only_domain_or_ip_targets`: a valid DNS resolve intent exposes
+  only domain or IP-address target kinds.
+
+### Environment flavor selection
+
+- `default_hints_flavor_auto`: default `IntentHints` uses `auto`.
+- `intent_program_default_hints_auto`: default `IntentProgram` hints use
+  `auto`.
+- `firstMatching_exists_of_mem`: candidate lookup finds a matching entry when
+  one exists.
+- `matching_hint_flavor_selected`: a concrete non-`auto` flavor hint selects
+  an entry with the matching flavor whenever a matching candidate exists,
+  returning an entry with the same command name and hinted flavor.
+- `flavor_selection_witness`: executable `decide` witness with the same
+  command name (`ls`) available as GNU and BSD entries: GNU hint selects GNU,
+  BSD hint selects BSD, `auto` selects GNU, and missing BusyBox falls back to
+  GNU.
+- `consistency_witness`: executable `decide` witness under one policy showing
+  allowed read-only and DNS-resolve scripts and rejected delete, network, and
+  invalid-DNS-URL scripts.
+
+### Policy and safety checks
+
+- `commandAllowed_implies_wellformed`,
+  `commandAllowed_implies_all_intents_allowed`,
+  `commandAllowed_implies_dns_targets_valid`,
+  `commandAllowed_implies_standard_primary_intent`, and
+  `commandAllowed_implies_dns_targets_are_domain_or_ip`: properties of
+  permitted commands under the standardized model.
 - `empty_policy_denies_all`: an empty policy denies every command.
 - `deny_overrides_allow`: an explicit command deny makes the command denied.
 - `invalid_syntax_denied`: an invalid-syntax script is denied unconditionally.
@@ -51,38 +146,102 @@ rules) is not part of this specification.
 - `multi_command_pipeline_requires_allow_pipe`: a multi-command pipeline is
   only permitted when `allowPipe` is true.
 - `check_allowed_implies`: an allowed script has valid syntax, every command
-  permitted, and risk within the threshold.
-- `risk_above_threshold_denied`: a risk score above the configured threshold is
-  denied.
+  permitted, and risk within threshold.
+- `risk_above_threshold_denied`: a risk score above the configured threshold
+  is denied.
 - `risk_at_threshold_permitted`: a risk score exactly at the threshold is
   permitted when syntax and pipeline checks pass.
-- `consistency_witness`: concrete non-vacuous allowed and rejected scripts under
-  the same witness policy, checked by `decide`.
 
-Each key theorem and the consistency witness has `#print axioms` output printed
-during the build, and the development uses no `sorry`, custom axioms, or
-disabled warnings.
+## Model (`AbaloneProofs/ShellSyntax.lean`)
+
+- `ShellFlavor`: `sh` (plain POSIX shell), `bash`, `zsh`, and `ash`.
+- `ShellFeature`: `posixFunctions`, `variables`, `conditionals`, `loops`,
+  `functionKeyword`, `extendedTest`, `arithmetic`, `processSubstitution`,
+  `hereString`, `select`, and `repeat`.
+- `ShellFlavor.supportedFeatures` / `ShellFlavor.supports`: support matrix:
+  - all flavors support `posixFunctions`, `variables`, `conditionals`, and
+    `loops`;
+  - `bash` and `zsh` additionally support `functionKeyword`, `extendedTest`,
+    `arithmetic`, `processSubstitution`, `hereString`, and `select`;
+  - `zsh` additionally supports `repeat`;
+  - `sh` and `ash` reject all bash/zsh-only extensions, and `bash` rejects
+    `repeat`.
+- `ShellSyntaxHints`: explicit shell flavor hint with default `sh`.
+
+The Rust `ShellDialect` additionally retains `Dash` (same POSIX base as `sh`)
+and the legacy `Fish` variant (non-POSIX base and no bash/zsh extensions). The
+model's `sh` flavor represents plain POSIX-compatible shells; integration tests
+exercise `sh`, `dash`, `ash`, `bash`, and `zsh` against the Rust matrix.
+
+### Theorems (`AbaloneProofs/ShellSyntax.lean`)
+
+- `all_flavors_support_functions_and_variables`: all four flavors support
+  POSIX functions and variables.
+- `all_flavors_support_conditionals_and_loops`: all four flavors support
+  conditionals and loops.
+- `bash_zsh_support_extensions`: `bash` and `zsh` support the function
+  keyword and all listed extensions.
+- `sh_ash_reject_extensions`: plain `sh` and `ash` reject all bash/zsh-only
+  extensions.
+- `repeat_only_in_zsh`: `repeat` is supported only by `zsh`.
+- `shell_flavor_witness`: concrete `decide` witness across `sh`, `bash`,
+  `zsh`, and `ash`.
+- `default_shell_syntax_hints_flavor_sh`: default shell hint is `sh`.
+
+Every key theorem, both consistency witnesses, the flavor-selection witness,
+the shell matrix witnesses, and the safety-check theorems have `#print axioms`
+output during the build.  The development uses no `sorry`, `admit`, custom
+axioms, or disabled warnings; executable witnesses depend on no axioms, and
+other theorems depend only on Lean's standard `propext`/`Quot.sound`.
 
 ## Assumptions and limitations
 
 - Cedar policies are abstracted to static command/intent/pipe allow-deny rules
   and a risk threshold; arbitrary Cedar policy expressions, entities, schemas,
-  effects, paths, ports, and network context are outside this model.
+  effects, paths, ports, network runtime context, and the full catalog command
+  table are outside these models.
 - Syntax validity is an abstract Boolean gate covering parser acceptance and
-  Cedar syntax-policy denial; the Lean model does not formalize shell parsing.
-- The risk score is an abstract `0..=99` value; the Lean model does not
-  formalize `score_intent_program`'s command-specific scoring heuristics.
-- Correspondences to the Rust implementation are stated by mapping definitions
-  to the retained source (`src/lib.rs`, `crates/abalone-policy/src/cedar_engine.rs`,
-  `crates/abalone-intent/src/intent.rs`, `crates/abalone-scorer/src/lib.rs`); they are not mechanically extracted or
-  verified end-to-end against the Rust code.
+  Cedar syntax-policy denial; the safety-check model does not formalize shell
+  parsing.  `ShellSyntax.lean` models only the flavor/feature support matrix,
+  not grammar productions or the full syntax AST.
+- The risk score is an abstract `0..=99` value; command-specific scoring
+  heuristics are not formalized.
+- Standardized intents are modeled as `List IntentKind`; the model assumes
+  cataloged commands are lowered to well-formed nonempty intent lists and
+  that candidate catalog entries carry concrete flavor metadata.  Flavor
+  selection deterministically uses the candidate list and preference order;
+  it does not model dynamic environment probing.
+- Mapping paths in the retained source are:
+  `src/lib.rs`,
+  `crates/abalone-intent/src/intent/` (standardized intents, verbs, network
+  semantics, hints, and `IntentProgram`),
+  `crates/abalone-intent/src/network/` (network target and port analysis),
+  `crates/abalone-intent/src/catalog/{mod.rs,specs/,sources/}` (catalog
+  candidate entries, sources, and flavor lookup),
+  `crates/abalone-policy/src/cedar_engine.rs` (Cedar action checks),
+  `crates/abalone-scorer/src/lib.rs` (risk scoring),
+  `crates/abalone-syntax/src/parser.rs` and
+  `crates/abalone-syntax/src/ir.rs` (Layer 1 shell flavor/syntax).
+  These correspondences are by definition mapping, not mechanically extracted
+  or verified end-to-end against the Rust code.
 
 ## Building
 
-From `lean/`:
+From `lean/` using the repository's pinned Lean 4.14.0 toolchain:
 
 ```sh
-lake build
+/home/erik/.elan/toolchains/leanprover--lean4---v4.14.0/bin/lake build
 ```
 
-`elan` selects the repository's pinned Lean 4.14.0 toolchain from `lean-toolchain`.
+The `lean-toolchain` file pins `leanprover/lean:v4.14.0`.  If available, the
+Lean check can also be run with:
+
+```sh
+forge-check lean -- lean/AbaloneProofs/Invariants.lean
+```
+
+The shell syntax model is checked with:
+
+```sh
+forge-check lean -- lean/AbaloneProofs/ShellSyntax.lean
+```

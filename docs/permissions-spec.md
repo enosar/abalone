@@ -1,16 +1,19 @@
 # Permissions & Cedar Policy Specification
 
-`abalone` uses [Cedar](https://www.cedarpolicy.com/) via `ValidationSpec` (`crates/abalone-policy/src/cedar_engine.rs`) to evaluate Layer 2 **Intent IR** (`IntentProgram`).
+`abalone` uses [Cedar](https://www.cedarpolicy.com/) via `ValidationSpec` (`crates/abalone-policy/src/cedar_engine.rs`) to evaluate Layer 1 **Syntax IR** (`Action::"syntax"`) and Layer 2 **Intent IR** (`Action::"execute"`).
 
-The Cedar check plus the optional maximum risk threshold is the library's combined safety decision: `Abalone::check` returns `allowed = true` only when no syntax, execute, or risk-threshold violations are present. `abalone` does not generate or execute commands.
+The Cedar check plus the optional maximum risk threshold is the library's combined safety decision: `Abalone::check` and `Abalone::evaluate` return `allowed = true` only when no syntax, execute, or risk-threshold violations are present. `Abalone::check_with_hints` and `Abalone::evaluate_with_hints` accept `IntentHints` and expose the environment flavor hint to Cedar; `Abalone::score_with_hints` accepts `IntentHints` only to lower intents for risk scoring and does not evaluate Cedar or apply the risk threshold. `abalone` does not generate or execute commands.
 
 ## Configuration Notes
 
 - `ValidationSpec` defaults to no Cedar schema and empty entities; `with_schema` and `with_entities_json` opt in. The schema is used for entity loading and request construction, not policy-set type validation; policy/schema consistency is the caller's responsibility.
 - `Action::"execute"` is default-deny: each lowered `CommandIntent` is allowed only when Cedar returns `Allow` (a matching `permit` and no matching `forbid`).
 - `Action::"syntax"` is forbid-only by default: matching `forbid` policies deny syntax, while an explicit syntax `permit` is required only when `ValidationSpec::with_require_syntax_permit(true)` is set.
-- `Abalone::score` returns only the risk score; Cedar authorization and risk-threshold enforcement happen in `Abalone::check` and `Abalone::evaluate`.
-- Cedar authorizer error-skipping semantics apply, accepted parser constructs may not be fully modeled, and intent lowering may not emit a separate execute intent for every shell construct. See [Security Model](security-model.md) for the resulting limitations.
+- `Abalone::score` and `Abalone::score_with_hints` only compute the risk score; they do not invoke Cedar or enforce `max_risk_score`. Cedar authorization and risk-threshold enforcement happen in `Abalone::check*` and `Abalone::evaluate*`.
+- Cedar evaluation diagnostics are fail-closed: if Cedar reports any policy evaluation error (`response.diagnostics().errors()`), the request is denied with `cedar_evaluation` (execute) or `cedar_syntax_evaluation` (syntax) even when another policy would permit it.
+- Accepted parser constructs may not be fully modeled, and intent lowering may not emit a separate execute intent for every shell construct. See [Security Model](security-model.md) for the resulting limitations.
+- `context.intents` is an unordered Cedar string set; `context.intent` carries the deterministic primary intent. Use `allowed.containsAll(context.intents)` for an all-intents allowlist rather than checking only `context.intents.contains(...)` or the primary `context.intent`.
+- Raw network targets (`network_targets`, raw `IntentKind::NetworkSend`/`NetworkReceive::targets`, `Effect::Network::targets`) can retain URL userinfo/query data for policy matching. URL schemes are recognized only at the start of a candidate (an embedded `://` in a path or query is not a scheme) and compared case-insensitively for default ports, authority parsing for URL and scheme-less candidates terminates at the first `/`, `?`, or `#`, and `@` is userinfo only within that authority. Credential operands consumed by centralized option arity (curl proxy/TLS/oauth options, aria2c proxy/RPC credentials, `gpg --passphrase*`, `openssl -passin`/`-passout`/`-pass`) are excluded from network targets and file-effect/path classification. Human-readable action descriptions redact authority-scoped URL userinfo and query/fragment data in network and URL-like file targets while preserving `@` in local filenames; do not log raw IR fields without redaction.
 
 ## Cedar Request Model
 
@@ -19,14 +22,35 @@ For each `CommandIntent` in `IntentProgram`:
 - **Action**: `Abalone::Action::"execute"`.
 - **Resource**: `Abalone::Command::"<program>"`.
 - **Context**:
-  - `dialect`: `"sh" | "bash" | "zsh"`
-  - `program`: command name
-  - `intent`: semantic intent (`"read_files"`, `"write_files"`, `"delete_files"`, `"change_permissions"`, `"process_control"`, `"privilege_escalation"`, `"arbitrary_exec"`, `"system_inspect"`, `"text_output"`, `"control_flow_check"`, `"external_command"`)
-  - `family`: `"shared_coreutils" | "gnu_coreutils" | "bsd_coreutils" | "shell_builtin" | "external"`
+  - `dialect`: shell flavor string `"sh" | "dash" | "ash" | "bash" | "zsh" | "fish"`
+  - `program`: command name (wrapper identity for `busybox`/`env`)
+  - `delegated_program`: delegated target command name exposed by wrappers, or `""` when the command is not delegated; policies can distinguish `program == "env"` from `delegated_program == "rm"`
+  - `intent`: primary standardized intent name (defaults to `"external_command"`): `"read_files"`, `"write_files"`, `"modify_files"`, `"delete_files"`, `"network_send"`, `"network_receive"`, `"dns_resolve"`, `"network_listen"`, `"process_control"`, `"privilege_escalation"`, `"arbitrary_exec"`, `"system_inspect"`, `"text_output"`, `"control_flow_check"`, `"variable_assignment"`, `"external_command"`
+  - `intents`: Cedar string set of all deduplicated standardized intent names (unordered; primary intent is also exposed as `context.intent`)
+  - `verbs`: Cedar string set of deduplicated standardized verbs (`"read"`, `"write"`, `"modify"`, `"delete"`, `"send"`, `"receive"`, `"resolve"`, `"listen"`, `"execute"`, `"signal"`, `"elevate"`, `"inspect"`, `"output"`, `"check"`, `"assign"`)
+  - `family`: `"shared_coreutils" | "gnu_coreutils" | "bsd_coreutils" | "busybox" | "shell_builtin" | "external"`
+  - `flavor`: resolved command environment flavor: `"auto" | "gnu" | "bsd" | "busybox"`
+  - `environment_flavor`: caller-supplied `IntentHints::flavor`: `"auto" | "gnu" | "bsd" | "busybox"`
   - `effects`: Cedar string set of annotated effect categories (`"file_read"`, `"file_write"`, `"file_delete"`, `"file_metadata"`, `"network"`, `"port_bind"`, `"process_signal"`, `"process_exec"`, `"privilege_change"`, `"env_mutation"`, `"system_read"`)
-  - `affected_paths`, `network_targets`: Cedar string sets
+  - `affected_paths`, `network_targets`, `domains`, `ip_addresses`: Cedar string sets
   - `affected_ports`: Cedar long set of port numbers
-  - `has_network`, `has_port_bind`, `has_file_write`, `has_file_delete`: Cedar booleans
+  - `network_operations`: Cedar string set of `"send"`, `"receive"`, `"resolve"`, `"listen"`
+  - `has_network`, `has_dns`, `has_network_send`, `has_network_receive`, `has_network_listen`, `has_port_bind`, `has_file_write`, `has_file_delete`: Cedar booleans
   - `flags`, `args`, `variables`, `env_keys`, `redirect_targets`: Cedar string sets
   - `arg_count`, `risk_score`: Cedar longs (`risk_score` in `0..=99`)
   - `has_pipe`, `has_conditional`, `has_redirect`, `has_write_redirect`, `has_variable`, `has_command_sub`, `in_subshell`, `in_background`: Cedar booleans
+
+Example using standardized intents and flavor hints (all-intents allowlist):
+
+```cedar
+permit(principal, action == Abalone::Action::"execute", resource) when {
+    ["read_files", "text_output"].containsAll(context.intents) &&
+    context.flavor == "bsd" &&
+    context.environment_flavor == "bsd" &&
+    !context.has_dns
+};
+```
+
+A primary-only shorthand such as `["read_files", "text_output"].contains(context.intent)` is weaker: `curl -o out URL` has primary `network_send` plus secondary `write_files`, and `git clone URL` has primary `network_send` plus secondary `write_files`. Checking only `context.intent` can miss writes or other secondary effects. Prefer `containsAll(context.intents)` or explicit prohibitions (`!context.has_file_write`, `!context.has_network`) when denying secondary effects.
+
+Syntax checks (`Action::"syntax"`) evaluate `context.dialect` and syntax features derived from the parsed `IrProgram` (pipes, conditionals, loops, functions, variables, substitutions, subshells, background, redirections, and dynamic expressions).

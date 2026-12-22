@@ -180,37 +180,42 @@ impl CedarValidator {
             .authorizer
             .is_authorized(&request, &self.policy_set, &self.entities);
 
+        let errors: Vec<String> = response
+            .diagnostics()
+            .errors()
+            .map(|e| e.to_string())
+            .collect();
+        if !errors.is_empty() {
+            return Err(ValidationViolation::new(
+                "cedar_evaluation",
+                format!(
+                    "command `{}` (intent: {}) had Cedar policy evaluation errors: {}",
+                    intent.program,
+                    intent.primary_intent_name(),
+                    errors.join("; ")
+                ),
+            ));
+        }
+
         if response.decision() != Decision::Allow {
             let reasons: Vec<String> = response
                 .diagnostics()
                 .reason()
                 .map(|id| id.to_string())
                 .collect();
-            let errors: Vec<String> = response
-                .diagnostics()
-                .errors()
-                .map(|e| e.to_string())
-                .collect();
 
-            let detail = if !errors.is_empty() {
-                format!(
-                    "command `{}` (intent: {}) denied by Cedar (errors: {})",
-                    intent.program,
-                    intent.kind.as_str(),
-                    errors.join("; ")
-                )
-            } else if !reasons.is_empty() {
+            let detail = if !reasons.is_empty() {
                 format!(
                     "command `{}` (intent: {}) denied by Cedar policy {}",
                     intent.program,
-                    intent.kind.as_str(),
+                    intent.primary_intent_name(),
                     reasons.join(", ")
                 )
             } else {
                 format!(
                     "command `{}` (intent: {}) denied (no matching permit policy)",
                     intent.program,
-                    intent.kind.as_str()
+                    intent.primary_intent_name()
                 )
             };
 
@@ -289,37 +294,43 @@ impl CedarValidator {
                 self.authorizer
                     .is_authorized(&request, &self.policy_set, &self.entities);
 
+            let errors: Vec<String> = response
+                .diagnostics()
+                .errors()
+                .map(|e| e.to_string())
+                .collect();
+            if !errors.is_empty() {
+                violations.push(ValidationViolation::new(
+                    "cedar_evaluation",
+                    format!(
+                        "command `{}` (intent: {}) had Cedar policy evaluation errors: {}",
+                        intent.program,
+                        intent.primary_intent_name(),
+                        errors.join("; ")
+                    ),
+                ));
+                continue;
+            }
+
             if response.decision() != Decision::Allow {
                 let reasons: Vec<String> = response
                     .diagnostics()
                     .reason()
                     .map(|id| id.to_string())
                     .collect();
-                let errors: Vec<String> = response
-                    .diagnostics()
-                    .errors()
-                    .map(|e| e.to_string())
-                    .collect();
 
-                let detail = if !errors.is_empty() {
-                    format!(
-                        "command `{}` (intent: {}) denied by Cedar (errors: {})",
-                        intent.program,
-                        intent.kind.as_str(),
-                        errors.join("; ")
-                    )
-                } else if !reasons.is_empty() {
+                let detail = if !reasons.is_empty() {
                     format!(
                         "command `{}` (intent: {}) denied by Cedar policy {}",
                         intent.program,
-                        intent.kind.as_str(),
+                        intent.primary_intent_name(),
                         reasons.join(", ")
                     )
                 } else {
                     format!(
                         "command `{}` (intent: {}) denied (no matching permit policy)",
                         intent.program,
-                        intent.kind.as_str()
+                        intent.primary_intent_name()
                     )
                 };
 
@@ -395,6 +406,36 @@ fn build_command_context(
             .into_iter()
             .map(RestrictedExpression::new_string),
     );
+    let intents_expr = RestrictedExpression::new_set(
+        intent
+            .intent_names()
+            .into_iter()
+            .map(|name| RestrictedExpression::new_string(name.to_string())),
+    );
+    let verbs_expr = RestrictedExpression::new_set(
+        intent
+            .verbs()
+            .into_iter()
+            .map(|verb| RestrictedExpression::new_string(verb.as_str().to_string())),
+    );
+    let network_operations_expr = RestrictedExpression::new_set(
+        intent
+            .network_operations()
+            .into_iter()
+            .map(|op| RestrictedExpression::new_string(op.as_str().to_string())),
+    );
+    let domains_expr = RestrictedExpression::new_set(
+        intent
+            .network_domains()
+            .into_iter()
+            .map(RestrictedExpression::new_string),
+    );
+    let ip_addresses_expr = RestrictedExpression::new_set(
+        intent
+            .network_ip_addresses()
+            .into_iter()
+            .map(RestrictedExpression::new_string),
+    );
     let has_file_write = intent
         .effects
         .iter()
@@ -414,20 +455,53 @@ fn build_command_context(
             RestrictedExpression::new_string(intent.program.clone()),
         ),
         (
-            "intent".to_string(),
-            RestrictedExpression::new_string(intent.kind.as_str().to_string()),
+            "delegated_program".to_string(),
+            RestrictedExpression::new_string(intent.delegated_program.clone().unwrap_or_default()),
         ),
+        (
+            "intent".to_string(),
+            RestrictedExpression::new_string(intent.primary_intent_name().to_string()),
+        ),
+        ("intents".to_string(), intents_expr),
+        ("verbs".to_string(), verbs_expr),
         (
             "family".to_string(),
             RestrictedExpression::new_string(intent.family.as_str().to_string()),
+        ),
+        (
+            "flavor".to_string(),
+            RestrictedExpression::new_string(intent.flavor.as_str().to_string()),
+        ),
+        (
+            "environment_flavor".to_string(),
+            RestrictedExpression::new_string(prog.hints.flavor.as_str().to_string()),
         ),
         ("effects".to_string(), effects_expr),
         ("affected_paths".to_string(), affected_paths_expr),
         ("affected_ports".to_string(), affected_ports_expr),
         ("network_targets".to_string(), network_targets_expr),
+        ("network_operations".to_string(), network_operations_expr),
+        ("domains".to_string(), domains_expr),
+        ("ip_addresses".to_string(), ip_addresses_expr),
         (
             "has_network".to_string(),
             RestrictedExpression::new_bool(intent.has_network_effect()),
+        ),
+        (
+            "has_dns".to_string(),
+            RestrictedExpression::new_bool(intent.has_dns_resolve()),
+        ),
+        (
+            "has_network_send".to_string(),
+            RestrictedExpression::new_bool(intent.has_network_send()),
+        ),
+        (
+            "has_network_receive".to_string(),
+            RestrictedExpression::new_bool(intent.has_network_receive()),
+        ),
+        (
+            "has_network_listen".to_string(),
+            RestrictedExpression::new_bool(intent.has_network_listen()),
         ),
         (
             "has_port_bind".to_string(),
@@ -551,7 +625,7 @@ impl SyntaxFeatures {
                     self.visit_program(e);
                 }
             }
-            IrStatement::For(ir_for) => {
+            IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
                 self.has_loop = true;
                 if let Some(items) = &ir_for.items {
                     for w in items {
@@ -559,6 +633,11 @@ impl SyntaxFeatures {
                     }
                 }
                 self.visit_program(&ir_for.body);
+            }
+            IrStatement::Repeat(rep) => {
+                self.has_loop = true;
+                self.visit_word(&rep.count);
+                self.visit_program(&rep.body);
             }
             IrStatement::While(lp) | IrStatement::Until(lp) => {
                 self.has_loop = true;
@@ -569,6 +648,9 @@ impl SyntaxFeatures {
                 self.has_case = true;
                 self.visit_word(&ir_case.word);
                 for arm in &ir_case.arms {
+                    for pattern in &arm.patterns {
+                        self.visit_word(pattern);
+                    }
                     self.visit_program(&arm.body);
                 }
             }
@@ -650,25 +732,49 @@ impl SyntaxFeatures {
         }
     }
 
-    // Inspect a word for variable, substitution, and arithmetic features.
+    // Inspect a word (and any nested quoted/substituted parts) for syntax features.
     fn visit_word(&mut self, w: &IrWord) {
-        if w.has_variable() {
-            self.has_variable = true;
+        for part in &w.parts {
+            self.visit_word_part(part);
         }
-        if w.has_command_sub() {
-            self.has_command_sub = true;
-        }
-        if w.parts
-            .iter()
-            .any(|p| matches!(p, abalone_syntax::ir::IrWordPart::ProcessSub { .. }))
-        {
-            self.has_process_sub = true;
-        }
-        if w.parts
-            .iter()
-            .any(|p| matches!(p, abalone_syntax::ir::IrWordPart::Arithmetic(_)))
-        {
-            self.has_arithmetic = true;
+    }
+
+    // Recursively visit a word part, including embedded substitution programs.
+    fn visit_word_part(&mut self, part: &abalone_syntax::ir::IrWordPart) {
+        use abalone_syntax::ir::{IrWordPart, VarModifier};
+        match part {
+            IrWordPart::Variable(v) => {
+                self.has_variable = true;
+                if let Some(modifier) = &v.modifier {
+                    let parts = match modifier {
+                        VarModifier::Default(parts)
+                        | VarModifier::Assign(parts)
+                        | VarModifier::Error(parts)
+                        | VarModifier::Alt(parts) => parts,
+                    };
+                    for p in parts {
+                        self.visit_word_part(p);
+                    }
+                }
+            }
+            IrWordPart::Arithmetic(_) => {
+                self.has_arithmetic = true;
+            }
+            IrWordPart::CommandSub(program) => {
+                self.has_command_sub = true;
+                self.visit_program(program);
+            }
+            IrWordPart::ProcessSub { program, .. } => {
+                self.has_command_sub = true;
+                self.has_process_sub = true;
+                self.visit_program(program);
+            }
+            IrWordPart::DoubleQuoted(parts) => {
+                for p in parts {
+                    self.visit_word_part(p);
+                }
+            }
+            IrWordPart::Literal(_) | IrWordPart::SingleQuoted(_) | IrWordPart::AnsiCQuoted(_) => {}
         }
     }
 }
@@ -797,6 +903,22 @@ impl CedarValidator {
         let response = self
             .authorizer
             .is_authorized(&request, &self.policy_set, &self.entities);
+
+        let errors: Vec<String> = response
+            .diagnostics()
+            .errors()
+            .map(|e| e.to_string())
+            .collect();
+        if !errors.is_empty() {
+            violations.push(ValidationViolation::new(
+                "cedar_syntax_evaluation",
+                format!(
+                    "Cedar syntax policy evaluation errors: {}",
+                    errors.join("; ")
+                ),
+            ));
+            return;
+        }
 
         if response.decision() != Decision::Allow {
             let reasons: Vec<String> = response

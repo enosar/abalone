@@ -2,7 +2,8 @@
 # Abalone Safety-Check Model (Lean 4)
 
 This module deterministically specifies the retained static safety-check
-pipeline of `abalone`:
+pipeline of `abalone` plus the standardized Layer 2 intent and environment
+flavor models:
 
 `parse_script` -> `lower_to_intent` -> `score_intent_program` -> Cedar
 validation of the syntax action and each execute action, plus the optional
@@ -28,12 +29,62 @@ def ofNat (score : Nat) (h : score ≤ 99) : RiskScore :=
 
 end RiskScore
 
+/-! ## Standardized Layer 2 intents and network semantics -/
+
+/-- Standardized Layer 2 intent verbs. -/
+inductive IntentVerb where
+  | read
+  | write
+  | modify
+  | delete
+  | send
+  | receive
+  | resolve
+  | listen
+  | execute
+  | signal
+  | elevate
+  | inspect
+  | output
+  | check
+  | assign
+  deriving Repr, DecidableEq
+
+/-- Network operations carried by standardized intents. -/
+inductive NetworkOperation where
+  | send
+  | receive
+  | resolve
+  | listen
+  deriving Repr, DecidableEq
+
+/--
+Raw network target classification.  `url` and `host` are valid raw target
+kinds, while DNS resolution accepts only domain and IP-address targets.
+-/
+inductive NetworkTargetKind where
+  | domain
+  | ipAddress
+  | url
+  | host
+  deriving Repr, DecidableEq
+
+/-- A network target with its raw classification and textual value. -/
+structure NetworkTarget where
+  kind : NetworkTargetKind
+  value : String
+  deriving Repr, DecidableEq
+
 /-- Semantic command intent kinds lowered from syntax IR, matching `IntentKind`. -/
 inductive IntentKind where
   | readFiles
   | writeFiles
+  | modifyFiles
   | deleteFiles
-  | changePermissions
+  | networkSend
+  | networkReceive
+  | dnsResolve
+  | networkListen
   | processControl
   | privilegeEscalation
   | arbitraryExec
@@ -44,11 +95,313 @@ inductive IntentKind where
   | externalCommand
   deriving Repr, DecidableEq
 
-/-- A lowered command intent: its program name and semantic intent kind. -/
+/-- Deterministic standardized verb for every intent kind. -/
+def intentVerb : IntentKind -> IntentVerb
+  | .readFiles => .read
+  | .writeFiles => .write
+  | .modifyFiles => .modify
+  | .deleteFiles => .delete
+  | .networkSend => .send
+  | .networkReceive => .receive
+  | .dnsResolve => .resolve
+  | .networkListen => .listen
+  | .processControl => .signal
+  | .privilegeEscalation => .elevate
+  | .arbitraryExec => .execute
+  | .systemInspect => .inspect
+  | .textOutput => .output
+  | .controlFlowCheck => .check
+  | .variableAssignment => .assign
+  | .externalCommand => .execute
+
+/-- Network operations carried by each intent kind. -/
+def networkOperations : IntentKind -> List NetworkOperation
+  | .networkSend => [.send]
+  | .networkReceive => [.receive]
+  | .dnsResolve => [.resolve]
+  | .networkListen => [.listen]
+  | _ => []
+
+/-- Whether a raw target kind is acceptable for a DNS resolve intent. -/
+def NetworkTargetKind.isDnsResolveTarget : NetworkTargetKind -> Bool
+  | .domain => true
+  | .ipAddress => true
+  | .url => false
+  | .host => false
+
+/-- Whether a network target is acceptable for a DNS resolve intent. -/
+def NetworkTarget.isDnsResolveTarget (target : NetworkTarget) : Bool :=
+  target.kind.isDnsResolveTarget
+
+/--
+A lowered command intent: its program name, standardized intents with the
+primary intent first, and any exposed network targets.
+-/
 structure CommandIntent where
   program : String
-  kind : IntentKind
+  intents : List IntentKind
+  networkTargets : List NetworkTarget := []
   deriving Repr, DecidableEq
+
+namespace CommandIntent
+
+/-- A well-formed cataloged command intent has a nonempty intent list. -/
+def IsWellFormed (c : CommandIntent) : Prop :=
+  c.intents ≠ []
+
+/-- Boolean decision procedure for `CommandIntent.IsWellFormed`. -/
+def wellFormedCheck (c : CommandIntent) : Bool :=
+  !c.intents.isEmpty
+
+/-- The primary intent is the first element of the standardized intent list. -/
+def primaryIntent? (c : CommandIntent) : Option IntentKind :=
+  c.intents.head?
+
+/-- The primary verb is the standardized verb of the primary intent. -/
+def primaryIntentVerb? (c : CommandIntent) : Option IntentVerb :=
+  (c.primaryIntent?).map intentVerb
+
+/-- DNS resolve intents may expose only domain or IP-address targets. -/
+def dnsResolveTargetsValid (c : CommandIntent) : Bool :=
+  if c.intents.contains .dnsResolve then
+    c.networkTargets.all NetworkTarget.isDnsResolveTarget
+  else
+    true
+
+end CommandIntent
+
+/-- Nonempty intents give a defined primary intent and standardized verb. -/
+theorem well_formed_has_standard_intent (c : CommandIntent)
+    (h : c.IsWellFormed) :
+    c.intents ≠ [] ∧
+      ∃ k v, c.intents.head? = some k ∧
+        c.primaryIntentVerb? = some v ∧ intentVerb k = v := by
+  cases hIntents : c.intents with
+  | nil => exact absurd hIntents h
+  | cons k ks =>
+      refine ⟨?_, k, intentVerb k, ?_, ?_, rfl⟩
+      · simp [hIntents]
+      · simp [hIntents]
+      · simp [CommandIntent.primaryIntentVerb?, CommandIntent.primaryIntent?,
+          hIntents]
+
+/-- The Boolean well-formedness check agrees with the predicate. -/
+theorem well_formed_check_eq_true_iff (c : CommandIntent) :
+    c.wellFormedCheck = true ↔ c.IsWellFormed := by
+  rcases c with ⟨program, intents, networkTargets⟩
+  cases intents with
+  | nil => simp [CommandIntent.wellFormedCheck, CommandIntent.IsWellFormed]
+  | cons k ks =>
+      simp [CommandIntent.wellFormedCheck, CommandIntent.IsWellFormed]
+
+/-! ### File and network intent mapping soundness -/
+
+theorem read_files_has_read_verb : intentVerb .readFiles = .read := rfl
+
+theorem write_files_has_write_verb : intentVerb .writeFiles = .write := rfl
+
+theorem modify_files_has_modify_verb : intentVerb .modifyFiles = .modify := rfl
+
+theorem delete_files_has_delete_verb : intentVerb .deleteFiles = .delete := rfl
+
+/-- All file mutation/read intents map to their standardized verbs. -/
+theorem file_verb_mapping_sound :
+    intentVerb .readFiles = .read ∧
+      intentVerb .writeFiles = .write ∧
+      intentVerb .modifyFiles = .modify ∧
+      intentVerb .deleteFiles = .delete :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+theorem network_send_has_send_operation :
+    NetworkOperation.send ∈ networkOperations .networkSend := by
+  simp [networkOperations]
+
+theorem network_receive_has_receive_operation :
+    NetworkOperation.receive ∈ networkOperations .networkReceive := by
+  simp [networkOperations]
+
+theorem dns_resolve_has_resolve_operation :
+    NetworkOperation.resolve ∈ networkOperations .dnsResolve := by
+  simp [networkOperations]
+
+theorem network_listen_has_listen_operation :
+    NetworkOperation.listen ∈ networkOperations .networkListen := by
+  simp [networkOperations]
+
+/-- Network intents carry their corresponding network operations. -/
+theorem network_operation_mapping_sound :
+    NetworkOperation.send ∈ networkOperations .networkSend ∧
+      NetworkOperation.receive ∈ networkOperations .networkReceive ∧
+      NetworkOperation.resolve ∈ networkOperations .dnsResolve ∧
+      NetworkOperation.listen ∈ networkOperations .networkListen := by
+  simp [networkOperations]
+
+/-- A target kind passing the DNS filter is a domain or IP address. -/
+theorem dns_resolve_target_kind_sound (kind : NetworkTargetKind)
+    (h : kind.isDnsResolveTarget = true) :
+    kind = .domain ∨ kind = .ipAddress := by
+  cases kind <;> simp [NetworkTargetKind.isDnsResolveTarget] at h ⊢
+
+/--
+A DNS resolve intent passes target validation only when every exposed target
+is classified as a domain or IP address.
+-/
+theorem dns_resolve_only_domain_or_ip_targets
+    (c : CommandIntent)
+    (hValid : c.dnsResolveTargetsValid = true)
+    (hResolve : IntentKind.dnsResolve ∈ c.intents)
+    (target : NetworkTarget) (hMem : target ∈ c.networkTargets) :
+    target.kind = .domain ∨ target.kind = .ipAddress := by
+  have hContains : c.intents.contains .dnsResolve = true := by
+    simpa using List.elem_iff.mpr hResolve
+  unfold CommandIntent.dnsResolveTargetsValid at hValid
+  rw [if_pos hContains] at hValid
+  have hAll : c.networkTargets.all NetworkTarget.isDnsResolveTarget = true := hValid
+  have hTarget : target.isDnsResolveTarget = true :=
+    (List.all_eq_true.mp hAll) target hMem
+  exact dns_resolve_target_kind_sound target.kind hTarget
+
+/-! ## Environment flavor hints and catalog selection -/
+
+/-- Explicit shell/environment flavor hint for Layer 2 catalog resolution. -/
+inductive EnvironmentFlavor where
+  | auto
+  | gnu
+  | bsd
+  | busyBox
+  deriving Repr, DecidableEq
+
+/-- Requested flavor hints attached to an intent program. -/
+structure IntentHints where
+  flavor : EnvironmentFlavor := .auto
+  deriving Repr, DecidableEq
+
+/-- Default auto flavor order when no concrete hint matches a candidate. -/
+def autoFlavorOrder : List EnvironmentFlavor :=
+  [.gnu, .bsd, .busyBox]
+
+/-- A catalog entry candidate for a command name under one flavor. -/
+structure CatalogEntry where
+  name : String
+  flavor : EnvironmentFlavor
+  intents : List IntentKind
+  deriving Repr, DecidableEq
+
+/-- First catalog entry satisfying a predicate, preserving candidate order. -/
+def firstMatching (entries : List CatalogEntry)
+    (p : CatalogEntry -> Bool) : Option CatalogEntry :=
+  match entries with
+  | [] => none
+  | entry :: rest =>
+      if p entry then some entry else firstMatching rest p
+
+/-- Search among entries for an entry of the requested flavor. -/
+def selectForFlavor (entries : List CatalogEntry)
+    (flavor : EnvironmentFlavor) : Option CatalogEntry :=
+  firstMatching entries (fun entry => entry.flavor == flavor)
+
+/-- Try flavors in preference order and select the first available entry. -/
+def selectInOrder (entries : List CatalogEntry) :
+    List EnvironmentFlavor -> Option CatalogEntry
+  | [] => none
+  | flavor :: rest =>
+      match selectForFlavor entries flavor with
+      | some entry => some entry
+      | none => selectInOrder entries rest
+
+/--
+Preferred flavor order: a concrete hint tries its own flavor first and falls
+back to the auto order `gnu -> bsd -> busyBox`; `auto` uses that order directly.
+-/
+def preferredFlavorOrder (hint : IntentHints) : List EnvironmentFlavor :=
+  match hint.flavor with
+  | .auto => autoFlavorOrder
+  | flavor =>
+      flavor :: autoFlavorOrder.filter (fun candidate => candidate != flavor)
+
+/-- Select a catalog entry for a command name using flavor preference. -/
+def selectCatalogEntry (name : String) (hint : IntentHints)
+    (entries : List CatalogEntry) : Option CatalogEntry :=
+  selectInOrder (entries.filter (fun entry => entry.name == name))
+    (preferredFlavorOrder hint)
+
+/-- A lowered intent program carries its commands and requested flavor hints. -/
+structure IntentProgram where
+  commands : List CommandIntent
+  hints : IntentHints := {}
+  deriving Repr, DecidableEq
+
+/-- The flavor hint stored on the default `IntentHints` is `auto`. -/
+theorem default_hints_flavor_auto :
+    ({} : IntentHints).flavor = .auto := rfl
+
+/-- `firstMatching` finds a matching entry whenever one exists in the list. -/
+theorem firstMatching_exists_of_mem {entries : List CatalogEntry}
+    {p : CatalogEntry -> Bool} {entry : CatalogEntry}
+    (hMem : entry ∈ entries) (hP : p entry = true) :
+    ∃ selected, firstMatching entries p = some selected ∧
+      selected ∈ entries ∧ p selected = true := by
+  induction entries with
+  | nil => cases hMem
+  | cons head tail ih =>
+      by_cases hHead : p head = true
+      · refine ⟨head, ?_, ?_, hHead⟩
+        · simp [firstMatching, hHead]
+        · simp
+      · have hHeadFalse : p head = false := by
+          cases h : p head <;> simp_all
+        have hMemTail : entry ∈ tail := by
+          cases hMem with
+          | head => exact absurd hP hHead
+          | tail _ h => exact h
+        obtain ⟨selected, hSel, hMemSel, hPredSel⟩ := ih hMemTail
+        refine ⟨selected, ?_, ?_, hPredSel⟩
+        · simp [firstMatching, hHeadFalse, hSel]
+        · exact List.mem_cons_of_mem head hMemSel
+
+/-- A non-auto hint prefers its own flavor whenever a matching candidate exists. -/
+theorem matching_hint_flavor_selected
+    (name : String) (hint : IntentHints) (entries : List CatalogEntry)
+    (entry : CatalogEntry)
+    (hMem : entry ∈ entries)
+    (hName : entry.name = name)
+    (hFlavor : entry.flavor = hint.flavor)
+    (hConcrete : hint.flavor ≠ .auto) :
+    ∃ selected, selectCatalogEntry name hint entries = some selected ∧
+      selected.name = name ∧ selected.flavor = hint.flavor := by
+  have hPred : (entry.flavor == hint.flavor) = true := by
+    simp [hFlavor]
+  have hCand : entry ∈ entries.filter
+      (fun candidate => candidate.name == name) := by
+    rw [List.mem_filter]
+    refine ⟨hMem, ?_⟩
+    simp [hName]
+  obtain ⟨selected, hSel, hMemSel, hPredSel⟩ :=
+    firstMatching_exists_of_mem
+      (p := fun candidate => candidate.flavor == hint.flavor) hCand hPred
+  have hSelName : selected.name = name := by
+    have hFilter := (List.mem_filter.mp hMemSel).2
+    simpa using hFilter
+  have hSelFlavor : selected.flavor = hint.flavor := by
+    simpa using hPredSel
+  have hSelForFlavor :
+      selectForFlavor (entries.filter (fun candidate => candidate.name == name))
+        hint.flavor = some selected := hSel
+  have hOrder : ∃ rest,
+      preferredFlavorOrder hint = hint.flavor :: rest := by
+    rcases hint with ⟨flavor⟩
+    cases flavor with
+    | auto => exact absurd rfl hConcrete
+    | gnu => exact ⟨_, rfl⟩
+    | bsd => exact ⟨_, rfl⟩
+    | busyBox => exact ⟨_, rfl⟩
+  obtain ⟨rest, hOrderEq⟩ := hOrder
+  refine ⟨selected, ?_, hSelName, hSelFlavor⟩
+  unfold selectCatalogEntry
+  rw [hOrderEq]
+  simp [selectInOrder, hSelForFlavor]
+
+/-! ## Static safety-check model -/
 
 /-- A simplified command sequence representing one pipeline in a script. -/
 structure IrPipeline where
@@ -85,14 +438,20 @@ def Policy.empty : Policy :=
 def Policy.withMaxRiskScore (p : Policy) (max : RiskScore) : Policy :=
   { p with maxRiskScore := some max }
 
+/-- Every standardized intent of a command must be allowed by the policy. -/
+def intentsAllowed (p : Policy) (c : CommandIntent) : Bool :=
+  c.intents.all (fun kind => p.allowIntents.contains kind)
+
 /--
-A command intent is permitted only when its program is explicitly allowed and
-not explicitly denied, and its intent kind is in the allowed intent set.
+A command intent is permitted only when it is well-formed, its program is
+explicitly allowed and not explicitly denied, all of its standardized intents
+are in the allowed intent set, and its DNS resolve targets are valid.
 -/
 def commandAllowed (p : Policy) (c : CommandIntent) : Bool :=
-  !(p.denyCommands.contains c.program) &&
-    p.allowCommands.contains c.program &&
-    p.allowIntents.contains c.kind
+  c.wellFormedCheck &&
+    (!(p.denyCommands.contains c.program) &&
+      (p.allowCommands.contains c.program &&
+        (intentsAllowed p c && c.dnsResolveTargetsValid)))
 
 /-- Every command in the pipeline must be permitted; multi-command pipelines
 also require `allowPipe`. -/
@@ -121,6 +480,53 @@ and intent policy, and risk threshold.
 def checkScript (p : Policy) (s : Script) : Bool :=
   s.syntaxValid &&
     (pipelineAllowed p s.pipeline && riskWithinThreshold p s.risk)
+
+/-! ## Policy and check theorems -/
+
+/-- A well-formed command permitted by policy has a nonempty intent list. -/
+theorem commandAllowed_implies_wellformed
+    (p : Policy) (c : CommandIntent)
+    (h : commandAllowed p c = true) :
+    c.IsWellFormed := by
+  simp only [commandAllowed, Bool.and_eq_true] at h
+  exact (well_formed_check_eq_true_iff c).mp h.1
+
+/-- Every standardized intent on a permitted command is in the allow set. -/
+theorem commandAllowed_implies_all_intents_allowed
+    (p : Policy) (c : CommandIntent)
+    (h : commandAllowed p c = true) :
+    ∀ kind ∈ c.intents, p.allowIntents.contains kind = true := by
+  simp only [commandAllowed, Bool.and_eq_true] at h
+  have hAll : intentsAllowed p c = true := h.2.2.2.1
+  unfold intentsAllowed at hAll
+  exact List.all_eq_true.mp hAll
+
+/-- A permitted command has valid DNS resolve targets. -/
+theorem commandAllowed_implies_dns_targets_valid
+    (p : Policy) (c : CommandIntent)
+    (h : commandAllowed p c = true) :
+    c.dnsResolveTargetsValid = true := by
+  simp only [commandAllowed, Bool.and_eq_true] at h
+  exact h.2.2.2.2
+
+/-- A permitted command has a well-formed primary intent and standardized verb. -/
+theorem commandAllowed_implies_standard_primary_intent
+    (p : Policy) (c : CommandIntent)
+    (h : commandAllowed p c = true) :
+    ∃ k v, c.intents.head? = some k ∧
+      c.primaryIntentVerb? = some v ∧ intentVerb k = v :=
+  (well_formed_has_standard_intent c
+    (commandAllowed_implies_wellformed p c h)).2
+
+/-- A permitted DNS resolve command exposes only domain or IP-address targets. -/
+theorem commandAllowed_implies_dns_targets_are_domain_or_ip
+    (p : Policy) (c : CommandIntent)
+    (h : commandAllowed p c = true)
+    (hResolve : IntentKind.dnsResolve ∈ c.intents)
+    (target : NetworkTarget) (hMem : target ∈ c.networkTargets) :
+    target.kind = .domain ∨ target.kind = .ipAddress :=
+  dns_resolve_only_domain_or_ip_targets c
+    (commandAllowed_implies_dns_targets_valid p c h) hResolve target hMem
 
 /-- An empty policy denies every command (fail-closed default-deny). -/
 theorem empty_policy_denies_all (c : CommandIntent) :
@@ -215,43 +621,130 @@ theorem risk_at_threshold_permitted
     decide_eq_true (Nat.le_of_eq hAt)
   simp [hSyntax, hPipeline, hRisk]
 
-/-! ## Consistency witness -/
+/-! ## Consistency and flavor witnesses -/
 
 /--
-Concrete policy used by the executable witness: allows `echo`, `cat`, and `rm`
-by name, but explicitly denies `rm`; allows the corresponding intent kinds,
-permits pipelines, and sets the risk threshold to `50`.
+Concrete policy used by the executable witness: allows `echo`, `cat`, `dig`,
+`curl`, and `rm` by name, but explicitly denies `rm` and `curl`; allows
+`text_output`, `read_files`, and `dns_resolve` intents, permits pipelines, and
+sets the risk threshold to `50`.
 -/
 def witnessPolicy : Policy :=
-  { allowCommands := ["echo", "cat", "rm"],
-    denyCommands := ["rm"],
-    allowIntents := [.textOutput, .readFiles, .deleteFiles],
+  { allowCommands := ["echo", "cat", "dig", "curl", "rm"],
+    denyCommands := ["rm", "curl"],
+    allowIntents := [.textOutput, .readFiles, .dnsResolve],
     allowPipe := true,
     maxRiskScore := some (RiskScore.ofNat 50 (by decide)) }
 
-/-- Reachable allowed script: a permitted two-command pipeline at the threshold. -/
+/-- Reachable allowed script: a permitted two-command read/output pipeline at
+the threshold. -/
 def witnessAllowedScript : Script :=
   { syntaxValid := true,
     pipeline :=
       { commands :=
-          [ { program := "echo", kind := .textOutput },
-            { program := "cat", kind := .readFiles } ] },
+          [ { program := "echo", intents := [.textOutput] },
+            { program := "cat", intents := [.readFiles, .textOutput] } ] },
     risk := RiskScore.ofNat 50 (by decide) }
 
-/-- Rejected script: `rm` is in the allow lists but explicitly denied. -/
+/-- Reachable allowed script: an allowed DNS resolve with domain and IP targets. -/
+def witnessAllowedResolveScript : Script :=
+  { syntaxValid := true,
+    pipeline :=
+      { commands :=
+          [ { program := "dig",
+              intents := [.dnsResolve],
+              networkTargets :=
+                [ { kind := .domain, value := "example.com" },
+                  { kind := .ipAddress, value := "93.184.216.34" } ] } ] },
+    risk := RiskScore.ofNat 10 (by decide) }
+
+/-- Rejected script: `rm` is in the allow list but explicitly denied. -/
 def witnessDeniedScript : Script :=
   { syntaxValid := true,
     pipeline :=
-      { commands := [ { program := "rm", kind := .deleteFiles } ] },
+      { commands := [ { program := "rm", intents := [.deleteFiles] } ] },
     risk := RiskScore.ofNat 10 (by decide) }
 
-/-- Non-vacuous consistency witness: one concrete script is allowed and another
-concrete script is rejected by the same policy. -/
+/-- Rejected script: network send/receive is denied and not in the intent allow set. -/
+def witnessDeniedNetworkScript : Script :=
+  { syntaxValid := true,
+    pipeline :=
+      { commands :=
+          [ { program := "curl",
+              intents := [.networkSend, .networkReceive],
+              networkTargets :=
+                [ { kind := .url, value := "https://example.com" } ] } ] },
+    risk := RiskScore.ofNat 10 (by decide) }
+
+/-- Rejected script: a DNS resolve intent exposing a URL target is invalid. -/
+def witnessDeniedDnsUrlScript : Script :=
+  { syntaxValid := true,
+    pipeline :=
+      { commands :=
+          [ { program := "dig",
+              intents := [.dnsResolve],
+              networkTargets :=
+                [ { kind := .url, value := "https://example.com" } ] } ] },
+    risk := RiskScore.ofNat 10 (by decide) }
+
+/-- Non-vacuous consistency witness: read-only and DNS scripts are allowed,
+while delete, network, and invalid-DNS scripts are rejected by the same policy. -/
 theorem consistency_witness :
     checkScript witnessPolicy witnessAllowedScript = true ∧
-      checkScript witnessPolicy witnessDeniedScript = false := by
+      checkScript witnessPolicy witnessAllowedResolveScript = true ∧
+      checkScript witnessPolicy witnessDeniedScript = false ∧
+      checkScript witnessPolicy witnessDeniedNetworkScript = false ∧
+      checkScript witnessPolicy witnessDeniedDnsUrlScript = false := by
   decide
 
+/-- Witness catalog: the same command name `ls` is available for GNU and BSD. -/
+def witnessCatalogEntries : List CatalogEntry :=
+  [ { name := "ls", flavor := .gnu, intents := [.readFiles] },
+    { name := "ls", flavor := .bsd, intents := [.readFiles] } ]
+
+def witnessAutoHint : IntentHints := { flavor := .auto }
+def witnessGnuHint : IntentHints := { flavor := .gnu }
+def witnessBsdHint : IntentHints := { flavor := .bsd }
+def witnessBusyBoxHint : IntentHints := { flavor := .busyBox }
+
+/-- Flavor selection witness: GNU and BSD hints select their own entries, while
+`auto` and missing BusyBox hints fall back to GNU first. -/
+theorem flavor_selection_witness :
+    (selectCatalogEntry "ls" witnessGnuHint witnessCatalogEntries).map
+        (fun entry => entry.flavor) = some .gnu ∧
+      (selectCatalogEntry "ls" witnessBsdHint witnessCatalogEntries).map
+        (fun entry => entry.flavor) = some .bsd ∧
+      (selectCatalogEntry "ls" witnessAutoHint witnessCatalogEntries).map
+        (fun entry => entry.flavor) = some .gnu ∧
+      (selectCatalogEntry "ls" witnessBusyBoxHint witnessCatalogEntries).map
+        (fun entry => entry.flavor) = some .gnu := by
+  decide
+
+/-- Concrete default program hint witness: the default `IntentProgram` hint is auto. -/
+theorem intent_program_default_hints_auto (commands : List CommandIntent) :
+    ({ commands := commands, hints := {} } : IntentProgram).hints.flavor = .auto := rfl
+#print axioms well_formed_has_standard_intent
+#print axioms well_formed_check_eq_true_iff
+#print axioms read_files_has_read_verb
+#print axioms write_files_has_write_verb
+#print axioms modify_files_has_modify_verb
+#print axioms delete_files_has_delete_verb
+#print axioms file_verb_mapping_sound
+#print axioms network_send_has_send_operation
+#print axioms network_receive_has_receive_operation
+#print axioms dns_resolve_has_resolve_operation
+#print axioms network_listen_has_listen_operation
+#print axioms network_operation_mapping_sound
+#print axioms dns_resolve_target_kind_sound
+#print axioms dns_resolve_only_domain_or_ip_targets
+#print axioms default_hints_flavor_auto
+#print axioms firstMatching_exists_of_mem
+#print axioms matching_hint_flavor_selected
+#print axioms commandAllowed_implies_wellformed
+#print axioms commandAllowed_implies_all_intents_allowed
+#print axioms commandAllowed_implies_dns_targets_valid
+#print axioms commandAllowed_implies_standard_primary_intent
+#print axioms commandAllowed_implies_dns_targets_are_domain_or_ip
 #print axioms empty_policy_denies_all
 #print axioms deny_overrides_allow
 #print axioms invalid_syntax_denied
@@ -262,5 +755,7 @@ theorem consistency_witness :
 #print axioms risk_above_threshold_denied
 #print axioms risk_at_threshold_permitted
 #print axioms consistency_witness
+#print axioms flavor_selection_witness
+#print axioms intent_program_default_hints_auto
 
 end AbaloneProofs

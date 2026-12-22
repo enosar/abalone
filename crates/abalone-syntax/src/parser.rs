@@ -1,9 +1,68 @@
+use std::cell::Cell;
+
 use crate::error::ParseError;
 use crate::ir::{
     EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction, IrIf, IrList, IrListOp, IrLoop,
-    IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrStatement, IrWord, IrWordPart,
-    RedirectKind, ShellDialect, VarExpansion, VarModifier,
+    IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrRepeat, IrStatement, IrWord,
+    IrWordPart, RedirectKind, ShellDialect, VarExpansion, VarModifier,
 };
+
+const MAX_PARSE_DEPTH: usize = 64;
+const MAX_PARSE_WORK: usize = 2_000_000;
+
+thread_local! {
+    static PARSE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static PARSE_WORK: Cell<usize> = const { Cell::new(0) };
+}
+
+struct ParseScope;
+
+impl Drop for ParseScope {
+    fn drop(&mut self) {
+        PARSE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn enter_parse_scope() -> Result<ParseScope, ParseError> {
+    let current = PARSE_DEPTH.with(Cell::get);
+    if current >= MAX_PARSE_DEPTH {
+        return Err(ParseError::new(
+            "maximum parser nesting depth exceeded",
+            None,
+        ));
+    }
+    if current == 0 {
+        PARSE_WORK.with(|work| work.set(0));
+    }
+    PARSE_DEPTH.with(|depth| depth.set(current + 1));
+    Ok(ParseScope)
+}
+
+fn charge_parse_work(amount: usize) -> Result<(), ParseError> {
+    PARSE_WORK.with(|work| {
+        let next = work.get().saturating_add(amount);
+        if next > MAX_PARSE_WORK {
+            Err(ParseError::new("parser work budget exceeded", None))
+        } else {
+            work.set(next);
+            Ok(())
+        }
+    })
+}
+
+fn rebase_parse_error(input: &str, mut err: ParseError, offset: usize) -> ParseError {
+    if let Some(span) = err.span {
+        let start = span.start.saturating_add(offset).min(input.len());
+        let end = span.end.saturating_add(offset).min(input.len()).max(start);
+        err.span = Some(crate::ir::SourceSpan::from_offsets(input, start, end));
+        err.position = Some(start);
+    } else if let Some(pos) = err.position {
+        let shifted = pos.saturating_add(offset).min(input.len());
+        err.position = Some(shifted);
+        err.span = Some(crate::ir::SourceSpan::from_offsets(input, shifted, shifted));
+    }
+    err
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
@@ -26,19 +85,21 @@ enum Token {
 
 /// Parse a shell script or command string for `dialect` into Layer 1 syntax IR ([`IrProgram`]).
 ///
-/// Supports `sh`, `bash`, and `zsh` constructs including:
+/// The shell dialect is the Layer 1 flavor hint (`sh` plain POSIX,
+/// `bash`, `zsh`, `ash`, `dash`, or the limited `fish` frontend). Supported constructs:
 /// - Simple commands with any flags and arguments (GNU/BSD coreutils & external)
 /// - Environment variable assignments (`KEY=VAL cmd`, standalone `KEY=VAL`)
 /// - Pipelines (`|`, `|&`, `!`)
 /// - Conditionals (`if/elif/else/fi`, `case/in/esac`, `&&`, `||`, `[ ... ]`, `[[ ... ]]`)
-/// - Loops (`for/in/do/done`, `while/do/done`, `until/do/done`)
-/// - Functions (`name() { ... }` and `function name { ... }`)
+/// - Loops (`for/in/do/done`, `while/do/done`, `until/do/done`, `select` in bash/zsh, `repeat` in zsh)
+/// - Functions (`name() { ... }` in POSIX flavors and `function name { ... }` in bash/zsh)
 /// - Arithmetic (`(( ... ))`, `$(( ... ))`)
 /// - Subshells (`(...)`) and brace groups (`{ ...; }`)
 /// - Variables (`$VAR`, `${VAR:-default}`, `$?`, etc.), command substitutions (`$(...)`, `` `...` ``),
 ///   process substitutions (`<(...)`, `>(...)`), and ANSI-C quotes (`$'...'`)
 /// - Redirections (`<`, `>`, `>>`, `2>`, `2>&1`, `&>`, `&>>`, `<<<`, `<<`, `<<-`)
 pub fn parse_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, ParseError> {
+    let _scope = enter_parse_scope()?;
     if dialect == ShellDialect::Fish {
         return parse_fish_script(input);
     }
@@ -117,8 +178,10 @@ impl<'a> Parser<'a> {
 
     // Parse a sequence of statements until EOF, `)`, `;;`, or a stop keyword.
     fn parse_program(&mut self, stop_keywords: &[&str]) -> Result<IrProgram, ParseError> {
+        let _scope = enter_parse_scope()?;
         let mut statements = Vec::new();
         loop {
+            charge_parse_work(1)?;
             self.skip_semis();
             if self.pos >= self.tokens.len() {
                 break;
@@ -199,9 +262,6 @@ impl<'a> Parser<'a> {
                 if matches!(tok, Token::Semi) {
                     break;
                 }
-                if self.peek_keyword().as_deref() == Some("do") {
-                    break;
-                }
                 match tok {
                     Token::Word(w) => {
                         words.push(w);
@@ -226,6 +286,97 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         Ok(IrStatement::For(IrFor { var, items, body }))
+    }
+
+    // Parse a `select <var> [in <items...>] do <body> done` loop (bash/zsh).
+    fn parse_select(&mut self) -> Result<IrStatement, ParseError> {
+        if !self.dialect.supports_select() {
+            return Err(ParseError::new(
+                format!("`select` loops are not supported in {}", self.dialect),
+                None,
+            ));
+        }
+        self.pos += 1; // consume `select`
+        let var = match self.peek_keyword() {
+            Some(v) if is_valid_env_key(&v) => {
+                self.pos += 1;
+                v
+            }
+            _ => return Err(ParseError::new("expected loop variable in `select`", None)),
+        };
+
+        let items = if self.peek_keyword().as_deref() == Some("in") {
+            self.pos += 1;
+            let mut words = Vec::new();
+            while let Some(tok) = self.peek().cloned() {
+                if matches!(tok, Token::Semi) {
+                    break;
+                }
+                match tok {
+                    Token::Word(w) => {
+                        words.push(w);
+                        self.pos += 1;
+                    }
+                    _ => return Err(ParseError::new("unexpected token in `select ... in`", None)),
+                }
+            }
+            Some(words)
+        } else {
+            None
+        };
+
+        self.skip_semis();
+        if self.peek_keyword().as_deref() != Some("do") {
+            return Err(ParseError::new("expected `do` in `select` loop", None));
+        }
+        self.pos += 1;
+        let body = self.parse_program(&["done"])?;
+        if self.peek_keyword().as_deref() != Some("done") {
+            return Err(ParseError::new(
+                "expected `done` to close `select` loop",
+                None,
+            ));
+        }
+        self.pos += 1;
+        Ok(IrStatement::Select(IrFor { var, items, body }))
+    }
+
+    // Parse a Zsh `repeat <count> do <body> done` loop.
+    fn parse_repeat(&mut self) -> Result<IrStatement, ParseError> {
+        if !self.dialect.supports_repeat() {
+            return Err(ParseError::new(
+                format!("`repeat` loops are not supported in {}", self.dialect),
+                None,
+            ));
+        }
+        self.pos += 1; // consume `repeat`
+        let count = match self.peek().cloned() {
+            Some(Token::Word(word)) => {
+                self.pos += 1;
+                word
+            }
+            _ => return Err(ParseError::new("expected count after `repeat`", None)),
+        };
+        self.skip_semis();
+        let body = if self.peek_keyword().as_deref() == Some("do") {
+            self.pos += 1;
+            let body = self.parse_program(&["done"])?;
+            if self.peek_keyword().as_deref() != Some("done") {
+                return Err(ParseError::new(
+                    "expected `done` to close `repeat` loop",
+                    None,
+                ));
+            }
+            self.pos += 1;
+            body
+        } else {
+            let _scope = enter_parse_scope()?;
+            let stmt = self.parse_statement()?;
+            IrProgram {
+                statements: vec![stmt],
+            }
+        };
+        Ok(IrStatement::Repeat(IrRepeat { count, body }))
     }
 
     // Parse a `while` or `until` loop (`cond; do body; done`).
@@ -464,6 +615,28 @@ impl<'a> Parser<'a> {
                         let redirects = self.parse_trailing_redirects()?;
                         IrPipelineElement::Compound { stmt, redirects }
                     }
+                    "select" if self.dialect.supports_select() => {
+                        let stmt = Box::new(self.parse_select()?);
+                        let redirects = self.parse_trailing_redirects()?;
+                        IrPipelineElement::Compound { stmt, redirects }
+                    }
+                    "select" if self.is_select_loop_start() => {
+                        return Err(ParseError::new(
+                            format!("`select` loops are not supported in {}", self.dialect),
+                            None,
+                        ));
+                    }
+                    "repeat" if self.dialect.supports_repeat() => {
+                        let stmt = Box::new(self.parse_repeat()?);
+                        let redirects = self.parse_trailing_redirects()?;
+                        IrPipelineElement::Compound { stmt, redirects }
+                    }
+                    "repeat" if self.is_repeat_loop_start() => {
+                        return Err(ParseError::new(
+                            format!("`repeat` loops are not supported in {}", self.dialect),
+                            None,
+                        ));
+                    }
                     "while" => {
                         let stmt = Box::new(self.parse_while_or_until(false)?);
                         let redirects = self.parse_trailing_redirects()?;
@@ -515,6 +688,49 @@ impl<'a> Parser<'a> {
     fn is_posix_function_start(&self) -> bool {
         matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
             && matches!(self.tokens.get(self.pos + 2), Some(Token::RParen))
+    }
+
+    // Return the bare literal keyword at token index `idx`, if any.
+    fn keyword_at(&self, idx: usize) -> Option<&str> {
+        match self.tokens.get(idx) {
+            Some(Token::Word(w)) if w.parts.len() == 1 => match &w.parts[0] {
+                IrWordPart::Literal(s) => Some(s.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // Check whether `select` is being used as a select-loop keyword in a dialect
+    // that does not support select loops (rather than as an ordinary command).
+    fn is_select_loop_start(&self) -> bool {
+        let Some(var) = self.keyword_at(self.pos + 1) else {
+            return false;
+        };
+        if !is_valid_env_key(var) {
+            return false;
+        }
+        if self.keyword_at(self.pos + 2) == Some("in") {
+            return true;
+        }
+        let mut idx = self.pos + 2;
+        while matches!(self.tokens.get(idx), Some(Token::Semi)) {
+            idx += 1;
+        }
+        self.keyword_at(idx) == Some("do")
+    }
+
+    // Check whether `repeat` is being used as a repeat-loop keyword in a dialect
+    // that does not support repeat loops (rather than as an ordinary command).
+    fn is_repeat_loop_start(&self) -> bool {
+        if !matches!(self.tokens.get(self.pos + 1), Some(Token::Word(_))) {
+            return false;
+        }
+        let mut idx = self.pos + 2;
+        while matches!(self.tokens.get(idx), Some(Token::Semi)) {
+            idx += 1;
+        }
+        matches!(self.keyword_at(idx), Some("do" | "{"))
     }
 
     // Parse any redirections attached immediately after a compound statement.
@@ -666,11 +882,16 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut tokens = Vec::new();
-    let mut pending_heredocs: Vec<(usize, String, bool)> = Vec::new();
+    let mut pending_heredocs: Vec<(usize, String, bool, bool)> = Vec::new();
 
     while i < bytes.len() {
+        charge_parse_work(1)?;
         let b = bytes[i];
+        let start = i;
         match b {
+            b'\\' if bytes.get(i + 1) == Some(&b'\n') => {
+                i += 2;
+            }
             b'\0' => return Err(ParseError::new("NUL byte is not allowed", Some(i))),
             b' ' | b'\t' => i += 1,
             b'\n' => {
@@ -678,9 +899,11 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 i += 1;
                 if !pending_heredocs.is_empty() {
                     let drained = std::mem::take(&mut pending_heredocs);
-                    for (offset, (insert_idx, delim, strip_tabs)) in drained.into_iter().enumerate()
+                    for (offset, (insert_idx, delim, strip_tabs, expand)) in
+                        drained.into_iter().enumerate()
                     {
-                        let (body, next_i) = read_heredoc_body(input, i, &delim, strip_tabs)?;
+                        let (body, next_i) =
+                            read_heredoc_body(input, i, &delim, strip_tabs, expand)?;
                         tokens.insert(insert_idx + offset, Token::HereDocBody(body));
                         i = next_i;
                     }
@@ -689,6 +912,12 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             b';' => {
                 if bytes.get(i + 1) == Some(&b';') {
                     if bytes.get(i + 2) == Some(&b'&') {
+                        if !dialect.supports_bash_extensions() {
+                            return Err(ParseError::new(
+                                format!("`;;&` is not supported in {dialect}"),
+                                Some(i),
+                            ));
+                        }
                         tokens.push(Token::DoubleSemi);
                         i += 3;
                     } else {
@@ -705,6 +934,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             }
             b'#' => {
                 while i < bytes.len() && bytes[i] != b'\n' {
+                    charge_parse_work(1)?;
                     i += 1;
                 }
             }
@@ -746,6 +976,12 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             b'(' => {
                 if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() {
                     let (expr, next_i) = read_arith_cmd(input, i + 2)?;
+                    if expr.contains("$(") || expr.contains("${") || expr.contains('`') {
+                        return Err(ParseError::new(
+                            "dynamic arithmetic command is not supported",
+                            Some(i),
+                        ));
+                    }
                     tokens.push(Token::ArithCmd(expr));
                     i = next_i;
                 } else {
@@ -779,18 +1015,18 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     tokens.push(Token::Bang);
                     i += 1;
                 } else {
-                    let (word, next_i) = read_word(input, i, dialect)?;
+                    let (word, next_i) = read_word(input, i, dialect, false)?;
                     tokens.push(Token::Word(word));
                     i = next_i;
                 }
             }
             b'<' if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() => {
-                let (word, next_i) = read_word(input, i, dialect)?;
+                let (word, next_i) = read_word(input, i, dialect, false)?;
                 tokens.push(Token::Word(word));
                 i = next_i;
             }
             b'>' if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() => {
-                let (word, next_i) = read_word(input, i, dialect)?;
+                let (word, next_i) = read_word(input, i, dialect, false)?;
                 tokens.push(Token::Word(word));
                 i = next_i;
             }
@@ -800,15 +1036,22 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 i = next_i;
                 if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
                     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        charge_parse_work(1)?;
                         i += 1;
                     }
-                    let (delim_word, after_delim) = read_word(input, i, dialect)?;
+                    let delimiter_start = i;
+                    let (delim_word, after_delim) = read_word(input, i, dialect, false)?;
+                    let delimiter_raw = &input[delimiter_start..after_delim];
+                    let expand = !delimiter_raw
+                        .chars()
+                        .any(|ch| matches!(ch, '\\' | '\'' | '"'));
                     let delim = delim_word.display_text();
                     tokens.push(Token::Word(delim_word));
                     pending_heredocs.push((
                         tokens.len(),
                         delim,
                         kind == RedirectKind::HereDocStrip,
+                        expand,
                     ));
                     i = after_delim;
                 }
@@ -820,10 +1063,13 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 i = next_i;
             }
             _ => {
-                let (word, next_i) = read_word(input, i, dialect)?;
+                let (word, next_i) = read_word(input, i, dialect, false)?;
                 tokens.push(Token::Word(word));
                 i = next_i;
             }
+        }
+        if i == start {
+            return Err(ParseError::new("unexpected token in shell input", Some(i)));
         }
     }
 
@@ -840,9 +1086,12 @@ fn read_heredoc_body(
     mut i: usize,
     delim: &str,
     strip_tabs: bool,
+    expand: bool,
 ) -> Result<(String, usize), ParseError> {
     let mut body = String::new();
+    let body_start = i;
     while i <= input.len() {
+        charge_parse_work(1)?;
         let line_end = input[i..].find('\n').map(|p| i + p).unwrap_or(input.len());
         let line = &input[i..line_end];
         let trimmed = if strip_tabs {
@@ -856,6 +1105,21 @@ fn read_heredoc_body(
             } else {
                 line_end
             };
+            if expand {
+                let logical = body.replace("\\\n", "");
+                if logical.contains("$(")
+                    || logical.contains('`')
+                    || (logical.contains("${")
+                        && (logical.contains(';')
+                            || logical.contains('|')
+                            || logical.contains('&')))
+                {
+                    return Err(ParseError::new(
+                        "dynamic here-document content is not supported",
+                        Some(body_start),
+                    ));
+                }
+            }
             return Ok((body, next_i));
         }
         body.push_str(trimmed);
@@ -877,6 +1141,7 @@ fn read_arith_cmd(input: &str, start: usize) -> Result<(String, usize), ParseErr
     let mut i = start;
     let mut depth = 1usize;
     while i < bytes.len() {
+        charge_parse_work(1)?;
         if bytes[i] == b'(' && bytes.get(i + 1) == Some(&b'(') {
             depth += 1;
             i += 2;
@@ -902,8 +1167,13 @@ fn read_extended_test(
     let bytes = input.as_bytes();
     let mut words = Vec::new();
     while i < bytes.len() {
+        charge_parse_work(1)?;
         while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n') {
+            charge_parse_work(1)?;
             i += 1;
+        }
+        if i >= bytes.len() {
+            break;
         }
         if bytes.get(i) == Some(&b']') && bytes.get(i + 1) == Some(&b']') {
             return Ok((words, i + 2));
@@ -923,7 +1193,10 @@ fn read_extended_test(
             i += 1;
             continue;
         }
-        let (w, next_i) = read_word(input, i, dialect)?;
+        let (w, next_i) = read_word(input, i, dialect, false)?;
+        if next_i == i {
+            return Err(ParseError::new("unexpected token in `[[ ... ]]`", Some(i)));
+        }
         words.push(w);
         i = next_i;
     }
@@ -948,10 +1221,13 @@ fn read_redirect_op(
 ) -> Result<(RedirectKind, usize), ParseError> {
     match bytes[i] {
         b'<' => {
-            if bytes.get(i + 1) == Some(&b'<')
-                && bytes.get(i + 2) == Some(&b'<')
-                && dialect.supports_bash_extensions()
-            {
+            if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'<') {
+                if !dialect.supports_bash_extensions() {
+                    return Err(ParseError::new(
+                        format!("here-strings are not supported in {dialect}"),
+                        Some(i),
+                    ));
+                }
                 Ok((RedirectKind::HereString, i + 3))
             } else if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'-') {
                 Ok((RedirectKind::HereDocStrip, i + 3))
@@ -981,12 +1257,14 @@ fn read_word(
     input: &str,
     mut i: usize,
     dialect: ShellDialect,
+    in_double_quotes: bool,
 ) -> Result<(IrWord, usize), ParseError> {
     let bytes = input.as_bytes();
     let mut parts = Vec::new();
     let mut lit = String::new();
 
     while i < bytes.len() {
+        charge_parse_work(1)?;
         let b = bytes[i];
         match b {
             b'\0' => return Err(ParseError::new("NUL byte is not allowed", Some(i))),
@@ -996,7 +1274,8 @@ fn read_word(
                 flush_lit(&mut lit, &mut parts);
                 let is_output = b == b'>';
                 let (inner, next_i) = read_paren_sub(input, i + 2)?;
-                let sub_prog = parse_script(inner, dialect)?;
+                let sub_prog = parse_script(inner, dialect)
+                    .map_err(|e| rebase_parse_error(input, e, i + 2))?;
                 parts.push(IrWordPart::ProcessSub {
                     is_output,
                     program: Box::new(sub_prog),
@@ -1004,11 +1283,20 @@ fn read_word(
                 i = next_i;
             }
             b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' => break,
+            b'\'' if in_double_quotes => {
+                lit.push('\'');
+                i += 1;
+            }
+            b'"' if in_double_quotes => {
+                lit.push('"');
+                i += 1;
+            }
             b'\'' => {
                 flush_lit(&mut lit, &mut parts);
                 i += 1;
                 let start = i;
                 while i < bytes.len() && bytes[i] != b'\'' {
+                    charge_parse_work(1)?;
                     if bytes[i] == b'\0' {
                         return Err(ParseError::new("NUL byte is not allowed", Some(i)));
                     }
@@ -1031,7 +1319,7 @@ fn read_word(
             }
             b'$' => {
                 flush_lit(&mut lit, &mut parts);
-                let (part, next_i) = read_dollar(input, i, dialect)?;
+                let (part, next_i) = read_dollar(input, i, dialect, in_double_quotes)?;
                 parts.push(part);
                 i = next_i;
             }
@@ -1042,6 +1330,10 @@ fn read_word(
                 i = next_i;
             }
             b'\\' => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                    continue;
+                }
                 i += 1;
                 if i >= bytes.len() {
                     return Err(ParseError::new("trailing backslash", Some(i)));
@@ -1075,18 +1367,21 @@ fn read_paren_sub(input: &str, start: usize) -> Result<(&str, usize), ParseError
     let mut depth = 1usize;
     let mut j = start;
     while j < bytes.len() && depth > 0 {
+        charge_parse_work(1)?;
         match bytes[j] {
             b'(' => depth += 1,
             b')' => depth -= 1,
             b'\'' => {
                 j += 1;
                 while j < bytes.len() && bytes[j] != b'\'' {
+                    charge_parse_work(1)?;
                     j += 1;
                 }
             }
             b'"' => {
                 j += 1;
                 while j < bytes.len() && bytes[j] != b'"' {
+                    charge_parse_work(1)?;
                     if bytes[j] == b'\\' {
                         j += 1;
                     }
@@ -1119,11 +1414,12 @@ fn read_double_quoted(
     let mut lit = String::new();
 
     while i < bytes.len() && bytes[i] != b'"' {
+        charge_parse_work(1)?;
         match bytes[i] {
             b'\0' => return Err(ParseError::new("NUL byte is not allowed", Some(i))),
             b'$' => {
                 flush_lit(&mut lit, &mut parts);
-                let (part, next_i) = read_dollar(input, i, dialect)?;
+                let (part, next_i) = read_dollar(input, i, dialect, true)?;
                 parts.push(part);
                 i = next_i;
             }
@@ -1140,6 +1436,10 @@ fn read_double_quoted(
                         "unterminated escape in double quotes",
                         Some(i),
                     ));
+                }
+                if bytes[i] == b'\n' {
+                    i += 1;
+                    continue;
                 }
                 let ch = input[i..].chars().next().unwrap();
                 if !matches!(ch, '"' | '\\' | '$' | '`' | '\n') {
@@ -1166,19 +1466,104 @@ fn read_double_quoted(
     Ok((parts, i + 1))
 }
 
+fn decode_ansi_c(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(escaped) = chars.next() else {
+            out.push('\\');
+            break;
+        };
+        match escaped {
+            'a' => out.push('\u{07}'),
+            'b' => out.push('\u{08}'),
+            'e' | 'E' => out.push('\u{1b}'),
+            'f' => out.push('\u{0c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\u{0b}'),
+            '\\' => out.push('\\'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            '?' => out.push('?'),
+            '\n' => {}
+            'x' => {
+                let mut value = 0u32;
+                let mut digits = 0;
+                while digits < 2 {
+                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                        break;
+                    };
+                    value = value * 16 + digit;
+                    chars.next();
+                    digits += 1;
+                }
+                if digits == 0 {
+                    out.push_str("\\x");
+                } else if let Some(ch) = char::from_u32(value) {
+                    out.push(ch);
+                }
+            }
+            'u' | 'U' => {
+                let max_digits = if escaped == 'u' { 4 } else { 8 };
+                let mut value = 0u32;
+                let mut digits = 0;
+                while digits < max_digits {
+                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                        break;
+                    };
+                    value = value * 16 + digit;
+                    chars.next();
+                    digits += 1;
+                }
+                if let Some(ch) = char::from_u32(value) {
+                    out.push(ch);
+                }
+            }
+            '0'..='7' => {
+                let mut value = escaped.to_digit(8).unwrap();
+                let mut digits = 1;
+                while digits < 3 {
+                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(8)) else {
+                        break;
+                    };
+                    value = value * 8 + digit;
+                    chars.next();
+                    digits += 1;
+                }
+                if let Some(ch) = char::from_u32(value) {
+                    out.push(ch);
+                }
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
 // Parse a `$`-prefixed construct (`$VAR`, `${...}`, `$(...)`, `$((...))`, `$'...'`).
 fn read_dollar(
     input: &str,
     i: usize,
     dialect: ShellDialect,
+    in_double_quotes: bool,
 ) -> Result<(IrWordPart, usize), ParseError> {
     let bytes = input.as_bytes();
     let next = bytes.get(i + 1).copied();
     match next {
-        Some(b'\'') => {
+        Some(b'\'') if !in_double_quotes => {
             let start = i + 2;
             let mut j = start;
             while j < bytes.len() && bytes[j] != b'\'' {
+                charge_parse_work(1)?;
                 if bytes[j] == b'\\' {
                     j += 1;
                 }
@@ -1187,15 +1572,23 @@ fn read_dollar(
             if j >= bytes.len() {
                 return Err(ParseError::new("unterminated `$'...'` string", Some(i)));
             }
-            Ok((IrWordPart::AnsiCQuoted(input[start..j].to_string()), j + 1))
+            let decoded = decode_ansi_c(&input[start..j]);
+            Ok((IrWordPart::AnsiCQuoted(decoded), j + 1))
         }
         Some(b'(') if bytes.get(i + 2) == Some(&b'(') => {
             let (expr, next_i) = read_arith_cmd(input, i + 3)?;
+            if expr.contains("$(") || expr.contains("${") || expr.contains('`') {
+                return Err(ParseError::new(
+                    "dynamic arithmetic expansion is not supported",
+                    Some(i),
+                ));
+            }
             Ok((IrWordPart::Arithmetic(expr), next_i))
         }
         Some(b'(') => {
             let (inner, next_i) = read_paren_sub(input, i + 2)?;
-            let sub_prog = parse_script(inner, dialect)?;
+            let sub_prog =
+                parse_script(inner, dialect).map_err(|e| rebase_parse_error(input, e, i + 2))?;
             Ok((IrWordPart::CommandSub(Box::new(sub_prog)), next_i))
         }
         Some(b'{') => {
@@ -1203,6 +1596,7 @@ fn read_dollar(
             let mut j = start;
             let mut depth = 1usize;
             while j < bytes.len() && depth > 0 {
+                charge_parse_work(1)?;
                 match bytes[j] {
                     b'{' => depth += 1,
                     b'}' => depth -= 1,
@@ -1215,7 +1609,7 @@ fn read_dollar(
                 return Err(ParseError::new("unterminated `${...}`", Some(i)));
             }
             let body = &input[start..j - 1];
-            let (name, modifier) = parse_braced_var(body)?;
+            let (name, modifier) = parse_braced_var(body, dialect, start, in_double_quotes)?;
             Ok((
                 IrWordPart::Variable(VarExpansion {
                     name,
@@ -1236,6 +1630,7 @@ fn read_dollar(
         Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
             let mut j = i + 2;
             while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                charge_parse_work(1)?;
                 j += 1;
             }
             Ok((
@@ -1252,32 +1647,126 @@ fn read_dollar(
 }
 
 // Parse the variable name and optional modifier inside `${...}`.
-fn parse_braced_var(body: &str) -> Result<(String, Option<VarModifier>), ParseError> {
+fn parse_braced_var(
+    body: &str,
+    dialect: ShellDialect,
+    body_offset: usize,
+    in_double_quotes: bool,
+) -> Result<(String, Option<VarModifier>), ParseError> {
     if body.is_empty() {
         return Err(ParseError::new("empty `${}` expansion", None));
     }
-    for (op, ctor) in [
-        (
-            ":-",
-            VarModifier::Default as fn(Vec<IrWordPart>) -> VarModifier,
-        ),
-        (
-            ":=",
-            VarModifier::Assign as fn(Vec<IrWordPart>) -> VarModifier,
-        ),
-        (
-            ":?",
-            VarModifier::Error as fn(Vec<IrWordPart>) -> VarModifier,
-        ),
-        (":+", VarModifier::Alt as fn(Vec<IrWordPart>) -> VarModifier),
-    ] {
-        if let Some(idx) = body.find(op) {
-            let name = body[..idx].to_string();
-            let val = body[idx + op.len()..].to_string();
-            return Ok((name, Some(ctor(vec![IrWordPart::Literal(val)]))));
+    let first = body.chars().next().unwrap();
+    let name_end = if first.is_ascii_alphabetic() || first == '_' {
+        let mut end = first.len_utf8();
+        for (idx, ch) in body.char_indices().skip(1) {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                end = idx + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        end
+    } else if first.is_ascii_digit() {
+        body.bytes().take_while(u8::is_ascii_digit).count()
+    } else if matches!(first, '@' | '*' | '#' | '?' | '$' | '!') {
+        first.len_utf8()
+    } else {
+        0
+    };
+    if name_end > 0 && name_end <= body.len() {
+        let after_name = &body[name_end..];
+        for (op, ctor) in [
+            (
+                ":-",
+                VarModifier::Default as fn(Vec<IrWordPart>) -> VarModifier,
+            ),
+            (
+                ":=",
+                VarModifier::Assign as fn(Vec<IrWordPart>) -> VarModifier,
+            ),
+            (
+                ":?",
+                VarModifier::Error as fn(Vec<IrWordPart>) -> VarModifier,
+            ),
+            (":+", VarModifier::Alt as fn(Vec<IrWordPart>) -> VarModifier),
+            (
+                "-",
+                VarModifier::Default as fn(Vec<IrWordPart>) -> VarModifier,
+            ),
+            (
+                "=",
+                VarModifier::Assign as fn(Vec<IrWordPart>) -> VarModifier,
+            ),
+            (
+                "?",
+                VarModifier::Error as fn(Vec<IrWordPart>) -> VarModifier,
+            ),
+            ("+", VarModifier::Alt as fn(Vec<IrWordPart>) -> VarModifier),
+        ] {
+            if let Some(rest) = after_name.strip_prefix(op) {
+                let parts = parse_modifier_parts(
+                    rest,
+                    dialect,
+                    body_offset + name_end + op.len(),
+                    in_double_quotes,
+                )?;
+                return Ok((body[..name_end].to_string(), Some(ctor(parts))));
+            }
         }
     }
+    if body == "$" {
+        return Ok((body.to_string(), None));
+    }
+    if body.contains('$') || body.contains('`') {
+        return Err(ParseError::new(
+            "unsupported dynamic parameter expansion",
+            None,
+        ));
+    }
+    if body
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '{' | '}'))
+    {
+        return Err(ParseError::new(
+            "unsupported parameter expansion syntax",
+            None,
+        ));
+    }
     Ok((body.to_string(), None))
+}
+
+// Parse a parameter-expansion modifier operand into structured word parts so
+// nested variables, quotes, arithmetic, and substitutions remain visible.
+fn parse_modifier_parts(
+    value: &str,
+    dialect: ShellDialect,
+    base_offset: usize,
+    in_double_quotes: bool,
+) -> Result<Vec<IrWordPart>, ParseError> {
+    let _scope = enter_parse_scope()?;
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < value.len() {
+        charge_parse_work(1)?;
+        let (word, next_i) =
+            read_word(value, i, dialect, in_double_quotes).map_err(|mut err| {
+                if let Some(pos) = err.position {
+                    err.position = Some(pos + base_offset);
+                }
+                err.span = None;
+                err
+            })?;
+        if next_i == i {
+            let ch = value[i..].chars().next().unwrap();
+            parts.push(IrWordPart::Literal(ch.to_string()));
+            i += ch.len_utf8();
+        } else {
+            parts.extend(word.parts);
+            i = next_i;
+        }
+    }
+    Ok(parts)
 }
 
 // Read a backtick command substitution `` `...` `` and parse its inner program.
@@ -1289,6 +1778,7 @@ fn read_backtick(
     let bytes = input.as_bytes();
     let mut j = start;
     while j < bytes.len() && bytes[j] != b'`' {
+        charge_parse_work(1)?;
         if bytes[j] == b'\\' {
             j += 1;
         }
@@ -1301,7 +1791,7 @@ fn read_backtick(
         ));
     }
     let inner = &input[start..j];
-    let sub_prog = parse_script(inner, dialect)?;
+    let sub_prog = parse_script(inner, dialect).map_err(|e| rebase_parse_error(input, e, start))?;
     Ok((IrWordPart::CommandSub(Box::new(sub_prog)), j + 1))
 }
 
