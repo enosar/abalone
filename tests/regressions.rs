@@ -8041,6 +8041,22 @@ fn review57_attached_key_dynamic_scheme_and_inline_dynamic_overrides() {
         cmd.affected_paths()
     );
 
+    let resident = "ssh-keygen -K -N PASSMARKER -f key.pem";
+    let lowered = lower(resident, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    assert!(
+        cmd.affected_paths()
+            .iter()
+            .all(|path| !path.contains("PASSMARKER")),
+        "{:?}",
+        cmd.affected_paths()
+    );
+    assert!(
+        cmd.affected_paths().iter().any(|path| path == "key.pem"),
+        "{:?}",
+        cmd.affected_paths()
+    );
+
     // Dynamic-scheme proxy credentials are redacted in both action APIs while
     // Unknown and structured evidence remain.
     let dynamic_scheme =

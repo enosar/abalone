@@ -1012,8 +1012,8 @@ fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
 }
 
 const SSH_KEYGEN_VALUE_OPTIONS: &[char] = &[
-    'a', 'b', 'C', 'E', 'f', 'F', 'G', 'I', 'J', 'K', 'M', 'm', 'n', 'N', 'O', 'P', 'r', 's', 'S',
-    't', 'V', 'w', 'W', 'Z',
+    'a', 'b', 'C', 'E', 'f', 'F', 'G', 'I', 'J', 'M', 'm', 'n', 'N', 'O', 'P', 'r', 's', 'S', 't',
+    'V', 'w', 'W', 'Z',
 ];
 
 fn strip_ssh_keygen_sensitive_operands(raw_args: &[String]) -> Vec<String> {
