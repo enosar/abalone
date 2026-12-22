@@ -107,12 +107,34 @@ pub(super) fn rewrite_output_targets(
                 _ => &[],
             };
             let short_output = name == "bandit";
-            let literal_dash = name == "mypy";
+            let literal_dash = matches!(name, "mypy" | "flake8" | "pylint");
             let mut i = 0usize;
             while i < raw_args.len() {
                 let arg = &raw_args[i];
                 if arg == "--" {
                     break;
+                }
+                if name == "pylint" {
+                    let (value, consumed): (Option<&str>, usize) = if arg == "--output-format" {
+                        (raw_args.get(i + 1).map(String::as_str), 2)
+                    } else if let Some(value) = arg.strip_prefix("--output-format=") {
+                        (Some(value), 1)
+                    } else {
+                        (None, 0)
+                    };
+                    if consumed > 0 {
+                        if let Some(value) = value {
+                            for part in value.split(',') {
+                                if let Some((_, target)) = part.split_once(':') {
+                                    if !target.is_empty() && target != "-" {
+                                        push_unique_string(&mut targets, &mut targets_seen, target);
+                                    }
+                                }
+                            }
+                        }
+                        i += consumed;
+                        continue;
+                    }
                 }
                 if options.contains(&arg.as_str()) {
                     if let Some(value) = raw_args.get(i + 1) {

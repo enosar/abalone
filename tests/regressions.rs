@@ -8295,6 +8295,7 @@ fn review60_ansible_vault_network_poetry_global_and_mypy_reports() {
         "poetry -C project config pypi-token.pypi TOKENMARKER",
         "poetry -P project config pypi-token.pypi TOKENMARKER",
         "poetry publish --password TOKENMARKER",
+        "poetry publish -p TOKENMARKER",
     ] {
         let poetry = lower(script, ShellDialect::Sh);
         let cmd = &poetry.intents[0];
@@ -8344,15 +8345,74 @@ fn review60_ansible_vault_network_poetry_global_and_mypy_reports() {
     assert!(paths.contains(&"plain.yml".to_string()), "{paths:?}");
     assert!(paths.contains(&"encrypted.yml".to_string()), "{paths:?}");
 
-    // mypy treats - as a literal JUnit report filename.
-    let mypy_dash = lower("mypy --junit-xml - src.py", ShellDialect::Sh);
-    let cmd = &mypy_dash.intents[0];
+    // mypy/flake8/pylint treat - as a literal report filename.
+    for script in [
+        "mypy --junit-xml - src.py",
+        "flake8 --output-file=- src.py",
+        "pylint --output=- src.py",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.intents.iter().any(|intent| matches!(
+                intent,
+                IntentKind::WriteFiles { targets, .. } if targets.contains(&"-".to_string())
+            )),
+            "{script}: {:?}",
+            cmd.intents
+        );
+    }
+
+    // uv publish credentials are filtered from files and network analysis.
+    for script in [
+        "uv publish --token https://example.org/TOKENMARKER",
+        "uv publish --password PASSMARKER",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let actions = cmd.describe_actions().join(" ");
+        assert!(
+            !actions.contains("TOKENMARKER") && !actions.contains("PASSMARKER"),
+            "{script}: {actions}"
+        );
+        assert!(
+            !cmd.affected_paths().iter().any(|p| p.contains("MARKER")),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+        assert!(
+            !cmd.network_targets().iter().any(|t| t.contains("MARKER")),
+            "{script}: {:?}",
+            cmd.network_targets()
+        );
+    }
+
+    // Abbreviated pylint initialization hook still records execution.
+    let hook_abbrev = lower("pylint --init-h 'import os' src.py", ShellDialect::Sh);
+    assert!(hook_abbrev.intents[0]
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })));
+
+    // Pylint reporter file destinations and dash-prefixed Ansible outputs.
+    let pylint_reporter = lower(
+        "pylint --output-format=json:report.json src.py",
+        ShellDialect::Sh,
+    );
+    assert!(pylint_reporter.intents[0]
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, IntentKind::WriteFiles { targets, .. } if targets.contains(&"report.json".to_string()))));
+
+    let vault_dash = lower(
+        "ansible-vault decrypt --output=-plain.yml encrypted.yml",
+        ShellDialect::Sh,
+    );
     assert!(
-        cmd.intents.iter().any(|intent| matches!(
-            intent,
-            IntentKind::WriteFiles { targets, .. } if targets.contains(&"-".to_string())
-        )),
+        vault_dash.intents[0]
+            .affected_paths()
+            .contains(&"-plain.yml".to_string()),
         "{:?}",
-        cmd.intents
+        vault_dash.intents[0].affected_paths()
     );
 }

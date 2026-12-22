@@ -392,7 +392,7 @@ pub(super) fn classify_intents(
 
     let filtered_positional = if matches!(
         name,
-        "gpg" | "gpg2" | "openssl" | "ssh-keygen" | "ansible-vault" | "poetry"
+        "gpg" | "gpg2" | "openssl" | "ssh-keygen" | "ansible-vault" | "poetry" | "uv"
     ) {
         strip_sensitive_operands(name, raw_args, positional)
     } else {
@@ -427,7 +427,8 @@ pub(super) fn classify_intents(
         openssl_s_client.then(|| openssl_s_client_endpoints(raw_args));
     let sensitive_network_args = ((name == "ansible-vault"
         && ansible_vault_encrypt_string(raw_args))
-        || (name == "poetry" && poetry_config_mode(raw_args)))
+        || (name == "poetry" && poetry_sensitive_network_mode(raw_args))
+        || (name == "uv" && uv_publish_mode(raw_args)))
     .then(Vec::new);
     let network_raw_args = openssl_s_client_endpoint_args
         .as_deref()
@@ -1044,14 +1045,9 @@ fn ansible_vault_encrypt_string(raw_args: &[String]) -> bool {
     ansible_vault_subcommand(raw_args).as_deref() == Some("encrypt_string")
 }
 
-fn push_file_operand(filtered: &mut Vec<String>, value: &str) {
-    if !value.is_empty() && !value.starts_with('-') && !filtered.iter().any(|item| item == value) {
-        filtered.push(value.to_string());
-    }
-}
-
 fn ansible_vault_file_option_operands(raw_args: &[String]) -> Vec<String> {
     let mut files = Vec::new();
+    let mut seen = HashSet::new();
     let mut index = 0usize;
     while index < raw_args.len() {
         let arg = &raw_args[index];
@@ -1060,7 +1056,9 @@ fn ansible_vault_file_option_operands(raw_args: &[String]) -> Vec<String> {
         }
         if matches!(arg.as_str(), "--output" | "--vault-password-file") {
             if let Some(value) = raw_args.get(index + 1) {
-                push_file_operand(&mut files, value);
+                if !value.is_empty() && value != "-" {
+                    push_unique_string(&mut files, &mut seen, value);
+                }
             }
             index += 2;
             continue;
@@ -1069,7 +1067,9 @@ fn ansible_vault_file_option_operands(raw_args: &[String]) -> Vec<String> {
             .strip_prefix("--output=")
             .or_else(|| arg.strip_prefix("--vault-password-file="))
         {
-            push_file_operand(&mut files, value);
+            if !value.is_empty() && value != "-" {
+                push_unique_string(&mut files, &mut seen, value);
+            }
         }
         index += 1;
     }
@@ -1082,8 +1082,9 @@ fn strip_ansible_vault_sensitive_operands(raw_args: &[String]) -> Vec<String> {
         return files;
     }
     let mut filtered = non_option_operands(raw_args);
+    let mut seen: HashSet<String> = filtered.iter().cloned().collect();
     for file in files {
-        push_file_operand(&mut filtered, &file);
+        push_unique_string(&mut filtered, &mut seen, &file);
     }
     filtered
 }
@@ -1101,7 +1102,7 @@ fn poetry_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
             let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
             if matches!(
                 flag,
-                "-C" | "-P" | "--directory" | "--project" | "--password" | "--token"
+                "-C" | "-P" | "-p" | "--directory" | "--project" | "--password" | "--token"
             ) && !arg.contains('=')
             {
                 index += 2;
@@ -1115,8 +1116,16 @@ fn poetry_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
     None
 }
 
+fn poetry_subcommand_is(raw_args: &[String], expected: &str) -> bool {
+    poetry_subcommand_index(raw_args).is_some_and(|(_, name)| name == expected)
+}
+
 fn poetry_config_mode(raw_args: &[String]) -> bool {
-    poetry_subcommand_index(raw_args).is_some_and(|(_, name)| name == "config")
+    poetry_subcommand_is(raw_args, "config")
+}
+
+fn poetry_sensitive_network_mode(raw_args: &[String]) -> bool {
+    poetry_subcommand_is(raw_args, "config") || poetry_subcommand_is(raw_args, "publish")
 }
 
 fn strip_poetry_sensitive_operands(raw_args: &[String]) -> Vec<String> {
@@ -1141,7 +1150,7 @@ fn strip_poetry_sensitive_operands(raw_args: &[String]) -> Vec<String> {
             .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
         if matches!(
             flag,
-            "-C" | "-P" | "--directory" | "--project" | "--password" | "--token"
+            "-C" | "-P" | "-p" | "--directory" | "--project" | "--password" | "--token"
         ) && !inline
         {
             index += 2;
@@ -1152,10 +1161,46 @@ fn strip_poetry_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     filtered
 }
 
+fn uv_subcommand(raw_args: &[String]) -> Option<String> {
+    non_option_operands(raw_args).into_iter().next()
+}
+
+fn uv_publish_mode(raw_args: &[String]) -> bool {
+    uv_subcommand(raw_args).as_deref() == Some("publish")
+}
+
+fn strip_uv_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            filtered.extend(raw_args[index + 1..].iter().cloned());
+            break;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
+            if matches!(
+                flag,
+                "--token" | "-t" | "--password" | "-p" | "--username" | "-u"
+            ) && !inline
+            {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        filtered.push(arg.clone());
+        index += 1;
+    }
+    filtered
+}
+
 fn pylint_init_hook(raw_args: &[String]) -> bool {
-    raw_args
-        .iter()
-        .any(|arg| arg == "--init-hook" || arg.starts_with("--init-hook="))
+    raw_args.iter().any(|arg| arg.starts_with("--init-h"))
 }
 
 const SSH_KEYGEN_VALUE_OPTIONS: &[char] = &[
@@ -1239,6 +1284,9 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
     }
     if name == "poetry" {
         return strip_poetry_sensitive_operands(raw_args);
+    }
+    if name == "uv" {
+        return strip_uv_sensitive_operands(raw_args);
     }
     let sensitive: &[&str] = match name {
         "gpg" | "gpg2" => &[
