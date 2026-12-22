@@ -8265,3 +8265,58 @@ fn review59_top250_sensitive_operands_and_linter_execution_controls() {
         cmd.intents
     );
 }
+
+#[test]
+fn review60_ansible_vault_network_poetry_global_and_mypy_reports() {
+    let vault = "ansible-vault encrypt_string --vault-password-file key.txt --output encrypted.yml https://example.org/SECRET --name webhook";
+    let lowered = lower(vault, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(paths.contains(&"key.txt".to_string()), "{paths:?}");
+    assert!(paths.contains(&"encrypted.yml".to_string()), "{paths:?}");
+    assert!(
+        paths.iter().all(|path| !path.contains("SECRET")),
+        "{paths:?}"
+    );
+    assert!(
+        cmd.network_targets()
+            .iter()
+            .all(|target| !target.contains("SECRET") && !target.contains("example.org")),
+        "{:?}",
+        cmd.network_targets()
+    );
+    let actions = cmd.describe_actions().join(" ");
+    assert!(
+        !actions.contains("SECRET") && !actions.contains("example.org"),
+        "{actions}"
+    );
+
+    let poetry = lower(
+        "poetry -C project config pypi-token.pypi TOKENMARKER",
+        ShellDialect::Sh,
+    );
+    let cmd = &poetry.intents[0];
+    assert!(
+        cmd.affected_paths()
+            .iter()
+            .all(|path| !path.contains("TOKENMARKER")),
+        "{:?}",
+        cmd.affected_paths()
+    );
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains("TOKENMARKER"), "{actions}");
+
+    let mypy = lower(
+        "mypy --linecount-report reports --cobertura-xml-report cov.xml src.py",
+        ShellDialect::Sh,
+    );
+    let cmd = &mypy.intents[0];
+    assert!(
+        cmd.intents.iter().any(|intent| matches!(
+            intent,
+            IntentKind::WriteFiles { targets, .. } if targets.contains(&"reports".to_string()) && targets.contains(&"cov.xml".to_string())
+        )),
+        "{:?}",
+        cmd.intents
+    );
+}

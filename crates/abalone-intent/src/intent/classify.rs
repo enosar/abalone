@@ -425,8 +425,13 @@ pub(super) fn classify_intents(
     }
     let openssl_s_client_endpoint_args =
         openssl_s_client.then(|| openssl_s_client_endpoints(raw_args));
+    let sensitive_network_args = ((name == "ansible-vault"
+        && ansible_vault_encrypt_string(raw_args))
+        || (name == "poetry" && poetry_config_mode(raw_args)))
+    .then(Vec::new);
     let network_raw_args = openssl_s_client_endpoint_args
         .as_deref()
+        .or(sensitive_network_args.as_deref())
         .unwrap_or(raw_args);
     let mut analysis = analyze_network(
         name,
@@ -1031,26 +1036,100 @@ fn non_option_operands(raw_args: &[String]) -> Vec<String> {
     out
 }
 
+fn ansible_vault_subcommand(raw_args: &[String]) -> Option<String> {
+    non_option_operands(raw_args).into_iter().next()
+}
+
+fn ansible_vault_encrypt_string(raw_args: &[String]) -> bool {
+    ansible_vault_subcommand(raw_args).as_deref() == Some("encrypt_string")
+}
+
 fn strip_ansible_vault_sensitive_operands(raw_args: &[String]) -> Vec<String> {
-    let positional = non_option_operands(raw_args);
-    if positional
-        .first()
-        .is_some_and(|subcommand| subcommand == "encrypt_string")
-    {
-        return Vec::new();
+    if !ansible_vault_encrypt_string(raw_args) {
+        return non_option_operands(raw_args);
     }
-    positional
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            break;
+        }
+        let takes_next = matches!(arg.as_str(), "--vault-password-file" | "--output");
+        if takes_next {
+            if let Some(value) = raw_args.get(index + 1) {
+                if !value.starts_with('-') {
+                    filtered.push(value.clone());
+                }
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg
+            .strip_prefix("--vault-password-file=")
+            .or_else(|| arg.strip_prefix("--output="))
+        {
+            if !value.is_empty() && !value.starts_with('-') {
+                filtered.push(value.to_string());
+            }
+        }
+        index += 1;
+    }
+    filtered
+}
+
+fn poetry_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            return raw_args
+                .get(index + 1)
+                .map(|name| (index + 1, name.as_str()));
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+            if matches!(flag, "-C" | "--directory" | "--project") && !arg.contains('=') {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        return Some((index, arg.as_str()));
+    }
+    None
+}
+
+fn poetry_config_mode(raw_args: &[String]) -> bool {
+    poetry_subcommand_index(raw_args).is_some_and(|(_, name)| name == "config")
 }
 
 fn strip_poetry_sensitive_operands(raw_args: &[String]) -> Vec<String> {
-    let positional = non_option_operands(raw_args);
-    if positional
-        .first()
-        .is_some_and(|subcommand| subcommand == "config")
-    {
+    if poetry_config_mode(raw_args) {
         return Vec::new();
     }
-    positional
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            filtered.extend(raw_args[index + 1..].iter().cloned());
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            filtered.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        if matches!(flag, "-C" | "--directory" | "--project") && !arg.contains('=') {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    filtered
 }
 
 fn pylint_init_hook(raw_args: &[String]) -> bool {

@@ -25,14 +25,14 @@ The 1,000-case corpus also remained at 1,000 cases while command coverage grew. 
 - **Standardized intents for the 100 new commands** in `crates/abalone-intent/src/catalog/specs/tools.rs`:
   - cloud/deploy/automation (32, including `aws-vault`): `ArbitraryExec`, `NetworkSend`, `NetworkReceive`;
   - IaC scanners (5): `ReadFiles`, `NetworkSend`, `NetworkReceive`;
-  - secret manager `ansible-vault` (1): `ReadFiles`, `WriteFiles`, `NetworkSend`, `NetworkReceive`;
+  - secret manager `ansible-vault` (1): `ReadFiles`, `WriteFiles`;
   - `vault` CLI (1): `NetworkSend`, `NetworkReceive` (no positional file inference, avoiding token leakage);
   - language runtimes, package managers, builders, and test tools (41): `ArbitraryExec`, `ReadFiles`, `WriteFiles`, `ModifyFiles`, `NetworkSend`, `NetworkReceive`;
   - version managers (5): `ArbitraryExec`, `ModifyFiles`, `NetworkSend`, `NetworkReceive`;
   - formatters (7): `ReadFiles`, `ModifyFiles`, `WriteFiles`;
   - dependency/security audit tools (2): `ReadFiles`, `NetworkSend`, `NetworkReceive`;
   - compiler cache `sccache` (1): `ReadFiles`, `WriteFiles`;
-  - linters and type checkers (5): `ReadFiles`, with explicit report destinations (`--output-file`, `--output`, `--cache-dir`, `--junit-xml` and related mypy reports, `--out`, bandit `-o`) lowering to `WriteFiles`; `pylint --init-hook` records `ArbitraryExec`; checkov `-o` format stays non-file. `ansible-vault encrypt_string` and `poetry config` drop sensitive positional operands before file inference.
+  - linters and type checkers (5): `ReadFiles`, with explicit report destinations (`--output-file`, `--output`, `--cache-dir`, `--junit-xml`, `--linecount-report`, `--linecoverage-report`, `--lineprecision-report`, `--cobertura-xml-report`, `--xslt-html-report`, `--xslt-txt-report` and related mypy reports, `--out`, bandit `-o`) lowering to `WriteFiles`; `pylint --init-hook` records `ArbitraryExec`; checkov `-o` format stays non-file. `ansible-vault encrypt_string` preserves `--vault-password-file`/`--output` file targets while dropping plaintext, and removes network analysis operands; `poetry config` drops sensitive positional operands including after global `-C`/`--directory`/`--project` options. `ansible-vault` is read/write file-only.
 - **Tests and corpus:** `tests/corpus_1000.rs` keeps 1,000 cases as 250 top-command cases + 400 pipelines + 150 conditional + 100 variable/redirection + 100 multi-statement/substitution cases. `tests/pipeline.rs` asserts `TOP_250_COMMANDS.len() == 250` and catalog inventory coverage; catalog source unit tests assert every top-250 entry resolves with non-empty standardized intents and common flags, and specification uniqueness still holds.
 - **Documentation:** replace `docs/top-150-commands.md` with [`docs/top-250-commands.md`](../top-250-commands.md), listing all 250 grouped names and the standardized intent categories for the new entries; update [README](../../README.md), [docs index](../README.md), [architecture](../architecture.md), [security model](../security-model.md), and the [decision log](README.md). Preserve 0003's historical text with an explicit superseding status and fixed link.
 - **Unchanged contracts:** `GNU_COREUTILS` (107), `BSD_COREUTILS` (321), `BUSYBOX_APPLETS` (307), `SHELL_BUILTINS` (119), flavor resolution/fallback order, lookup APIs, and the standardized vocabulary remain unchanged.
@@ -47,7 +47,7 @@ The 250-entry set reaches the full cloud/IaC inventory and the most common Rust,
 - The 100 new commands gain explicit risk profiles/specs and standardized intents in `catalog/specs/tools.rs`; unmodeled commands outside the catalog still use the existing external fallback contract from [0004](0004-supported-scope-and-unknown.md).
 - `tests/corpus_1000.rs` covers all 250 top commands plus 400 pipelines, 150 conditional scripts, 100 variable/redirection scripts, and 100 multi-statement/substitution scripts (1,000 total).
 - Active documentation references `TOP_250_COMMANDS` and `docs/top-250-commands.md`; the 0003 historical record is retained with the catalog portion marked superseded.
-- Verification counts: `tests/regressions.rs` 66 tests, inline syntax 59, inline intent 302; corpus 1,000 cases.
+- Verification counts: `tests/regressions.rs` 68 tests, inline syntax 59, inline intent 302; corpus 1,000 cases.
 
 ## Decision source
 
@@ -61,4 +61,5 @@ Erik request on 2026-12-22: replace the top-150 catalog with the first 250 entri
 - Integration coverage: `tests/pipeline.rs::catalog_inventories_cover_coreutils_busybox_builtins_and_top250` asserts `TOP_250_COMMANDS.len() == 250` and inventory coverage; `tests/corpus_1000.rs::top_250_catalog_has_250_unique_entries` and `corpus_1000_parses_lowers_scores_and_validates` cover the 1,000-case corpus composition.
 - `tests/regressions.rs::review58_top250_catalog_intent_classifications` covers `vault` token redaction, `aws-vault exec` arbitrary execution, formatter `WriteFiles`, and explicit linter report destinations (`flake8`/`pylint`/`mypy`/`bandit`) with Cedar write denial.
 - `tests/regressions.rs::review59_top250_sensitive_operands_and_linter_execution_controls` covers `ansible-vault encrypt_string` / `poetry config` sensitive operand filtering, `pylint --init-hook` `ArbitraryExec`, mypy `--junit-xml` report write, and checkov `-o json` format non-write.
-- Verification counts: `tests/regressions.rs` (67 tests), inline syntax tests (59), inline intent tests (302), corpus 1,000 cases (250 top commands + 400 pipelines + 150 conditional + 100 variable + 100 multi).
+- `tests/regressions.rs::review60_ansible_vault_network_poetry_global_and_mypy_reports` covers Ansible Vault network plaintext exclusion plus file-option preservation, `poetry -C project config` credential filtering, and mypy `--linecount-report`/`--cobertura-xml-report` file writes.
+- Verification counts: `tests/regressions.rs` (68 tests), inline syntax tests (59), inline intent tests (302), corpus 1,000 cases (250 top commands + 400 pipelines + 150 conditional + 100 variable + 100 multi).
