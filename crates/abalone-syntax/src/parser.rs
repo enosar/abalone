@@ -1376,12 +1376,30 @@ fn skip_braced_param(raw: &str, start: usize) -> usize {
     let bytes = raw.as_bytes();
     let mut i = start;
     let mut depth = 1usize;
+    let mut quote = None::<u8>;
     while i < bytes.len() && depth > 0 {
-        match bytes[i] {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            b'\\' => i += 1,
-            _ => {}
+        let b = bytes[i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+            }
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 1;
+                } else if b == b'"' {
+                    quote = None;
+                }
+            }
+            _ => match b {
+                b'\'' => quote = Some(b'\''),
+                b'"' => quote = Some(b'"'),
+                b'\\' => i += 1,
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            },
         }
         i += 1;
     }
@@ -2077,8 +2095,10 @@ fn flush_lit(lit: &mut String, parts: &mut Vec<IrWordPart>) {
 // Read balanced `(...)` content for command or process substitution.
 // Unquoted `#` at the start of a word begins a comment in POSIX-compatible
 // shells, so parentheses inside comments must not affect nesting or terminate
-// the substitution. Quotes, escapes, line continuations, and nested
-// parentheses keep their lexical meaning.
+// the substitution. Quotes, escapes, line continuations, nested parentheses,
+// and `${...}` parameter-expansion modifiers keep their lexical meaning:
+// `#` inside an open parameter expansion is literal modifier text rather than
+// a comment delimiter.
 fn read_paren_sub(
     input: &str,
     start: usize,
@@ -2090,38 +2110,75 @@ fn read_paren_sub(
     let mut j = start;
     let mut at_word_start = true;
     // For each open `(`, whether it is part of a word (`$(`, `$((`, `<(`,
-    // `>(`) rather than a grouping/subshell delimiter. Closing a word-part
-    // paren leaves the scanner inside that word, so an adjacent `#` is literal.
-    let mut word_part_parens: Vec<bool> = Vec::new();
+    // `>(`) rather than a grouping/subshell delimiter, and the enclosing
+    // parameter-expansion brace depth to restore when it closes. Closing a
+    // word-part paren leaves the scanner inside that word, so an adjacent `#`
+    // is literal.
+    let mut paren_frames: Vec<(bool, usize)> = Vec::new();
+    // Number of open `${...}` expansions in the current shell context. A
+    // nested word-part substitution starts a fresh context where comments are
+    // recognized independently of the enclosing modifier.
+    let mut param_braces = 0usize;
     while j < bytes.len() && depth > 0 {
         charge_parse_work(1)?;
         match bytes[j] {
-            b'(' => {
-                let mut prev_index = j;
-                while prev_index >= 2
-                    && bytes[prev_index - 2] == b'\\'
-                    && bytes[prev_index - 1] == b'\n'
-                {
-                    prev_index -= 2;
-                }
-                let word_part = if prev_index == 0 {
-                    false
+            b'$' => {
+                let look = skip_line_continuations(input, j + 1)?;
+                if bytes.get(look) == Some(&b'{') {
+                    param_braces += 1;
+                    at_word_start = false;
+                    j = look;
                 } else {
-                    match bytes[prev_index - 1] {
-                        b'$' | b'<' | b'>' => true,
-                        b'(' => word_part_parens.last().copied().unwrap_or(false),
-                        _ => false,
+                    at_word_start = false;
+                }
+            }
+            b'{' if param_braces > 0 => {
+                param_braces += 1;
+                at_word_start = false;
+            }
+            b'}' if param_braces > 0 => {
+                param_braces -= 1;
+                at_word_start = false;
+            }
+            b'(' => {
+                let mut scan = j;
+                let word_part = loop {
+                    while scan >= 2 && bytes[scan - 2] == b'\\' && bytes[scan - 1] == b'\n' {
+                        scan -= 2;
+                    }
+                    if scan == 0 {
+                        break false;
+                    }
+                    match bytes[scan - 1] {
+                        b'$' | b'<' | b'>' => break true,
+                        b'(' => scan -= 1,
+                        _ => break false,
                     }
                 };
-                word_part_parens.push(word_part);
-                depth += 1;
-                at_word_start = true;
+                if param_braces > 0 && !word_part {
+                    // Plain parentheses inside a parameter-expansion modifier
+                    // are literal text, not shell grouping delimiters.
+                    at_word_start = false;
+                } else {
+                    paren_frames.push((word_part, param_braces));
+                    if word_part {
+                        param_braces = 0;
+                    }
+                    depth += 1;
+                    at_word_start = true;
+                }
+            }
+            b')' if param_braces > 0 => {
+                // A `)` inside an open `${...}` modifier is literal text.
+                at_word_start = false;
             }
             b')' => {
                 depth -= 1;
-                at_word_start = !word_part_parens.pop().unwrap_or(false);
+                let (word_part, outer_param_braces) = paren_frames.pop().unwrap_or((false, 0));
+                param_braces = outer_param_braces;
+                at_word_start = !word_part;
             }
-            b'#' if comments_allowed && at_word_start => {
+            b'#' if comments_allowed && at_word_start && param_braces == 0 => {
                 while j < bytes.len() && bytes[j] != b'\n' {
                     charge_parse_work(1)?;
                     j += 1;
@@ -2500,13 +2557,31 @@ fn read_dollar(
             let start = look + 1;
             let mut j = start;
             let mut depth = 1usize;
+            let mut quote = None::<u8>;
             while j < bytes.len() && depth > 0 {
                 charge_parse_work(1)?;
-                match bytes[j] {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
-                    b'\\' => j += 1,
-                    _ => {}
+                let b = bytes[j];
+                match quote {
+                    Some(b'\'') => {
+                        if b == b'\'' {
+                            quote = None;
+                        }
+                    }
+                    Some(b'"') => {
+                        if b == b'\\' {
+                            j += 1;
+                        } else if b == b'"' {
+                            quote = None;
+                        }
+                    }
+                    _ => match b {
+                        b'\'' => quote = Some(b'\''),
+                        b'"' => quote = Some(b'"'),
+                        b'\\' => j += 1,
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    },
                 }
                 j += 1;
             }
@@ -5327,6 +5402,95 @@ mod tests {
             collect_commands(inner),
             vec![vec!["touch".to_string(), "marker".to_string()]]
         );
+    }
+
+    #[test]
+    fn parameter_modifier_hashes_inside_paren_substitutions_are_literal() {
+        // A `#` inside `${...}` modifier text is literal even at a word
+        // boundary, so it must not comment out the closing `}` or `)`.
+        for dialect in [ShellDialect::Bash, ShellDialect::Zsh, ShellDialect::Sh] {
+            for (script, expected_modifier) in [
+                ("echo $(echo ${v:-a #})\n", "a #"),
+                ("echo $(echo ${v:- #})\n", " #"),
+            ] {
+                let program = parse_script(script, dialect)
+                    .unwrap_or_else(|e| panic!("{dialect} should parse {script:?}: {e}"));
+                let command = first_command(&program);
+                assert_eq!(command.args.len(), 1, "{dialect}: {script:?}");
+                let IrWordPart::CommandSub(inner) = &command.args[0].parts[0] else {
+                    panic!("expected command substitution in {dialect}: {script:?}");
+                };
+                let inner_command = first_command(inner);
+                assert_eq!(inner_command.args.len(), 1, "{dialect}: {script:?}");
+                let IrWordPart::Variable(variable) = &inner_command.args[0].parts[0] else {
+                    panic!("expected parameter expansion in {dialect}: {script:?}");
+                };
+                assert_eq!(variable.name, "v", "{dialect}: {script:?}");
+                let Some(VarModifier::Default(parts)) = &variable.modifier else {
+                    panic!("expected default modifier in {dialect}: {script:?}");
+                };
+                assert_eq!(
+                    IrWord {
+                        parts: parts.clone()
+                    }
+                    .display_text(),
+                    expected_modifier,
+                    "{dialect}: {script:?}"
+                );
+            }
+
+            // Nested braced modifiers and quoted hashes remain literal while
+            // their matching `}` and `)` still close.
+            for script in [
+                "echo $(echo ${v:-${w:-a #}})\n",
+                "echo $(echo ${v:-${w:- #}})\n",
+                "echo $(echo ${v:-'a #'})\n",
+                "echo $(echo ${v:-\"a #\"})\n",
+                "echo $(echo ${v:-'a #)'})\n",
+                "echo $(echo ${v:-\"a #)\"})\n",
+                "echo $(echo ${v:-'}'})\n",
+                "echo $(echo ${v:-\"}\"})\n",
+                "echo $(echo ${v:-a)})\n",
+                "echo $(echo ${v:-a ( b #})\n",
+            ] {
+                let program = parse_script(script, dialect)
+                    .unwrap_or_else(|e| panic!("{dialect} should parse {script:?}: {e}"));
+                let command = first_command(&program);
+                assert_eq!(command.args.len(), 1, "{dialect}: {script:?}");
+                let IrWordPart::CommandSub(inner) = &command.args[0].parts[0] else {
+                    panic!("expected command substitution in {dialect}: {script:?}");
+                };
+                let inner_command = first_command(inner);
+                assert_eq!(inner_command.args.len(), 1, "{dialect}: {script:?}");
+                assert!(
+                    matches!(
+                        inner_command.args[0].parts.as_slice(),
+                        [IrWordPart::Variable(variable)]
+                            if variable.name == "v" && variable.modifier.is_some()
+                    ),
+                    "{dialect}: {script:?}: {:?}",
+                    inner_command.args[0].parts
+                );
+            }
+
+            // Comments after the closed parameter expansion still skip the
+            // remainder of their line inside the substitution.
+            let script = "echo $(echo ${v:-a} # )\ntouch marker\n)\n";
+            let program = parse_script(script, dialect)
+                .unwrap_or_else(|e| panic!("{dialect} should parse {script:?}: {e}"));
+            let command = first_command(&program);
+            let IrWordPart::CommandSub(inner) = &command.args[0].parts[0] else {
+                panic!("expected command substitution in {dialect}: {script:?}");
+            };
+            assert_eq!(
+                collect_commands(inner),
+                vec![
+                    vec!["echo".to_string(), "$v".to_string()],
+                    vec!["touch".to_string(), "marker".to_string()],
+                ],
+                "{dialect}: {script:?}"
+            );
+        }
     }
 
     #[test]

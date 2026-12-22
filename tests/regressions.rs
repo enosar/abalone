@@ -6430,3 +6430,106 @@ fn intent_reads(command: &abalone::CommandIntent) -> Vec<String> {
         .flatten()
         .collect()
 }
+
+#[test]
+fn review16_round28_fix_rows() {
+    // Parameter modifier hash inside substitution is literal, not a comment.
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh, ShellDialect::Sh] {
+        assert!(parse_script("echo $(echo ${v:-a #})", dialect).is_ok());
+        assert!(parse_script("echo $(echo ${v:- #})", dialect).is_ok());
+    }
+
+    // File-backed curl variable assignment records source file read.
+    let body = lower(
+        "curl --variable body@report.txt --expand-data-raw '{{body}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&body.intents[0]).contains(&"report.txt".to_string()));
+    let body_stdin = lower(
+        "curl --variable body@- --expand-data-raw '{{body}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(!intent_reads(&body_stdin.intents[0]).contains(&"-".to_string()));
+    let body_literal = lower(
+        "curl --variable body=literal --expand-data-raw '{{body}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(!intent_reads(&body_literal.intents[0])
+        .iter()
+        .any(|target| target.contains("literal") || target.contains("body")));
+
+    // Unresolved expansions conservatively preserve file read/write effects.
+    let chained_list = lower(
+        "curl --variable list=@urls.txt --expand-url '{{list:trim,trim}}'",
+        ShellDialect::Sh,
+    );
+    let cmd = &chained_list.intents[0];
+    assert!(cmd.has_file_write(), "{:?}", cmd.affected_paths());
+    assert!(cmd.affected_paths().contains(&".".to_string()));
+    assert!(intent_reads(cmd).contains(&".".to_string()));
+
+    let chained_list_dir = lower(
+        "curl --output-dir downloads --variable list=@urls.txt --expand-url '{{list:trim,trim}}'",
+        ShellDialect::Sh,
+    );
+    let cmd = &chained_list_dir.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"downloads/.".to_string()));
+
+    let chained_fmt = lower(
+        "curl --variable fmt=@format.txt --expand-write-out '{{fmt:trim,trim}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    let cmd = &chained_fmt.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(intent_reads(cmd)
+        .iter()
+        .any(|target| target == "format.txt" || target == "."));
+
+    let env_list = lower(
+        "curl --variable %LIST --output-dir downloads --expand-url '{{LIST}}'",
+        ShellDialect::Sh,
+    );
+    let cmd = &env_list.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"downloads/.".to_string()));
+    assert!(intent_reads(cmd).contains(&".".to_string()));
+
+    // URL-query and multipart form files emit reads; literal forms excluded.
+    let url_query = lower(
+        "curl --url-query field@report.txt https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&url_query.intents[0]).contains(&"report.txt".to_string()));
+    let url_query_literal = lower(
+        "curl --url-query 'field=value' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(!intent_reads(&url_query_literal.intents[0])
+        .iter()
+        .any(|target| target.contains("field") || target.contains("value")));
+    let form = lower(
+        "curl -F 'field=@report.txt' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&form.intents[0]).contains(&"report.txt".to_string()));
+    let form_literal = lower(
+        "curl --form-string 'field=@report.txt' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(!intent_reads(&form_literal.intents[0]).contains(&"report.txt".to_string()));
+    let form_stdin = lower("curl -F 'field=@-' https://example.org", ShellDialect::Sh);
+    assert!(!intent_reads(&form_stdin.intents[0]).contains(&"-".to_string()));
+
+    // Ordinary malformed connect-to extra fields are rejected boundedly.
+    let malformed_connect = lower(
+        "curl --connect-to 'a.example:1:b.example:2:extra' https://origin.example",
+        ShellDialect::Sh,
+    );
+    let domains = malformed_connect.intents[0].network_domains();
+    assert!(
+        domains.contains(&"origin.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(!domains.iter().any(|d| d.contains("extra")));
+}

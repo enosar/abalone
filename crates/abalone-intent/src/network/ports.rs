@@ -128,23 +128,53 @@ pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
     "--cpu-shares",
 ];
 
-pub(super) fn split_colon_fields(spec: &str) -> Vec<&str> {
-    let mut fields = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0;
-    for (idx, ch) in spec.char_indices() {
-        match ch {
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            ':' if depth == 0 => {
-                fields.push(&spec[start..idx]);
-                start = idx + 1;
+/// Split a colon-separated spec into at most the four required fields,
+/// recording whether each field was terminated by a delimiter and whether the
+/// spec continued into a fifth field. Bracketed IPv6 literals and double-brace
+/// expansion fragments may contain colons without splitting. Scanning stops as
+/// soon as a fifth field is detected so large delimiter-heavy operands cannot
+/// grow an allocation.
+pub(super) fn split_colon_fields(spec: &str) -> ([(&str, bool); 4], usize, bool) {
+    let bytes = spec.as_bytes();
+    let mut fields = [("", false); 4];
+    let mut len = 0usize;
+    let mut has_tail = false;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                brace_depth += 1;
+                index += 2;
+                continue;
+            }
+            b'}' if bytes.get(index + 1) == Some(&b'}') && brace_depth > 0 => {
+                brace_depth -= 1;
+                index += 2;
+                continue;
+            }
+            b'[' if brace_depth == 0 => bracket_depth += 1,
+            b']' if brace_depth == 0 => bracket_depth = bracket_depth.saturating_sub(1),
+            b':' if brace_depth == 0 && bracket_depth == 0 => {
+                fields[len] = (&spec[start..index], true);
+                len += 1;
+                start = index + 1;
+                if len == 4 {
+                    has_tail = true;
+                    break;
+                }
             }
             _ => {}
         }
+        index += 1;
     }
-    fields.push(&spec[start..]);
-    fields
+    if !has_tail && len < 4 {
+        fields[len] = (&spec[start..], false);
+        len += 1;
+    }
+    (fields, len, has_tail)
 }
 
 fn parse_port_value(value: &str) -> Option<u16> {
@@ -495,14 +525,15 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
     let mut remote_ranges = Vec::new();
     for spec in specs {
         let spec = spec.split('/').next().unwrap_or(&spec);
-        let fields = split_colon_fields(spec);
-        if let Some(container) = fields.last() {
-            collect_port_field(container, &mut remote_explicit, &mut remote_ranges);
+        let (fields, len, has_tail) = split_colon_fields(spec);
+        if has_tail {
+            continue;
         }
-        if fields.len() >= 2 {
-            if let Some(host) = fields.get(fields.len() - 2) {
-                collect_port_field(host, &mut bind_explicit, &mut bind_ranges);
-            }
+        if len >= 1 {
+            collect_port_field(fields[len - 1].0, &mut remote_explicit, &mut remote_ranges);
+        }
+        if len >= 2 {
+            collect_port_field(fields[len - 2].0, &mut bind_explicit, &mut bind_ranges);
         }
     }
     let bind_ranges = merge_port_ranges(bind_ranges);
@@ -1211,7 +1242,12 @@ fn apply_ssh_forward(
     remote: &mut Vec<u16>,
     hosts: &mut Vec<String>,
 ) {
-    let fields = split_colon_fields(spec);
+    let (fields, len, has_tail) = split_colon_fields(spec);
+    if has_tail {
+        return;
+    }
+    let field_values = fields.map(|(field, _)| field);
+    let fields = &field_values[..len];
     if option == 'W' {
         if fields.len() >= 2 {
             let host = fields[fields.len() - 2].trim_matches(['[', ']']);

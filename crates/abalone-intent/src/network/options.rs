@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use super::ports::DOCKER_RUN_VALUE_FLAGS;
+use super::ports::{split_colon_fields, DOCKER_RUN_VALUE_FLAGS};
 
 const DOCKER_BASIC_VALUE_FLAGS: &[&str] = &["-p", "--publish", "-v", "--volume", "-e", "--env"];
 const DOCKER_BUILD_VALUE_FLAGS: &[&str] = &[
@@ -1942,54 +1942,6 @@ pub(super) fn scheme_default_port(name: &str, raw_args: &[String]) -> Option<u16
     }
 }
 
-/// Split a connect-to spec into at most the four required fields
-/// (`host1:port1:host2:port2`), recording whether the field was terminated by
-/// a delimiter and whether the spec continued into a fifth field. Scanning
-/// stops as soon as a fifth field is detected so large delimiter-heavy
-/// operands cannot grow an allocation.
-fn split_curl_connect_to_fields(spec: &str) -> ([(&str, bool); 4], usize, bool) {
-    let bytes = spec.as_bytes();
-    let mut fields = [("", false); 4];
-    let mut len = 0usize;
-    let mut has_tail = false;
-    let mut brace_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut start = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'{' if bytes.get(index + 1) == Some(&b'{') => {
-                brace_depth += 1;
-                index += 2;
-                continue;
-            }
-            b'}' if bytes.get(index + 1) == Some(&b'}') && brace_depth > 0 => {
-                brace_depth -= 1;
-                index += 2;
-                continue;
-            }
-            b'[' if brace_depth == 0 => bracket_depth += 1,
-            b']' if brace_depth == 0 => bracket_depth = bracket_depth.saturating_sub(1),
-            b':' if brace_depth == 0 && bracket_depth == 0 => {
-                fields[len] = (&spec[start..index], true);
-                len += 1;
-                start = index + 1;
-                if len == 4 {
-                    has_tail = true;
-                    break;
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    if !has_tail && len < 4 {
-        fields[len] = (&spec[start..], false);
-        len += 1;
-    }
-    (fields, len, has_tail)
-}
-
 fn static_connect_to_host(field: &str) -> Option<String> {
     let field = field.trim();
     if field.is_empty() {
@@ -2022,7 +1974,7 @@ fn format_connect_to_host(host: Option<&str>) -> String {
 type CurlConnectToRecovery = (Option<String>, Option<u16>, Option<String>, Option<u16>);
 
 fn curl_connect_to_recovery(value: &str) -> Option<CurlConnectToRecovery> {
-    let (fields, len, has_tail) = split_curl_connect_to_fields(value);
+    let (fields, len, has_tail) = split_colon_fields(value);
     if len != 4 || has_tail {
         return None;
     }
@@ -2040,7 +1992,7 @@ fn curl_connect_to_recovery(value: &str) -> Option<CurlConnectToRecovery> {
 /// inside the prefix are trusted, since the trailing field may have been cut
 /// at the recovery budget boundary.
 fn curl_connect_to_prefix_recovery(prefix: &str) -> Option<CurlConnectToRecovery> {
-    let (fields, _, _) = split_curl_connect_to_fields(prefix);
+    let (fields, _, _) = split_colon_fields(prefix);
     let terminated = |index: usize| {
         fields
             .get(index)
@@ -2858,21 +2810,21 @@ pub(super) fn parse_curl_connect_to(spec: &str) -> Option<(Option<String>, Optio
     if spec.is_empty() {
         return None;
     }
-    let fields = super::ports::split_colon_fields(spec);
-    if fields.len() != 4 {
+    let (fields, len, has_tail) = split_colon_fields(spec);
+    if len != 4 || has_tail {
         return None;
     }
-    let port1 = fields[1].trim();
+    let port1 = fields[1].0.trim();
     if !port1.is_empty() && port1.parse::<u16>().is_err() {
         return None;
     }
-    let port2_raw = fields[3].trim();
+    let port2_raw = fields[3].0.trim();
     let port2 = if port2_raw.is_empty() {
         None
     } else {
         Some(port2_raw.parse::<u16>().ok()?)
     };
-    let host2_raw = fields[2].trim();
+    let host2_raw = fields[2].0.trim();
     let host2 = if host2_raw.is_empty() {
         None
     } else {
@@ -5677,12 +5629,40 @@ mod tests {
         let cap = CURL_VARIABLE_MAX_VALUE_BYTES;
         let delimiter_heavy = "front.example:443:backend.example:8443:".repeat(cap / 16);
         assert!(delimiter_heavy.len() > cap);
-        let (fields, len, has_tail) = split_curl_connect_to_fields(&delimiter_heavy);
+        let (fields, len, has_tail) = split_colon_fields(&delimiter_heavy);
         assert_eq!(len, 4);
         assert!(has_tail);
         assert_eq!(fields[0].0, "front.example");
         assert_eq!(fields[3].0, "8443");
         assert!(curl_connect_to_recovery(&delimiter_heavy).is_none());
+
+        // Ordinary --connect-to operands share the bounded four-field splitter:
+        // valid host:port forms (including bracketed IPv6) still parse, while
+        // extra-colon operands are rejected without scanning or retaining a
+        // growing tail field.
+        assert_eq!(
+            parse_curl_connect_to("front.example:443:backend.example:8443"),
+            Some((Some("backend.example".to_string()), Some(8443)))
+        );
+        assert_eq!(
+            parse_curl_connect_to("front.example:443:[2001:db8::2]:8443"),
+            Some((Some("2001:db8::2".to_string()), Some(8443)))
+        );
+        assert_eq!(
+            parse_curl_connect_to("front.example:443:backend.example:"),
+            Some((Some("backend.example".to_string()), None))
+        );
+        assert_eq!(
+            parse_curl_connect_to("front.example:443::8443"),
+            Some((None, Some(8443)))
+        );
+        assert!(parse_curl_connect_to(&delimiter_heavy).is_none());
+        let oversized_tail = format!("front.example:443:backend.example:8443:{}", "x".repeat(cap));
+        let (fields, len, has_tail) = split_colon_fields(&oversized_tail);
+        assert_eq!(len, 4);
+        assert!(has_tail);
+        assert_eq!(fields[3].0, "8443");
+        assert!(parse_curl_connect_to(&oversized_tail).is_none());
         let expansion = CurlExpansion {
             value: CURL_EXPANSION_OVERFLOW_MARKER.to_string(),
             unresolved: true,
