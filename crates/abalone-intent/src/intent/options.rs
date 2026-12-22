@@ -240,6 +240,9 @@ struct CurlVariables {
     /// Names whose contents come from the environment, a file, or an
     /// unsupported expansion and therefore cannot be determined statically.
     dynamic: HashSet<String>,
+    /// An unresolved assignment name may have introduced a new binding whose
+    /// name and value cannot be determined statically.
+    unknown_assignment: bool,
     work: Cell<usize>,
 }
 
@@ -258,13 +261,16 @@ impl CurlVariables {
             let name_expansion = self.resolve(raw_name);
             if name_expansion.unresolved {
                 // The assignment target is not statically known; every known
-                // binding could survive or be overwritten, so retain each name
+                // binding could survive or be overwritten, and an unknown new
+                // binding may also have been introduced, so retain each name
                 // as dynamic rather than silently dropping its evidence.
                 self.mark_known_dynamic();
+                self.unknown_assignment = true;
                 return;
             }
             if name_expansion.value.is_empty() {
                 self.mark_known_dynamic();
+                self.unknown_assignment = true;
                 return;
             }
             Some(name_expansion.value)
@@ -342,11 +348,16 @@ impl CurlVariables {
     }
 
     fn mark_known_dynamic(&mut self) {
-        let mut known: Vec<String> = self.dynamic.iter().cloned().collect();
-        known.extend(self.values.keys().cloned());
-        self.values.clear();
-        for name in known {
-            self.mark_dynamic(&name);
+        // Existing dynamic entries already remain invalidated; move only
+        // newly invalidated static bindings so repeated invalidation stays
+        // linear rather than cloning the whole dynamic set each time.
+        let invalidated: Vec<String> = self.values.drain().map(|(name, _)| name).collect();
+        for name in invalidated {
+            if let Some(base) = curl_variable_ranged_base(&name) {
+                self.dynamic.insert(base.to_string());
+            } else {
+                self.dynamic.insert(name);
+            }
         }
     }
 
@@ -438,7 +449,7 @@ impl CurlVariables {
             let may_read = curl_variable_source_may_read_file(source);
             return may_read || (has_suffix && curl_variable_source_may_read_with_suffix(source));
         }
-        self.is_dynamic_name(name)
+        self.is_dynamic_name(name) || self.unknown_assignment
     }
 
     fn resolve(&self, input: &str) -> CurlExpansion {

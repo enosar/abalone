@@ -6972,3 +6972,52 @@ fn review41_curl_final_review_fix_rows() {
         intent_reads(&ascii_stdin.intents[0])
     );
 }
+
+#[test]
+fn review42_unknown_binding_and_repeated_invalidation() {
+    // Overflowing an expanded assignment name may introduce a new binding;
+    // later expansion of that name must preserve conservative read evidence.
+    let overflow_name = format!("{}spec=body@report.txt", "{{e}}".repeat(1025));
+    let overflow_script = format!(
+        "curl --variable e= --expand-variable '{overflow_name}' --expand-variable '{{{{spec}}}}' https://example.org"
+    );
+    let lowered = lower(&overflow_script, ShellDialect::Sh);
+    let reads = intent_reads(&lowered.intents[0]);
+    assert!(reads.contains(&".".to_string()), "{reads:?}");
+    assert!(
+        lowered.intents[0]
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::FileRead { paths } if paths.contains(&".".to_string()))),
+        "{:?}",
+        lowered.intents[0].effects
+    );
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.effects.contains("file_read") };
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+    let result = engine.check(&overflow_script, ShellDialect::Sh).unwrap();
+    assert!(!result.allowed);
+    let eval = engine.evaluate(&overflow_script, ShellDialect::Sh).unwrap();
+    assert!(!eval.allowed);
+    assert!(eval.commands.iter().any(|command| command
+        .actions
+        .iter()
+        .any(|action| action.contains("read file(s): ."))));
+
+    // Repeated unresolved assignments over many bindings stay bounded while
+    // retaining evidence for previously known bindings.
+    let mut repeated = String::from("curl");
+    for i in 0..1200 {
+        repeated.push_str(&format!(" --variable v{i}=value"));
+    }
+    for _ in 0..1200 {
+        repeated.push_str(" --expand-variable 'x{{missing}}=one'");
+    }
+    repeated.push_str(" --expand-variable '{{v0}}' https://example.org");
+    let lowered = lower(&repeated, ShellDialect::Sh);
+    let reads = intent_reads(&lowered.intents[0]);
+    assert!(reads.contains(&".".to_string()), "{reads:?}");
+}
