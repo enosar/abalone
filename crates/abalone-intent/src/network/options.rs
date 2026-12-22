@@ -190,6 +190,9 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--ciphers",
             "--tls13-ciphers",
             "--proxy-ciphers",
+            "--proxy-tls13-ciphers",
+            "--curves",
+            "--proxy-capath",
             "--tls-max",
             "--pinnedpubkey",
             "--pubkey",
@@ -360,7 +363,32 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--ftp-proxy-user",
             "--ftp-proxy-passwd",
         ],
-        "http" | "https" | "xh" => &["-o", "--output", "-a", "--auth", "-A", "--auth-type"],
+        "http" | "https" | "xh" => &[
+            "-o",
+            "--output",
+            "-a",
+            "--auth",
+            "-A",
+            "--auth-type",
+            "-p",
+            "--print",
+            "-P",
+            "--history-print",
+            "-s",
+            "--style",
+            "--raw",
+            "--format-options",
+            "--timeout",
+            "--proxy",
+            "--verify",
+            "--cert",
+            "--cert-key",
+            "--ciphers",
+            "--ssl",
+            "--max-redirects",
+            "--session",
+            "--session-read-only",
+        ],
         "ssh" | "mosh" => &[
             "-p", "-i", "-l", "-o", "-F", "-L", "-R", "-D", "-J", "-b", "-c", "-e", "-m", "-E",
             "-S", "-w", "-Q", "-W", "-B", "-I", "-O", "-P",
@@ -399,13 +427,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
 
 pub(super) fn url_scheme_port(raw: &str) -> Option<u16> {
     let (scheme, _) = super::targets::split_url_scheme(raw)?;
-    if scheme.eq_ignore_ascii_case("http") {
-        Some(80)
-    } else if scheme.eq_ignore_ascii_case("https") {
-        Some(443)
-    } else {
-        None
-    }
+    protocol_default_port(scheme)
 }
 
 pub(super) fn curl_short_char_takes_arg(ch: char) -> bool {
@@ -502,7 +524,7 @@ pub(crate) fn short_option_takes_arg(name: &str, ch: char) -> bool {
             'p' | 'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H'
         ),
         "httpd" => matches!(ch, 'p' | 'f' | 'C' | 'e'),
-        "http" | "https" | "xh" => matches!(ch, 'o' | 'a' | 'A'),
+        "http" | "https" | "xh" => matches!(ch, 'o' | 'a' | 'A' | 'p' | 'P' | 's'),
         "rsync" | "rclone" => matches!(ch, 'e' | 'f' | 'T' | 'B'),
         _ => false,
     }
@@ -725,14 +747,21 @@ fn cluster_takes_next(name: &str, arg: &str) -> bool {
 
 fn protocol_default_port(protocol: &str) -> Option<u16> {
     let protocol = protocol.trim();
-    if protocol.eq_ignore_ascii_case("http") {
+    if protocol.eq_ignore_ascii_case("http") || protocol.eq_ignore_ascii_case("ws") {
         Some(80)
-    } else if protocol.eq_ignore_ascii_case("https") {
+    } else if protocol.eq_ignore_ascii_case("https") || protocol.eq_ignore_ascii_case("wss") {
         Some(443)
     } else if protocol.eq_ignore_ascii_case("ftp") {
         Some(21)
     } else if protocol.eq_ignore_ascii_case("ftps") {
         Some(990)
+    } else if protocol.eq_ignore_ascii_case("ssh")
+        || protocol.eq_ignore_ascii_case("scp")
+        || protocol.eq_ignore_ascii_case("sftp")
+    {
+        Some(22)
+    } else if protocol.eq_ignore_ascii_case("git") {
+        Some(9418)
     } else if protocol.eq_ignore_ascii_case("tftp") {
         Some(69)
     } else if protocol.eq_ignore_ascii_case("telnet") {
@@ -757,17 +786,74 @@ fn protocol_default_port(protocol: &str) -> Option<u16> {
         Some(25)
     } else if protocol.eq_ignore_ascii_case("smtps") {
         Some(465)
+    } else if protocol.eq_ignore_ascii_case("nntp") {
+        Some(119)
+    } else if protocol.eq_ignore_ascii_case("rsync") {
+        Some(873)
     } else if protocol.eq_ignore_ascii_case("smb") || protocol.eq_ignore_ascii_case("smbs") {
         Some(445)
     } else if protocol.eq_ignore_ascii_case("rtsp") {
         Some(554)
     } else if protocol.eq_ignore_ascii_case("mqtt") {
         Some(1883)
-    } else if protocol.eq_ignore_ascii_case("scp") || protocol.eq_ignore_ascii_case("sftp") {
-        Some(22)
     } else {
         None
     }
+}
+
+/// Split curl arguments into transfer segments delimited by `--next` or `-:`.
+pub(super) fn curl_segments(raw_args: &[String]) -> Vec<&[String]> {
+    let value_flags = value_flags_for("curl");
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--next" || arg == "-:" {
+            segments.push(&raw_args[start..i]);
+            i += 1;
+            start = i;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if long_option_takes_value("curl", value_flags, arg) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                i += if short_option_takes_arg("curl", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if short_option_takes_arg("curl", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    if start <= raw_args.len() {
+        segments.push(&raw_args[start..]);
+    }
+    segments
 }
 
 pub(super) fn curl_proto_default_port(raw_args: &[String]) -> Option<u16> {
@@ -778,6 +864,11 @@ pub(super) fn curl_proto_default_port(raw_args: &[String]) -> Option<u16> {
         let arg = &raw_args[i];
         if arg == "--" {
             break;
+        }
+        if arg == "--next" || arg == "-:" {
+            protocol = None;
+            i += 1;
+            continue;
         }
         if let Some(value) = arg.strip_prefix("--proto-default=") {
             protocol = Some(value.trim().to_string());
@@ -1508,5 +1599,38 @@ mod tests {
         assert!(!long_option_takes_value("wget", flags, "--quiet"));
         assert!(!long_option_takes_value("wget", flags, "--spid"));
         assert!(!long_option_takes_value("wget", flags, "--passw=secret"));
+    }
+
+    #[test]
+    fn url_scheme_port_maps_supported_schemes() {
+        for (url, port) in [
+            ("http://files.example/report", 80),
+            ("https://files.example/report", 443),
+            ("ftp://files.example/report", 21),
+            ("ftps://files.example/report", 990),
+            ("ssh://host.example/project.git", 22),
+            ("sftp://host.example/project", 22),
+            ("git://host.example/project.git", 9418),
+            ("ws://host.example/socket", 80),
+            ("wss://host.example/socket", 443),
+            ("telnet://host.example", 23),
+            ("smtp://mail.example", 25),
+            ("smtps://mail.example", 465),
+            ("imap://mail.example", 143),
+            ("imaps://mail.example", 993),
+            ("pop3://mail.example", 110),
+            ("pop3s://mail.example", 995),
+            ("ldap://dir.example", 389),
+            ("ldaps://dir.example", 636),
+            ("rsync://host.example/module", 873),
+            ("tftp://host.example/file", 69),
+            ("dict://dict.example/def", 2628),
+            ("nntp://news.example/group", 119),
+            ("gopher://gopher.example", 70),
+        ] {
+            assert_eq!(url_scheme_port(url), Some(port), "{url}");
+        }
+        assert_eq!(url_scheme_port("FTP://files.example/report"), Some(21));
+        assert_eq!(url_scheme_port("custom://files.example/report"), None);
     }
 }

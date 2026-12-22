@@ -400,11 +400,16 @@ pub(super) fn classify_intents(
         push_unique(&mut network_operations, NetworkOperation::Send);
         push_unique(&mut network_operations, NetworkOperation::Receive);
     }
+    let openssl_s_client_endpoint_args =
+        openssl_s_client.then(|| openssl_s_client_endpoints(raw_args));
+    let network_raw_args = openssl_s_client_endpoint_args
+        .as_deref()
+        .unwrap_or(raw_args);
     let analysis = analyze_network(
         name,
         flags,
         positional,
-        raw_args,
+        network_raw_args,
         &network_operations,
         default_port,
     );
@@ -1091,6 +1096,54 @@ fn openssl_subcommand(raw_args: &[String]) -> Option<&str> {
     openssl_subcommand_index(raw_args).and_then(|index| raw_args.get(index).map(String::as_str))
 }
 
+fn openssl_endpoint_option<'a>(arg: &'a str, option_name: &str) -> Option<OpenSslOptionValue<'a>> {
+    let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    if option.is_empty() {
+        return None;
+    }
+    if option == option_name {
+        return Some(OpenSslOptionValue::Separated);
+    }
+    let rest = option.strip_prefix(option_name)?;
+    if let Some(value) = rest.strip_prefix('=') {
+        return Some(OpenSslOptionValue::Inline(value));
+    }
+    if rest.is_empty() || rest.starts_with('_') {
+        return None;
+    }
+    Some(OpenSslOptionValue::Inline(rest))
+}
+
+fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
+    let mut endpoints = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let endpoint = openssl_endpoint_option(&raw_args[i], "connect")
+            .or_else(|| openssl_endpoint_option(&raw_args[i], "proxy"));
+        match endpoint {
+            Some(OpenSslOptionValue::Inline(value)) => {
+                if !value.is_empty() {
+                    endpoints.push(value.to_string());
+                }
+                i += 1;
+            }
+            Some(OpenSslOptionValue::Separated) => {
+                if let Some(value) = raw_args
+                    .get(i + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                {
+                    endpoints.push(value.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            None => i += 1,
+        }
+    }
+    endpoints
+}
+
 fn openssl_kdfopt(arg: &str) -> Option<OpenSslKdfOpt<'_>> {
     let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
     let rest = option.strip_prefix("kdfopt")?;
@@ -1244,6 +1297,32 @@ fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
             }
             None => {}
         }
+        if subcommand == Some("s_client") {
+            if let Some(endpoint) = openssl_endpoint_option(arg, "connect")
+                .or_else(|| openssl_endpoint_option(arg, "proxy"))
+            {
+                match endpoint {
+                    OpenSslOptionValue::Separated => {
+                        if let Some(value) = raw_args
+                            .get(i + 1)
+                            .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                        {
+                            filtered.push(value.clone());
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    OpenSslOptionValue::Inline(value) => {
+                        if !value.is_empty() {
+                            filtered.push(value.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
         if let Some(value_option) = openssl_value_option(subcommand, arg) {
             match value_option {
                 OpenSslOptionValue::Separated => {
@@ -1322,7 +1401,7 @@ fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
     };
     if matches!(
         flag,
-        "passin" | "passout" | "pass" | "password" | "k" | "K" | "hmac" | "psk"
+        "passin" | "passout" | "pass" | "password" | "proxy_pass" | "k" | "K" | "hmac" | "psk"
     ) {
         return Some(if has_equals {
             OpenSslSensitiveOperand::Inline
@@ -1333,9 +1412,17 @@ fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
     if has_equals {
         return None;
     }
-    if ["passin", "passout", "pass", "password", "hmac", "psk"]
-        .iter()
-        .any(|prefix| flag.starts_with(prefix) && flag.len() > prefix.len())
+    if [
+        "passin",
+        "passout",
+        "pass",
+        "password",
+        "proxy_pass",
+        "hmac",
+        "psk",
+    ]
+    .iter()
+    .any(|prefix| flag.starts_with(prefix) && flag.len() > prefix.len())
     {
         return Some(OpenSslSensitiveOperand::Inline);
     }
@@ -2811,6 +2898,394 @@ mod tests {
                     "input file missing from paths for {script:?}: {paths:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_endpoints_extract_only_explicit_connection_options() {
+        for (raw, expected) in [
+            (
+                &["openssl", "s_client", "-connect", "host.example:443"][..],
+                &["host.example:443"][..],
+            ),
+            (
+                &["openssl", "s_client", "-connect=blocked.example:8443"][..],
+                &["blocked.example:8443"][..],
+            ),
+            (
+                &["openssl", "s_client", "--connect=blocked.example:8443"][..],
+                &["blocked.example:8443"][..],
+            ),
+            (
+                &["openssl", "s_client", "-connectblocked.example:8443"][..],
+                &["blocked.example:8443"][..],
+            ),
+            (
+                &["openssl", "s_client", "--connectblocked.example:8443"][..],
+                &["blocked.example:8443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-connect",
+                    "host.example:443",
+                    "-pass",
+                    "pass:1234",
+                ][..],
+                &["host.example:443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-connect",
+                    "host.example:443",
+                    "-proxy",
+                    "proxy.example:8080",
+                    "-proxy_pass",
+                    "pass:1234",
+                ][..],
+                &["host.example:443", "proxy.example:8080"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "--connect=host.example:443",
+                    "--proxy=proxy.example:8080",
+                    "--proxy_pass=pass:1234",
+                ][..],
+                &["host.example:443", "proxy.example:8080"][..],
+            ),
+        ] {
+            let endpoints = openssl_s_client_endpoints(&args(raw));
+            assert_eq!(
+                endpoints,
+                args(expected),
+                "unexpected endpoints for {raw:?}"
+            );
+            assert!(endpoints.iter().all(|endpoint| !endpoint.contains("pass")));
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_credentials_do_not_leak_into_network_targets_or_effects() {
+        for (script, expected_domain, expected_port, expected_file) in [
+            (
+                "openssl s_client -connect host.example:443 -pass pass:1234",
+                "host.example",
+                443u16,
+                None,
+            ),
+            (
+                "openssl s_client --connect=blocked.example:8443 -pass pass:1234",
+                "blocked.example",
+                8443,
+                None,
+            ),
+            (
+                "openssl s_client -connect=blocked.example:8443 -pass pass:1234",
+                "blocked.example",
+                8443,
+                None,
+            ),
+            (
+                "openssl s_client -connectblocked.example:8443 --pass=pass:1234",
+                "blocked.example",
+                8443,
+                None,
+            ),
+            (
+                "openssl s_client --connectblocked.example:8443 -pass pass:1234",
+                "blocked.example",
+                8443,
+                None,
+            ),
+            (
+                "openssl s_client -connect host.example:443 -pass pass:1234 -in input.pem",
+                "host.example",
+                443,
+                Some("input.pem"),
+            ),
+            (
+                "openssl s_client --connect=blocked.example:8443 -pass pass:1234 -in input.pem",
+                "blocked.example",
+                8443,
+                Some("input.pem"),
+            ),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let actions = command.describe_actions();
+            let paths = command.affected_paths();
+
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .any(|target| target == &format!("{expected_domain}:{expected_port}")),
+                "network target missing for {script:?}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .iter()
+                    .any(|domain| domain == expected_domain),
+                "network domain missing for {script:?}: {:?}",
+                command.network_domains()
+            );
+            assert!(
+                command.affected_ports().contains(&expected_port),
+                "network port missing for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                !command.affected_ports().contains(&1234),
+                "credential-shaped port leaked for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .all(|target| !target.contains("pass") && !target.contains("1234")),
+                "credential leak in network targets for {script:?}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .iter()
+                    .all(|domain| domain != "pass" && !domain.contains("1234")),
+                "credential leak in network domains for {script:?}: {:?}",
+                command.network_domains()
+            );
+            let forbidden = ["pass", "pass:1234", "1234"];
+            assert!(
+                actions
+                    .iter()
+                    .all(|action| forbidden.iter().all(|token| !action.contains(token))),
+                "credential leaked in actions for {script:?}: {actions:?}"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| forbidden.iter().all(|token| !path.contains(token))),
+                "credential leaked in paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                command.effects.iter().all(|effect| {
+                    let debug = format!("{effect:?}");
+                    forbidden.iter().all(|token| !debug.contains(token))
+                }),
+                "credential leaked in effects for {script:?}: {:?}",
+                command.effects
+            );
+            assert!(
+                command.intents.iter().all(|intent| {
+                    let debug = format!("{intent:?}");
+                    forbidden.iter().all(|token| !debug.contains(token))
+                }),
+                "credential leaked in intents for {script:?}: {:?}",
+                command.intents
+            );
+            if let Some(file) = expected_file {
+                assert!(
+                    paths.iter().any(|path| path == file),
+                    "input file missing from paths for {script:?}: {paths:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strip_sensitive_operands_filters_openssl_proxy_pass_options() {
+        for (raw, expected) in [
+            (
+                &[
+                    "s_client",
+                    "-connect",
+                    "host.example:443",
+                    "-proxy_pass",
+                    "pass:MARKER",
+                    "-in",
+                    "input.pem",
+                ][..],
+                &["s_client", "host.example:443", "input.pem"][..],
+            ),
+            (
+                &[
+                    "s_client",
+                    "-connect",
+                    "host.example:443",
+                    "--proxy_pass",
+                    "pass:MARKER",
+                    "-in",
+                    "input.pem",
+                ][..],
+                &["s_client", "host.example:443", "input.pem"][..],
+            ),
+            (
+                &[
+                    "s_client",
+                    "-connect",
+                    "host.example:443",
+                    "-proxy_pass=pass:MARKER",
+                    "-in",
+                    "input.pem",
+                ][..],
+                &["s_client", "host.example:443", "input.pem"][..],
+            ),
+            (
+                &[
+                    "s_client",
+                    "-connect",
+                    "host.example:443",
+                    "--proxy_pass=pass:MARKER",
+                    "-in",
+                    "input.pem",
+                ][..],
+                &["s_client", "host.example:443", "input.pem"][..],
+            ),
+            (
+                &[
+                    "s_client",
+                    "-connect",
+                    "host.example:443",
+                    "-proxy_passpass:MARKER",
+                    "-in",
+                    "input.pem",
+                ][..],
+                &["s_client", "host.example:443", "input.pem"][..],
+            ),
+            (
+                &[
+                    "s_client",
+                    "-connect",
+                    "host.example:443",
+                    "--proxy_passpass:MARKER",
+                    "-in",
+                    "input.pem",
+                ][..],
+                &["s_client", "host.example:443", "input.pem"][..],
+            ),
+            (
+                &[
+                    "s_client",
+                    "-connect=host.example:443",
+                    "-proxy_pass",
+                    "pass:MARKER",
+                    "-in",
+                    "input.pem",
+                ][..],
+                &["s_client", "host.example:443", "input.pem"][..],
+            ),
+            (
+                &[
+                    "s_client",
+                    "--connect=blocked.example:8443",
+                    "-proxy_pass=pass:MARKER",
+                    "-in",
+                    "input.pem",
+                ][..],
+                &["s_client", "blocked.example:8443", "input.pem"][..],
+            ),
+        ] {
+            let filtered = strip_sensitive_operands("openssl", &args(raw), &args(&[]));
+            assert_eq!(
+                filtered,
+                args(expected),
+                "unexpected filtered operands for {raw:?}"
+            );
+            assert!(filtered.iter().all(|arg| !arg.contains("MARKER")));
+        }
+    }
+
+    #[test]
+    fn openssl_proxy_pass_credentials_do_not_leak_into_actions_or_paths() {
+        for (script, expected_endpoint, expected_domain, expected_port, expected_file) in [
+            (
+                "openssl s_client -connect host.example:443 -proxy_pass pass:MARKER -in input.pem",
+                "host.example:443",
+                "host.example",
+                443u16,
+                "input.pem",
+            ),
+            (
+                "openssl s_client --proxy_pass=pass:MARKER -connect=blocked.example:8443 -in input.pem",
+                "blocked.example:8443",
+                "blocked.example",
+                8443,
+                "input.pem",
+            ),
+            (
+                "openssl s_client -connect host.example:443 --proxy_passpass:MARKER -in input.pem",
+                "host.example:443",
+                "host.example",
+                443,
+                "input.pem",
+            ),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let actions = command.describe_actions();
+            let paths = command.affected_paths();
+
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .any(|target| target == expected_endpoint),
+                "endpoint missing for {script:?}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .iter()
+                    .any(|domain| domain == expected_domain),
+                "domain missing for {script:?}: {:?}",
+                command.network_domains()
+            );
+            assert!(
+                command.affected_ports().contains(&expected_port),
+                "port missing for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                paths.iter().any(|path| path == expected_endpoint),
+                "endpoint operand missing from paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                paths.iter().any(|path| path == expected_file),
+                "input file missing from paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                actions.iter().all(|action| !action.contains("MARKER")),
+                "proxy password leaked in actions for {script:?}: {actions:?}"
+            );
+            assert!(
+                paths.iter().all(|path| !path.contains("MARKER")),
+                "proxy password leaked in paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains("MARKER")),
+                "proxy password leaked in effects for {script:?}"
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !format!("{intent:?}").contains("MARKER")),
+                "proxy password leaked in intents for {script:?}"
+            );
         }
     }
 

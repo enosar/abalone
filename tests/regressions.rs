@@ -3178,3 +3178,253 @@ fn review13_round6_fix_rows() {
         Effect::PortBind { ports } if ports == &vec![8080]
     )));
 }
+
+#[test]
+fn review14_round7_fix_rows() {
+    // Braced ANSI-C hex masks to a byte; continued negation before redirect.
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let no_exec_engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    let masked_find = r#"find . $'-\x{165}xec' echo {} \;"#;
+    let lowered = lower(masked_find, ShellDialect::Sh);
+    assert!(lowered
+        .intents
+        .iter()
+        .any(|intent| intent.primary_intent_name() == "arbitrary_exec"));
+    assert!(
+        !no_exec_engine
+            .check(masked_find, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    let neg_redirect = lower("!\\\n>log touch marker\n", ShellDialect::Sh);
+    assert!(neg_redirect
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+    assert!(neg_redirect
+        .intents
+        .iter()
+        .any(|intent| intent.has_file_write()
+            && intent.affected_paths().contains(&"log".to_string())));
+
+    // OpenSSL s_client only emits explicit endpoints and filters proxy/pass credentials.
+    let secret = "1234-secret";
+    for (script, expected_domain, expected_port) in [
+        (
+            format!("openssl s_client -connect host.example:443 -pass pass:{secret}"),
+            "host.example",
+            443u16,
+        ),
+        (
+            format!("openssl s_client -connect=blocked.example:8443 -pass pass:{secret}"),
+            "blocked.example",
+            8443,
+        ),
+        (
+            format!("openssl s_client --connect=blocked.example:8443 --pass={secret}"),
+            "blocked.example",
+            8443,
+        ),
+    ] {
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_domains().contains(&expected_domain.to_string()),
+            "{script}: {:?}",
+            cmd.network_domains()
+        );
+        assert!(cmd.affected_ports().contains(&expected_port), "{script}");
+        assert!(
+            !cmd.network_targets()
+                .iter()
+                .any(|target| target.contains(secret)),
+            "{script}: {:?}",
+            cmd.network_targets()
+        );
+        assert!(!cmd.affected_paths().contains(&secret.to_string()));
+        assert!(!cmd.describe_actions().join(" ").contains(secret));
+    }
+    let proxy_pass_script = format!(
+        "openssl s_client -proxy proxy.example:8080 -proxy_user alice -proxy_pass pass:{secret} -connect host.example:443"
+    );
+    let proxy_pass = lower(&proxy_pass_script, ShellDialect::Sh);
+    let cmd = &proxy_pass.intents[0];
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains(secret), "{actions}");
+    assert!(!cmd.affected_paths().contains(&secret.to_string()));
+    assert!(cmd
+        .intents
+        .iter()
+        .all(|intent| !format!("{intent:?}").contains(secret)));
+    let engine = Abalone::from_cedar_policy("permit(principal, action, resource);").unwrap();
+    let eval = engine
+        .evaluate(&proxy_pass_script, ShellDialect::Sh)
+        .unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains(secret), "{all_actions}");
+
+    // HTTPie --download unresolved writes and explicit stdout behavior.
+    let implicit_dl = lower("http -d https://files.example/report", ShellDialect::Sh);
+    let cmd = &implicit_dl.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&".".to_string()));
+    let explicit_dl = lower(
+        "http --download -o report https://files.example/report",
+        ShellDialect::Sh,
+    );
+    let paths = explicit_dl.intents[0].affected_paths();
+    assert!(paths.contains(&"report".to_string()), "{paths:?}");
+    assert!(!paths.contains(&".".to_string()), "{paths:?}");
+    let stdout_dl = lower(
+        "http -d -o - https://files.example/report",
+        ShellDialect::Sh,
+    );
+    assert!(!stdout_dl.intents[0].has_file_write());
+
+    // Wget abbreviated directory, password, and input-file handling.
+    let wdir = lower(
+        "wget --directory-pref=/tmp/restricted https://files.example/report",
+        ShellDialect::Sh,
+    );
+    assert!(wdir.intents[0]
+        .affected_paths()
+        .contains(&"/tmp/restricted/report".to_string()));
+    let wpass = lower(
+        "wget --passw -PMARKER https://files.example/report",
+        ShellDialect::Sh,
+    );
+    let cmd = &wpass.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(!paths.contains(&"MARKER/report".to_string()), "{paths:?}");
+    assert!(paths.contains(&"report".to_string()), "{paths:?}");
+    assert!(!cmd.describe_actions().join(" ").contains("MARKER"));
+    for script in ["wget --input-f=urls.txt", "wget --input-f urls.txt"] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(lowered.intents[0].has_file_write(), "{script}");
+        assert!(
+            lowered.intents[0]
+                .affected_paths()
+                .contains(&".".to_string()),
+            "{script}"
+        );
+    }
+
+    // Curl per-segment proto-default, extra arity, and scheme defaults.
+    let script = "curl --proto-default https first.example/a --next second.example/b";
+    {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let ports = cmd.affected_ports();
+        assert!(ports.contains(&443), "{script}: {ports:?}");
+        assert!(ports.contains(&80), "{script}: {ports:?}");
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"first.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            domains.contains(&"second.example".to_string()),
+            "{script}: {domains:?}"
+        );
+    }
+    for script in [
+        "curl -O --curves X25519 https://files.example/report",
+        "curl -O --proxy-capath /certs/roots https://files.example/report",
+        "curl -O --proxy-tls13-ciphers TLS_AES_128_GCM_SHA256 https://files.example/report",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(paths.contains(&"report".to_string()), "{script}: {paths:?}");
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"files.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            !domains.contains(&"X25519".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            !domains.contains(&"roots".to_string()),
+            "{script}: {domains:?}"
+        );
+    }
+    let ftp = lower("curl ftp://files.example/report", ShellDialect::Sh);
+    assert!(ftp.intents[0].affected_ports().contains(&21));
+    let ftp_explicit = lower("curl ftp://files.example:2121/report", ShellDialect::Sh);
+    assert!(ftp_explicit.intents[0].affected_ports().contains(&2121));
+    assert!(!ftp_explicit.intents[0].affected_ports().contains(&21));
+    let git_ssh = lower("git clone ssh://host.example/project.git", ShellDialect::Sh);
+    assert!(git_ssh.intents[0].affected_ports().contains(&22));
+    let git_ssh_explicit = lower(
+        "git clone ssh://host.example:2222/project.git",
+        ShellDialect::Sh,
+    );
+    assert!(git_ssh_explicit.intents[0].affected_ports().contains(&2222));
+    assert!(!git_ssh_explicit.intents[0].affected_ports().contains(&22));
+
+    // Git SCP path @ and colon-containing local paths.
+    for script in [
+        "git clone blocked.example:group/project@v2.git",
+        "git clone git@blocked.example:group/project@v2.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"blocked.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(cmd.affected_ports().contains(&22), "{script}");
+        assert!(
+            cmd.affected_paths().contains(&"project@v2".to_string()),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+    }
+    let git_bare_at = lower(
+        "git clone --bare blocked.example:project@v2.git",
+        ShellDialect::Sh,
+    );
+    assert!(git_bare_at.intents[0]
+        .affected_paths()
+        .contains(&"project@v2.git".to_string()));
+    let git_rm_colon = lower("git rm notes:2026", ShellDialect::Sh);
+    assert!(git_rm_colon.intents[0].has_file_delete());
+    assert!(git_rm_colon.intents[0]
+        .affected_paths()
+        .contains(&"notes:2026".to_string()));
+    let clone_colon = lower(
+        "git clone https://example.com/repo.git cache:v1",
+        ShellDialect::Sh,
+    );
+    let paths = clone_colon.intents[0].affected_paths();
+    assert!(paths.contains(&"cache:v1".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"repo".to_string()), "{paths:?}");
+
+    // HTTPie request-content options stay out of endpoints.
+    for script in [
+        "http --raw example.com:8443 https://files.example/report",
+        "http -p hb https://files.example/report",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert_eq!(
+            domains,
+            vec!["files.example".to_string()],
+            "{script}: {domains:?}"
+        );
+        assert!(cmd.affected_ports().contains(&443), "{script}");
+        assert!(!cmd.affected_ports().contains(&8443), "{script}");
+    }
+}

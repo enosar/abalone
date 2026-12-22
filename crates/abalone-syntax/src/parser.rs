@@ -1018,7 +1018,12 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             }
             b'!' => {
                 let look = skip_line_continuations(input, i + 1);
-                if matches!(bytes.get(look), None | Some(b' ' | b'\t' | b'\n' | b';')) {
+                if matches!(
+                    bytes.get(look),
+                    None | Some(
+                        b' ' | b'\t' | b'\n' | b';' | b'(' | b')' | b'<' | b'>' | b'|' | b'&'
+                    )
+                ) {
                     tokens.push(Token::Bang);
                     i += 1;
                 } else {
@@ -1924,13 +1929,19 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
                             None,
                         ));
                     }
-                    if value == 0 {
+                    // Braced hex escapes are bytes in Bash, so keep only the low
+                    // eight bits and apply the same byte policy as `\xHH`.
+                    let byte = (value & 0xff) as u8;
+                    if byte == 0 {
                         break;
                     }
-                    if let Some(ch) = char::from_u32(value) {
-                        out.push(ch);
+                    if byte <= 0x7f {
+                        out.push(char::from(byte));
                     } else {
-                        return Err(ParseError::new("invalid ANSI-C Unicode escape", None));
+                        return Err(ParseError::new(
+                            "non-ASCII ANSI-C byte escape is not supported",
+                            None,
+                        ));
                     }
                 } else {
                     let mut value = 0u32;
@@ -3413,6 +3424,23 @@ mod tests {
             );
         }
 
+        // A continued redirect boundary keeps `!` as negation and attaches the
+        // redirect to the following command.
+        let program = parse_script("!\\\n>log touch marker\n", ShellDialect::Bash)
+            .expect("continued redirect after negation should parse");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        assert!(list.first.negated);
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.fd, None);
+        assert_eq!(redirect.kind, RedirectKind::StdoutTruncate);
+        assert_eq!(redirect.target.display_text(), "log");
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["touch".to_string(), "marker".to_string()]]
+        );
+
         // Normal spaced negation remains a reserved word.
         let program =
             parse_script("! echo hi\n", ShellDialect::Bash).expect("negation should parse");
@@ -3539,7 +3567,11 @@ mod tests {
 
     #[test]
     fn ansi_c_braced_hex_escape_decodes() {
-        for script in ["find . $'-\\x{65}xec'\n", "find . $'-\\x65xec'\n"] {
+        for script in [
+            "find . $'-\\x{65}xec'\n",
+            "find . $'-\\x{165}xec'\n",
+            "find . $'-\\x65xec'\n",
+        ] {
             let program =
                 parse_script(script, ShellDialect::Bash).expect("ANSI-C quote should parse");
             let command = first_command(&program);
@@ -3552,31 +3584,35 @@ mod tests {
             assert_eq!(command.args[1].display_text(), "-exec", "{script:?}");
         }
 
-        // Single-digit, Unicode scalar, and NUL-truncation behavior.
-        let program = parse_script("echo $'\\x{9}\\x{263A}\\x{01F600}'\n", ShellDialect::Bash)
-            .expect("braced Unicode hex escapes should parse");
+        // Braced hexadecimal escapes mask to the low byte, so `\x{263A}`
+        // decodes to `:`. A masked NUL truncates the remaining bytes.
+        let program = parse_script("echo $'\\x{9}\\x{263A}'\n", ShellDialect::Bash)
+            .expect("braced hex byte escapes should parse");
         let command = first_command(&program);
         assert_eq!(
             command.args[0].parts,
-            vec![IrWordPart::AnsiCQuoted("\t☺😀".to_string())]
+            vec![IrWordPart::AnsiCQuoted("\t:".to_string())]
         );
 
-        let program = parse_script("echo $'a\\x{0}b'\n", ShellDialect::Bash)
-            .expect("braced NUL escape should parse");
-        let command = first_command(&program);
-        assert_eq!(
-            command.args[0].parts,
-            vec![IrWordPart::AnsiCQuoted("a".to_string())]
-        );
+        for script in ["echo $'a\\x{0}b'\n", "echo $'a\\x{100}b'\n"] {
+            let program =
+                parse_script(script, ShellDialect::Bash).expect("braced NUL escape should parse");
+            let command = first_command(&program);
+            assert_eq!(
+                command.args[0].parts,
+                vec![IrWordPart::AnsiCQuoted("a".to_string())],
+                "{script:?}"
+            );
+        }
 
-        // Invalid braced escapes and non-scalar values are rejected.
+        // Malformed braced escapes, overflow, and non-ASCII bytes are rejected.
         for script in [
             "echo $'\\x{}'\n",
             "echo $'\\x{zz}'\n",
             "echo $'\\x{65'\n",
             "echo $'\\x{1234567}'\n",
-            "echo $'\\x{D800}'\n",
-            "echo $'\\x{110000}'\n",
+            "echo $'\\x{80}'\n",
+            "echo $'\\x{1FF}'\n",
         ] {
             assert!(
                 parse_script(script, ShellDialect::Bash).is_err(),

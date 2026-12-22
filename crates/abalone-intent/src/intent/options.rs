@@ -696,6 +696,7 @@ fn scan_httpie_outputs(raw_args: &[String]) -> Vec<String> {
     use crate::network::{short_option_takes_arg, value_flags_for};
     let value_flags = value_flags_for("http");
     let mut latest = None;
+    let mut download = false;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -717,6 +718,11 @@ fn scan_httpie_outputs(raw_args: &[String]) -> Vec<String> {
             i += 1;
             continue;
         }
+        if arg == "--download" {
+            download = true;
+            i += 1;
+            continue;
+        }
         if arg.starts_with("--") {
             if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
                 i += 2;
@@ -734,6 +740,9 @@ fn scan_httpie_outputs(raw_args: &[String]) -> Vec<String> {
                     }
                     i += 2;
                 } else {
+                    if ch == 'd' {
+                        download = true;
+                    }
                     i += if short_option_takes_arg("http", ch) {
                         2
                     } else {
@@ -757,6 +766,9 @@ fn scan_httpie_outputs(raw_args: &[String]) -> Vec<String> {
                     }
                     break;
                 }
+                if ch == 'd' {
+                    download = true;
+                }
                 if short_option_takes_arg("http", ch) {
                     let rest: String = chars.collect();
                     consumes_next = rest.is_empty();
@@ -768,10 +780,17 @@ fn scan_httpie_outputs(raw_args: &[String]) -> Vec<String> {
         }
         i += 1;
     }
-    match latest {
-        Some(path) if !path.is_empty() && path != "-" => vec![path],
-        _ => Vec::new(),
+    if let Some(path) = latest {
+        return if !path.is_empty() && path != "-" {
+            vec![path]
+        } else {
+            Vec::new()
+        };
     }
+    if download {
+        return vec![".".to_string()];
+    }
+    Vec::new()
 }
 
 fn scan_wget_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
@@ -968,15 +987,18 @@ fn has_unresolved_input_file(name: &str, raw_args: &[String]) -> bool {
         if arg == "--" {
             break;
         }
-        if arg == "-i" || arg == "--input-file" || arg.starts_with("--input-file=") {
-            return true;
-        }
         if arg.starts_with("--") {
-            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
-                i += 2;
-            } else {
-                i += 1;
+            let (flag, inline_value) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            let canonical = canonical_auxiliary_long(name, flag);
+            if canonical == Some("--input-file") {
+                return true;
             }
+            let takes_value = inline_value.is_none()
+                && canonical.is_some_and(|canonical| value_flags.contains(&canonical));
+            i += if takes_value { 2 } else { 1 };
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
@@ -1025,17 +1047,18 @@ fn has_unresolved_download_source(name: &str, raw_args: &[String]) -> bool {
         if arg == "-" || !arg.starts_with('-') {
             return true;
         }
-        if input_option
-            && (arg == "-i" || arg == "--input-file" || arg.starts_with("--input-file="))
-        {
-            return true;
-        }
         if arg.starts_with("--") {
-            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
-                i += 2;
-            } else {
-                i += 1;
+            let (flag, inline_value) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            let canonical = canonical_auxiliary_long(name, flag);
+            if input_option && canonical == Some("--input-file") {
+                return true;
             }
+            let takes_value = inline_value.is_none()
+                && canonical.is_some_and(|canonical| value_flags.contains(&canonical));
+            i += if takes_value { 2 } else { 1 };
             continue;
         }
         if arg.len() == 2 {
@@ -1082,27 +1105,25 @@ fn effective_download_dir(name: &str, raw_args: &[String]) -> Option<String> {
         if arg == "--" {
             break;
         }
-        if arg == long_flag {
-            if let Some(value) = raw_args.get(i + 1) {
-                dir = (!value.is_empty()).then(|| value.clone());
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(value) = arg
-            .strip_prefix(long_flag)
-            .and_then(|rest| rest.strip_prefix('='))
-        {
-            dir = (!value.is_empty()).then(|| value.to_string());
-            i += 1;
-            continue;
-        }
         if arg.starts_with("--") {
-            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
-                i += 2;
-            } else {
-                i += 1;
+            let (flag, inline_value) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            let canonical = canonical_auxiliary_long(name, flag);
+            if canonical == Some(long_flag) {
+                let value = inline_value
+                    .map(str::to_string)
+                    .or_else(|| raw_args.get(i + 1).cloned());
+                if let Some(value) = value {
+                    dir = (!value.is_empty()).then_some(value);
+                }
+                i += if inline_value.is_some() { 1 } else { 2 };
+                continue;
             }
+            let takes_value = inline_value.is_none()
+                && canonical.is_some_and(|canonical| value_flags.contains(&canonical));
+            i += if takes_value { 2 } else { 1 };
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
@@ -1626,6 +1647,8 @@ mod tests {
                 "https://files.example/known.txt",
             ][..],
             &["--input-file=urls.txt", "https://files.example/known.txt"][..],
+            &["--input-f=urls.txt", "https://files.example/known.txt"][..],
+            &["--input-f", "urls.txt", "https://files.example/known.txt"][..],
         ] {
             let details = download_output_target_details("wget", &args(items));
             assert_eq!(
@@ -1774,6 +1797,15 @@ mod tests {
                 "--directory-prefix=/tmp/restricted",
                 "https://example.com/report",
             ][..],
+            &[
+                "--directory-pref=/tmp/restricted",
+                "https://example.com/report",
+            ][..],
+            &[
+                "--directory-pref",
+                "/tmp/restricted",
+                "https://example.com/report",
+            ][..],
             &["-P", "/tmp/restricted/", "https://example.com/report"][..],
         ] {
             assert_eq!(
@@ -1806,6 +1838,18 @@ mod tests {
             download_output_target_details(
                 "wget",
                 &args(&["-P", "/tmp/first", "-P", "", "https://example.com/report",]),
+            ),
+            vec![DownloadOutputTarget {
+                path: "report".to_string(),
+                append: false,
+            }]
+        );
+
+        // Ambiguous long prefixes are not resolved to --directory-prefix.
+        assert_eq!(
+            download_output_target_details(
+                "wget",
+                &args(&["--d=/tmp/restricted", "https://example.com/report"]),
             ),
             vec![DownloadOutputTarget {
                 path: "report".to_string(),
@@ -2352,7 +2396,6 @@ mod tests {
             "http -b https://allowed.example/",
             "http --body https://allowed.example/",
             "http --form https://allowed.example/",
-            "http -d https://allowed.example/",
             "http -H https://allowed.example/",
             "http --header https://allowed.example/",
             "http -u https://allowed.example/",
@@ -2510,5 +2553,123 @@ mod tests {
             Effect::FileWrite { paths, append: true }
                 if paths == &vec!["/tmp/report.log".to_string()]
         )));
+    }
+
+    #[test]
+    fn httpie_download_models_implicit_write_unless_output_explicit() {
+        for script in [
+            "http -d https://allowed.example/",
+            "http --download https://allowed.example/",
+            "https -d https://allowed.example/",
+            "xh --download https://allowed.example/",
+            "http -bd https://allowed.example/",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(command.affected_paths(), vec![".".to_string()], "{script}");
+            assert!(command.has_file_write(), "{script}");
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"allowed.example".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+        }
+
+        for script in [
+            "http -d -o report https://allowed.example/",
+            "http --download --output=report https://allowed.example/",
+            "http -o report -d https://allowed.example/",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.affected_paths(),
+                vec!["report".to_string()],
+                "{script}"
+            );
+            assert!(
+                !command.affected_paths().contains(&".".to_string()),
+                "{script}: {:?}",
+                command.affected_paths()
+            );
+            assert!(command.has_file_write(), "{script}");
+        }
+
+        for script in [
+            "http -d -o - https://allowed.example/",
+            "http --download --output=- https://allowed.example/",
+            "https -d --output - https://allowed.example/",
+            "xh -d -o - https://allowed.example/",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert!(
+                !command.has_file_write(),
+                "{script}: {:?}",
+                command.affected_paths()
+            );
+            assert!(
+                !command.affected_paths().contains(&".".to_string()),
+                "{script}: {:?}",
+                command.affected_paths()
+            );
+        }
+    }
+
+    #[test]
+    fn wget_abbreviated_credentials_and_input_files_are_consumed_consistently() {
+        for items in [
+            &["--passw", "-PMARKER", "https://files.example/report"][..],
+            &["--passw=-PMARKER", "https://files.example/report"][..],
+            &["--password", "-PMARKER", "https://files.example/report"][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "report".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        let lowered = lower("wget --passw -PMARKER https://files.example/report");
+        let command = &lowered.intents[0];
+        let paths = command.affected_paths();
+        assert!(paths.contains(&"report".to_string()), "{paths:?}");
+        assert!(
+            !paths.iter().any(|path| path.contains("MARKER")),
+            "{paths:?}"
+        );
+        let actions = command.describe_actions().join(" ");
+        assert!(!actions.contains("MARKER"), "{actions}");
+        let domains = command.network_domains();
+        assert!(
+            domains.contains(&"files.example".to_string()),
+            "{domains:?}"
+        );
+        assert!(
+            !domains.iter().any(|domain| domain.contains("MARKER")),
+            "{domains:?}"
+        );
+
+        for items in [&["--input-f=urls.txt"][..], &["--input-f", "urls.txt"][..]] {
+            assert!(has_unresolved_input_file("wget", &args(items)), "{items:?}");
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: ".".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+        let input_abbrev = lower("wget --input-f urls.txt");
+        assert!(input_abbrev.intents[0].has_file_write());
+        assert!(input_abbrev.intents[0]
+            .affected_paths()
+            .contains(&".".to_string()));
     }
 }

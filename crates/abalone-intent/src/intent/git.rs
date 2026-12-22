@@ -34,11 +34,18 @@ pub(super) fn git_command_args(
     (subcommand, args)
 }
 
+fn has_user_qualified_scp(arg: &str) -> bool {
+    arg.split_once(':').is_some_and(|(host, _)| {
+        !host.starts_with('@') && !host.contains('/') && host.contains('@')
+    })
+}
+
 pub(super) fn looks_remote_target(arg: &str) -> bool {
-    crate::network::has_url_scheme(arg)
-        || arg.starts_with("git@")
-        || (arg.contains('@') && arg.contains(':'))
-        || crate::network::split_scp_remote(arg).is_some()
+    crate::network::has_url_scheme(arg) || arg.starts_with("git@") || has_user_qualified_scp(arg)
+}
+
+fn looks_remote_source(arg: &str) -> bool {
+    looks_remote_target(arg) || crate::network::split_scp_remote(arg).is_some()
 }
 
 pub(super) fn git_output_targets(args: &[String]) -> Vec<String> {
@@ -174,18 +181,13 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
         non_options.push(arg.clone());
         i += 1;
     }
-    let destination = if let Some(destination) = non_options.get(1) {
-        if !looks_remote_target(destination) {
-            Some(destination.clone())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let destination = non_options
+        .get(1)
+        .filter(|destination| !destination.is_empty())
+        .cloned();
     let destination = destination.or_else(|| {
         let remote = non_options.first()?;
-        if !looks_remote_target(remote) {
+        if !looks_remote_source(remote) {
             return None;
         }
         let no_query = remote.split(['?', '#']).next().unwrap_or(remote);
@@ -297,6 +299,75 @@ mod tests {
         );
         assert!(!looks_remote_target("/tmp/local:path.git"));
         assert!(!looks_remote_target("./host.example:path.git"));
-        assert!(looks_remote_target("host.example:project.git"));
+        assert!(looks_remote_source("host.example:project.git"));
+        assert!(!looks_remote_target("host.example:project.git"));
+    }
+
+    #[test]
+    fn git_scp_path_at_sign_is_not_username_and_keeps_implicit_destination() {
+        assert_eq!(
+            crate::network::split_scp_remote("blocked.example:group/project@v2.git"),
+            Some(("blocked.example", "group/project@v2.git"))
+        );
+        assert_eq!(
+            crate::network::split_scp_remote("git@blocked.example:group/project@v2.git"),
+            Some(("blocked.example", "group/project@v2.git"))
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["blocked.example:group/project@v2.git"])),
+            vec!["project@v2"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["git@blocked.example:group/project@v2.git"])),
+            vec!["project@v2"]
+        );
+    }
+
+    #[test]
+    fn git_colon_local_paths_are_not_remote_targets() {
+        assert_eq!(
+            git_local_targets(&args(&["notes:2026"]), false),
+            vec!["notes:2026"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["https://example.com/repo.git", "cache:v1"])),
+            vec!["cache:v1"]
+        );
+        assert!(!looks_remote_target("notes:2026"));
+        assert!(!looks_remote_target("cache:v1"));
+
+        let rm = "git rm notes:2026";
+        let syntax = abalone_syntax::parse_script(rm, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(
+            matches!(
+                command.primary_intent(),
+                Some(crate::IntentKind::DeleteFiles { targets, .. })
+                    if targets.contains(&"notes:2026".to_string())
+            ),
+            "{rm}: {:?}",
+            command.primary_intent_name()
+        );
+
+        let clone = "git clone https://example.com/repo.git cache:v1";
+        let syntax = abalone_syntax::parse_script(clone, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        let write_targets = command
+            .intents
+            .iter()
+            .find_map(|intent| match intent {
+                crate::IntentKind::WriteFiles { targets, .. } => Some(targets.clone()),
+                _ => None,
+            })
+            .expect("clone write targets");
+        assert!(
+            write_targets.contains(&"cache:v1".to_string()),
+            "{clone}: {write_targets:?}"
+        );
+        assert_eq!(command.network_domains(), vec!["example.com".to_string()]);
+        assert!(command.affected_ports().contains(&443));
+        assert!(!command.affected_ports().contains(&22));
     }
 }
