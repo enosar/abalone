@@ -4038,3 +4038,141 @@ fn review16_round10_fix_rows() {
         );
     }
 }
+
+#[test]
+fn review16_round11_fix_rows() {
+    // Mixed/nested heredoc delimiter substitutions are rejected fail-closed.
+    for script in [
+        "cat <<'X'$(echo END)\ntouch marker\nX\n",
+        "cat <<${v:-$(echo END)}\n$(touch marker)\n${v:-END}\n",
+        "cat <<${v:-`echo END`}\n$(touch marker)\n`echo END`\n",
+    ] {
+        assert!(
+            parse_script(script, ShellDialect::Bash).is_err(),
+            "{script:?}"
+        );
+    }
+    // Quoted literal delimiter text remains accepted.
+    assert!(parse_script("cat <<'$('\n$HOME\n$(\n", ShellDialect::Bash).is_ok());
+
+    // Missing Docker option operands must not panic.
+    for script in [
+        "docker run --name",
+        "docker run -p",
+        "docker run --host",
+        "docker run -H",
+        "docker run --volume",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(!lowered.intents.is_empty(), "{script}");
+    }
+
+    // OpenSSL -writerand is a file path, including leading-dash filename.
+    let writerand = lower(
+        "openssl s_client -writerand rand.pem -connect host.example:443",
+        ShellDialect::Sh,
+    );
+    let cmd = &writerand.intents[0];
+    assert!(cmd.affected_paths().contains(&"rand.pem".to_string()));
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"host.example".to_string()), "{domains:?}");
+    assert!(!domains.contains(&"rand.pem".to_string()), "{domains:?}");
+
+    let marker = ["fedcba9876543210"].concat();
+    let writerand_dash_script =
+        format!("openssl s_client -writerand -psk -psk {marker} -connect host.example:443");
+    let writerand_dash = lower(&writerand_dash_script, ShellDialect::Sh);
+    let cmd = &writerand_dash.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"host.example".to_string()), "{domains:?}");
+    assert!(!domains.iter().any(|d| d.contains(&marker)), "{domains:?}");
+    assert!(!cmd.affected_paths().iter().any(|p| p.contains(&marker)));
+    let eval = Abalone::from_cedar_policy("permit(principal, action, resource);")
+        .unwrap()
+        .evaluate(&writerand_dash_script, ShellDialect::Sh)
+        .unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains(&marker), "{all_actions}");
+
+    // Curl static --variable expansion resolves destinations and writes;
+    // unresolved effect-bearing expansions stay visible fail-closed.
+    let var_proxy = lower(
+        "curl --variable proxy=http://blocked.example:8080 --expand-proxy1.0 '{{proxy}}' https://allowed.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &var_proxy.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"blocked.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"allowed.example".to_string()),
+        "{domains:?}"
+    );
+    let ports = cmd.affected_ports();
+    assert!(ports.contains(&8080), "{ports:?}");
+    assert!(ports.contains(&443), "{ports:?}");
+
+    let var_write = lower(
+        "curl --variable out='%output{secret.txt}' --expand-write-out '{{out}}' https://files.example/",
+        ShellDialect::Sh,
+    );
+    let cmd = &var_write.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"secret.txt".to_string()));
+
+    let unresolved_url = lower("curl --expand-url '{{missing}}'", ShellDialect::Sh);
+    let cmd = &unresolved_url.intents[0];
+    assert!(
+        !cmd.network_targets().is_empty(),
+        "unresolved expanded url must remain visible"
+    );
+    let unresolved_write = lower(
+        "curl --expand-write-out '{{missing}}' https://files.example/",
+        ShellDialect::Sh,
+    );
+    let cmd = &unresolved_write.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&".".to_string()));
+
+    // SSH repeated port specs keep first obtained value.
+    for script in [
+        "ssh -o Port=2222 -o Port=2200 host.example",
+        "ssh -oPort=2222 -oPort=2200 host.example",
+        "ssh -o 'Port=\"2222\"' -o 'Port=\"2200\"' host.example",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let ports = lowered.intents[0].affected_ports();
+        assert!(ports.contains(&2222), "{script}: {ports:?}");
+        assert!(!ports.contains(&2200), "{script}: {ports:?}");
+    }
+
+    // SSH -E appends a client-side log; remote command -E is excluded.
+    let ssh_log = lower("ssh -E session.log host.example", ShellDialect::Sh);
+    let cmd = &ssh_log.intents[0];
+    assert!(cmd.affected_paths().contains(&"session.log".to_string()));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::FileWrite { paths, append: true } if paths.contains(&"session.log".to_string())
+    )));
+    let ssh_attached = lower("ssh -Esession.log host.example", ShellDialect::Sh);
+    assert!(ssh_attached.intents[0]
+        .affected_paths()
+        .contains(&"session.log".to_string()));
+    let ssh_remote_log = lower("ssh host.example echo -E remote.log", ShellDialect::Sh);
+    assert!(!ssh_remote_log.intents[0]
+        .affected_paths()
+        .contains(&"remote.log".to_string()));
+    assert!(!ssh_remote_log.intents[0]
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::FileWrite { paths, .. } if paths.contains(&"remote.log".to_string())
+        )));
+}

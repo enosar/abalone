@@ -15,6 +15,7 @@ pub(crate) use options::{
     canonical_curl_option, long_option_takes_value, short_option_takes_arg, value_flags_for,
     wget_long_option_takes_value,
 };
+pub(crate) use ports::ssh_log_targets;
 pub(crate) use targets::{has_url_scheme, split_url_scheme};
 
 pub(crate) fn is_download_operand(raw: &str) -> bool {
@@ -5103,5 +5104,189 @@ mod tests {
             .all(|target| !target.contains('"')));
         let actions = command.describe_actions().join(" ");
         assert!(!actions.contains('"'), "{script}: {actions}");
+    }
+
+    #[test]
+    fn docker_missing_option_operands_do_not_panic() {
+        for raw in [
+            vec!["run", "--name"],
+            vec!["run", "-p"],
+            vec!["run", "--publish"],
+            vec!["run", "--host"],
+            vec!["run", "-H"],
+            vec!["run", "--volume"],
+            vec!["run", "--network"],
+            vec!["--host"],
+            vec!["run", "--name", "image"],
+        ] {
+            let publication = docker_run_publication(&args(&raw));
+            assert!(publication.bind.is_empty(), "{raw:?}");
+            assert!(publication.remote.is_empty(), "{raw:?}");
+            let analysis = analyze_network(
+                "docker",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Listen],
+                None,
+            );
+            assert!(
+                analysis.bind_ports.is_empty(),
+                "{raw:?}: {:?}",
+                analysis.bind_ports
+            );
+        }
+
+        for script in [
+            "docker run --name",
+            "docker run -p",
+            "docker run --publish",
+            "docker run --host",
+            "docker run -H",
+            "docker run --volume",
+            "docker run --network",
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            assert!(
+                command.affected_ports().is_empty(),
+                "{script}: {:?}",
+                command.affected_ports()
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_repeated_port_specifications_keep_first_obtained_value() {
+        for (raw, expected) in [
+            (
+                vec!["-o", "Port=2222", "-o", "Port=2200", "bastion.example"],
+                2222,
+            ),
+            (vec!["-oPort=2222", "-oPort=2200", "bastion.example"], 2222),
+            (
+                vec![
+                    "-o",
+                    "Port=\"2222\"",
+                    "-o",
+                    "Port=\"2200\"",
+                    "bastion.example",
+                ],
+                2222,
+            ),
+            (
+                vec!["-o", "Port 2222", "-o", "Port 2200", "bastion.example"],
+                2222,
+            ),
+            (
+                vec!["-o", "Port=2222", "-oPort=2200", "bastion.example"],
+                2222,
+            ),
+            (vec!["-p", "2222", "-p", "2200", "bastion.example"], 2222),
+            (vec!["-p2222", "-p2200", "bastion.example"], 2222),
+            (vec!["-p", "2222", "-p2200", "bastion.example"], 2222),
+            (
+                vec!["bastion.example", "-p", "2222", "-p", "2200", "echo", "hi"],
+                2222,
+            ),
+            (
+                vec!["-p", "2222", "-o", "Port=2200", "bastion.example"],
+                2222,
+            ),
+            (
+                vec!["-o", "Port=2222", "-p", "2200", "bastion.example"],
+                2200,
+            ),
+            (vec!["-o", "Port=2200", "ssh://host.example:2222"], 2200),
+            (
+                vec![
+                    "-o",
+                    "Port=2222",
+                    "-o",
+                    "Port=2200",
+                    "ssh://host.example:3333",
+                ],
+                2222,
+            ),
+            (vec!["-p", "2200", "ssh://host.example:2222"], 2200),
+        ] {
+            assert_eq!(ssh_transport_port(&args(&raw)), expected, "{raw:?}");
+            let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
+            assert_eq!(
+                analysis.ports,
+                vec![expected],
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+        }
+
+        let script = "ssh -o 'Port=\"2222\"' -o 'Port=\"2200\"' bastion.example";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert_eq!(command.affected_ports(), vec![2222], "{script}");
+    }
+
+    #[test]
+    fn ssh_log_targets_extract_client_logging_and_ignore_remote_commands() {
+        assert_eq!(
+            ssh_log_targets(&args(&["-E", "session.log", "host.example"])),
+            vec!["session.log".to_string()]
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&["-Esession.log", "host.example"])),
+            vec!["session.log".to_string()]
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&["-NE", "session.log", "host.example"])),
+            vec!["session.log".to_string()]
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&[
+                "-E",
+                "session.log",
+                "-E",
+                "session.log",
+                "host.example"
+            ])),
+            vec!["session.log".to_string()]
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&[
+                "-o",
+                "LogLevel=DEBUG",
+                "-E",
+                "session.log",
+                "host.example"
+            ])),
+            vec!["session.log".to_string()]
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&["-o", "-E", "host.example"])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&[
+                "-E",
+                "session.log",
+                "host.example",
+                "echo",
+                "-E",
+                "remote.log"
+            ])),
+            vec!["session.log".to_string()]
+        );
+        assert!(ssh_log_targets(&args(&["host.example", "echo", "-E", "remote.log"])).is_empty());
+        assert!(
+            ssh_log_targets(&args(&["host.example", "echo", "hi", "-E", "remote.log"])).is_empty()
+        );
+        assert!(ssh_log_targets(&args(&["-E"])).is_empty());
+        assert_eq!(
+            ssh_log_targets(&args(&["-E", "session.log", "--", "host.example"])),
+            vec!["session.log".to_string()]
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! Command option scanning and scheme defaults for network analysis.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use super::ports::DOCKER_RUN_VALUE_FLAGS;
 
@@ -744,6 +745,173 @@ pub(crate) fn canonical_curl_option(arg: &str) -> Cow<'_, str> {
     }
 }
 
+/// Static curl variables assigned with `--variable name=value`.
+///
+/// Only literal `name=value` assignments are resolved. Assignments backed by
+/// the environment, a file, or a heredoc invalidate any previous static value
+/// so effect-bearing expansions fail closed. This mirrors the minimal parser
+/// in `intent::options`; both scanners must resolve the same subset.
+#[derive(Default)]
+struct CurlVariables {
+    values: HashMap<String, String>,
+}
+
+struct CurlExpansion {
+    value: String,
+    unresolved: bool,
+}
+
+impl CurlVariables {
+    fn observe(&mut self, assignment: &str, expanded: bool) {
+        let resolved;
+        let assignment = if expanded {
+            let expansion = self.resolve(assignment);
+            if expansion.unresolved {
+                if let Some(name) = curl_variable_assignment_name(assignment) {
+                    self.values.remove(name);
+                }
+                return;
+            }
+            resolved = expansion.value;
+            resolved.as_str()
+        } else {
+            assignment
+        };
+        if let Some((name, value)) = static_curl_variable(assignment) {
+            self.values.insert(name.to_string(), value.to_string());
+        } else if let Some(name) = curl_variable_assignment_name(assignment) {
+            self.values.remove(name);
+        }
+    }
+
+    fn resolve(&self, input: &str) -> CurlExpansion {
+        let mut out = String::with_capacity(input.len());
+        let mut unresolved = false;
+        let mut rest = input;
+        while let Some(open) = rest.find("{{") {
+            out.push_str(&rest[..open]);
+            let after_open = &rest[open + 2..];
+            let Some(close) = after_open.find("}}") else {
+                out.push_str("{{");
+                rest = after_open;
+                continue;
+            };
+            let expression = &after_open[..close];
+            let substitution = expression.split_once(':').map_or_else(
+                || self.values.get(expression).cloned(),
+                |(name, func)| {
+                    if func == "trim" {
+                        self.values.get(name).map(|value| value.trim().to_string())
+                    } else {
+                        None
+                    }
+                },
+            );
+            if let Some(value) = substitution {
+                out.push_str(&value);
+            } else {
+                unresolved = true;
+                out.push_str("{{");
+                out.push_str(expression);
+                out.push_str("}}");
+            }
+            rest = &after_open[close + 2..];
+        }
+        out.push_str(rest);
+        if out.contains("{{") {
+            unresolved = true;
+        }
+        CurlExpansion {
+            value: out,
+            unresolved,
+        }
+    }
+}
+
+fn static_curl_variable(assignment: &str) -> Option<(&str, &str)> {
+    let (name, value) = assignment.split_once('=')?;
+    if name.is_empty() || name.starts_with('%') || name.contains(['@', '<']) {
+        return None;
+    }
+    Some((name, value))
+}
+
+fn curl_variable_assignment_name(assignment: &str) -> Option<&str> {
+    let assignment = assignment.strip_prefix('%').unwrap_or(assignment);
+    let name = if let Some((name, _)) = assignment.split_once("<<") {
+        name
+    } else if let Some((name, _)) = assignment.split_once('@') {
+        name
+    } else if let Some((name, _)) = assignment.split_once('=') {
+        name
+    } else {
+        assignment
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+fn curl_option_parts(arg: &str) -> Option<(&str, Option<&str>, bool)> {
+    let (flag, inline_value) = match arg.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (arg, None),
+    };
+    let rest = flag.strip_prefix("--")?;
+    let (name, expanded) = match rest.strip_prefix("expand-") {
+        Some(name) => (name, true),
+        None => (rest, false),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, inline_value, expanded))
+}
+
+fn curl_option_expanded(arg: &str) -> bool {
+    curl_option_parts(arg).is_some_and(|(_, _, expanded)| expanded)
+}
+
+fn observe_curl_variables(
+    variables: &mut CurlVariables,
+    raw_args: &[String],
+    index: &mut usize,
+    raw_arg: &str,
+) -> bool {
+    let Some((name, inline_value, expanded)) = curl_option_parts(raw_arg) else {
+        return false;
+    };
+    if name != "variable" {
+        return false;
+    }
+    let (value, consumed) = match inline_value {
+        Some(value) => (Some(value), 1),
+        None => (raw_args.get(*index + 1).map(String::as_str), 2),
+    };
+    if let Some(value) = value {
+        variables.observe(value, expanded);
+    }
+    *index += consumed;
+    true
+}
+
+fn resolve_curl_value(value: &str, expanded: bool, variables: &CurlVariables) -> CurlExpansion {
+    if expanded {
+        variables.resolve(value)
+    } else {
+        CurlExpansion {
+            value: value.to_string(),
+            unresolved: false,
+        }
+    }
+}
+
+/// A syntactically valid placeholder for an unresolved expanded value. Using
+/// `.invalid` keeps the target conservative while still making it visible to
+/// policy and action reporting instead of silently dropping the effect.
+fn curl_fail_closed_target(value: &str) -> String {
+    let scheme = super::targets::split_url_scheme(value).map_or("http", |(scheme, _)| scheme);
+    format!("{scheme}://unknown.invalid/unresolved-curl-expansion")
+}
+
 pub(crate) fn long_option_takes_value(name: &str, value_flags: &[&str], arg: &str) -> bool {
     if arg.contains('=') {
         return false;
@@ -898,6 +1066,7 @@ pub(super) fn curl_segments(raw_args: &[String]) -> Vec<&[String]> {
 pub(super) fn curl_proto_default_port(raw_args: &[String]) -> Option<u16> {
     let value_flags = value_flags_for("curl");
     let mut protocol: Option<String> = None;
+    let mut variables = CurlVariables::default();
     let mut i = 0;
     while i < raw_args.len() {
         let raw_arg = &raw_args[i];
@@ -906,19 +1075,24 @@ pub(super) fn curl_proto_default_port(raw_args: &[String]) -> Option<u16> {
         if arg == "--" {
             break;
         }
+        if observe_curl_variables(&mut variables, raw_args, &mut i, raw_arg) {
+            continue;
+        }
         if arg == "--next" || arg == "-:" {
             protocol = None;
             i += 1;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--proto-default=") {
-            protocol = Some(value.trim().to_string());
+            let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+            protocol = Some(resolved.value.trim().to_string());
             i += 1;
             continue;
         }
         if arg == "--proto-default" {
             if let Some(value) = raw_args.get(i + 1) {
-                protocol = Some(value.trim().to_string());
+                let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+                protocol = Some(resolved.value.trim().to_string());
             }
             i += 2;
             continue;
@@ -1033,12 +1207,13 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
         value_flags_for(name)
     };
     let raw_args = if name == "docker" {
-        let end = super::ports::docker_option_scan_end(raw_args);
+        let end = super::ports::docker_option_scan_end(raw_args).min(raw_args.len());
         &raw_args[..end]
     } else {
         raw_args
     };
     let mut values = Vec::new();
+    let mut variables = CurlVariables::default();
     let mut i = 0;
     while i < raw_args.len() {
         let raw_arg = &raw_args[i];
@@ -1052,9 +1227,17 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
         if arg == "--" {
             break;
         }
+        if name == "curl" && observe_curl_variables(&mut variables, raw_args, &mut i, raw_arg) {
+            continue;
+        }
         if arg == "--url" && name == "curl" {
             if let Some(value) = raw_args.get(i + 1) {
-                values.push(value.clone());
+                let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+                if resolved.unresolved {
+                    values.push(curl_fail_closed_target(&resolved.value));
+                } else {
+                    values.push(resolved.value);
+                }
             }
             i += 2;
             continue;
@@ -1097,7 +1280,17 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
                 _ => None,
             };
             if let Some(value) = captured {
-                values.push(value.to_string());
+                if name == "curl" {
+                    let resolved =
+                        resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+                    if resolved.unresolved {
+                        values.push(curl_fail_closed_target(&resolved.value));
+                    } else {
+                        values.push(resolved.value);
+                    }
+                } else {
+                    values.push(value.to_string());
+                }
                 i += 1;
                 continue;
             }
@@ -1167,6 +1360,7 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
     let value_flags = value_flags_for("curl");
     let mut resolves = Vec::new();
     let mut connect_tos = Vec::new();
+    let mut variables = CurlVariables::default();
     let mut i = 0;
     while i < raw_args.len() {
         let raw_arg = &raw_args[i];
@@ -1175,22 +1369,42 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
         if arg == "--" {
             break;
         }
+        if observe_curl_variables(&mut variables, raw_args, &mut i, raw_arg) {
+            continue;
+        }
         if let Some(value) = arg.strip_prefix("--resolve=") {
-            resolves.push(value.to_string());
+            let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+            if resolved.unresolved {
+                resolves.push("unknown.invalid:443:unknown.invalid".to_string());
+            } else {
+                resolves.push(resolved.value);
+            }
             i += 1;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--connect-to=") {
-            connect_tos.push(value.to_string());
+            let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+            if resolved.unresolved {
+                connect_tos.push("unknown.invalid:443:unknown.invalid:443".to_string());
+            } else {
+                connect_tos.push(resolved.value);
+            }
             i += 1;
             continue;
         }
         if arg == "--resolve" || arg == "--connect-to" {
             if let Some(value) = raw_args.get(i + 1) {
+                let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
                 if arg == "--resolve" {
-                    resolves.push(value.clone());
+                    if resolved.unresolved {
+                        resolves.push("unknown.invalid:443:unknown.invalid".to_string());
+                    } else {
+                        resolves.push(resolved.value);
+                    }
+                } else if resolved.unresolved {
+                    connect_tos.push("unknown.invalid:443:unknown.invalid:443".to_string());
                 } else {
-                    connect_tos.push(value.clone());
+                    connect_tos.push(resolved.value);
                 }
             }
             i += 2;
@@ -1274,9 +1488,31 @@ fn push_curl_endpoint(endpoints: &mut Vec<CurlEndpointOption>, value: &str, defa
     });
 }
 
+fn push_curl_resolved_endpoint(
+    endpoints: &mut Vec<CurlEndpointOption>,
+    raw_arg: &str,
+    value: &str,
+    variables: &CurlVariables,
+    proxy: bool,
+) {
+    let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), variables);
+    let value = if resolved.unresolved {
+        curl_fail_closed_target(&resolved.value)
+    } else {
+        resolved.value
+    };
+    let default_port = if proxy {
+        curl_proxy_default_port(&value)
+    } else {
+        curl_doh_default_port(&value)
+    };
+    push_curl_endpoint(endpoints, &value, default_port);
+}
+
 pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOption> {
     let value_flags = value_flags_for("curl");
     let mut endpoints = Vec::new();
+    let mut variables = CurlVariables::default();
     let mut i = 0;
     while i < raw_args.len() {
         let raw_arg = &raw_args[i];
@@ -1285,28 +1521,31 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
         if arg == "--" {
             break;
         }
+        if observe_curl_variables(&mut variables, raw_args, &mut i, raw_arg) {
+            continue;
+        }
         if let Some((flag, value)) = arg.split_once('=') {
             if is_curl_proxy_option(flag) {
-                push_curl_endpoint(&mut endpoints, value, curl_proxy_default_port(value));
+                push_curl_resolved_endpoint(&mut endpoints, raw_arg, value, &variables, true);
                 i += 1;
                 continue;
             }
             if flag == "--doh-url" {
-                push_curl_endpoint(&mut endpoints, value, curl_doh_default_port(value));
+                push_curl_resolved_endpoint(&mut endpoints, raw_arg, value, &variables, false);
                 i += 1;
                 continue;
             }
         }
         if is_curl_proxy_option(arg) {
             if let Some(value) = raw_args.get(i + 1) {
-                push_curl_endpoint(&mut endpoints, value, curl_proxy_default_port(value));
+                push_curl_resolved_endpoint(&mut endpoints, raw_arg, value, &variables, true);
             }
             i += 2;
             continue;
         }
         if arg == "--doh-url" {
             if let Some(value) = raw_args.get(i + 1) {
-                push_curl_endpoint(&mut endpoints, value, curl_doh_default_port(value));
+                push_curl_resolved_endpoint(&mut endpoints, raw_arg, value, &variables, false);
             }
             i += 2;
             continue;
@@ -1387,6 +1626,7 @@ fn push_curl_dns_server_entries(servers: &mut Vec<String>, value: &str) {
 pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
     let value_flags = value_flags_for("curl");
     let mut servers = Vec::new();
+    let mut variables = CurlVariables::default();
     let mut i = 0;
     while i < raw_args.len() {
         let raw_arg = &raw_args[i];
@@ -1395,14 +1635,25 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
         if arg == "--" {
             break;
         }
+        if observe_curl_variables(&mut variables, raw_args, &mut i, raw_arg) {
+            continue;
+        }
         if let Some(value) = arg.strip_prefix("--dns-servers=") {
-            push_curl_dns_server_entries(&mut servers, value);
+            let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+            push_curl_dns_server_entries(&mut servers, &resolved.value);
+            if resolved.unresolved {
+                push_curl_dns_server_entries(&mut servers, "unknown.invalid");
+            }
             i += 1;
             continue;
         }
         if arg == "--dns-servers" {
             if let Some(value) = raw_args.get(i + 1) {
-                push_curl_dns_server_entries(&mut servers, value);
+                let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+                push_curl_dns_server_entries(&mut servers, &resolved.value);
+                if resolved.unresolved {
+                    push_curl_dns_server_entries(&mut servers, "unknown.invalid");
+                }
             }
             i += 2;
             continue;
@@ -1786,5 +2037,124 @@ mod tests {
         }
         assert_eq!(url_scheme_port("FTP://files.example/report"), Some(21));
         assert_eq!(url_scheme_port("custom://files.example/report"), None);
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn curl_static_variables_resolve_expanded_network_options() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let proxy = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--variable",
+                "proxy=http://s3cr3t:p4ss@blocked.example:8080",
+                "--expand-proxy1.0",
+                "{{proxy}}",
+                "https://allowed.example",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(proxy.domains.contains(&"blocked.example".to_string()));
+        assert!(proxy.domains.contains(&"allowed.example".to_string()));
+        assert!(proxy.ports.contains(&8080), "{:?}", proxy.ports);
+        assert!(proxy.ports.contains(&443), "{:?}", proxy.ports);
+        assert!(proxy
+            .targets
+            .iter()
+            .any(|target| target.contains("blocked.example")));
+        assert!(!proxy
+            .domains
+            .iter()
+            .any(|domain| domain.contains("s3cr3t") || domain.contains("p4ss")));
+
+        let trimmed = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--variable=url=  https://files.example/report  ",
+                "--expand-url",
+                "{{url:trim}}",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(trimmed.domains.contains(&"files.example".to_string()));
+        assert!(trimmed.ports.contains(&443), "{:?}", trimmed.ports);
+        assert!(trimmed
+            .targets
+            .contains(&"https://files.example/report".to_string()));
+
+        let unresolved = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&["--expand-url", "{{missing}}"]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(!unresolved.targets.is_empty());
+        assert!(unresolved
+            .targets
+            .iter()
+            .any(|target| target.contains("unknown.invalid")));
+        assert!(unresolved.domains.contains(&"unknown.invalid".to_string()));
+        assert!(unresolved.ports.contains(&80), "{:?}", unresolved.ports);
+
+        let unresolved_proxy = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--expand-proxy1.0",
+                "{{missing}}",
+                "https://allowed.example",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(unresolved_proxy
+            .domains
+            .contains(&"unknown.invalid".to_string()));
+        assert!(unresolved_proxy
+            .domains
+            .contains(&"allowed.example".to_string()));
+        assert!(!unresolved_proxy.targets.is_empty());
+    }
+
+    #[test]
+    fn docker_option_scan_end_handles_trailing_value_flags_without_panic() {
+        for items in [
+            &["run", "--name"][..],
+            &["run", "-p"][..],
+            &["run", "--publish"][..],
+            &["container", "run", "--name"][..],
+        ] {
+            let raw = args(items);
+            assert!(
+                destination_option_values(&raw, "docker").is_empty(),
+                "{items:?}"
+            );
+        }
+
+        let raw = args(&[
+            "run",
+            "--name",
+            "container",
+            "--host",
+            "tcp://daemon.example:2375",
+        ]);
+        assert_eq!(
+            destination_option_values(&raw, "docker"),
+            vec!["tcp://daemon.example:2375".to_string()]
+        );
     }
 }

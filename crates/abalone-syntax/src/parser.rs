@@ -1212,7 +1212,7 @@ fn queue_heredoc(
         }
     }
     let delimiter_start = i;
-    let (_delim_word, after_delim) = read_word(input, i, dialect, false)?;
+    let (delim_word, after_delim) = read_word(input, i, dialect, false)?;
     let delimiter_raw = &input[delimiter_start..after_delim];
     if delimiter_raw.is_empty() {
         return Err(ParseError::new(
@@ -1220,7 +1220,8 @@ fn queue_heredoc(
             Some(delimiter_start),
         ));
     }
-    let quoted = heredoc_delimiter_is_quoted(delimiter_raw)?;
+    validate_heredoc_delimiter_word(&delim_word)?;
+    let quoted = heredoc_delimiter_is_quoted(delimiter_raw, &delim_word)?;
     let expand = !quoted;
     let delim = heredoc_delimiter_literal(delimiter_raw, dialect, quoted)?;
     tokens.push(Token::Word(IrWord::literal(delim.clone())));
@@ -1230,14 +1231,64 @@ fn queue_heredoc(
     Ok(after_delim)
 }
 
-// Return true when a here-document delimiter word contains active quoting or
-// escaping. Backslash-newline continuations are removed before quote status is
-// determined, so a continuation alone does not make the delimiter quoted.
-// Quotes and backslashes inside `${...}` braces belong to the expansion text and
-// do not mark the outer delimiter word as quoted. Command substitutions are not
-// modeled in delimiter words, so quotes inside `$(...)` or backticks must not
-// masquerade as outer quoting; reject them fail-closed.
-fn heredoc_delimiter_is_quoted(raw: &str) -> Result<bool, ParseError> {
+// Reject command and process substitutions anywhere in a here-document
+// delimiter word tree. The structured word retains parts that raw delimiter
+// scanners can miss, including substitutions nested in `${...}` modifiers and
+// adjacent to quoted literal parts. Quoted literal text such as `'$('` stays
+// literal and is not traversed as a substitution.
+fn validate_heredoc_delimiter_word(word: &IrWord) -> Result<(), ParseError> {
+    for part in &word.parts {
+        validate_heredoc_delimiter_part(part)?;
+    }
+    Ok(())
+}
+
+fn validate_heredoc_delimiter_part(part: &IrWordPart) -> Result<(), ParseError> {
+    match part {
+        IrWordPart::CommandSub(_) => Err(ParseError::new(
+            "command substitution in here-document delimiter is not supported",
+            None,
+        )),
+        IrWordPart::ProcessSub { .. } => Err(ParseError::new(
+            "process substitution in here-document delimiter is not supported",
+            None,
+        )),
+        IrWordPart::DoubleQuoted(parts) => {
+            for nested in parts {
+                validate_heredoc_delimiter_part(nested)?;
+            }
+            Ok(())
+        }
+        IrWordPart::Variable(variable) => {
+            if let Some(modifier) = &variable.modifier {
+                for nested in modifier.parts() {
+                    validate_heredoc_delimiter_part(nested)?;
+                }
+            }
+            Ok(())
+        }
+        IrWordPart::Literal(_)
+        | IrWordPart::SingleQuoted(_)
+        | IrWordPart::AnsiCQuoted(_)
+        | IrWordPart::Arithmetic(_) => Ok(()),
+    }
+}
+
+// Return true when a validated here-document delimiter word contains active
+// top-level quoting or escaping. Quotes and backslashes inside `${...}` braces
+// belong to the expansion text and do not mark the outer delimiter word as
+// quoted. Top-level quote parts come from the structured word; escapes are
+// folded into literal parts during lexing, so scan the raw word for active
+// backslashes while skipping continuations and braced expansions.
+fn heredoc_delimiter_is_quoted(raw: &str, word: &IrWord) -> Result<bool, ParseError> {
+    if word.parts.iter().any(|part| {
+        matches!(
+            part,
+            IrWordPart::SingleQuoted(_) | IrWordPart::AnsiCQuoted(_) | IrWordPart::DoubleQuoted(_)
+        )
+    }) {
+        return Ok(true);
+    }
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1246,28 +1297,10 @@ fn heredoc_delimiter_is_quoted(raw: &str) -> Result<bool, ParseError> {
                 let look = skip_line_continuations(raw, i + 1)?;
                 if bytes.get(look) == Some(&b'{') {
                     i = skip_braced_param(raw, look + 1);
-                } else if bytes.get(look) == Some(&b'(') {
-                    return Err(ParseError::new(
-                        "command substitution in here-document delimiter is not supported",
-                        None,
-                    ));
                 } else {
                     i = look;
                 }
             }
-            b'`' => {
-                return Err(ParseError::new(
-                    "command substitution in here-document delimiter is not supported",
-                    None,
-                ));
-            }
-            b'<' | b'>' if bytes.get(i + 1) == Some(&b'(') => {
-                return Err(ParseError::new(
-                    "process substitution in here-document delimiter is not supported",
-                    None,
-                ));
-            }
-            b'\'' | b'"' => return Ok(true),
             b'\\' => {
                 let next = skip_line_continuations(raw, i)?;
                 if next == i {
@@ -3289,6 +3322,68 @@ mod tests {
             .expect("safe expanding body with literal closing line should parse");
         let redirect = first_redirect_of(&program);
         assert_eq!(redirect.here_doc_body.as_deref(), Some("$HOME\n"));
+    }
+
+    #[test]
+    fn heredoc_delimiter_substitutions_are_rejected_through_quotes_and_modifiers() {
+        for script in [
+            "cat <<'X'$(echo END)\nbody\nX\n",
+            "cat <<\"X\"$(echo END)\nbody\nX\n",
+            "cat <<$(echo 'END')\n$(touch marker)\n$(echo END)\n$(echo 'END')\n",
+            "cat <<${v:-$(echo END)}\nbody\n${v:-END}\n",
+            "cat <<${v:-`echo END`}\nbody\n${v:-END}\n",
+            "cat <<${v:-<(echo END)}\nbody\n${v:-END}\n",
+            "cat <<${v:-${w:-$(echo END)}}\nbody\n${v:-END}\n",
+        ] {
+            let err = parse_script(script, ShellDialect::Bash)
+                .expect_err("substitution in heredoc delimiter must be rejected");
+            assert!(
+                err.message.contains("here-document delimiter"),
+                "{script:?}: {err}"
+            );
+        }
+
+        // A genuinely quoted literal `$(` in the delimiter is not a
+        // substitution: validation preserves the quoted part, so the body
+        // stays literal and the delimiter quote-removes to `$(`.
+        let script = "cat <<'$('\n$(touch marker)\n$(\ntouch marker\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .expect("quoted literal delimiter containing '$(' should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "$(");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
+
+        // Mixed quoted literal text and a literal `$(` stays quoted.
+        let script = "cat <<'$('X\n$(touch marker)\n$(X\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .expect("mixed quoted literal delimiter should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.target.display_text(), "$(X");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
+
+        // Quoted literal `$(` text inside a braced modifier remains literal
+        // expansion text and does not mark the outer delimiter as quoted.
+        let script = "cat <<${v:-'$('}\n$HOME\n${v:-'$('}\ntouch marker\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .expect("quoted literal text inside braced delimiter should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.target.display_text(), "${v:-'$('}");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$HOME\n"));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
     }
 
     #[test]

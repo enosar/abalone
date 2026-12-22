@@ -209,10 +209,17 @@ struct DockerBoundary<'a> {
     option_end: usize,
 }
 
+fn advance_option_cursor(index: usize, consumes_next: bool, len: usize) -> usize {
+    index
+        .saturating_add(if consumes_next { 2 } else { 1 })
+        .min(len)
+}
+
 fn docker_boundary(raw_args: &[String]) -> Option<DockerBoundary<'_>> {
+    let len = raw_args.len();
     let mut i = 0;
     let mut saw_container = false;
-    while i < raw_args.len() {
+    while i < len {
         let arg = &raw_args[i];
         if matches!(
             arg.as_str(),
@@ -226,7 +233,7 @@ fn docker_boundary(raw_args: &[String]) -> Option<DockerBoundary<'_>> {
                 | "--tlscert"
                 | "--tlskey"
         ) {
-            i += 2;
+            i = advance_option_cursor(i, true, len);
             continue;
         }
         if arg.starts_with("--host=")
@@ -238,33 +245,30 @@ fn docker_boundary(raw_args: &[String]) -> Option<DockerBoundary<'_>> {
             || arg.starts_with("--tlskey=")
             || (arg.starts_with("-H") && arg.len() > 2)
         {
-            i += 1;
+            i = advance_option_cursor(i, false, len);
             continue;
         }
         if arg.starts_with('-') {
-            i += 1;
+            i = advance_option_cursor(i, false, len);
             continue;
         }
         if arg == "container" && !saw_container {
             saw_container = true;
-            i += 1;
+            i = advance_option_cursor(i, false, len);
             continue;
         }
         let subcommand = arg.as_str();
         let subcommand_end = i + 1;
         let value_flags = docker_value_flags(raw_args);
         let mut j = subcommand_end;
-        while j < raw_args.len() {
+        while j < len {
             let arg = &raw_args[j];
             if arg == "--" {
                 break;
             }
             if arg.starts_with("--") {
-                if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
-                    j += 2;
-                } else {
-                    j += 1;
-                }
+                let consumes_next = !arg.contains('=') && value_flags.contains(&arg.as_str());
+                j = advance_option_cursor(j, consumes_next, len);
                 continue;
             }
             if arg.starts_with('-') && arg.len() > 1 {
@@ -277,7 +281,7 @@ fn docker_boundary(raw_args: &[String]) -> Option<DockerBoundary<'_>> {
                         break;
                     }
                 }
-                j += if consumes_next { 2 } else { 1 };
+                j = advance_option_cursor(j, consumes_next, len);
                 continue;
             }
             break;
@@ -285,14 +289,16 @@ fn docker_boundary(raw_args: &[String]) -> Option<DockerBoundary<'_>> {
         return Some(DockerBoundary {
             subcommand,
             subcommand_end,
-            option_end: j,
+            option_end: j.min(len),
         });
     }
     None
 }
 
 pub(super) fn docker_option_scan_end(raw_args: &[String]) -> usize {
-    docker_boundary(raw_args).map_or(raw_args.len(), |boundary| boundary.option_end)
+    docker_boundary(raw_args)
+        .map(|boundary| boundary.option_end.min(raw_args.len()))
+        .unwrap_or(raw_args.len())
 }
 
 pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
@@ -303,7 +309,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
     if boundary.subcommand != "run" {
         return publication;
     }
-    let option_end = boundary.option_end;
+    let option_end = boundary.option_end.min(raw_args.len());
     let mut i = boundary.subcommand_end;
 
     let mut specs = Vec::new();
@@ -317,13 +323,13 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
         if let Some(value) = arg.strip_prefix("-P=") {
             let value = value.to_ascii_lowercase();
             publish_all = matches!(value.as_str(), "true" | "t" | "1");
-            i += 1;
+            i = advance_option_cursor(i, false, option_end);
             continue;
         }
         if let Some(value) = arg.strip_prefix("-p=") {
             saw_publish = true;
             specs.push(value.to_string());
-            i += 1;
+            i = advance_option_cursor(i, false, option_end);
             continue;
         }
         if arg.starts_with("--") {
@@ -332,31 +338,31 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
                 if let Some(value) = raw_args.get(i + 1) {
                     specs.push(value.clone());
                 }
-                i += 2;
+                i = advance_option_cursor(i, true, option_end);
                 continue;
             }
             if let Some(value) = arg.strip_prefix("--publish=") {
                 saw_publish = true;
                 specs.push(value.to_string());
-                i += 1;
+                i = advance_option_cursor(i, false, option_end);
                 continue;
             }
             if arg == "--publish-all" {
                 publish_all = true;
-                i += 1;
+                i = advance_option_cursor(i, false, option_end);
                 continue;
             }
             if let Some(value) = arg.strip_prefix("--publish-all=") {
                 let value = value.to_ascii_lowercase();
                 publish_all = matches!(value.as_str(), "true" | "t" | "1");
-                i += 1;
+                i = advance_option_cursor(i, false, option_end);
                 continue;
             }
             if !arg.contains('=') && DOCKER_RUN_VALUE_FLAGS.contains(&arg.as_str()) {
-                i += 2;
+                i = advance_option_cursor(i, true, option_end);
                 continue;
             }
-            i += 1;
+            i = advance_option_cursor(i, false, option_end);
             continue;
         }
         if arg.starts_with('-') && arg.len() > 1 {
@@ -388,7 +394,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
                     _ => {}
                 }
             }
-            i += if consumes_next { 2 } else { 1 };
+            i = advance_option_cursor(i, consumes_next, option_end);
             continue;
         }
         // First non-option after `run` is the image; following args are container args.
@@ -489,6 +495,87 @@ pub(super) fn ssh_pre_command_args(raw_args: &[String]) -> &[String] {
     raw_args
 }
 
+/// Extract client-side SSH logging destinations (`-E`), including attached
+/// forms such as `-Esession.log`. Arguments after the destination and remote
+/// command boundary are ignored, so remote `-E` switches are not reported.
+pub(crate) fn ssh_log_targets(raw_args: &[String]) -> Vec<String> {
+    let raw_args = ssh_pre_command_args(raw_args);
+    let value_flags = value_flags_for("ssh");
+    let mut targets = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                if ch == 'E' {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        if !value.is_empty() {
+                            push_unique(&mut targets, value.clone());
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += if short_option_takes_arg("ssh", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == 'E' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        if let Some(value) = raw_args.get(i + 1) {
+                            if !value.is_empty() {
+                                push_unique(&mut targets, value.clone());
+                            }
+                        }
+                    } else {
+                        push_unique(&mut targets, rest);
+                    }
+                    break;
+                }
+                if short_option_takes_arg("ssh", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    targets
+}
+
+fn set_first_port(slot: &mut Option<u16>, port: u16) {
+    if slot.is_none() {
+        *slot = Some(port);
+    }
+}
+
+/// Resolve the SSH transport port. Explicit `-p` flags win over `-o Port=...`,
+/// then over an `ssh://host:port` URI, then the default 22. Within each class
+/// the first obtained valid value wins, matching OpenSSH's first-value
+/// configuration semantics rather than overwriting with later duplicates.
 pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
@@ -500,7 +587,7 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
         let arg = &raw_args[i];
         if arg == "--" {
             if let Some(port) = raw_args.get(i + 1).and_then(|dest| ssh_uri_port(dest)) {
-                uri_port = Some(port);
+                set_first_port(&mut uri_port, port);
             }
             break;
         }
@@ -518,7 +605,7 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                 if ch == 'p' {
                     if let Some(value) = raw_args.get(i + 1) {
                         if let Ok(port) = value.parse::<u16>() {
-                            flag_port = Some(port);
+                            set_first_port(&mut flag_port, port);
                         }
                     }
                     i += 2;
@@ -527,7 +614,7 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                 if ch == 'o' {
                     if let Some(spec) = raw_args.get(i + 1) {
                         if let Some(port) = ssh_option_port(spec) {
-                            config_port = Some(port);
+                            set_first_port(&mut config_port, port);
                         }
                     }
                     i += 2;
@@ -549,11 +636,11 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                         consumes_next = true;
                         if let Some(value) = raw_args.get(i + 1) {
                             if let Ok(port) = value.parse::<u16>() {
-                                flag_port = Some(port);
+                                set_first_port(&mut flag_port, port);
                             }
                         }
                     } else if let Ok(port) = rest.parse::<u16>() {
-                        flag_port = Some(port);
+                        set_first_port(&mut flag_port, port);
                     }
                     break;
                 }
@@ -563,11 +650,11 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
                             if let Some(port) = ssh_option_port(spec) {
-                                config_port = Some(port);
+                                set_first_port(&mut config_port, port);
                             }
                         }
                     } else if let Some(port) = ssh_option_port(&rest) {
-                        config_port = Some(port);
+                        set_first_port(&mut config_port, port);
                     }
                     break;
                 }
@@ -581,7 +668,7 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
             continue;
         }
         if let Some(port) = ssh_uri_port(arg) {
-            uri_port = Some(port);
+            set_first_port(&mut uri_port, port);
         }
         i += 1;
     }

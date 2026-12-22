@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 
 pub(super) fn rewrite_output_targets(
@@ -159,15 +161,132 @@ const CURL_AUX_LONG: &[&str] = &[
 const CURL_AUX_SHORT: &[char] = &['D', 'c'];
 
 /// Canonicalize curl's `--expand-<option>` spelling to `--<option>`, returning
-/// the option name without the leading `--` and any inline `=value`.
-fn canonical_curl_option(arg: &str) -> Option<(&str, Option<&str>)> {
+/// the option name without the leading `--`, any inline `=value`, and whether
+/// the option used the expanding spelling.
+fn canonical_curl_option(arg: &str) -> Option<(&str, Option<&str>, bool)> {
     let (flag, inline_value) = match arg.split_once('=') {
         Some((flag, value)) => (flag, Some(value)),
         None => (arg, None),
     };
     let name = flag.strip_prefix("--")?;
-    let name = name.strip_prefix("expand-").unwrap_or(name);
-    Some((name, inline_value))
+    let (name, expanded) = match name.strip_prefix("expand-") {
+        Some(name) => (name, true),
+        None => (name, false),
+    };
+    Some((name, inline_value, expanded))
+}
+
+/// Static curl variables used by expanded options. This mirrors the minimal
+/// parser in `network::options`; both scanners must resolve the same subset
+/// so network and file effects cannot disagree about an expansion.
+#[derive(Default)]
+struct CurlVariables {
+    values: HashMap<String, String>,
+}
+
+struct CurlExpansion {
+    value: String,
+    unresolved: bool,
+}
+
+impl CurlVariables {
+    fn observe(&mut self, assignment: &str, expanded: bool) {
+        let resolved;
+        let assignment = if expanded {
+            let expansion = self.resolve(assignment);
+            if expansion.unresolved {
+                if let Some(name) = curl_variable_assignment_name(assignment) {
+                    self.values.remove(name);
+                }
+                return;
+            }
+            resolved = expansion.value;
+            resolved.as_str()
+        } else {
+            assignment
+        };
+        if let Some((name, value)) = static_curl_variable(assignment) {
+            self.values.insert(name.to_string(), value.to_string());
+        } else if let Some(name) = curl_variable_assignment_name(assignment) {
+            self.values.remove(name);
+        }
+    }
+
+    fn resolve(&self, input: &str) -> CurlExpansion {
+        let mut out = String::with_capacity(input.len());
+        let mut unresolved = false;
+        let mut rest = input;
+        while let Some(open) = rest.find("{{") {
+            out.push_str(&rest[..open]);
+            let after_open = &rest[open + 2..];
+            let Some(close) = after_open.find("}}") else {
+                out.push_str("{{");
+                rest = after_open;
+                continue;
+            };
+            let expression = &after_open[..close];
+            let substitution = expression.split_once(':').map_or_else(
+                || self.values.get(expression).cloned(),
+                |(name, func)| {
+                    if func == "trim" {
+                        self.values.get(name).map(|value| value.trim().to_string())
+                    } else {
+                        None
+                    }
+                },
+            );
+            if let Some(value) = substitution {
+                out.push_str(&value);
+            } else {
+                unresolved = true;
+                out.push_str("{{");
+                out.push_str(expression);
+                out.push_str("}}");
+            }
+            rest = &after_open[close + 2..];
+        }
+        out.push_str(rest);
+        if out.contains("{{") {
+            unresolved = true;
+        }
+        CurlExpansion {
+            value: out,
+            unresolved,
+        }
+    }
+}
+
+fn static_curl_variable(assignment: &str) -> Option<(&str, &str)> {
+    let (name, value) = assignment.split_once('=')?;
+    if name.is_empty() || name.starts_with('%') || name.contains(['@', '<']) {
+        return None;
+    }
+    Some((name, value))
+}
+
+fn curl_variable_assignment_name(assignment: &str) -> Option<&str> {
+    let assignment = assignment.strip_prefix('%').unwrap_or(assignment);
+    let name = if let Some((name, _)) = assignment.split_once("<<") {
+        name
+    } else if let Some((name, _)) = assignment.split_once('@') {
+        name
+    } else if let Some((name, _)) = assignment.split_once('=') {
+        name
+    } else {
+        assignment
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+fn resolve_curl_value(value: &str, expanded: bool, variables: &CurlVariables) -> CurlExpansion {
+    if expanded {
+        variables.resolve(value)
+    } else {
+        CurlExpansion {
+            value: value.to_string(),
+            unresolved: false,
+        }
+    }
 }
 
 fn long_option_operand<'a>(
@@ -221,6 +340,7 @@ struct CurlSegment {
     output_dir: Option<String>,
     remote_all: bool,
     write_out: Option<String>,
+    write_out_unresolved: bool,
 }
 
 fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOutputTarget>) {
@@ -229,6 +349,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
     let mut segments = Vec::new();
     let mut current = CurlSegment::default();
     let mut auxiliary = Vec::new();
+    let mut variables = CurlVariables::default();
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -245,8 +366,16 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             i += 1;
             continue;
         }
-        if let Some((option, inline_value)) = canonical_curl_option(arg) {
+        if let Some((option, inline_value, expanded)) = canonical_curl_option(arg) {
             match option {
+                "variable" => {
+                    let (value, consumed) = long_option_operand(raw_args, i, inline_value);
+                    if let Some(value) = value {
+                        variables.observe(value, expanded);
+                    }
+                    i += consumed;
+                    continue;
+                }
                 "next" if inline_value.is_none() => {
                     segments.push(std::mem::take(&mut current));
                     i += 1;
@@ -255,8 +384,9 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                 "url" => {
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
                     if let Some(value) = value {
-                        if !value.is_empty() {
-                            current.urls.push(value.to_string());
+                        let resolved = resolve_curl_value(value, expanded, &variables);
+                        if !resolved.value.is_empty() {
+                            current.urls.push(resolved.value);
                         }
                     }
                     i += consumed;
@@ -265,8 +395,9 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                 "output-dir" => {
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
                     if let Some(value) = value {
-                        if !value.is_empty() {
-                            current.output_dir = Some(value.to_string());
+                        let resolved = resolve_curl_value(value, expanded, &variables);
+                        if !resolved.value.is_empty() {
+                            current.output_dir = Some(resolved.value);
                         }
                     }
                     i += consumed;
@@ -274,9 +405,10 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                 }
                 "output" => {
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
-                    current
-                        .outputs
-                        .push(Some(value.unwrap_or_default().to_string()));
+                    let value = value
+                        .map(|value| resolve_curl_value(value, expanded, &variables).value)
+                        .unwrap_or_default();
+                    current.outputs.push(Some(value));
                     i += consumed;
                     continue;
                 }
@@ -293,7 +425,9 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                 "write-out" => {
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
                     if let Some(value) = value {
-                        current.write_out = Some(value.to_string());
+                        let resolved = resolve_curl_value(value, expanded, &variables);
+                        current.write_out = Some(resolved.value);
+                        current.write_out_unresolved = resolved.unresolved;
                     }
                     i += consumed;
                     continue;
@@ -304,7 +438,8 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                 {
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
                     if let Some(value) = value {
-                        push_curl_output_file(value, &mut auxiliary);
+                        let resolved = resolve_curl_value(value, expanded, &variables);
+                        push_curl_output_file(&resolved.value, &mut auxiliary);
                     }
                     i += consumed;
                     continue;
@@ -315,6 +450,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
         if arg == "-w" {
             if let Some(value) = raw_args.get(i + 1) {
                 current.write_out = Some(value.clone());
+                current.write_out_unresolved = false;
             }
             i += 2;
             continue;
@@ -380,6 +516,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     };
                     if let Some(value) = value {
                         current.write_out = Some(value);
+                        current.write_out_unresolved = false;
                     }
                     break;
                 }
@@ -420,6 +557,11 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
     for segment in &segments {
         if let Some(format) = &segment.write_out {
             extract_curl_write_out_outputs(format, &mut auxiliary);
+            if segment.write_out_unresolved {
+                // The unresolved expansion may hide `%output{...}` directives;
+                // record the same conservative unresolved write used for `@file`.
+                push_download_target(&mut auxiliary, ".", false);
+            }
         }
     }
     (segments, auxiliary)
@@ -3167,5 +3309,149 @@ mod tests {
                 "{items:?}"
             );
         }
+    }
+
+    #[test]
+    fn curl_variables_resolve_expanded_network_and_file_effects() {
+        let proxy = lower(
+            "curl --variable proxy='http://s3cr3t:p4ss@blocked.example:8080' --expand-proxy1.0 '{{proxy}}' https://allowed.example",
+        );
+        let command = &proxy.intents[0];
+        assert!(command
+            .network_domains()
+            .contains(&"blocked.example".to_string()));
+        assert!(command
+            .network_domains()
+            .contains(&"allowed.example".to_string()));
+        assert!(command.affected_ports().contains(&8080));
+        assert!(command.affected_ports().contains(&443));
+        let actions = command.describe_actions().join(" ");
+        assert!(!actions.contains("s3cr3t"), "{actions}");
+        assert!(!actions.contains("p4ss"), "{actions}");
+        assert!(actions.contains("blocked.example"), "{actions}");
+
+        let write_out = lower(
+            "curl --variable out='%output{secret.txt}' --expand-write-out '{{out}}' https://files.example/",
+        );
+        let command = &write_out.intents[0];
+        assert_eq!(command.affected_paths(), vec!["secret.txt".to_string()]);
+        assert!(command.has_file_write());
+        assert!(command
+            .network_domains()
+            .contains(&"files.example".to_string()));
+
+        let header = lower(
+            "curl --variable header=headers.log --expand-dump-header '{{header}}' https://files.example/",
+        );
+        let command = &header.intents[0];
+        assert_eq!(command.affected_paths(), vec!["headers.log".to_string()]);
+        assert!(command.has_file_write());
+
+        let output_dir = lower(
+            "curl --variable dir=/tmp/dir --variable name=file --expand-output-dir '{{dir}}' --expand-output '{{name}}' https://files.example/",
+        );
+        let command = &output_dir.intents[0];
+        assert_eq!(command.affected_paths(), vec!["/tmp/dir/file".to_string()]);
+
+        let inline = download_output_target_details(
+            "curl",
+            &args(&[
+                "--variable=out=%output{inline.txt}",
+                "--expand-write-out",
+                "{{out}}",
+                "https://files.example/",
+            ]),
+        );
+        assert_eq!(
+            inline,
+            vec![DownloadOutputTarget {
+                path: "inline.txt".to_string(),
+                append: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn curl_unresolved_expansions_fail_closed() {
+        for script in [
+            "curl --expand-url '{{missing}}'",
+            "curl --expand-url 'https://{{missing}}'",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            let targets = command.network_targets();
+            assert!(!targets.is_empty(), "{script}: {targets:?}");
+            assert!(
+                targets
+                    .iter()
+                    .any(|target| target.contains("unknown.invalid")),
+                "{script}: {targets:?}"
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"unknown.invalid".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+            let actions = command.describe_actions().join(" ");
+            assert!(
+                actions.contains("unknown.invalid") || actions.contains("unresolved"),
+                "{script}: {actions}"
+            );
+        }
+
+        let write_out = lower("curl --expand-write-out '{{missing}}' https://files.example/");
+        let command = &write_out.intents[0];
+        assert_eq!(command.affected_paths(), vec![".".to_string()]);
+        assert!(command.has_file_write());
+        assert!(command
+            .network_domains()
+            .contains(&"files.example".to_string()));
+
+        let output = lower("curl --expand-output '{{missing}}' https://files.example/");
+        let paths = output.intents[0].affected_paths();
+        assert!(
+            paths.iter().any(|path| path.contains("{{missing}}")),
+            "{paths:?}"
+        );
+
+        // A later literal write-out still overrides an unresolved expansion.
+        assert!(download_output_target_details(
+            "curl",
+            &args(&[
+                "--expand-write-out",
+                "{{missing}}",
+                "--write-out",
+                "%{http_code}",
+                "https://example.com",
+            ]),
+        )
+        .is_empty());
+
+        // A resolved value that itself contains an unresolved placeholder keeps
+        // both known output directives and the conservative unresolved write.
+        assert_eq!(
+            download_output_target_details(
+                "curl",
+                &args(&[
+                    "--variable",
+                    "fmt=%output{a.txt}{{missing}}",
+                    "--expand-write-out",
+                    "{{fmt}}",
+                    "https://example.com",
+                ]),
+            ),
+            vec![
+                DownloadOutputTarget {
+                    path: "a.txt".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: ".".to_string(),
+                    append: false,
+                },
+            ]
+        );
     }
 }

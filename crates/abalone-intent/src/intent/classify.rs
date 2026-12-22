@@ -534,6 +534,11 @@ pub(super) fn classify_intents(
             push_unique(&mut output_targets, target.path);
         }
     }
+    if name == "ssh" {
+        for path in crate::network::ssh_log_targets(raw_args) {
+            push_unique(&mut append_targets, path);
+        }
+    }
     if !output_targets.is_empty() {
         push_unique(
             &mut intents,
@@ -1049,8 +1054,10 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "CAkey",
     "CAfile",
     "CApath",
+    "CAstore",
     "verifyCAfile",
     "verifyCApath",
+    "verifyCAstore",
     "cert",
     "untrusted",
     "trusted",
@@ -1058,6 +1065,7 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "provider",
     "propquery",
     "rand",
+    "writerand",
     "engine",
     "paramfile",
     "algorithm",
@@ -1084,6 +1092,7 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "certform",
     "chainCAfile",
     "chainCApath",
+    "chainCAstore",
     "crl",
     "sess_out",
     "sess_in",
@@ -1106,6 +1115,9 @@ const OPENSSL_S_CLIENT_DISCARD_OPTIONS: &[&str] = &[
     "sigalgs",
     "client_sigalgs",
     "servername",
+    "dane_tlsa_domain",
+    "dane_tlsa_rrset",
+    "dane_tlsa_data",
     "verify",
     "verify_depth",
     "verify_hostname",
@@ -4572,6 +4584,259 @@ mod tests {
                 !command.affected_ports().contains(&4433),
                 "verification path became a default-port endpoint for {script:?}: {:?}",
                 command.affected_ports()
+            );
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_writerand_and_keylogfile_are_paths_not_endpoints() {
+        for (raw, expected_path) in [
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-writerand",
+                    "rand.pem",
+                    "-connect",
+                    "host.example:443",
+                ][..],
+                "rand.pem",
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "--writerand=rand.pem",
+                    "--connect=host.example:443",
+                ][..],
+                "rand.pem",
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-keylogfile",
+                    "keys.log",
+                    "-connect",
+                    "host.example:443",
+                ][..],
+                "keys.log",
+            ),
+        ] {
+            let filtered = strip_sensitive_operands("openssl", &args(raw), &args(&[]));
+            assert_eq!(
+                filtered,
+                args(&[raw[0], "s_client", expected_path]),
+                "unexpected filtered operands for {raw:?}"
+            );
+            assert_eq!(
+                openssl_s_client_endpoints(&args(raw)),
+                args(&["host.example:443"]),
+                "unexpected endpoints for {raw:?}"
+            );
+
+            let script = raw.join(" ");
+            let syntax = parse_script(&script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let paths = command.affected_paths();
+            let targets = command.network_targets();
+            let domains = command.network_domains();
+
+            assert!(
+                paths.iter().any(|path| path == expected_path),
+                "file path {expected_path} missing for {script:?}: {paths:?}"
+            );
+            assert!(
+                command.intents.iter().any(|intent| matches!(
+                    intent,
+                    IntentKind::WriteFiles { targets, .. }
+                        if targets.iter().any(|target| target == expected_path)
+                )),
+                "append/write target {expected_path} missing for {script:?}: {:?}",
+                command.intents
+            );
+            assert!(
+                targets.iter().any(|target| target == "host.example:443"),
+                "connect endpoint missing for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().any(|domain| domain == "host.example"),
+                "connect domain missing for {script:?}: {domains:?}"
+            );
+            assert!(
+                targets.iter().all(|target| !target.contains(expected_path)),
+                "file path leaked into network targets for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().all(|domain| !domain.contains(expected_path)),
+                "file path leaked into network domains for {script:?}: {domains:?}"
+            );
+            assert!(
+                command.affected_ports().contains(&443),
+                "connect port missing for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                !command.affected_ports().contains(&4433),
+                "file path became a default-port endpoint for {script:?}: {:?}",
+                command.affected_ports()
+            );
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_writerand_leading_dash_operand_does_not_leak_marker() {
+        let marker = ["MARK", "ER"].concat();
+        for (raw, operand) in [
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-writerand",
+                    "-psk",
+                    "-psk",
+                    "MARKER",
+                    "-connect",
+                    "host.example:443",
+                ][..],
+                "-psk",
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "--writerand",
+                    "--psk",
+                    "--psk",
+                    "MARKER",
+                    "--connect",
+                    "host.example:443",
+                ][..],
+                "--psk",
+            ),
+        ] {
+            let script = raw.join(" ");
+            let syntax = parse_script(&script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let paths = command.affected_paths();
+            let targets = command.network_targets();
+            let domains = command.network_domains();
+            let actions = command.describe_actions();
+
+            assert!(
+                paths.iter().any(|path| path == operand),
+                "writerand operand {operand} missing from paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                targets.iter().any(|target| target == "host.example:443"),
+                "connect endpoint missing for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().any(|domain| domain == "host.example"),
+                "connect domain missing for {script:?}: {domains:?}"
+            );
+            assert!(
+                command.affected_ports().contains(&443),
+                "connect port missing for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                !command.affected_ports().contains(&4433),
+                "PSK marker became a default-port endpoint for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                paths.iter().all(|path| !path.contains(&marker)),
+                "PSK marker leaked into paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                targets.iter().all(|target| !target.contains(&marker)),
+                "PSK marker leaked into network targets for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().all(|domain| !domain.contains(&marker)),
+                "PSK marker leaked into network domains for {script:?}: {domains:?}"
+            );
+            assert!(
+                actions.iter().all(|action| !action.contains(&marker)),
+                "PSK marker leaked into actions for {script:?}: {actions:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains(&marker)),
+                "PSK marker leaked into effects for {script:?}: {:?}",
+                command.effects
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !format!("{intent:?}").contains(&marker)),
+                "PSK marker leaked into intents for {script:?}: {:?}",
+                command.intents
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_e_log_option_writes_append_target_not_remote_command() {
+        for script in [
+            "ssh -E session.log host.example",
+            "ssh -Esession.log host.example",
+            "ssh -E session.log host.example echo message",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+
+            assert!(
+                command.intents.iter().any(|intent| matches!(
+                    intent,
+                    IntentKind::WriteFiles { targets, append: true }
+                        if targets.iter().any(|target| target == "session.log")
+                )),
+                "expected append write of session.log for {script:?}: {:?}",
+                command.intents
+            );
+            assert!(
+                command
+                    .affected_paths()
+                    .iter()
+                    .any(|path| path == "session.log"),
+                "expected session.log in affected paths for {script:?}: {:?}",
+                command.affected_paths()
+            );
+        }
+
+        for script in [
+            "ssh host echo -E remote.log",
+            "ssh host.example echo -E remote.log",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+
+            assert!(
+                command.intents.iter().all(|intent| match intent {
+                    IntentKind::WriteFiles { targets, .. } => {
+                        targets.iter().all(|target| target != "remote.log")
+                    }
+                    _ => true,
+                }),
+                "remote command -E leaked into write targets for {script:?}: {:?}",
+                command.intents
+            );
+            assert!(
+                command
+                    .affected_paths()
+                    .iter()
+                    .all(|path| path != "remote.log"),
+                "remote command -E leaked into affected paths for {script:?}: {:?}",
+                command.affected_paths()
             );
         }
     }
