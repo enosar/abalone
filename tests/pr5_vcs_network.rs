@@ -1,0 +1,285 @@
+use abalone::catalog::lookup_catalog_entry;
+use abalone::{
+    lower_to_intent, parse_script, Abalone, CommandIntent, Effect, IntentKind, NetworkOperation,
+    ShellDialect,
+};
+
+fn lower(script: &str) -> CommandIntent {
+    let syntax = parse_script(script, ShellDialect::Sh)
+        .unwrap_or_else(|error| panic!("parse failed for {script:?}: {error}"));
+    lower_to_intent(&syntax, ShellDialect::Sh)
+        .intents
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no command lowered for {script:?}"))
+}
+
+fn has_file_read(command: &CommandIntent) -> bool {
+    command
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::FileRead { .. }))
+}
+
+#[test]
+fn remote_vcs_catalog_entries_declare_network_operations() {
+    for name in ["cvs", "fossil", "git", "git-lfs", "hg", "hub", "svn", "tea"] {
+        let entry = lookup_catalog_entry(name).unwrap_or_else(|| panic!("missing {name}"));
+        let operations = entry.network_operations();
+        assert!(
+            operations.contains(&NetworkOperation::Send),
+            "{name} missing network send: {operations:?}"
+        );
+        assert!(
+            operations.contains(&NetworkOperation::Receive),
+            "{name} missing network receive: {operations:?}"
+        );
+    }
+}
+
+#[test]
+fn remote_vcs_operations_emit_network_intents_effects_and_targets() {
+    for (script, url, domain, port) in [
+        (
+            "hg clone https://example.org/repo",
+            "https://example.org/repo",
+            "example.org",
+            443,
+        ),
+        (
+            "hg clone ssh://example.org/repo",
+            "ssh://example.org/repo",
+            "example.org",
+            22,
+        ),
+        (
+            "svn checkout https://example.org/repo",
+            "https://example.org/repo",
+            "example.org",
+            443,
+        ),
+        (
+            "svn checkout https://example.org:8443/repo",
+            "https://example.org:8443/repo",
+            "example.org",
+            8443,
+        ),
+        (
+            "fossil clone https://example.org/repo",
+            "https://example.org/repo",
+            "example.org",
+            443,
+        ),
+        (
+            "git-lfs clone https://example.org/repo",
+            "https://example.org/repo",
+            "example.org",
+            443,
+        ),
+        (
+            "hub clone https://example.org/repo",
+            "https://example.org/repo",
+            "example.org",
+            443,
+        ),
+        (
+            "tea clone https://example.org/repo",
+            "https://example.org/repo",
+            "example.org",
+            443,
+        ),
+    ] {
+        let command = lower(script);
+        assert!(
+            command.has_network_effect(),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(command.has_network_send(), "{script}");
+        assert!(command.has_network_receive(), "{script}");
+        assert!(
+            command.network_targets().contains(&url.to_string()),
+            "{script}: {:?}",
+            command.network_targets()
+        );
+        assert!(
+            command.network_domains().contains(&domain.to_string()),
+            "{script}: {:?}",
+            command.network_domains()
+        );
+        assert!(
+            command.affected_ports().contains(&port),
+            "{script}: {:?}",
+            command.affected_ports()
+        );
+
+        let send = command
+            .intents
+            .iter()
+            .find_map(|kind| match kind {
+                IntentKind::NetworkSend {
+                    targets,
+                    domains,
+                    ports,
+                    ..
+                } => Some((targets, domains, ports)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing network_send intent for {script}"));
+        assert_eq!(send.0, &[url.to_string()], "{script}");
+        assert_eq!(send.1, &[domain.to_string()], "{script}");
+        assert_eq!(send.2, &[port], "{script}");
+    }
+
+    let cvs = lower("cvs -d :pserver:alice@example.org:/repo checkout module");
+    assert!(cvs.has_network_effect(), "{:?}", cvs.effects);
+    assert!(cvs.has_network_send());
+    assert!(cvs.has_network_receive());
+}
+
+#[test]
+fn local_vcs_commands_have_no_network_effects() {
+    for script in [
+        "hg status",
+        "hg commit -m local",
+        "svn status",
+        "git-lfs status",
+        "fossil status",
+        "hub status",
+        "tea --version",
+    ] {
+        let command = lower(script);
+        assert!(
+            !command.has_network_effect(),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(
+            command.network_operations().is_empty(),
+            "{script}: {:?}",
+            command.network_operations()
+        );
+        assert!(
+            !command.intents.iter().any(|kind| matches!(
+                kind,
+                IntentKind::NetworkSend { .. }
+                    | IntentKind::NetworkReceive { .. }
+                    | IntentKind::DnsResolve { .. }
+                    | IntentKind::NetworkListen { .. }
+            )),
+            "{script}: {:?}",
+            command.intents
+        );
+    }
+
+    let svn_updates = lower("svn status -u");
+    assert!(
+        svn_updates.has_network_effect(),
+        "{:?}",
+        svn_updates.effects
+    );
+
+    let git_lfs_fetch = lower("git lfs fetch");
+    assert!(
+        git_lfs_fetch.has_network_effect(),
+        "{:?}",
+        git_lfs_fetch.effects
+    );
+}
+
+#[test]
+fn network_denying_policy_covers_remote_vcs_but_allows_local_status() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_network
+        };
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).expect("valid policy");
+    for script in [
+        "hg clone https://example.org/repo",
+        "svn checkout https://example.org/repo",
+    ] {
+        assert!(
+            !engine.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script} should be denied when network is forbidden"
+        );
+    }
+    for script in ["hg status", "svn status"] {
+        assert!(
+            engine.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script} should remain allowed"
+        );
+    }
+}
+
+#[test]
+fn install_directory_mode_writes_every_operand_without_reading_sources() {
+    for script in [
+        "install -d first second",
+        "install --directory first second",
+        "install -dm first second",
+        "install -d -- first second",
+    ] {
+        let command = lower(script);
+        assert_eq!(command.primary_intent_name(), "write_files", "{script}");
+        let write_intents: Vec<Vec<String>> = command
+            .intents
+            .iter()
+            .filter_map(|kind| match kind {
+                IntentKind::WriteFiles { targets, .. } => Some(targets.clone()),
+                _ => None,
+            })
+            .collect();
+        let written: Vec<String> = write_intents.iter().flatten().cloned().collect();
+        assert!(
+            written.contains(&"first".to_string()),
+            "{script}: {written:?}"
+        );
+        assert!(
+            written.contains(&"second".to_string()),
+            "{script}: {written:?}"
+        );
+        let affected = command.affected_paths();
+        assert!(
+            affected.contains(&"first".to_string()),
+            "{script}: {affected:?}"
+        );
+        assert!(
+            affected.contains(&"second".to_string()),
+            "{script}: {affected:?}"
+        );
+        assert!(!has_file_read(&command), "{script}: {:?}", command.effects);
+        assert!(
+            !command
+                .intents
+                .iter()
+                .any(|kind| matches!(kind, IntentKind::ReadFiles { .. })),
+            "{script}: {:?}",
+            command.intents
+        );
+    }
+
+    let single = lower("install -d only");
+    assert_eq!(single.primary_intent_name(), "write_files");
+    assert_eq!(single.affected_paths(), vec!["only".to_string()]);
+    assert!(!has_file_read(&single));
+
+    let transfer = lower("install src.bin /usr/local/bin/dst");
+    assert_eq!(transfer.primary_intent_name(), "write_files");
+    assert!(has_file_read(&transfer));
+    let paths = transfer.affected_paths();
+    assert!(paths.contains(&"src.bin".to_string()), "{paths:?}");
+    assert!(
+        paths.contains(&"/usr/local/bin/dst".to_string()),
+        "{paths:?}"
+    );
+
+    let multi = lower("install src1 src2 destdir");
+    assert_eq!(multi.primary_intent_name(), "write_files");
+    assert!(has_file_read(&multi));
+    let paths = multi.affected_paths();
+    assert!(paths.contains(&"src1".to_string()), "{paths:?}");
+    assert!(paths.contains(&"src2".to_string()), "{paths:?}");
+    assert!(paths.contains(&"destdir".to_string()), "{paths:?}");
+}

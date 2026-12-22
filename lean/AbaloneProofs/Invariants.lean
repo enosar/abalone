@@ -135,12 +135,15 @@ def NetworkTarget.isDnsResolveTarget (target : NetworkTarget) : Bool :=
 
 /--
 A lowered command intent: its program name, standardized intents with the
-primary intent first, and any exposed network targets.
+primary intent first, raw command-level network targets (including non-DNS
+targets such as Bash `/dev/tcp` redirect targets merged into effects), and the
+targets exposed specifically by DNS resolve intents.
 -/
 structure CommandIntent where
   program : String
   intents : List IntentKind
   networkTargets : List NetworkTarget := []
+  dnsTargets : List NetworkTarget := []
   deriving Repr, DecidableEq
 
 namespace CommandIntent
@@ -161,10 +164,12 @@ def primaryIntent? (c : CommandIntent) : Option IntentKind :=
 def primaryIntentVerb? (c : CommandIntent) : Option IntentVerb :=
   (c.primaryIntent?).map intentVerb
 
-/-- DNS resolve intents may expose only domain or IP-address targets. -/
+/-- DNS resolve intents may expose only domain or IP-address DNS targets.  Raw
+command-level `networkTargets` may also carry targets from other intents (such
+as Bash `/dev/tcp` redirects) on the same command. -/
 def dnsResolveTargetsValid (c : CommandIntent) : Bool :=
   if c.intents.contains .dnsResolve then
-    c.networkTargets.all NetworkTarget.isDnsResolveTarget
+    c.dnsTargets.all NetworkTarget.isDnsResolveTarget
   else
     true
 
@@ -188,7 +193,7 @@ theorem well_formed_has_standard_intent (c : CommandIntent)
 /-- The Boolean well-formedness check agrees with the predicate. -/
 theorem well_formed_check_eq_true_iff (c : CommandIntent) :
     c.wellFormedCheck = true ↔ c.IsWellFormed := by
-  rcases c with ⟨program, intents, networkTargets⟩
+  rcases c with ⟨program, intents, networkTargets, dnsTargets⟩
   cases intents with
   | nil => simp [CommandIntent.wellFormedCheck, CommandIntent.IsWellFormed]
   | cons k ks =>
@@ -243,20 +248,21 @@ theorem dns_resolve_target_kind_sound (kind : NetworkTargetKind)
   cases kind <;> simp [NetworkTargetKind.isDnsResolveTarget] at h ⊢
 
 /--
-A DNS resolve intent passes target validation only when every exposed target
-is classified as a domain or IP address.
+A DNS resolve intent passes target validation only when every DNS-specific
+target is classified as a domain or IP address.  Raw command-level
+`networkTargets` from other intents are not constrained by this predicate.
 -/
 theorem dns_resolve_only_domain_or_ip_targets
     (c : CommandIntent)
     (hValid : c.dnsResolveTargetsValid = true)
     (hResolve : IntentKind.dnsResolve ∈ c.intents)
-    (target : NetworkTarget) (hMem : target ∈ c.networkTargets) :
+    (target : NetworkTarget) (hMem : target ∈ c.dnsTargets) :
     target.kind = .domain ∨ target.kind = .ipAddress := by
   have hContains : c.intents.contains .dnsResolve = true := by
     simpa using List.elem_iff.mpr hResolve
   unfold CommandIntent.dnsResolveTargetsValid at hValid
   rw [if_pos hContains] at hValid
-  have hAll : c.networkTargets.all NetworkTarget.isDnsResolveTarget = true := hValid
+  have hAll : c.dnsTargets.all NetworkTarget.isDnsResolveTarget = true := hValid
   have hTarget : target.isDnsResolveTarget = true :=
     (List.all_eq_true.mp hAll) target hMem
   exact dns_resolve_target_kind_sound target.kind hTarget
@@ -518,15 +524,23 @@ theorem commandAllowed_implies_standard_primary_intent
   (well_formed_has_standard_intent c
     (commandAllowed_implies_wellformed p c h)).2
 
-/-- A permitted DNS resolve command exposes only domain or IP-address targets. -/
+/-- A permitted DNS resolve command exposes only domain or IP-address DNS
+targets. -/
 theorem commandAllowed_implies_dns_targets_are_domain_or_ip
     (p : Policy) (c : CommandIntent)
     (h : commandAllowed p c = true)
     (hResolve : IntentKind.dnsResolve ∈ c.intents)
-    (target : NetworkTarget) (hMem : target ∈ c.networkTargets) :
+    (target : NetworkTarget) (hMem : target ∈ c.dnsTargets) :
     target.kind = .domain ∨ target.kind = .ipAddress :=
   dns_resolve_only_domain_or_ip_targets c
     (commandAllowed_implies_dns_targets_valid p c h) hResolve target hMem
+
+/-- DNS target validation is independent of raw command-level network targets
+from other intents on the same command. -/
+theorem dns_resolve_targets_valid_ignores_raw_network_targets
+    (c : CommandIntent) (raw : List NetworkTarget) :
+    ({ c with networkTargets := raw } : CommandIntent).dnsResolveTargetsValid =
+      c.dnsResolveTargetsValid := rfl
 
 /-- An empty policy denies every command (fail-closed default-deny). -/
 theorem empty_policy_denies_all (c : CommandIntent) :
@@ -655,6 +669,9 @@ def witnessAllowedResolveScript : Script :=
               intents := [.dnsResolve],
               networkTargets :=
                 [ { kind := .domain, value := "example.com" },
+                  { kind := .ipAddress, value := "93.184.216.34" } ],
+              dnsTargets :=
+                [ { kind := .domain, value := "example.com" },
                   { kind := .ipAddress, value := "93.184.216.34" } ] } ] },
     risk := RiskScore.ofNat 10 (by decide) }
 
@@ -676,7 +693,7 @@ def witnessDeniedNetworkScript : Script :=
                 [ { kind := .url, value := "https://example.com" } ] } ] },
     risk := RiskScore.ofNat 10 (by decide) }
 
-/-- Rejected script: a DNS resolve intent exposing a URL target is invalid. -/
+/-- Rejected script: a DNS resolve intent exposing a URL DNS target is invalid. -/
 def witnessDeniedDnsUrlScript : Script :=
   { syntaxValid := true,
     pipeline :=
@@ -684,8 +701,47 @@ def witnessDeniedDnsUrlScript : Script :=
           [ { program := "dig",
               intents := [.dnsResolve],
               networkTargets :=
+                [ { kind := .url, value := "https://example.com" } ],
+              dnsTargets :=
                 [ { kind := .url, value := "https://example.com" } ] } ] },
     risk := RiskScore.ofNat 10 (by decide) }
+
+/-- Mixed DnsResolve + NetworkSend command: the DNS-specific target is the
+domain `example.org`, while the raw Bash `/dev/tcp` redirect target from the
+network-send intent is merged into command-level `networkTargets`. -/
+def witnessMixedDnsRedirectCommand : CommandIntent :=
+  { program := "dig",
+    intents := [.dnsResolve, .networkSend],
+    networkTargets :=
+      [ { kind := .domain, value := "example.org" },
+        { kind := .host, value := "/dev/tcp/localhost/8080" } ],
+    dnsTargets := [ { kind := .domain, value := "example.org" } ] }
+
+/-- Policy allowing both `dnsResolve` and `networkSend` for the mixed witness. -/
+def witnessMixedDnsRedirectPolicy : Policy :=
+  { witnessPolicy with
+      allowIntents := [.textOutput, .readFiles, .dnsResolve, .networkSend] }
+
+/-- Script containing the mixed DnsResolve + NetworkSend command. -/
+def witnessMixedDnsRedirectScript : Script :=
+  { syntaxValid := true,
+    pipeline := { commands := [witnessMixedDnsRedirectCommand] },
+    risk := RiskScore.ofNat 20 (by decide) }
+
+/-- Non-vacuous mixed witness: a DnsResolve + NetworkSend command may carry a
+raw redirect target in `networkTargets` while its DNS-specific targets remain
+valid, and a policy allowing both intents permits it. -/
+theorem mixed_dns_redirect_witness :
+    witnessMixedDnsRedirectCommand.intents = [.dnsResolve, .networkSend] ∧
+      witnessMixedDnsRedirectCommand.dnsTargets =
+        [ { kind := .domain, value := "example.org" } ] ∧
+      witnessMixedDnsRedirectCommand.networkTargets =
+        [ { kind := .domain, value := "example.org" },
+          { kind := .host, value := "/dev/tcp/localhost/8080" } ] ∧
+      witnessMixedDnsRedirectCommand.dnsResolveTargetsValid = true ∧
+      checkScript witnessMixedDnsRedirectPolicy
+        witnessMixedDnsRedirectScript = true := by
+  decide
 
 /-- Non-vacuous consistency witness: read-only and DNS scripts are allowed,
 while delete, network, and invalid-DNS scripts are rejected by the same policy. -/
@@ -745,6 +801,7 @@ theorem intent_program_default_hints_auto (commands : List CommandIntent) :
 #print axioms commandAllowed_implies_dns_targets_valid
 #print axioms commandAllowed_implies_standard_primary_intent
 #print axioms commandAllowed_implies_dns_targets_are_domain_or_ip
+#print axioms dns_resolve_targets_valid_ignores_raw_network_targets
 #print axioms empty_policy_denies_all
 #print axioms deny_overrides_allow
 #print axioms invalid_syntax_denied
@@ -755,6 +812,7 @@ theorem intent_program_default_hints_auto (commands : List CommandIntent) :
 #print axioms risk_above_threshold_denied
 #print axioms risk_at_threshold_permitted
 #print axioms consistency_witness
+#print axioms mixed_dns_redirect_witness
 #print axioms flavor_selection_witness
 #print axioms intent_program_default_hints_auto
 

@@ -346,7 +346,10 @@ pub(super) fn classify_intents(
                 }
             }
             _ => {
-                if sub_positional.iter().any(|arg| looks_remote_target(arg)) {
+                let lfs_remote = subcommand == "lfs"
+                    && vcs_subcommand("git-lfs", &sub_positional)
+                        .is_some_and(|sub| vcs_subcommand_is_remote("git-lfs", sub));
+                if lfs_remote || sub_positional.iter().any(|arg| looks_remote_target(arg)) {
                     let ops = [NetworkOperation::Send, NetworkOperation::Receive];
                     let analysis =
                         analyze_network(name, flags, &sub_positional, raw_args, &ops, default_port);
@@ -420,6 +423,10 @@ pub(super) fn classify_intents(
             );
         }
     }
+    if vcs_network_is_conditional(name) && !vcs_network_requested(name, flags, raw_args, positional)
+    {
+        network_operations.clear();
+    }
     let openssl_s_client = name == "openssl" && openssl_subcommand(raw_args) == Some("s_client");
     if openssl_s_client {
         push_unique_owned(
@@ -475,7 +482,13 @@ pub(super) fn classify_intents(
         name,
         "cp" | "mv" | "ln" | "link" | "install" | "scp" | "sftp" | "rsync" | "rclone"
     );
-    let (read_targets, write_targets) = if transfer_like && positional.len() >= 2 {
+    let install_directory = name == "install"
+        && flags
+            .iter()
+            .any(|flag| matches!(flag.as_str(), "-d" | "--directory"));
+    let (read_targets, write_targets) = if install_directory {
+        (Vec::new(), positional.to_vec())
+    } else if transfer_like && positional.len() >= 2 {
         (
             positional[..positional.len() - 1].to_vec(),
             vec![positional[positional.len() - 1].clone()],
@@ -488,12 +501,14 @@ pub(super) fn classify_intents(
     for catalog_intent in catalog_intents {
         match catalog_intent {
             CatalogIntent::ReadFiles => {
-                push_unique(
-                    &mut intents,
-                    IntentKind::ReadFiles {
-                        targets: read_targets.clone(),
-                    },
-                );
+                if !install_directory {
+                    push_unique(
+                        &mut intents,
+                        IntentKind::ReadFiles {
+                            targets: read_targets.clone(),
+                        },
+                    );
+                }
             }
             CatalogIntent::WriteFiles => {
                 push_unique(
@@ -1012,6 +1027,225 @@ fn git_remote_add_requests_fetch(args: &[String]) -> bool {
         i += 1;
     }
     false
+}
+
+fn vcs_network_is_conditional(name: &str) -> bool {
+    matches!(
+        name,
+        "cvs" | "fossil" | "git-lfs" | "hg" | "hub" | "svn" | "tea"
+    )
+}
+
+fn vcs_remote_operand(arg: &str) -> bool {
+    if let Some((scheme, _)) = crate::network::split_url_scheme(arg) {
+        return !scheme.eq_ignore_ascii_case("file");
+    }
+    is_cvs_remote_root(arg) || crate::network::split_scp_remote(arg).is_some()
+}
+
+fn is_cvs_remote_root(arg: &str) -> bool {
+    const REMOTE_PREFIXES: &[&str] = &[
+        ":pserver:",
+        ":ext:",
+        ":extssh:",
+        ":gserver:",
+        ":kserver:",
+        ":ssh:",
+    ];
+    let bytes = arg.as_bytes();
+    REMOTE_PREFIXES.iter().any(|prefix| {
+        bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    })
+}
+
+fn vcs_network_requested(
+    name: &str,
+    flags: &[String],
+    raw_args: &[String],
+    positional: &[String],
+) -> bool {
+    if positional.iter().any(|arg| vcs_remote_operand(arg)) {
+        return true;
+    }
+    if name == "cvs" && raw_args.iter().any(|arg| is_cvs_remote_root(arg)) {
+        return true;
+    }
+    if name == "svn"
+        && flags
+            .iter()
+            .any(|flag| matches!(flag.as_str(), "-u" | "--show-updates"))
+    {
+        return true;
+    }
+    vcs_subcommand(name, raw_args)
+        .is_some_and(|subcommand| vcs_subcommand_is_remote(name, subcommand))
+}
+
+fn vcs_subcommand<'a>(name: &str, raw_args: &'a [String]) -> Option<&'a str> {
+    let mut index = 0;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if arg == "--" {
+            return raw_args.get(index + 1).map(String::as_str);
+        }
+        if arg.starts_with('-') && arg != "-" {
+            index += if vcs_global_option_takes_value(name, arg) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+fn vcs_global_option_takes_value(name: &str, arg: &str) -> bool {
+    if arg.contains('=') {
+        return false;
+    }
+    let options: &[&str] = match name {
+        "hg" => &[
+            "-R",
+            "--repository",
+            "--cwd",
+            "--config",
+            "--encoding",
+            "--encodingmode",
+        ],
+        "svn" => &[
+            "-r",
+            "--revision",
+            "--config-dir",
+            "--config-option",
+            "--username",
+            "--password",
+        ],
+        "cvs" => &["-d"],
+        "fossil" => &["-R", "--repository", "--user", "--admin-user"],
+        "git-lfs" | "hub" | "tea" => &["-c", "--config"],
+        _ => &[],
+    };
+    options.contains(&arg)
+}
+
+fn vcs_subcommand_is_remote(name: &str, subcommand: &str) -> bool {
+    match name {
+        "hg" => matches!(
+            subcommand,
+            "pull" | "push" | "fetch" | "incoming" | "in" | "outgoing" | "out"
+        ),
+        "svn" => matches!(
+            subcommand,
+            "update" | "up" | "commit" | "ci" | "switch" | "sw" | "import"
+        ),
+        "cvs" => matches!(
+            subcommand,
+            "checkout"
+                | "co"
+                | "update"
+                | "up"
+                | "commit"
+                | "ci"
+                | "status"
+                | "st"
+                | "diff"
+                | "di"
+                | "log"
+                | "tag"
+                | "rtag"
+                | "export"
+                | "import"
+                | "login"
+                | "logout"
+                | "annotate"
+                | "ann"
+                | "rannotate"
+                | "rdiff"
+                | "rlog"
+                | "rls"
+                | "history"
+                | "passwd"
+                | "admin"
+        ),
+        "fossil" => matches!(subcommand, "sync" | "pull" | "push"),
+        "git-lfs" => matches!(
+            subcommand,
+            "fetch"
+                | "pull"
+                | "push"
+                | "locks"
+                | "lock"
+                | "unlock"
+                | "pre-push"
+                | "post-checkout"
+                | "post-commit"
+                | "post-merge"
+        ),
+        "hub" => matches!(
+            subcommand,
+            "clone"
+                | "fetch"
+                | "pull"
+                | "push"
+                | "api"
+                | "browse"
+                | "issue"
+                | "issues"
+                | "pr"
+                | "pull-request"
+                | "ci"
+                | "ci-status"
+                | "release"
+                | "compare"
+                | "fork"
+                | "create"
+                | "delete"
+                | "remote"
+                | "sync"
+        ),
+        "tea" => matches!(
+            subcommand,
+            "clone"
+                | "fetch"
+                | "pull"
+                | "push"
+                | "api"
+                | "open"
+                | "login"
+                | "logout"
+                | "whoami"
+                | "issue"
+                | "issues"
+                | "pr"
+                | "prs"
+                | "pulls"
+                | "release"
+                | "releases"
+                | "milestone"
+                | "milestones"
+                | "label"
+                | "labels"
+                | "notification"
+                | "notifications"
+                | "repo"
+                | "repos"
+                | "org"
+                | "orgs"
+                | "hook"
+                | "hooks"
+                | "wiki"
+                | "comment"
+                | "edit"
+                | "close"
+                | "reopen"
+                | "merge"
+                | "checkout"
+                | "co"
+        ),
+        _ => false,
+    }
 }
 
 fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {

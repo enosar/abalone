@@ -161,7 +161,13 @@ pub(super) fn parse_env_raw(raw_args: &[String]) -> EnvParse {
     }
 }
 
-pub(super) fn parse_busybox_raw(raw_args: &[String]) -> Option<(String, usize)> {
+pub(super) enum BusyboxParse {
+    Applet { name: String, next: usize },
+    Unresolved,
+    Standalone,
+}
+
+pub(super) fn parse_busybox_raw(raw_args: &[String]) -> BusyboxParse {
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -175,12 +181,21 @@ pub(super) fn parse_busybox_raw(raw_args: &[String]) -> Option<(String, usize)> 
         }
         break;
     }
-    let applet = raw_args.get(i)?;
-    let base = applet.rsplit('/').next()?;
-    if base == "busybox" || !catalog::BUSYBOX_APPLETS.contains(&base) {
-        return None;
+    let Some(applet) = raw_args.get(i) else {
+        return BusyboxParse::Standalone;
+    };
+    let dynamic = applet.contains('$')
+        || applet.contains('`')
+        || applet.contains("<(")
+        || applet.contains(">(");
+    let base = applet.rsplit('/').next().unwrap_or(applet);
+    if dynamic || base == "busybox" || !catalog::BUSYBOX_APPLETS.contains(&base) {
+        return BusyboxParse::Unresolved;
     }
-    Some((base.to_string(), i + 1))
+    BusyboxParse::Applet {
+        name: base.to_string(),
+        next: i + 1,
+    }
 }
 
 pub(super) struct WrapperResolution {
@@ -201,13 +216,20 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     let mut unresolved_runner = None;
     loop {
         if current_name == "busybox" {
-            if let Some((applet, next)) = parse_busybox_raw(current) {
-                current_name = applet;
-                current = &current[next..];
-                resolved = true;
-                continue;
+            match parse_busybox_raw(current) {
+                BusyboxParse::Applet { name, next } => {
+                    current_name = name;
+                    current = &current[next..];
+                    resolved = true;
+                    continue;
+                }
+                BusyboxParse::Unresolved => {
+                    unresolved_runner = Some("busybox".to_string());
+                    resolved = true;
+                    break;
+                }
+                BusyboxParse::Standalone => break,
             }
-            break;
         }
         if current_name == "env" {
             let parsed = parse_env_raw(current);

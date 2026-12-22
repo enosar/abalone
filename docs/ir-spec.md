@@ -106,7 +106,7 @@ Nested command/process/backtick substitutions, parameter-expansion modifiers, an
 | `VariableAssignment` | `variable_assignment` | `assign` |
 | `ExternalCommand` | `external_command` | `execute` |
 
-Catalog entries carry a primary-first list of catalog intents; lowering can append dynamic intents discovered from flags or arguments (for example `find -exec`, `sed` script behavior, `git` subcommands, execution-sensitive Git overrides such as global `-c`/`--config-env`/`--exec-path` and clone-only `-c`/`-u`/`--config`/`--upload-pack`, `nice`/`nohup`/`setsid` delegated commands (dropping `ProcessControl`), redirects, network operations, and `ncat` `--exec`/`-e` or `socat` `EXEC:`/`SYSTEM:`/`SHELL:` endpoints becoming primary `ArbitraryExec`). Zsh `zpty` is cataloged as `ArbitraryExec`. DNS resolution exposes only domain and IP-address targets; network intents carry normalized domains, IP addresses, and ports where applicable.
+Catalog entries carry a primary-first list of catalog intents; lowering can append dynamic intents discovered from flags or arguments (for example `find -exec`, `sed` script behavior, `git` subcommands, execution-sensitive Git overrides such as global `-c`/`--config-env`/`--exec-path` and clone-only `-c`/`-u`/`--config`/`--upload-pack`, `nice`/`nohup`/`setsid` delegated commands (dropping `ProcessControl`), redirects, network operations, and `ncat` `--exec`/`-e` or `socat` `EXEC:`/`SYSTEM:`/`SHELL:` endpoints becoming primary `ArbitraryExec`). Zsh `zpty` is cataloged as `ArbitraryExec`. A `DnsResolve` intent exposes only domain and IP-address targets; network intents carry normalized domains, IP addresses, and ports where applicable, and command-level `network_targets()` / `Effect::Network` may additionally include raw targets contributed by other intents on the same command (for example a Bash `/dev/tcp` redirect target).
 
 ### Effects
 
@@ -122,6 +122,6 @@ Catalog entries carry a primary-first list of catalog intents; lowering can appe
 ### Invariants
 
 1. Every `CommandIntent` has a nonempty `intents` list with the primary intent first.
-2. A command with `DnsResolve` exposes only domain/IP-address network targets.
+2. A `DnsResolve` intent exposes only domain/IP-address targets. Raw command-level network targets/effects may also carry targets contributed by other intents on the same command (for example a Bash `/dev/tcp/localhost/8080` redirect alongside `dig example.org`), which does not weaken DNS target validation.
 3. Canonical Syntax IR JSON round-trips deterministically; variable names and environment keys follow shell identifier rules during parsing.
 4. Every lowered `CommandIntent` (including nested command substitutions lowered from command words, environment assignments, and arguments) is validated by Cedar `Action::"execute"` before callers execute the original script. This does not guarantee a separate intent for every shell construct; see [`security-model.md`](security-model.md).

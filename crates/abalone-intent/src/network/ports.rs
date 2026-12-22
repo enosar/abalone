@@ -27,6 +27,9 @@ pub(super) struct DockerPublication {
     pub(super) bind: Vec<u16>,
     pub(super) remote: Vec<u16>,
     pub(super) listen: bool,
+    /// True when range expansion was compacted by the aggregate budget or the
+    /// compact endpoint limit, so omitted interior ports remain unresolved.
+    pub(super) truncated: bool,
 }
 
 pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
@@ -253,6 +256,13 @@ const DOCKER_PROGRAM_EXPANDED_PORT_BUDGET: usize = 2 * (u16::MAX as usize);
 
 /// Maximum number of compact range endpoints retained after budget exhaustion.
 const DOCKER_COMPACT_RANGE_ENDPOINT_LIMIT: usize = 256;
+
+/// Network target marker recorded when Docker port ranges were compacted or
+/// truncated. The existing unresolved-target path turns this into a
+/// policy-visible `Effect::Unknown` while published endpoints, explicit ports,
+/// and listener evidence are preserved.
+pub(super) const DOCKER_TRUNCATED_PORT_RANGE_MARKER: &str =
+    "unknown.invalid/unresolved-docker-port-range";
 
 thread_local! {
     /// `None` means no active program guard: standalone `docker_run_publication`
@@ -567,9 +577,12 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
         publication.bind = finalize(bind_explicit, &bind_ranges, true);
         publication.remote = finalize(remote_explicit, &remote_ranges, true);
     } else {
-        // Budget exhausted: explicitly specified individual ports are still
-        // retained; only range expansion degrades to bounded range endpoints
-        // while keeping listener evidence instead of silently dropping it.
+        // Budget exhausted or compact endpoint limit reached: explicitly
+        // specified individual ports are still retained; only range expansion
+        // degrades to bounded range endpoints while keeping listener evidence
+        // instead of silently dropping it. Mark the publication truncated so
+        // omitted interior ports stay policy-visible as unresolved.
+        publication.truncated = true;
         publication.bind = finalize(bind_explicit, &bind_ranges, false);
         publication.remote = finalize(remote_explicit, &remote_ranges, false);
     }

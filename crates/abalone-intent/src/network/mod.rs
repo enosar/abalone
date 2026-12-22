@@ -955,6 +955,9 @@ pub(crate) fn analyze_network(
     } else {
         None
     };
+    let docker_ranges_truncated = docker_publication
+        .as_ref()
+        .is_some_and(|publication| publication.truncated);
     let computed_listen = match &docker_publication {
         Some(publication) => publication.listen,
         None => detect_listen(name, flags, positional, raw_args),
@@ -1416,6 +1419,14 @@ pub(crate) fn analyze_network(
         collector
             .ports
             .retain(|port| !bind_ports_seen.contains(port));
+    }
+
+    if docker_ranges_truncated {
+        // Range compaction omitted interior ports. Retain an unresolved target
+        // so effects analysis emits a policy-visible `Effect::Unknown` while
+        // the retained endpoints, explicit ports, and listener evidence stay
+        // intact.
+        collector.add_target(DOCKER_TRUNCATED_PORT_RANGE_MARKER);
     }
 
     let ports = collector.ports;

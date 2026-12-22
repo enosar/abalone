@@ -37,13 +37,17 @@ Rust.  Each definition maps to the retained source paths documented below.
   `ipAddress`.
 - `NetworkTarget`: a classified target value with kind and string value.
 - `CommandIntent`: carries `program : String`, `intents : List IntentKind`
-  (primary intent first), and `networkTargets : List NetworkTarget`.  A
-  well-formed cataloged command has a nonempty `intents` list
-  (`CommandIntent.IsWellFormed`); `CommandIntent.wellFormedCheck` is its
-  Boolean decision procedure and `primaryIntentVerb?` returns the primary
-  verb when defined.
+  (primary intent first), raw command-level `networkTargets : List
+  NetworkTarget` (including targets merged from other intents such as Bash
+  `/dev/tcp` redirects), and DNS-specific `dnsTargets : List NetworkTarget`
+  exposed by DNS resolve intents.  A well-formed cataloged command has a
+  nonempty `intents` list (`CommandIntent.IsWellFormed`);
+  `CommandIntent.wellFormedCheck` is its Boolean decision procedure and
+  `primaryIntentVerb?` returns the primary verb when defined.
 - `dnsResolveTargetsValid`: when `.dnsResolve` appears in `intents`, every
-  exposed `NetworkTarget` must be classified as `domain` or `ipAddress`.
+  DNS-specific `dnsTargets` entry must be classified as `domain` or
+  `ipAddress`; raw `networkTargets` from other intents on the same command are
+  not constrained by this predicate.
 
 ### Environment flavor hints and catalog selection
 
@@ -109,7 +113,8 @@ maximum risk threshold.
 - `dns_resolve_target_kind_sound`: a target kind accepted by the DNS filter is
   a domain or IP address.
 - `dns_resolve_only_domain_or_ip_targets`: a valid DNS resolve intent exposes
-  only domain or IP-address target kinds.
+  only domain or IP-address target kinds in `dnsTargets`; raw command-level
+  `networkTargets` from other intents are not constrained by this predicate.
 
 ### Environment flavor selection
 
@@ -128,6 +133,11 @@ maximum risk threshold.
 - `consistency_witness`: executable `decide` witness under one policy showing
   allowed read-only and DNS-resolve scripts and rejected delete, network, and
   invalid-DNS-URL scripts.
+- `mixed_dns_redirect_witness`: executable `decide` witness showing a mixed
+  `dnsResolve` + `networkSend` command can carry the raw Bash
+  `/dev/tcp/localhost/8080` redirect target in `networkTargets` while its
+  DNS-specific `dnsTargets` remain a valid domain, and a policy allowing both
+  intents permits the script.
 
 ### Policy and safety checks
 
@@ -137,6 +147,8 @@ maximum risk threshold.
   `commandAllowed_implies_standard_primary_intent`, and
   `commandAllowed_implies_dns_targets_are_domain_or_ip`: properties of
   permitted commands under the standardized model.
+- `dns_resolve_targets_valid_ignores_raw_network_targets`: DNS target
+  validation is independent of raw command-level `networkTargets`.
 - `empty_policy_denies_all`: an empty policy denies every command.
 - `deny_overrides_allow`: an explicit command deny makes the command denied.
 - `invalid_syntax_denied`: an invalid-syntax script is denied unconditionally.
@@ -188,11 +200,12 @@ exercise `sh`, `dash`, `ash`, `bash`, and `zsh` against the Rust matrix.
   `zsh`, and `ash`.
 - `default_shell_syntax_hints_flavor_sh`: default shell hint is `sh`.
 
-Every key theorem, both consistency witnesses, the flavor-selection witness,
-the shell matrix witnesses, and the safety-check theorems have `#print axioms`
-output during the build.  The development uses no `sorry`, `admit`, custom
-axioms, or disabled warnings; executable witnesses depend on no axioms, and
-other theorems depend only on Lean's standard `propext`/`Quot.sound`.
+Every key theorem, the consistency and mixed-redirect witnesses, the
+flavor-selection witness, the shell matrix witnesses, and the safety-check
+theorems have `#print axioms` output during the build.  The development uses
+no `sorry`, `admit`, custom axioms, or disabled warnings; executable witnesses
+depend on no axioms, and other theorems depend only on Lean's standard
+`propext`/`Quot.sound`.
 
 ## Assumptions and limitations
 
@@ -211,6 +224,11 @@ other theorems depend only on Lean's standard `propext`/`Quot.sound`.
   that candidate catalog entries carry concrete flavor metadata.  Flavor
   selection deterministically uses the candidate list and preference order;
   it does not model dynamic environment probing.
+- The model separates raw command-level `networkTargets` (corresponding to
+  merged command network targets/effects, which may include targets from
+  redirects or other intents) from DNS-specific `dnsTargets` (corresponding
+  to a `DnsResolve` intent's domains and IP addresses).  The Rust lowering
+  that populates these fields is outside the formal model.
 - Mapping paths in the retained source are:
   `src/lib.rs`,
   `crates/abalone-intent/src/intent/` (standardized intents, verbs, network
