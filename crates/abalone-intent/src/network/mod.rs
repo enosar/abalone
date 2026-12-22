@@ -896,6 +896,9 @@ fn push_unique<T: Eq + Hash + Clone>(values: &mut Vec<T>, seen: &mut HashSet<T>,
 /// canonical `scheme://` form used by target parsing. Returns `None` when the
 /// operand is unchanged or is not a curl-style URL.
 pub(crate) fn normalize_curl_url(raw: &str) -> Option<String> {
+    if curl_schemeless_empty_port_host(raw).is_some() {
+        return None;
+    }
     let colon = raw.find(':')?;
     let scheme = &raw[..colon];
     let mut chars = scheme.chars();
@@ -1098,13 +1101,21 @@ pub(crate) fn analyze_network(
             .collect()
     };
     for (value, proto_default) in destination_values {
-        let normalized = if name == "curl" {
+        let scheme_less_host = if name == "curl" {
+            curl_schemeless_empty_port_host(&value)
+        } else {
+            None
+        };
+        let normalized = if name == "curl" && scheme_less_host.is_none() {
             normalize_curl_url(&value)
         } else {
             None
         };
         if let Some(normalized) = normalized.as_deref() {
             collector.add_url_with_parsed(&value, normalized);
+        } else if let Some(host) = scheme_less_host {
+            collector.add_target(&value);
+            collector.add_host(&host);
         } else {
             collector.add_argument(&value);
         }

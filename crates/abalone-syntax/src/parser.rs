@@ -1481,6 +1481,24 @@ fn scan_braced_param(
                             i = next_i;
                             continue;
                         }
+                        Some(b'\'') if !nested_in_double_quotes => {
+                            let mut j = look + 1;
+                            while j < bytes.len() && bytes[j] != b'\'' {
+                                charge_parse_work(1)?;
+                                if bytes[j] == b'\\' {
+                                    j += 1;
+                                }
+                                j += 1;
+                            }
+                            if j >= bytes.len() {
+                                return Err(ParseError::new(
+                                    "unterminated `$'...'` string",
+                                    Some(i),
+                                ));
+                            }
+                            i = j + 1;
+                            continue;
+                        }
                         _ => {}
                     }
                 }
@@ -2377,6 +2395,20 @@ fn read_paren_sub(
                     param_braces += 1;
                     at_word_start = false;
                     j = look;
+                } else if bytes.get(look) == Some(&b'\'') {
+                    let mut k = look + 1;
+                    while k < bytes.len() && bytes[k] != b'\'' {
+                        charge_parse_work(1)?;
+                        if bytes[k] == b'\\' {
+                            k += 1;
+                        }
+                        k += 1;
+                    }
+                    if k >= bytes.len() {
+                        return Err(ParseError::new("unterminated `$'...'` string", Some(j)));
+                    }
+                    j = k;
+                    at_word_start = false;
                 } else {
                     at_word_start = false;
                 }

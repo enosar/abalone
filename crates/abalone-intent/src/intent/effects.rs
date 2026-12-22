@@ -416,10 +416,14 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
         }
         if at_boundary {
             if let Some((colon, rest_start)) = embedded_url_start(raw, index) {
-                if embedded_url_start(raw, rest_start).is_some() {
-                    index = rest_start;
-                    at_boundary = true;
-                    continue;
+                if let Some((nested_colon, nested_rest)) = embedded_url_start(raw, rest_start) {
+                    let nested_scheme = &raw[rest_start..nested_colon];
+                    let nested_slashes = nested_rest - nested_colon - 1;
+                    if !(nested_scheme.contains('.') && nested_slashes == 1) {
+                        index = rest_start;
+                        at_boundary = true;
+                        continue;
+                    }
                 }
                 let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
                 buffer.push_str(&raw[last_copy..index]);

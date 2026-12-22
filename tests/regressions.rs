@@ -7587,3 +7587,99 @@ fn review52_colon_dir_empty_port_filename_and_overflow_destination() {
         .iter()
         .any(|target| target.contains("unresolved") || target.contains("unknown.invalid")));
 }
+
+#[test]
+fn review53_settled_destinations_ansi_c_and_resolver_placeholder_commas() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.domains.contains("repo.example") };
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+
+    let huge = "{{e}}".repeat(1025);
+    let scripts = [
+        "curl --proto-default https --url 'repo.example:/archive/report'".to_string(),
+        "curl --proto-default https --variable path=report --expand-url 'repo.example:/archive/{{path}}'".to_string(),
+        "curl --proto-default https --variable e= --expand-url 'repo.example:/archive/{{e}}'".to_string(),
+        "curl --proto-default https --expand-url 'repo.example:/archive/{{missing}}'".to_string(),
+        format!("curl --proto-default https --variable e= --expand-url 'repo.example:/archive/{huge}'"),
+    ];
+    for script in &scripts {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"repo.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            !domains.contains(&"archive".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            cmd.affected_ports().contains(&443),
+            "{script}: {:?}",
+            cmd.affected_ports()
+        );
+        let checked = engine.check(script, ShellDialect::Sh).unwrap();
+        assert!(!checked.allowed, "{script}");
+    }
+
+    // ANSI-C escaped apostrophes inside braced modifiers and substitutions.
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        assert!(
+            parse_script("echo ${v:-$'can\\'t'}", dialect).is_ok(),
+            "{dialect}"
+        );
+        let parsed = parse_script("echo $(printf '%s' $'it\\'s')", dialect)
+            .unwrap_or_else(|err| panic!("{dialect}: {err}"));
+        let lowered = lower_to_intent(&parsed, dialect);
+        assert!(lowered
+            .intents
+            .iter()
+            .any(|intent| intent.program == "printf"));
+    }
+
+    // Placeholder transform commas do not split resolver/DNS address lists.
+    let resolved = lower(
+        "curl --expand-resolve 'front.example:443:{{missing:trim,trim,trim}},192.0.2.7' https://front.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &resolved.intents[0];
+    assert!(
+        !cmd.network_domains().contains(&"trim".to_string()),
+        "{:?}",
+        cmd.network_domains()
+    );
+    assert!(
+        cmd.network_ip_addresses()
+            .contains(&"192.0.2.7".to_string()),
+        "{:?}",
+        cmd.network_ip_addresses()
+    );
+    let dns = lower(
+        "curl --expand-dns-servers '{{missing:trim,trim}},8.8.8.8' https://example.org",
+        ShellDialect::Sh,
+    );
+    let cmd = &dns.intents[0];
+    assert!(
+        !cmd.network_domains().contains(&"trim".to_string()),
+        "{:?}",
+        cmd.network_domains()
+    );
+    assert!(
+        !cmd.network_targets().iter().any(|t| t.contains("trim")),
+        "{:?}",
+        cmd.network_targets()
+    );
+
+    // Literal local @ filename after an empty-port authority is preserved in actions.
+    let local = lower(
+        "curl -o 'https://files.example:/report@local' https://example.org",
+        ShellDialect::Sh,
+    );
+    let action = local.intents[0].describe_actions().join(" ");
+    assert!(action.contains("report@local"), "{action}");
+    assert!(!action.contains("files.example://local"), "{action}");
+}

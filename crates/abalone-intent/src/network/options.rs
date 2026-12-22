@@ -1292,12 +1292,8 @@ fn curl_static_partial_target(value: &str) -> Option<String> {
 /// scheme is `repo.example`, losing the known host. Host-like validation keeps
 /// genuine one-slash schemes such as `https:/{{missing}}` from being mistaken
 /// for hosts.
-fn curl_schemeless_empty_port_target(value: &str, complete: bool) -> Option<String> {
-    let delimiter = value.find(['/', '?', '#']);
-    if delimiter.is_none() && !complete {
-        return None;
-    }
-    let end = delimiter.unwrap_or(value.len());
+pub(super) fn curl_schemeless_empty_port_host(value: &str) -> Option<String> {
+    let end = value.find(['/', '?', '#']).unwrap_or(value.len());
     let authority = &value[..end];
     if !authority.ends_with(':') {
         return None;
@@ -1314,7 +1310,15 @@ fn curl_schemeless_empty_port_target(value: &str, complete: bool) -> Option<Stri
     if port.is_some() {
         return None;
     }
-    let authority = format_static_authority_host_port(&host, port);
+    Some(format_static_authority_host_port(&host, port))
+}
+
+fn curl_schemeless_empty_port_target(value: &str, complete: bool) -> Option<String> {
+    let delimiter = value.find(['/', '?', '#']);
+    if delimiter.is_none() && !complete {
+        return None;
+    }
+    let authority = curl_schemeless_empty_port_host(value)?;
     Some(format!("{authority}{CURL_UNRESOLVED_PATH}"))
 }
 
@@ -2792,19 +2796,33 @@ fn strip_host_brackets(raw: &str) -> Option<&str> {
 }
 
 fn split_resolve_addresses(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
     let mut addresses = Vec::new();
     let mut depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut start = 0usize;
-    for (idx, ch) in raw.char_indices() {
-        match ch {
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                addresses.push(&raw[start..idx]);
-                start = idx + 1;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                brace_depth += 1;
+                index += 2;
+                continue;
+            }
+            b'}' if bytes.get(index + 1) == Some(&b'}') && brace_depth > 0 => {
+                brace_depth -= 1;
+                index += 2;
+                continue;
+            }
+            b'[' if brace_depth == 0 => depth += 1,
+            b']' if brace_depth == 0 => depth = depth.saturating_sub(1),
+            b',' if depth == 0 && brace_depth == 0 => {
+                addresses.push(&raw[start..index]);
+                start = index + 1;
             }
             _ => {}
         }
+        index += 1;
     }
     addresses.push(&raw[start..]);
     addresses
