@@ -8676,6 +8676,8 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
         ("ansible-lint --fix -t foo", "."),
         ("ansible-lint --fix --warn-list bar", "."),
         ("ansible-lint --fix -w bar", "."),
+        ("ansible-lint --fix --enable-list name", "."),
+        ("ansible-lint --fix --exclude vendor build", "."),
         (
             "ansible-lint --generate-ignore playbook.yml",
             ".ansible-lint-ignore",

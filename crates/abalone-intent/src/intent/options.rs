@@ -129,12 +129,22 @@ pub(super) fn rewrite_output_targets(
                         break;
                     }
                     let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+                    if flag == "--exclude" {
+                        if arg.contains('=') {
+                            i += 1;
+                        } else {
+                            i += 1;
+                            while i < raw_args.len() && !raw_args[i].starts_with('-') {
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    }
                     if matches!(
                         flag,
                         "--sarif-file"
                             | "--config-file"
                             | "-c"
-                            | "--exclude"
                             | "-x"
                             | "--profile"
                             | "--project-dir"
@@ -143,6 +153,7 @@ pub(super) fn rewrite_output_targets(
                             | "--skip-list"
                             | "--tags"
                             | "--warn-list"
+                            | "--enable-list"
                             | "-t"
                             | "-w"
                     ) {
