@@ -4,6 +4,7 @@
 //! Lowers Layer 1 Syntax IR into standardized semantic command intents,
 //! structured effects, and normalized network targets.
 
+mod budget;
 pub mod catalog;
 pub mod coreutils;
 pub mod intent;

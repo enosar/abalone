@@ -1029,7 +1029,9 @@ pub(crate) fn analyze_network(
     if name == "curl" {
         let (resolve_specs, connect_to_specs) = curl_connection_overrides(raw_args);
         for spec in resolve_specs {
-            if let Some((port, addresses)) = parse_curl_resolve(&spec) {
+            if let Some((host, port, addresses)) = parse_curl_resolve(&spec) {
+                collector.add_target(&host);
+                collector.add_host(&host);
                 collector.add_port(port);
                 for address in addresses {
                     collector.add_target(&address);

@@ -561,6 +561,9 @@ impl CurlVariables {
         if next_work > CURL_EXPANSION_MAX_WORK_BYTES {
             return false;
         }
+        if !crate::budget::consume_synthesis_budget(bytes) {
+            return false;
+        }
         self.work.set(next_work);
         true
     }
@@ -2351,6 +2354,10 @@ impl JoinedPathBudget {
             return None;
         };
         if next > CURL_JOINED_PATH_MAX_BYTES {
+            self.exceeded = true;
+            return None;
+        }
+        if !crate::budget::consume_synthesis_budget(next.saturating_sub(self.bytes)) {
             self.exceeded = true;
             return None;
         }

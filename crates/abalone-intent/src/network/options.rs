@@ -998,6 +998,9 @@ impl CurlVariables {
         if next_recovery > CURL_OVERFLOW_RECOVERY_MAX_BYTES {
             return false;
         }
+        if !crate::budget::consume_synthesis_budget(bytes) {
+            return false;
+        }
         self.recovery.set(next_recovery);
         true
     }
@@ -1010,6 +1013,9 @@ impl CurlVariables {
             return false;
         };
         if next_work > CURL_EXPANSION_MAX_WORK_BYTES {
+            return false;
+        }
+        if !crate::budget::consume_synthesis_budget(bytes) {
             return false;
         }
         self.work.set(next_work);
@@ -1314,6 +1320,9 @@ fn curl_schemeless_empty_port_target(value: &str, complete: bool) -> Option<Stri
 
 fn curl_static_partial_target_inner(value: &str, complete: bool) -> Option<String> {
     let original = value;
+    if let Some(target) = curl_schemeless_empty_port_target(original, complete) {
+        return Some(target);
+    }
     let normalized = curl_normalized_url(value);
     let value = normalized.as_ref();
     if let Some((scheme, rest)) = super::targets::split_url_scheme(value) {
@@ -2839,13 +2848,14 @@ fn split_resolve_fields(spec: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
-pub(super) fn parse_curl_resolve(spec: &str) -> Option<(u16, Vec<String>)> {
+pub(super) fn parse_curl_resolve(spec: &str) -> Option<(String, u16, Vec<String>)> {
     let spec = spec.trim();
     if spec.is_empty() {
         return None;
     }
     let (host, port, raw_addresses) = split_resolve_fields(spec)?;
-    if host.trim().is_empty() {
+    let host = host.trim();
+    if host.is_empty() || super::targets::classify_host(host).is_none() {
         return None;
     }
     let port = port.trim().parse::<u16>().ok()?;
@@ -2861,7 +2871,7 @@ pub(super) fn parse_curl_resolve(spec: &str) -> Option<(u16, Vec<String>)> {
     if addresses.is_empty() {
         return None;
     }
-    Some((port, addresses))
+    Some((host.to_string(), port, addresses))
 }
 
 pub(super) fn parse_curl_connect_to(spec: &str) -> Option<(Option<String>, Option<u16>)> {
@@ -4862,7 +4872,9 @@ mod tests {
         };
         let specs = curl_resolve_specs(&expansion, &expansion.value);
         assert_eq!(specs.len(), 2);
-        let (port, addresses) = parse_curl_resolve(&specs[0]).expect("recovered resolve spec");
+        let (host, port, addresses) =
+            parse_curl_resolve(&specs[0]).expect("recovered resolve spec");
+        assert_eq!(host, "unknown.invalid");
         assert_eq!(port, 443);
         assert_eq!(addresses.len(), 4000);
         assert_eq!(addresses[0], "10.0.0.1");
@@ -4892,7 +4904,8 @@ mod tests {
         };
         let specs = curl_resolve_specs(&overflow, &source);
         assert_eq!(specs.len(), 2);
-        let (port, addresses) = parse_curl_resolve(&specs[0]).expect("bounded fallback spec");
+        let (host, port, addresses) = parse_curl_resolve(&specs[0]).expect("bounded fallback spec");
+        assert_eq!(host, "front.example");
         assert_eq!(port, 8443);
         assert!(!addresses.is_empty());
         assert!(

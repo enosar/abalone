@@ -14,6 +14,7 @@ pub fn lower_to_intent_with_hints(
     hints: IntentHints,
 ) -> IntentProgram {
     let _docker_port_budget = crate::network::docker_port_budget_guard();
+    let _synthesis_budget = crate::budget::synthesis_budget_guard();
     let mut ctx = LowerCtx {
         dialect,
         hints,

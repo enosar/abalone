@@ -256,14 +256,20 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
     }
     let after_colon = &raw[colon + 1..];
     if template_scheme {
-        if let Some(rest) = after_colon.strip_prefix("//") {
-            return (!rest.is_empty()).then_some((scheme, rest));
-        }
-        let rest = after_colon.strip_prefix('/')?;
-        if rest.is_empty() || rest.starts_with('/') {
-            return None;
-        }
-        return Some((scheme, rest));
+        let slashes = after_colon.bytes().take_while(|&byte| byte == b'/').count();
+        let rest = match slashes {
+            1 => {
+                let rest = &after_colon[1..];
+                if rest.is_empty() || rest.starts_with('/') {
+                    return None;
+                }
+                return Some((scheme, rest));
+            }
+            2 => &after_colon[2..],
+            3 => &after_colon[3..],
+            _ => return None,
+        };
+        return (!rest.is_empty()).then_some((scheme, rest));
     }
     let rest = after_colon.strip_prefix('/')?;
     if rest.is_empty() || rest.starts_with('/') {
@@ -304,8 +310,32 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
     without_query.to_string()
 }
 
+fn sanitize_embedded_url_target(raw: &str) -> Option<String> {
+    if !raw.contains('@') && !raw.contains('?') && !raw.contains('#') {
+        return None;
+    }
+    let mut search = 0usize;
+    while let Some(relative) = raw[search..].find(":/") {
+        let colon = search + relative;
+        let scheme_start = raw[..colon].rfind('/').map_or(0, |slash| slash + 1);
+        if scheme_start > 0 {
+            let suffix = &raw[scheme_start..];
+            let sanitized = sanitize_network_target(suffix);
+            if sanitized != suffix {
+                return Some(format!("{}{}", &raw[..scheme_start], sanitized));
+            }
+        }
+        search = colon + 1;
+    }
+    None
+}
+
 pub(super) fn sanitize_file_target(raw: &str) -> String {
-    if split_sanitized_url(raw).is_some() || raw.contains("://") {
+    if split_sanitized_url(raw).is_some() {
+        sanitize_network_target(raw)
+    } else if let Some(sanitized) = sanitize_embedded_url_target(raw) {
+        sanitized
+    } else if raw.contains("://") {
         sanitize_network_target(raw)
     } else {
         raw.to_string()

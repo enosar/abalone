@@ -7142,3 +7142,121 @@ fn review46_template_scheme_credentials_and_bounded_reports() {
     assert!(risk.factors.len() > 100);
     assert!(risk.score() <= 99);
 }
+
+#[test]
+fn review47_url_redaction_and_recovered_destination_evidence() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+
+    // Triple-slash template and relocated output-dir URL filenames redact
+    // credentials in action APIs while structured paths remain.
+    let triple = "curl --variable S=s --expand-output 'http{{S:trim}}:///alice:SECRET@example.org/report' https://example.org";
+    let relocated = "curl --output-dir downloads --variable S=s --expand-output 'http{{S:trim}}://alice:SECRET@example.org/report' https://example.org";
+    for script in [triple, relocated] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        for effect in &cmd.effects {
+            let description = effect.describe();
+            assert!(
+                !description.contains("SECRET") && !description.contains("alice"),
+                "{script}: {description}"
+            );
+        }
+        let eval = engine.evaluate(script, ShellDialect::Sh).unwrap();
+        for action in &eval.all_actions {
+            assert!(
+                !action.contains("SECRET") && !action.contains("alice"),
+                "{script}: {action}"
+            );
+        }
+    }
+    let left_over = lower(
+        "curl --output-dir downloads -o 'https://alice:SECRET@example.org/report' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(left_over.intents[0]
+        .affected_paths()
+        .iter()
+        .any(|path| path.starts_with("downloads/https://")));
+    let left_eval = engine
+        .evaluate(
+            "curl --output-dir downloads -o 'https://alice:SECRET@example.org/report' https://example.org",
+            ShellDialect::Sh,
+        )
+        .unwrap();
+    for action in &left_eval.all_actions {
+        assert!(
+            !action.contains("SECRET") && !action.contains("alice"),
+            "{action}"
+        );
+    }
+
+    // Scheme-less empty-port host survives before single-slash scheme normalization.
+    let scheme_less = lower(
+        "curl --proto-default https --expand-url 'repo.example:/archive/{{missing}}'",
+        ShellDialect::Sh,
+    );
+    let cmd = &scheme_less.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"repo.example".to_string()), "{domains:?}");
+    assert!(cmd.affected_ports().contains(&443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|target| target.contains("unresolved") || target.contains("unknown.invalid")));
+
+    // Recovered resolver hostname remains policy-visible alongside IP/port/marker.
+    let resolved = lower(
+        "curl --expand-resolve 'front.example:8443:192.0.2.7,{{missing}}' https://allowed.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &resolved.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"front.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd
+        .network_ip_addresses()
+        .contains(&"192.0.2.7".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|target| target.contains("unresolved") || target.contains("unknown.invalid")));
+}
+
+#[test]
+fn review47_program_synthesis_budget_bounds_curl_retention() {
+    let value = format!("https://example.org/{}", "a".repeat(64 * 1024));
+    let expands = " --expand-url '{{v}}'".repeat(100);
+    let one = format!("curl --variable v={value}{expands}");
+    let script = std::iter::repeat_n(one.as_str(), 12)
+        .collect::<Vec<_>>()
+        .join(" ; ");
+    assert!(script.len() < 2_000_000, "compact input {}", script.len());
+    let lowered = lower(&script, ShellDialect::Sh);
+    assert_eq!(lowered.intents.len(), 12);
+    let retained_bytes: usize = lowered
+        .intents
+        .iter()
+        .map(|command| format!("{command:?}").len())
+        .sum();
+    assert!(
+        retained_bytes < 30_000_000,
+        "retained bytes {retained_bytes}"
+    );
+    let has_conservative = lowered.intents.iter().any(|command| {
+        command
+            .network_targets()
+            .iter()
+            .any(|target| target.contains("unknown.invalid") || target.contains("unresolved"))
+            || command.affected_paths().iter().any(|path| path == ".")
+    });
+    assert!(
+        has_conservative,
+        "program budget exhaustion must retain conservative evidence"
+    );
+}
