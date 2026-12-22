@@ -4749,3 +4749,109 @@ fn review16_round15_fix_rows() {
         );
     }
 }
+
+#[test]
+fn review16_round16_fix_rows() {
+    // Remaining curl value options preserve output slot pairing.
+    let ip_tos = lower(
+        "curl --ip-tos CS5 --out-null -O https://files.example/first https://files.example/second",
+        ShellDialect::Sh,
+    );
+    let paths = ip_tos.intents[0].affected_paths();
+    assert!(paths.contains(&"second".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"first".to_string()), "{paths:?}");
+
+    // --httpsig-key secret marker stays out of endpoints and actions.
+    let marker = ["abcdef0123456789"].concat();
+    let httpsig_script = format!("curl --httpsig-key {marker} https://files.example/report");
+    let httpsig = lower(&httpsig_script, ShellDialect::Sh);
+    let cmd = &httpsig.intents[0];
+    let domains = cmd.network_domains();
+    assert!(!domains.iter().any(|d| d.contains(&marker)), "{domains:?}");
+    assert!(!cmd.network_targets().iter().any(|t| t.contains(&marker)));
+    assert!(!cmd.affected_paths().iter().any(|p| p.contains(&marker)));
+    let eval = Abalone::from_cedar_policy("permit(principal, action, resource);")
+        .unwrap()
+        .evaluate(&httpsig_script, ShellDialect::Sh)
+        .unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains(&marker), "{all_actions}");
+
+    // User-qualified scheme-less authority preserved unresolved and overflow.
+    let userinfo = lower(
+        "curl --proto-default https --expand-url 'alice@files.example:8443/{{missing}}'",
+        ShellDialect::Sh,
+    );
+    let cmd = &userinfo.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"files.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&8443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+
+    let long_suffix = "y".repeat(70_000);
+    let userinfo_overflow_script = format!(
+        "curl --variable h=alice@files.example:8443 --expand-url '{{{{h}}}}/{long_suffix}'"
+    );
+    let userinfo_overflow = lower(&userinfo_overflow_script, ShellDialect::Sh);
+    let cmd = &userinfo_overflow.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"files.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&8443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+
+    // Malformed %output{ suffix stops scanning and retains preceding output.
+    let malformed = format!("%output{{good.txt}}{}", "%output{".repeat(4000));
+    let malformed_script = format!("curl --write-out '{malformed}' https://files.example/");
+    let malformed_lowered = lower(&malformed_script, ShellDialect::Sh);
+    let paths = malformed_lowered.intents[0].affected_paths();
+    assert!(paths.contains(&"good.txt".to_string()), "{paths:?}");
+
+    // Git clone object storage filesystem payload adds write target.
+    for script in [
+        "git clone --object-storage-format files:///tmp/objects https://files.example/project.git",
+        "git clone --ref-storage-format files:///tmp/refs https://files.example/project.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(
+            paths.contains(&"project".to_string()),
+            "{script}: {paths:?}"
+        );
+        let expected_storage = if script.contains("object-storage") {
+            "/tmp/objects"
+        } else {
+            "/tmp/refs"
+        };
+        assert!(
+            paths.contains(&expected_storage.to_string()),
+            "{script}: {paths:?}"
+        );
+        assert!(cmd.network_domains().contains(&"files.example".to_string()));
+    }
+
+    // Curl SSL session cache write target.
+    let sessions = lower(
+        "curl --ssl-sessions sessions.txt https://example.com",
+        ShellDialect::Sh,
+    );
+    let cmd = &sessions.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"sessions.txt".to_string()));
+}

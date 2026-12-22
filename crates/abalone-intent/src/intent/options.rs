@@ -158,7 +158,11 @@ const CURL_AUX_LONG: &[&str] = &[
     "--libcurl",
     "--hsts",
     "--alt-svc",
+    "--ssl-sessions",
 ];
+// `--ssl-sessions` takes a plain file path and replaces its contents; curl
+// opens the literal filename, so `-` is a file named `-` rather than stdout.
+const CURL_AUX_LITERAL_DASH_LONG: &[&str] = &["--ssl-sessions"];
 const CURL_AUX_SHORT: &[char] = &['D', 'c'];
 
 /// Canonicalize curl's `--expand-<option>` spelling to `--<option>`, returning
@@ -466,6 +470,9 @@ fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut Vec<DownloadOutpu
                 rest = &after_open[close + 1..];
                 continue;
             }
+            // No closing brace remains anywhere in the suffix, so no later
+            // `%output{...}` can be valid either; stop instead of rescanning.
+            return;
         }
         rest = after_percent;
     }
@@ -603,7 +610,15 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
                     if let Some(value) = value {
                         let resolved = resolve_curl_value(value, expanded, &variables);
-                        push_curl_output_file(&resolved.value, &mut auxiliary);
+                        let literal_dash = CURL_AUX_LITERAL_DASH_LONG
+                            .iter()
+                            .any(|aux| aux.strip_prefix("--") == Some(option));
+                        push_auxiliary_file_target(
+                            &resolved.value,
+                            false,
+                            literal_dash,
+                            &mut auxiliary,
+                        );
                     }
                     i += consumed;
                     continue;
@@ -1739,6 +1754,147 @@ mod tests {
         }
         let escaped = lower("curl --write-out '%%output{ignored.txt}' https://example.com");
         assert!(!escaped.intents[0].has_file_write());
+    }
+
+    #[test]
+    fn curl_required_value_options_consume_and_redact_secret() {
+        let marker = "deadbeef0123456789abcdef";
+        for script in [
+            format!("curl --httpsig-key {marker} https://files.example/"),
+            format!("curl --httpsig-key={marker} https://files.example/"),
+        ] {
+            let lowered = lower(&script);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.network_domains(),
+                vec!["files.example".to_string()],
+                "{script}"
+            );
+            assert_eq!(
+                command.network_targets(),
+                vec!["https://files.example/".to_string()],
+                "{script}"
+            );
+            let actions = command.describe_actions().join(" ");
+            assert!(
+                !actions.to_ascii_lowercase().contains(marker),
+                "{script}: {actions}"
+            );
+            assert!(
+                command
+                    .affected_paths()
+                    .iter()
+                    .all(|path| !path.to_ascii_lowercase().contains(marker)),
+                "{script}: {:?}",
+                command.affected_paths()
+            );
+        }
+    }
+
+    #[test]
+    fn curl_ip_tos_value_does_not_shift_out_null_slot() {
+        let lowered = lower(
+            "curl --ip-tos CS5 --out-null -O https://files.example/first https://files.example/second",
+        );
+        let paths = lowered.intents[0].affected_paths();
+        assert_eq!(paths, vec!["second".to_string()]);
+
+        let details = download_output_target_details(
+            "curl",
+            &args(&[
+                "--ip-tos",
+                "CS5",
+                "--out-null",
+                "-O",
+                "https://files.example/first",
+                "https://files.example/second",
+            ]),
+        );
+        assert_eq!(
+            details,
+            vec![DownloadOutputTarget {
+                path: "second".to_string(),
+                append: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn curl_ssl_sessions_records_replace_write_and_literal_dash() {
+        for script in [
+            "curl --ssl-sessions sessions.txt https://example.com",
+            "curl --ssl-sessions=sessions.txt https://example.com",
+            "curl --expand-ssl-sessions sessions.txt https://example.com",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert!(command.has_file_write(), "{script}");
+            assert_eq!(
+                command.affected_paths(),
+                vec!["sessions.txt".to_string()],
+                "{script}"
+            );
+        }
+
+        let dash = lower("curl --ssl-sessions - https://example.com");
+        assert!(dash.intents[0].has_file_write());
+        assert_eq!(dash.intents[0].affected_paths(), vec!["-".to_string()]);
+
+        let deduped = lower(
+            "curl --ssl-sessions sessions.txt -w '%output{sessions.txt}' https://example.com",
+        );
+        assert_eq!(
+            deduped.intents[0].affected_paths(),
+            vec!["sessions.txt".to_string()]
+        );
+        assert_eq!(
+            download_output_target_details(
+                "curl",
+                &args(&[
+                    "--ssl-sessions",
+                    "sessions.txt",
+                    "--ssl-sessions",
+                    "sessions.txt",
+                    "https://example.com",
+                ]),
+            ),
+            vec![DownloadOutputTarget {
+                path: "sessions.txt".to_string(),
+                append: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn curl_write_out_malformed_output_scan_is_bounded() {
+        for total in [64 * 1024, 1024 * 1024] {
+            let mut format = String::from("%output{kept.txt}");
+            while format.len() < total {
+                format.push_str("%output{");
+            }
+            let raw = vec![
+                "-w".to_string(),
+                format.clone(),
+                "https://example.com".to_string(),
+            ];
+            let started = std::time::Instant::now();
+            let details = download_output_target_details("curl", &raw);
+            let elapsed = started.elapsed();
+            assert_eq!(
+                details,
+                vec![DownloadOutputTarget {
+                    path: "kept.txt".to_string(),
+                    append: false,
+                }],
+                "format length {}",
+                format.len()
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "format length {} took {elapsed:?}",
+                format.len()
+            );
+        }
     }
 
     #[test]

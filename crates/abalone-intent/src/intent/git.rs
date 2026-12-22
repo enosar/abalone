@@ -101,9 +101,22 @@ pub(super) fn git_local_targets(args: &[String], _clone: bool) -> Vec<String> {
     targets
 }
 
+fn git_storage_format_payload(value: &str, allow_reftable: bool) -> Option<String> {
+    let (format, payload) = value.split_once("://")?;
+    let filesystem_backend = match format {
+        "files" => true,
+        "reftable" => allow_reftable,
+        _ => false,
+    };
+    if !filesystem_backend || payload.is_empty() {
+        return None;
+    }
+    Some(payload.to_string())
+}
+
 pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
     let mut non_options = Vec::new();
-    let mut separate_git_dirs = Vec::new();
+    let mut extra_targets = Vec::new();
     let mut bare = false;
     let mut mirror = false;
     let mut i = 0;
@@ -129,14 +142,32 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
                 "mirror" => mirror = true,
                 _ => {}
             }
-            if option.option == "separate-git-dir" {
+            if matches!(
+                option.option,
+                "separate-git-dir" | "ref-storage-format" | "ref-format" | "object-storage-format"
+            ) {
                 let (value, consumed) = match option.inline_value {
                     Some(value) => (Some(value.to_string()), 1),
                     None => (args.get(i + 1).cloned(), 2),
                 };
-                if let Some(git_dir) = value {
-                    if !git_dir.is_empty() {
-                        push_unique(&mut separate_git_dirs, git_dir);
+                if let Some(value) = value {
+                    match option.option {
+                        "separate-git-dir" => {
+                            if !value.is_empty() {
+                                push_unique(&mut extra_targets, value);
+                            }
+                        }
+                        "ref-storage-format" | "ref-format" => {
+                            if let Some(payload) = git_storage_format_payload(&value, true) {
+                                push_unique(&mut extra_targets, payload);
+                            }
+                        }
+                        "object-storage-format" => {
+                            if let Some(payload) = git_storage_format_payload(&value, false) {
+                                push_unique(&mut extra_targets, payload);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 i += consumed;
@@ -241,8 +272,8 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
     });
     let mut targets = Vec::new();
     push_unique(&mut targets, destination.unwrap_or_else(|| ".".to_string()));
-    for git_dir in separate_git_dirs {
-        push_unique(&mut targets, git_dir);
+    for target in extra_targets {
+        push_unique(&mut targets, target);
     }
     targets
 }
@@ -533,5 +564,138 @@ mod tests {
         assert_eq!(command.network_domains(), vec!["example.com".to_string()]);
         assert!(command.affected_ports().contains(&443));
         assert!(!command.affected_ports().contains(&22));
+    }
+
+    #[test]
+    fn git_clone_storage_format_payloads_add_filesystem_targets() {
+        for (items, expected) in [
+            (
+                &[
+                    "--object-storage-format",
+                    "files:///tmp/objects",
+                    "https://files.example/project.git",
+                ][..],
+                &["project", "/tmp/objects"][..],
+            ),
+            (
+                &[
+                    "--object-storage-format=files:///tmp/objects",
+                    "https://files.example/project.git",
+                ][..],
+                &["project", "/tmp/objects"][..],
+            ),
+            (
+                &[
+                    "--object-storage-format",
+                    "files://tmp/objects",
+                    "https://files.example/project.git",
+                ][..],
+                &["project", "tmp/objects"][..],
+            ),
+            (
+                &[
+                    "--object-storage-format=files://",
+                    "https://files.example/project.git",
+                ][..],
+                &["project"][..],
+            ),
+            (
+                &[
+                    "--object-storage-format=files",
+                    "https://files.example/project.git",
+                ][..],
+                &["project"][..],
+            ),
+            (
+                &[
+                    "--ref-storage-format",
+                    "files:///tmp/refs",
+                    "https://files.example/project.git",
+                ][..],
+                &["project", "/tmp/refs"][..],
+            ),
+            (
+                &[
+                    "--ref-format=files://tmp/refs",
+                    "https://files.example/project.git",
+                ][..],
+                &["project", "tmp/refs"][..],
+            ),
+            (
+                &[
+                    "--ref-storage-format=reftable:///tmp/reftable",
+                    "https://files.example/project.git",
+                ][..],
+                &["project", "/tmp/reftable"][..],
+            ),
+            (
+                &[
+                    "--ref-storage-format=reftable",
+                    "https://files.example/project.git",
+                ][..],
+                &["project"][..],
+            ),
+        ] {
+            assert_eq!(git_clone_targets(&args(items)), args(expected), "{items:?}");
+        }
+
+        assert_eq!(
+            git_clone_targets(&args(&[
+                "--bare",
+                "--object-storage-format",
+                "files:///tmp/objects",
+                "https://files.example/project.git",
+            ])),
+            vec!["project.git", "/tmp/objects"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&[
+                "--separate-git-dir=/restricted/metadata",
+                "--object-storage-format=files:///tmp/objects",
+                "https://files.example/project.git",
+                "worktree",
+            ])),
+            vec!["worktree", "/restricted/metadata", "/tmp/objects"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&[
+                "--object-storage-format=files:///tmp/objects",
+                "https://files.example/project.git",
+                "custom",
+            ])),
+            vec!["custom", "/tmp/objects"]
+        );
+    }
+
+    #[test]
+    fn git_clone_object_storage_payload_is_write_target_without_network_confusion() {
+        let script = concat!(
+            "git clone --object-storage-format files:///tmp/objects ",
+            "https://files.example/project.git"
+        );
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        let write_targets = command
+            .intents
+            .iter()
+            .find_map(|intent| match intent {
+                crate::IntentKind::WriteFiles { targets, .. } => Some(targets.clone()),
+                _ => None,
+            })
+            .expect("clone write targets");
+        assert_eq!(
+            write_targets,
+            vec!["project".to_string(), "/tmp/objects".to_string()]
+        );
+        let paths = command.affected_paths();
+        assert!(paths.contains(&"project".to_string()), "{paths:?}");
+        assert!(paths.contains(&"/tmp/objects".to_string()), "{paths:?}");
+        assert_eq!(command.network_domains(), vec!["files.example".to_string()]);
+        assert_eq!(
+            command.network_targets(),
+            vec!["https://files.example/project.git".to_string()]
+        );
     }
 }

@@ -188,6 +188,9 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--local-port",
             "--interface",
             "--dns-servers",
+            "--dns-interface",
+            "--dns-ipv4-addr",
+            "--dns-ipv6-addr",
             "--noproxy",
             "--proto",
             "--proto-redir",
@@ -253,6 +256,23 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--tftp-blksize",
             "--json",
             "--http-version",
+            "--ech",
+            "--egd-file",
+            "--ftp-ssl-ccc-mode",
+            "--httpsig-algo",
+            "--httpsig-headers",
+            "--httpsig-key",
+            "--httpsig-keyid",
+            "--ip-tos",
+            "--ipfs-gateway",
+            "--knownhosts",
+            "--proxy-tlsauthtype",
+            "--random-file",
+            "--sasl-authzid",
+            "--sigalgs",
+            "--ssl-sessions",
+            "--upload-flags",
+            "--vlan-priority",
         ],
         "wget" | "wget2" => &[
             "-O",
@@ -1090,7 +1110,11 @@ fn curl_static_partial_target(value: &str) -> Option<String> {
     if authority.is_empty() || authority.contains("{{") || authority.contains("}}") {
         return None;
     }
-    let (host, _) = super::targets::parse_host_port(authority);
+    // Match the destination collector: strip userinfo from a scheme-less
+    // authority before validating the host, while keeping the original
+    // authority in the reported target.
+    let host_part = super::targets::userinfo_authority(authority).unwrap_or(authority);
+    let (host, _) = super::targets::parse_host_port(host_part);
     super::targets::classify_host(&host)?;
     Some(format!("{authority}{CURL_UNRESOLVED_PATH}"))
 }
@@ -2314,6 +2338,15 @@ mod tests {
             "--keepalive-cnt",
             "--crlfile",
             "--proxy-crlfile",
+            "--ip-tos",
+            "--dns-interface",
+            "--dns-ipv4-addr",
+            "--dns-ipv6-addr",
+            "--httpsig-key",
+            "--httpsig-algo",
+            "--httpsig-headers",
+            "--httpsig-keyid",
+            "--ssl-sessions",
         ] {
             assert!(flags.contains(&flag), "{flag}");
             assert!(long_option_takes_value("curl", flags, flag), "{flag}");
@@ -2686,6 +2719,83 @@ mod tests {
             values
                 .iter()
                 .any(|(value, _)| value == "files.example:8443/unresolved-curl-expansion"),
+            "{values:?}"
+        );
+        assert!(
+            values
+                .iter()
+                .any(|(value, _)| value.contains("unknown.invalid") && value.contains("unresolved")),
+            "{values:?}"
+        );
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &oversized,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.domains.contains(&"files.example".to_string()));
+        assert!(analysis.ports.contains(&8443), "{:?}", analysis.ports);
+        assert!(analysis
+            .targets
+            .iter()
+            .any(|target| target.contains("files.example") && target.contains("8443")));
+    }
+
+    #[test]
+    fn curl_schemeless_userinfo_unresolved_and_overflow_authority_is_preserved() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let unresolved = args(&[
+            "--proto-default",
+            "https",
+            "--expand-url",
+            "alice@files.example:8443/{{missing}}",
+        ]);
+        let values = curl_destination_values(&unresolved);
+        assert!(
+            values
+                .iter()
+                .any(|(value, _)| value.contains("files.example:8443/unresolved-curl-expansion")),
+            "{values:?}"
+        );
+        assert!(
+            values
+                .iter()
+                .any(|(value, _)| value.contains("unknown.invalid") && value.contains("unresolved")),
+            "{values:?}"
+        );
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &unresolved,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.domains.contains(&"files.example".to_string()));
+        assert!(analysis.ports.contains(&8443), "{:?}", analysis.ports);
+        assert!(analysis
+            .targets
+            .iter()
+            .any(|target| target.contains("files.example") && target.contains("8443")));
+
+        let huge = "a".repeat(CURL_VARIABLE_MAX_VALUE_BYTES - 1024);
+        let oversized = args(&[
+            "--proto-default",
+            "https",
+            "--variable",
+            &format!("huge={huge}"),
+            "--expand-url",
+            "alice@files.example:8443/{{huge}}{{huge}}",
+        ]);
+        let values = curl_destination_values(&oversized);
+        assert!(
+            values
+                .iter()
+                .any(|(value, _)| value.contains("files.example:8443/unresolved-curl-expansion")),
             "{values:?}"
         );
         assert!(
