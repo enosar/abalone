@@ -135,6 +135,8 @@ pub(super) fn rewrite_output_targets(
                             | "-x"
                             | "--profile"
                             | "--project-dir"
+                            | "--format"
+                            | "-f"
                     ) {
                         i += if arg.contains('=') { 1 } else { 2 };
                         continue;
@@ -230,10 +232,7 @@ pub(super) fn rewrite_output_targets(
                             consumed_cluster = true;
                             break;
                         }
-                        if matches!(
-                            ch,
-                            'a' | 'b' | 'c' | 'f' | 'i' | 'n' | 'p' | 's' | 't' | 'x'
-                        ) {
+                        if matches!(ch, 'a' | 'b' | 'c' | 'f' | 'n' | 'p' | 's' | 't' | 'x') {
                             let rest = &cluster[offset + 1..];
                             i += if rest.is_empty() { 2 } else { 1 };
                             consumed_cluster = true;
