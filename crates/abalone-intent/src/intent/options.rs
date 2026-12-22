@@ -10,6 +10,7 @@ pub(super) fn rewrite_output_targets(
     positional: &[String],
 ) -> Vec<String> {
     let mut targets = Vec::new();
+    let mut targets_seen = HashSet::new();
     match name {
         "sort" | "shuf" => {
             let mut i = 0;
@@ -21,7 +22,7 @@ pub(super) fn rewrite_output_targets(
                 if arg == "-o" || arg == "--output" {
                     if let Some(value) = raw_args.get(i + 1) {
                         if value != "-" {
-                            push_unique(&mut targets, value.clone());
+                            push_unique_string(&mut targets, &mut targets_seen, value);
                         }
                     }
                     i += 2;
@@ -29,12 +30,12 @@ pub(super) fn rewrite_output_targets(
                 }
                 if let Some(value) = arg.strip_prefix("--output=") {
                     if value != "-" {
-                        push_unique(&mut targets, value.to_string());
+                        push_unique_string(&mut targets, &mut targets_seen, value);
                     }
                 } else if arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--") {
                     let value = &arg[2..];
                     if value != "-" {
-                        push_unique(&mut targets, value.to_string());
+                        push_unique_string(&mut targets, &mut targets_seen, value);
                     }
                 } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
                     let mut chars = arg[1..].chars();
@@ -50,7 +51,7 @@ pub(super) fn rewrite_output_targets(
                             };
                             if let Some(value) = value {
                                 if value != "-" {
-                                    push_unique(&mut targets, value);
+                                    push_unique_string(&mut targets, &mut targets_seen, &value);
                                 }
                             }
                             break;
@@ -78,7 +79,7 @@ pub(super) fn rewrite_output_targets(
         "uniq" if positional.len() >= 2 => {
             if let Some(output) = positional.last() {
                 if output != "-" {
-                    push_unique(&mut targets, output.clone());
+                    push_unique_string(&mut targets, &mut targets_seen, output);
                 }
             }
         }
@@ -150,14 +151,9 @@ fn derive_download_target_name(candidate: &str) -> String {
     }
 }
 
-#[cfg(test)]
-fn derive_download_target(candidate: &str, targets: &mut Vec<String>) {
-    push_unique(targets, derive_download_target_name(candidate));
-}
-
-fn push_output_file(value: &str, targets: &mut Vec<String>) {
+fn push_output_file(value: &str, targets: &mut Vec<String>, targets_seen: &mut HashSet<String>) {
     if !value.is_empty() && value != "-" {
-        push_unique(targets, value.to_string());
+        push_unique_string(targets, targets_seen, value);
     }
 }
 
@@ -1943,6 +1939,7 @@ fn scan_wget_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
     use crate::network::{short_option_takes_arg, value_flags_for};
     let value_flags = value_flags_for("wget");
     let mut targets = Vec::new();
+    let mut targets_seen = HashSet::new();
     let mut explicit = false;
     let mut spider = false;
     let mut i = 0;
@@ -1953,7 +1950,7 @@ fn scan_wget_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
         }
         if arg == "-O" {
             if let Some(value) = raw_args.get(i + 1) {
-                push_output_file(value, &mut targets);
+                push_output_file(value, &mut targets, &mut targets_seen);
                 explicit = true;
             }
             i += 2;
@@ -1969,7 +1966,7 @@ fn scan_wget_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
                     if let Some(value) =
                         inline_value.or_else(|| raw_args.get(i + 1).map(String::as_str))
                     {
-                        push_output_file(value, &mut targets);
+                        push_output_file(value, &mut targets, &mut targets_seen);
                         explicit = true;
                     }
                     i += if inline_value.is_some() { 1 } else { 2 };
@@ -2003,7 +2000,7 @@ fn scan_wget_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'O' {
                     if let Some(value) = raw_args.get(i + 1) {
-                        push_output_file(value, &mut targets);
+                        push_output_file(value, &mut targets, &mut targets_seen);
                         explicit = true;
                     }
                     i += 2;
@@ -2028,7 +2025,7 @@ fn scan_wget_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
                         Some(rest)
                     };
                     if let Some(value) = value {
-                        push_output_file(&value, &mut targets);
+                        push_output_file(&value, &mut targets, &mut targets_seen);
                         explicit = true;
                     }
                     break;
@@ -2051,6 +2048,7 @@ fn scan_aria2c_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
     use crate::network::{short_option_takes_arg, value_flags_for};
     let value_flags = value_flags_for("aria2c");
     let mut targets = Vec::new();
+    let mut targets_seen = HashSet::new();
     let mut explicit = false;
     let mut i = 0;
     while i < raw_args.len() {
@@ -2060,14 +2058,14 @@ fn scan_aria2c_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
         }
         if arg == "-o" || arg == "--out" {
             if let Some(value) = raw_args.get(i + 1) {
-                push_output_file(value, &mut targets);
+                push_output_file(value, &mut targets, &mut targets_seen);
                 explicit = true;
             }
             i += 2;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--out=") {
-            push_output_file(value, &mut targets);
+            push_output_file(value, &mut targets, &mut targets_seen);
             explicit = true;
             i += 1;
             continue;
@@ -2085,7 +2083,7 @@ fn scan_aria2c_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'o' {
                     if let Some(value) = raw_args.get(i + 1) {
-                        push_output_file(value, &mut targets);
+                        push_output_file(value, &mut targets, &mut targets_seen);
                         explicit = true;
                     }
                     i += 2;
@@ -2110,7 +2108,7 @@ fn scan_aria2c_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
                         Some(rest)
                     };
                     if let Some(value) = value {
-                        push_output_file(&value, &mut targets);
+                        push_output_file(&value, &mut targets, &mut targets_seen);
                         explicit = true;
                     }
                     break;
@@ -2794,9 +2792,10 @@ mod tests {
             .iter()
             .any(|target| target.contains("SECRET") || target.contains("alice")));
 
-        let mut targets = Vec::new();
-        derive_download_target("http{{S}}://alice:SECRET@example.org/", &mut targets);
-        assert_eq!(targets, vec![".".to_string()]);
+        assert_eq!(
+            derive_download_target_name("http{{S}}://alice:SECRET@example.org/"),
+            ".".to_string()
+        );
 
         // Known URLs still strip userinfo and derive the host or path name.
         for (script, expected) in [
@@ -2873,9 +2872,10 @@ mod tests {
             assert!(paths.contains(&expected.to_string()), "{script}: {paths:?}");
             assert!(!paths.contains(&"v2".to_string()), "{script}: {paths:?}");
         }
-        let mut targets = Vec::new();
-        derive_download_target("example.com/releases/file@v2", &mut targets);
-        assert_eq!(targets, vec!["file@v2".to_string()]);
+        assert_eq!(
+            derive_download_target_name("example.com/releases/file@v2"),
+            "file@v2".to_string()
+        );
     }
 
     #[test]
@@ -7621,5 +7621,84 @@ mod tests {
             "{:?}",
             literal.intents[0].affected_paths()
         );
+    }
+
+    #[test]
+    fn rewrite_output_targets_deduplicates_many_outputs_in_order() {
+        const DISTINCT: usize = 20_000;
+        let mut raw_args = Vec::new();
+        let mut expected = Vec::new();
+        for index in 0..DISTINCT {
+            let target = format!("target{index}");
+            match index % 3 {
+                0 => {
+                    raw_args.push("--output".to_string());
+                    raw_args.push(target.clone());
+                }
+                1 => raw_args.push(format!("--output={target}")),
+                _ => raw_args.push(format!("-o{target}")),
+            }
+            expected.push(target);
+        }
+        for index in (0..DISTINCT).step_by(97) {
+            let target = format!("target{index}");
+            raw_args.push(format!("-o{target}"));
+            raw_args.push("--output".to_string());
+            raw_args.push(target);
+        }
+        raw_args.push("-o-".to_string());
+        raw_args.push("--output=-".to_string());
+
+        let rewrite = rewrite_output_targets("sort", &raw_args, &[]);
+        assert_eq!(rewrite, expected);
+        assert_eq!(rewrite_output_targets("shuf", &raw_args, &[]), expected);
+        assert_eq!(
+            rewrite_output_targets("uniq", &raw_args, &args(&["input", "result"])),
+            vec!["result".to_string()]
+        );
+    }
+
+    #[test]
+    fn wget_and_aria2c_output_scans_deduplicate_many_targets_in_order() {
+        const DISTINCT: usize = 10_000;
+
+        let mut wget_args = Vec::new();
+        let mut wget_expected = Vec::new();
+        for index in 0..DISTINCT {
+            let target = format!("wget-{index}.txt");
+            if index % 2 == 0 {
+                wget_args.push("-O".to_string());
+                wget_args.push(target.clone());
+            } else {
+                wget_args.push(format!("--output-document={target}"));
+            }
+            wget_expected.push(target);
+        }
+        for index in (0..DISTINCT).step_by(89) {
+            wget_args.push("-O".to_string());
+            wget_args.push(format!("wget-{index}.txt"));
+        }
+        let (wget_targets, wget_explicit) = scan_wget_outputs(&wget_args);
+        assert!(wget_explicit);
+        assert_eq!(wget_targets, wget_expected);
+
+        let mut aria_args = Vec::new();
+        let mut aria_expected = Vec::new();
+        for index in 0..DISTINCT {
+            let target = format!("aria-{index}.bin");
+            if index % 2 == 0 {
+                aria_args.push("-o".to_string());
+                aria_args.push(target.clone());
+            } else {
+                aria_args.push(format!("--out={target}"));
+            }
+            aria_expected.push(target);
+        }
+        for index in (0..DISTINCT).step_by(83) {
+            aria_args.push(format!("--out=aria-{index}.bin"));
+        }
+        let (aria_targets, aria_explicit) = scan_aria2c_outputs(&aria_args);
+        assert!(aria_explicit);
+        assert_eq!(aria_targets, aria_expected);
     }
 }

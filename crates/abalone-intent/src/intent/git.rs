@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 
 pub(super) fn strip_git_global_options(raw_args: &[String]) -> Vec<String> {
@@ -50,6 +52,7 @@ fn looks_remote_source(arg: &str) -> bool {
 
 pub(super) fn git_output_targets(args: &[String]) -> Vec<String> {
     let mut targets = Vec::new();
+    let mut seen = HashSet::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -58,12 +61,12 @@ pub(super) fn git_output_targets(args: &[String]) -> Vec<String> {
         }
         if let Some(value) = arg.strip_prefix("--output=") {
             if value != "-" {
-                push_unique(&mut targets, value.to_string());
+                push_unique_string(&mut targets, &mut seen, value);
             }
         } else if matches!(arg.as_str(), "--output" | "-o") {
             if let Some(value) = args.get(i + 1) {
                 if value != "-" {
-                    push_unique(&mut targets, value.clone());
+                    push_unique_string(&mut targets, &mut seen, value);
                 }
             }
             i += 2;
@@ -76,12 +79,13 @@ pub(super) fn git_output_targets(args: &[String]) -> Vec<String> {
 
 pub(super) fn git_local_targets(args: &[String], _clone: bool) -> Vec<String> {
     let mut targets = Vec::new();
+    let mut seen = HashSet::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
             for value in &args[i + 1..] {
-                push_unique(&mut targets, value.clone());
+                push_unique_string(&mut targets, &mut seen, value);
             }
             break;
         }
@@ -94,7 +98,7 @@ pub(super) fn git_local_targets(args: &[String], _clone: bool) -> Vec<String> {
             continue;
         }
         if !looks_remote_target(arg) {
-            push_unique(&mut targets, arg.clone());
+            push_unique_string(&mut targets, &mut seen, arg);
         }
         i += 1;
     }
@@ -117,6 +121,7 @@ fn git_storage_format_payload(value: &str, allow_reftable: bool) -> Option<Strin
 pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
     let mut non_options = Vec::new();
     let mut extra_targets = Vec::new();
+    let mut extra_targets_seen = HashSet::new();
     let mut bare = false;
     let mut mirror = false;
     let mut i = 0;
@@ -155,17 +160,29 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
                     match option.option {
                         "separate-git-dir" => {
                             if !value.is_empty() {
-                                push_unique(&mut extra_targets, value);
+                                push_unique_owned(
+                                    &mut extra_targets,
+                                    &mut extra_targets_seen,
+                                    value,
+                                );
                             }
                         }
                         "ref-storage-format" | "ref-format" => {
                             if let Some(payload) = git_storage_format_payload(&value, true) {
-                                push_unique(&mut extra_targets, payload);
+                                push_unique_owned(
+                                    &mut extra_targets,
+                                    &mut extra_targets_seen,
+                                    payload,
+                                );
                             }
                         }
                         "object-storage-format" => {
                             if let Some(payload) = git_storage_format_payload(&value, false) {
-                                push_unique(&mut extra_targets, payload);
+                                push_unique_owned(
+                                    &mut extra_targets,
+                                    &mut extra_targets_seen,
+                                    payload,
+                                );
                             }
                         }
                         _ => {}
@@ -272,9 +289,14 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
         }
     });
     let mut targets = Vec::new();
-    push_unique(&mut targets, destination.unwrap_or_else(|| ".".to_string()));
+    let mut targets_seen = HashSet::new();
+    push_unique_owned(
+        &mut targets,
+        &mut targets_seen,
+        destination.unwrap_or_else(|| ".".to_string()),
+    );
     for target in extra_targets {
-        push_unique(&mut targets, target);
+        push_unique_owned(&mut targets, &mut targets_seen, target);
     }
     targets
 }
@@ -742,6 +764,70 @@ mod tests {
         assert_eq!(
             command.network_targets(),
             vec!["https://files.example/project.git".to_string()]
+        );
+    }
+
+    #[test]
+    fn git_target_helpers_deduplicate_many_inputs_in_order() {
+        const DISTINCT: usize = 2_000;
+
+        let mut output_args = Vec::new();
+        let mut expected_outputs = Vec::new();
+        for index in 0..DISTINCT {
+            let target = format!("out{index}.txt");
+            if index % 2 == 0 {
+                output_args.push(format!("--output={target}"));
+            } else {
+                output_args.push("-o".to_string());
+                output_args.push(target.clone());
+            }
+            expected_outputs.push(target);
+        }
+        for index in (0..DISTINCT).step_by(37) {
+            output_args.push(format!("--output=out{index}.txt"));
+        }
+        assert_eq!(git_output_targets(&output_args), expected_outputs);
+
+        let mut local_args = Vec::new();
+        let mut expected_local = Vec::new();
+        for index in 0..DISTINCT {
+            let target = format!("local{index}.txt");
+            local_args.push(target.clone());
+            expected_local.push(target);
+        }
+        for index in (0..DISTINCT).step_by(41) {
+            local_args.push(format!("local{index}.txt"));
+        }
+        local_args.push("git@remote.example:repo.git".to_string());
+        assert_eq!(git_local_targets(&local_args, false), expected_local);
+
+        let mut clone_args = Vec::new();
+        let mut expected_clone = vec!["project".to_string()];
+        for index in 0..DISTINCT {
+            let metadata = format!("/tmp/meta{index}");
+            clone_args.push(format!("--separate-git-dir={metadata}"));
+            expected_clone.push(metadata);
+            if index % 2 == 0 {
+                let payload = format!("files:///tmp/objects{index}");
+                clone_args.push(format!("--object-storage-format={payload}"));
+                expected_clone.push(format!("/tmp/objects{index}"));
+            }
+        }
+        for index in (0..DISTINCT).step_by(53) {
+            clone_args.push(format!("--separate-git-dir=/tmp/meta{index}"));
+        }
+        clone_args.push("host.example:project.git".to_string());
+        assert_eq!(git_clone_targets(&clone_args), expected_clone);
+
+        // Explicit destinations and payload paths deduplicate together while
+        // preserving the destination-first order.
+        assert_eq!(
+            git_clone_targets(&args(&[
+                "--separate-git-dir=worktree",
+                "host.example:project.git",
+                "worktree",
+            ])),
+            vec!["worktree"]
         );
     }
 }

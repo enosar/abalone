@@ -397,15 +397,28 @@ pub(super) fn classify_intents(
     };
     let positional = filtered_positional.as_slice();
     let mut network_operations = Vec::new();
+    let mut network_operations_seen = HashSet::new();
     for catalog_intent in catalog_intents {
         if let Some(operation) = catalog_intent.network_operation() {
-            push_unique(&mut network_operations, operation);
+            push_unique_owned(
+                &mut network_operations,
+                &mut network_operations_seen,
+                operation,
+            );
         }
     }
     let openssl_s_client = name == "openssl" && openssl_subcommand(raw_args) == Some("s_client");
     if openssl_s_client {
-        push_unique(&mut network_operations, NetworkOperation::Send);
-        push_unique(&mut network_operations, NetworkOperation::Receive);
+        push_unique_owned(
+            &mut network_operations,
+            &mut network_operations_seen,
+            NetworkOperation::Send,
+        );
+        push_unique_owned(
+            &mut network_operations,
+            &mut network_operations_seen,
+            NetworkOperation::Receive,
+        );
     }
     let openssl_s_client_endpoint_args =
         openssl_s_client.then(|| openssl_s_client_endpoints(raw_args));

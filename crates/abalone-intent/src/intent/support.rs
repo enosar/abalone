@@ -67,9 +67,44 @@ pub(super) fn collect_part_effects(
 
 // Convert a syntax-level `IrRedirect` into a `RedirectIntent`.
 
+/// Append `value` to a small bounded collection unless present.
+///
+/// Membership is linear, so callers must only use this for collections whose
+/// length is bounded by a small catalog or clause count. Input-sized
+/// collections must use the hash-backed helpers below instead.
 pub(super) fn push_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
     if !values.contains(&value) {
         values.push(value);
+    }
+}
+
+/// Append `value` to `values` in insertion order unless an equal value is
+/// already in `seen`.
+///
+/// The set is hash-backed so input-sized collections avoid quadratic
+/// membership checks; duplicate values do not allocate a clone.
+pub(super) fn push_unique_owned<T: Eq + Hash + Clone>(
+    values: &mut Vec<T>,
+    seen: &mut HashSet<T>,
+    value: T,
+) {
+    if !seen.contains(&value) {
+        seen.insert(value.clone());
+        values.push(value);
+    }
+}
+
+/// Append an owned copy of `value` to `values` in insertion order unless
+/// `seen` already contains it.
+pub(super) fn push_unique_string(
+    values: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    value: &str,
+) {
+    if !seen.contains(value) {
+        let owned = value.to_string();
+        seen.insert(owned.clone());
+        values.push(owned);
     }
 }
 

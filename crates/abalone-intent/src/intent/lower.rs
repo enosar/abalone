@@ -368,7 +368,7 @@ impl LowerCtx {
                 .iter()
                 .any(|intent| matches!(intent, IntentKind::VariableAssignment))
         {
-            push_unique(&mut intents, IntentKind::VariableAssignment);
+            intents.push(IntentKind::VariableAssignment);
         }
         if cmd.program.is_some() && family == CoreutilFamily::ShellBuiltin {
             let name = base_name.as_str();

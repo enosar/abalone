@@ -1474,7 +1474,11 @@ pub(super) fn extract_ports(
         raw_index += 1;
     }
 
+    let mut has_http_server = false;
     for arg in &candidates {
+        if *arg == "http.server" {
+            has_http_server = true;
+        }
         if has_url_scheme(arg) {
             if name != "ssh" {
                 if let Some((_, Some(port))) = parse_url_host_port(arg) {
@@ -1549,7 +1553,7 @@ pub(super) fn extract_ports(
         }
     }
 
-    if matches!(name, "python" | "python3") && candidates.contains(&"http.server") {
+    if matches!(name, "python" | "python3") && has_http_server {
         if let Some(port) = candidates
             .iter()
             .rev()

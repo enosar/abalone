@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::hash::Hash;
+
 use crate::vocab::NetworkOperation;
 
 mod options;
@@ -882,8 +885,9 @@ pub(crate) struct NetworkAnalysis {
     pub(crate) listen: bool,
 }
 
-fn push_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
-    if !values.contains(&value) {
+fn push_unique<T: Eq + Hash + Clone>(values: &mut Vec<T>, seen: &mut HashSet<T>, value: T) {
+    if !seen.contains(&value) {
+        seen.insert(value.clone());
         values.push(value);
     }
 }
@@ -929,8 +933,9 @@ pub(crate) fn analyze_network(
     default_port: Option<u16>,
 ) -> NetworkAnalysis {
     let mut operations = Vec::new();
+    let mut operations_seen = HashSet::new();
     for op in base_operations {
-        push_unique(&mut operations, *op);
+        push_unique(&mut operations, &mut operations_seen, *op);
     }
 
     let docker_publication = if name == "docker" {
@@ -942,9 +947,13 @@ pub(crate) fn analyze_network(
         Some(publication) => publication.listen,
         None => detect_listen(name, flags, positional, raw_args),
     };
-    let listen = operations.contains(&NetworkOperation::Listen) || computed_listen;
+    let listen = operations_seen.contains(&NetworkOperation::Listen) || computed_listen;
     if listen {
-        push_unique(&mut operations, NetworkOperation::Listen);
+        push_unique(
+            &mut operations,
+            &mut operations_seen,
+            NetworkOperation::Listen,
+        );
     }
 
     let git_operands = (name == "git").then(|| git_source_operands(raw_args));
@@ -972,44 +981,50 @@ pub(crate) fn analyze_network(
     }
     let mut ports = extract_ports(flags, positional, effective_raw_args, name, listen);
     let mut bind_ports = Vec::new();
+    let mut bind_ports_seen: HashSet<u16> = HashSet::new();
     let mut ssh_hosts = Vec::new();
     let mut ssh_config_hosts = Vec::new();
     let mut ssh_jumps = Vec::new();
 
     if name == "socat" {
         bind_ports = socat_listen_ports(positional);
-        ports.retain(|port| !bind_ports.contains(port));
+        bind_ports_seen = bind_ports.iter().copied().collect();
+        ports.retain(|port| !bind_ports_seen.contains(port));
     } else if matches!(name, "nc" | "ncat" | "netcat") && listen {
         bind_ports = std::mem::take(&mut ports);
+        bind_ports_seen = bind_ports.iter().copied().collect();
     } else if name == "ssh" {
         let transport = ssh_transport_port(effective_raw_args);
         let (ssh_bind, ssh_remote, hosts) = ssh_forward_ports(effective_raw_args);
         if listen {
             for port in ssh_bind {
-                push_unique(&mut bind_ports, port);
+                push_unique(&mut bind_ports, &mut bind_ports_seen, port);
             }
-            ports.retain(|port| !bind_ports.contains(port));
+            ports.retain(|port| !bind_ports_seen.contains(port));
         }
+        let mut ports_seen: HashSet<u16> = ports.iter().copied().collect();
         for port in ssh_remote {
-            push_unique(&mut ports, port);
+            push_unique(&mut ports, &mut ports_seen, port);
         }
         ssh_hosts = hosts;
-        push_unique(&mut ports, transport);
+        push_unique(&mut ports, &mut ports_seen, transport);
         ssh_config_hosts = ssh_config_hostnames(effective_raw_args);
         ssh_jumps = ssh_jump_destinations(effective_raw_args);
     } else if name == "docker" {
         if let Some(publication) = docker_publication {
             bind_ports = publication.bind;
+            bind_ports_seen = bind_ports.iter().copied().collect();
             ports = publication.remote;
         }
     } else if listen && !ports.is_empty() {
         bind_ports = std::mem::take(&mut ports);
+        bind_ports_seen = bind_ports.iter().copied().collect();
     }
 
     let mut collector = TargetCollector::new();
     collector.extend_ports(ports);
 
-    let is_dns = operations.contains(&NetworkOperation::Resolve);
+    let is_dns = operations_seen.contains(&NetworkOperation::Resolve);
 
     if name == "curl" {
         let (resolve_specs, connect_to_specs) = curl_connection_overrides(raw_args);
@@ -1145,7 +1160,7 @@ pub(crate) fn analyze_network(
                 let end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
                 let authority = &arg[..end];
                 let (_, port) = parse_host_port(authority);
-                port.is_some_and(|port| bind_ports.contains(&port))
+                port.is_some_and(|port| bind_ports_seen.contains(&port))
             } {
                 continue;
             }
@@ -1347,7 +1362,7 @@ pub(crate) fn analyze_network(
             });
         if let Some(port) = fallback {
             if listen {
-                bind_ports.push(port);
+                push_unique(&mut bind_ports, &mut bind_ports_seen, port);
             } else {
                 collector.add_port(port);
             }
@@ -1355,7 +1370,9 @@ pub(crate) fn analyze_network(
     }
 
     if !matches!(name, "docker" | "ssh" | "socat") && listen && !bind_ports.is_empty() {
-        collector.ports.retain(|port| !bind_ports.contains(port));
+        collector
+            .ports
+            .retain(|port| !bind_ports_seen.contains(port));
     }
 
     let ports = collector.ports;
@@ -6815,5 +6832,58 @@ mod tests {
         assert_eq!(analysis.domains, expected_domains);
         assert_eq!(analysis.ip_addresses, expected_ips);
         assert_eq!(analysis.ports, vec![53]);
+    }
+
+    #[test]
+    fn network_operations_and_ports_deduplicate_many_inputs_in_order() {
+        let operations = analyze_network(
+            "custom",
+            &[],
+            &[],
+            &[],
+            &[
+                NetworkOperation::Send,
+                NetworkOperation::Receive,
+                NetworkOperation::Send,
+                NetworkOperation::Resolve,
+                NetworkOperation::Receive,
+            ],
+            None,
+        );
+        assert_eq!(
+            operations.operations,
+            vec![
+                NetworkOperation::Send,
+                NetworkOperation::Receive,
+                NetworkOperation::Resolve
+            ]
+        );
+
+        const DISTINCT: usize = 2_000;
+        let mut raw = Vec::new();
+        let mut expected_bind = Vec::new();
+        let mut expected_remote = Vec::new();
+        for index in 0..DISTINCT {
+            let bind = 10_000 + index as u16;
+            let remote = 20_000 + index as u16;
+            raw.push("-L".to_string());
+            raw.push(format!("127.0.0.1:{bind}:db.example:{remote}"));
+            expected_bind.push(bind);
+            expected_remote.push(remote);
+        }
+        for index in (0..DISTINCT).step_by(67) {
+            let bind = 10_000 + index as u16;
+            let remote = 20_000 + index as u16;
+            raw.push("-L".to_string());
+            raw.push(format!("127.0.0.1:{bind}:db.example:{remote}"));
+        }
+        raw.push("bastion.example".to_string());
+
+        let analysis = analyze_network("ssh", &[], &[], &raw, &[], None);
+        assert!(analysis.listen);
+        assert_eq!(analysis.bind_ports, expected_bind);
+        expected_remote.push(22);
+        assert_eq!(analysis.ports, expected_remote);
+        assert_eq!(analysis.operations, vec![NetworkOperation::Listen]);
     }
 }
