@@ -1030,7 +1030,18 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
                 skip_next = true;
                 continue;
             }
-            if (arg.starts_with("-N") || arg.starts_with("-P")) && arg.len() > 2 {
+            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                let short = &arg[1..];
+                let mut consumes_next = false;
+                for (idx, ch) in short.char_indices() {
+                    if ch == 'N' || ch == 'P' {
+                        consumes_next = idx + ch.len_utf8() >= short.len();
+                        break;
+                    }
+                }
+                if consumes_next {
+                    skip_next = true;
+                }
                 continue;
             }
             if let Some((flag, _)) = arg.split_once('=') {

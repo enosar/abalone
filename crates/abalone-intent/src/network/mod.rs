@@ -895,6 +895,15 @@ fn push_unique<T: Eq + Hash + Clone>(values: &mut Vec<T>, seen: &mut HashSet<T>,
 /// Normalize curl's accepted one-, two-, or three-slash URL separators to the
 /// canonical `scheme://` form used by target parsing. Returns `None` when the
 /// operand is unchanged or is not a curl-style URL.
+fn is_dynamic_target_text(value: &str) -> bool {
+    value.contains('$')
+        || value.contains('`')
+        || value.contains("{{")
+        || value.contains("}}")
+        || value.contains("<(")
+        || value.contains(">(")
+}
+
 pub(crate) fn normalize_curl_url(raw: &str) -> Option<String> {
     if curl_schemeless_empty_port_host(raw).is_some() {
         return None;
@@ -1058,6 +1067,9 @@ pub(crate) fn analyze_network(
         for endpoint in curl_explicit_endpoints(raw_args) {
             let normalized = normalize_curl_url(&endpoint.value);
             let parsed = normalized.as_deref().unwrap_or(&endpoint.value);
+            if is_dynamic_target_text(&endpoint.value) {
+                collector.add_target(&endpoint.value);
+            }
             let (host, explicit_port) = if let Some(host) = curl_schemeless_empty_port_host(parsed)
             {
                 (Some(host), None)
@@ -1119,15 +1131,10 @@ pub(crate) fn analyze_network(
         } else if let Some(host) = scheme_less_host {
             collector.add_target(&value);
             collector.add_host(&host);
-        } else if value.contains('$')
-            || value.contains('`')
-            || value.contains("{{")
-            || value.contains("}}")
-            || value.contains("<(")
-            || value.contains(">(")
-        {
-            collector.add_target(&value);
         } else {
+            if is_dynamic_target_text(&value) {
+                collector.add_target(&value);
+            }
             collector.add_argument(&value);
         }
         if URL_TOOLS.contains(&name) && normalized.is_none() && !has_url_scheme(&value) {

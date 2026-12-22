@@ -7922,4 +7922,82 @@ fn review56_sensitive_operands_and_curl_output_uncertainty() {
             "{script}"
         );
     }
+
+    // Clustered ssh-keygen passphrase options stay filtered.
+    let clustered = "ssh-keygen -qN PASSMARKER -P OLDMARKER -f key.pem";
+    let lowered = lower(clustered, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    assert!(
+        cmd.affected_paths().iter().any(|path| path == "key.pem"),
+        "{:?}",
+        cmd.affected_paths()
+    );
+    assert!(
+        cmd.affected_paths()
+            .iter()
+            .all(|path| !path.contains("MARKER")),
+        "{:?}",
+        cmd.affected_paths()
+    );
+    for effect in &cmd.effects {
+        let description = effect.describe();
+        assert!(!description.contains("MARKER"), "{description}");
+    }
+
+    // Dynamic URLs and dynamic proxy endpoints retain known destinations and
+    // Unknown evidence, and both Cedar predicates independently reject them.
+    let dynamic_url = "curl --url \"https://api.example:8443/$id\" https://origin.example";
+    let lowered = lower(dynamic_url, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    assert!(cmd.has_unknown(), "{:?}", cmd.effects);
+    assert!(
+        cmd.network_domains().contains(&"api.example".to_string()),
+        "{:?}",
+        cmd.network_domains()
+    );
+    assert!(
+        cmd.affected_ports().contains(&8443),
+        "{:?}",
+        cmd.affected_ports()
+    );
+    assert!(
+        !deny_has
+            .check(dynamic_url, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !deny_effect
+            .check(dynamic_url, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(allow.check(dynamic_url, ShellDialect::Sh).unwrap().allowed);
+
+    for script in [
+        "curl --proxy=\"$PROXY\" https://origin.example",
+        "curl -x\"$PROXY\" https://origin.example",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_unknown(), "{script}: {:?}", cmd.effects);
+        assert!(
+            cmd.network_domains()
+                .contains(&"origin.example".to_string()),
+            "{script}: {:?}",
+            cmd.network_domains()
+        );
+        assert!(
+            !deny_has.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+        assert!(
+            !deny_effect.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+        assert!(
+            allow.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+    }
 }
