@@ -818,11 +818,13 @@ impl CurlVariables {
             if name_expansion.unresolved {
                 // The assignment target is not statically known; drop every
                 // previously known binding so stale destinations cannot survive.
-                self.values.clear();
+                // Replace storage so retained capacity cannot amplify repeated
+                // assignments into quadratic work.
+                self.values = HashMap::new();
                 return;
             }
             if name_expansion.value.is_empty() {
-                self.values.clear();
+                self.values = HashMap::new();
                 return;
             }
             Some(name_expansion.value)

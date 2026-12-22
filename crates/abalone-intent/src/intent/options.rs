@@ -348,11 +348,11 @@ impl CurlVariables {
     }
 
     fn mark_known_dynamic(&mut self) {
-        // Existing dynamic entries already remain invalidated; move only
-        // newly invalidated static bindings so repeated invalidation stays
-        // linear rather than cloning the whole dynamic set each time.
-        let invalidated: Vec<String> = self.values.drain().map(|(name, _)| name).collect();
-        for name in invalidated {
+        // Existing dynamic entries already remain invalidated; replace the
+        // static map with fresh storage so retained capacity cannot make
+        // repeated drain/insert cycles quadratic.
+        let invalidated = std::mem::take(&mut self.values);
+        for (name, _) in invalidated {
             if let Some(base) = curl_variable_ranged_base(&name) {
                 self.dynamic.insert(base.to_string());
             } else {

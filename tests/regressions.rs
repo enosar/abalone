@@ -7021,3 +7021,22 @@ fn review42_unknown_binding_and_repeated_invalidation() {
     let reads = intent_reads(&lowered.intents[0]);
     assert!(reads.contains(&".".to_string()), "{reads:?}");
 }
+
+#[test]
+fn review43_interleaved_invalidation_and_rebinding_stays_conservative() {
+    // Interleave large-map invalidation with fresh static rebinding and verify
+    // evidence for known bindings remains conservative without map-capacity blowup.
+    let mut script = String::from("curl");
+    for i in 0..1500 {
+        script.push_str(&format!(" --variable v{i}=value"));
+    }
+    for cycle in 0..1500 {
+        script.push_str(&format!(
+            " --expand-variable 'x{{{{missing}}}}=one' --variable v{cycle}=rebound"
+        ));
+    }
+    script.push_str(" --expand-variable '{{v0}}' https://example.org");
+    let lowered = lower(&script, ShellDialect::Sh);
+    let reads = intent_reads(&lowered.intents[0]);
+    assert!(reads.contains(&".".to_string()), "{reads:?}");
+}
