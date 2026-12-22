@@ -4526,3 +4526,116 @@ fn review16_round13_fix_rows() {
         "path amplification exceeded budget: {total_path_bytes}"
     );
 }
+
+#[test]
+fn review16_round14_fix_rows() {
+    // Literal ! pattern alternative in case arms.
+    assert!(parse_script("case x in x|!) echo ok;; esac", ShellDialect::Bash).is_ok());
+    assert!(parse_script("case x in !) echo bang;; esac", ShellDialect::Bash).is_ok());
+    assert!(parse_script("! echo ok | cat", ShellDialect::Bash).is_ok());
+
+    // Git clone storage-format options consume required operands.
+    for script in [
+        "git clone --ref-storage-format files https://blocked.example:8443/project.git",
+        "git clone --object-storage-format=files https://blocked.example:8443/project.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"blocked.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            !domains.contains(&"files".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+        let paths = cmd.affected_paths();
+        assert!(
+            paths.contains(&"project".to_string()),
+            "{script}: {paths:?}"
+        );
+        assert!(!paths.contains(&"files".to_string()), "{script}: {paths:?}");
+    }
+
+    // Final --proto-default applies to positional URLs in same segment.
+    for script in [
+        "curl files.example/report --proto-default https",
+        "curl files.example/report --expand-proto-default https",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let ports = cmd.affected_ports();
+        assert!(ports.contains(&443), "{script}: {ports:?}");
+        assert!(!ports.contains(&80), "{script}: {ports:?}");
+    }
+
+    // --out-null consumes an output slot without writing.
+    let out_null = lower(
+        "curl --out-null -O https://files.example/first https://files.example/second",
+        ShellDialect::Sh,
+    );
+    let cmd = &out_null.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(paths.contains(&"second".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"first".to_string()), "{paths:?}");
+
+    // Derived - filename is literal; explicit -o - remains stdout.
+    let derived_dash = lower(
+        "curl --output-dir downloads -O https://files.example/-",
+        ShellDialect::Sh,
+    );
+    let cmd = &derived_dash.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"downloads/-".to_string()));
+    let plain_dash = lower("curl -O https://files.example/-", ShellDialect::Sh);
+    let cmd = &plain_dash.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"-".to_string()));
+    let explicit_stdout = lower("curl -o - https://files.example/file", ShellDialect::Sh);
+    let cmd = &explicit_stdout.intents[0];
+    assert!(!cmd.has_file_write());
+
+    // Join budget does not suppress independent outputs after --next.
+    let large_dir = "d".repeat(65_536);
+    let mut budget_script = format!("curl --output-dir '{large_dir}' --remote-name-all");
+    for index in 0..20 {
+        budget_script.push_str(&format!(" https://files.example/f{index}"));
+    }
+    budget_script.push_str(" --next -o report https://files.example/data");
+    let budget = lower(&budget_script, ShellDialect::Sh);
+    let paths = budget.intents[0].affected_paths();
+    assert!(paths.contains(&".".to_string()), "{paths:?}");
+    assert!(paths.contains(&"report".to_string()), "{paths:?}");
+
+    // Root output directory preserves leading slash when joined.
+    let root_dir = lower(
+        "curl --output-dir / -O https://files.example/file",
+        ShellDialect::Sh,
+    );
+    assert!(root_dir.intents[0]
+        .affected_paths()
+        .contains(&"/file".to_string()));
+
+    // Overflow preserves known authority even when delimiter is in suffix chunk.
+    let long_suffix = "x".repeat(70_000);
+    let overflow_script = format!(
+        "curl --variable host=blocked.example:8443 --expand-url 'https://{{{{host}}}}/{long_suffix}'"
+    );
+    let overflow = lower(&overflow_script, ShellDialect::Sh);
+    let cmd = &overflow.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"blocked.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&8443));
+    let targets = cmd.network_targets();
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")),
+        "{targets:?}"
+    );
+}

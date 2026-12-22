@@ -751,6 +751,7 @@ const CURL_EXPANSION_MAX_ITERATIONS: usize = 1024;
 const CURL_EXPANSION_MAX_WORK_BYTES: usize = 4 * 1024 * 1024;
 const CURL_EXPANSION_OVERFLOW_MARKER: &str = "{{curl-expansion-overflow}}";
 const CURL_UNRESOLVED_PATH: &str = "/unresolved-curl-expansion";
+const CURL_OVERFLOW_AUTHORITY_PREFIX_BYTES: usize = 4096;
 
 /// Static curl variables assigned with `--variable name=value`.
 ///
@@ -856,17 +857,20 @@ impl CurlVariables {
         let mut rest = input;
         let mut iterations = 0usize;
         while let Some(open) = rest.find("{{") {
-            if open > 0 && !self.append_expansion(&mut out, &rest[..open]) {
-                return Self::overflow(&out);
+            if open > 0 {
+                let literal = &rest[..open];
+                if !self.append_expansion(&mut out, literal) {
+                    return Self::overflow(&out, literal);
+                }
             }
             if iterations >= CURL_EXPANSION_MAX_ITERATIONS {
-                return Self::overflow(&out);
+                return Self::overflow(&out, rest);
             }
             iterations += 1;
             let after_open = &rest[open + 2..];
             let Some(close) = after_open.find("}}") else {
                 if !self.append_expansion(&mut out, "{{") {
-                    return Self::overflow(&out);
+                    return Self::overflow(&out, "{{");
                 }
                 rest = after_open;
                 continue;
@@ -879,25 +883,28 @@ impl CurlVariables {
             };
             if let Some(source) = lookup.and_then(|name| self.values.get(name)) {
                 if !self.charge_work(source.len()) {
-                    return Self::overflow(&out);
+                    return Self::overflow(&out, source);
                 }
                 let value = if trim { source.trim() } else { source.as_str() };
                 if !self.append_expansion(&mut out, value) {
-                    return Self::overflow(&out);
+                    return Self::overflow(&out, value);
                 }
             } else {
                 unresolved = true;
-                if !self.append_expansion(&mut out, "{{")
-                    || !self.append_expansion(&mut out, expression)
-                    || !self.append_expansion(&mut out, "}}")
-                {
-                    return Self::overflow(&out);
+                if !self.append_expansion(&mut out, "{{") {
+                    return Self::overflow(&out, "{{");
+                }
+                if !self.append_expansion(&mut out, expression) {
+                    return Self::overflow(&out, expression);
+                }
+                if !self.append_expansion(&mut out, "}}") {
+                    return Self::overflow(&out, "}}");
                 }
             }
             rest = &after_open[close + 2..];
         }
         if !self.append_expansion(&mut out, rest) {
-            return Self::overflow(&out);
+            return Self::overflow(&out, rest);
         }
         if out.contains("{{") {
             unresolved = true;
@@ -909,11 +916,11 @@ impl CurlVariables {
         }
     }
 
-    fn overflow(partial: &str) -> CurlExpansion {
+    fn overflow(partial: &str, rejected: &str) -> CurlExpansion {
         CurlExpansion {
             value: CURL_EXPANSION_OVERFLOW_MARKER.to_string(),
             unresolved: true,
-            known_authority: curl_static_partial_prefix_target(partial),
+            known_authority: curl_overflow_known_authority(partial, rejected),
         }
     }
 
@@ -1075,6 +1082,29 @@ fn curl_static_partial_prefix_target(prefix: &str) -> Option<String> {
     let (_, rest) = super::targets::split_url_scheme(prefix)?;
     rest.find(['/', '?', '#'])?;
     curl_static_partial_target(prefix)
+}
+
+/// Recover the authority from an overflowed expansion. The delimiter that
+/// ends the authority may have been in the rejected chunk (for example the
+/// `/` after `https://{{host}}`), or the rejected substitution itself may
+/// start with `host:port/`. Inspect a bounded prefix of the rejected text so
+/// authority recovery stays cheap and never treats an unterminated authority
+/// as static.
+fn curl_overflow_known_authority(partial: &str, rejected: &str) -> Option<String> {
+    if let Some(known) = curl_static_partial_prefix_target(partial) {
+        return Some(known);
+    }
+    if rejected.is_empty() {
+        return None;
+    }
+    let mut end = rejected.len().min(CURL_OVERFLOW_AUTHORITY_PREFIX_BYTES);
+    while !rejected.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut combined = String::with_capacity(partial.len() + end);
+    combined.push_str(partial);
+    combined.push_str(&rejected[..end]);
+    curl_static_partial_prefix_target(&combined)
 }
 
 /// Expand a value into one or more fail-closed destination targets. When an
@@ -1303,6 +1333,7 @@ pub(super) fn curl_positional_destination_values(
 ) -> Vec<(String, Option<u16>)> {
     let value_flags = value_flags_for("curl");
     let mut out = Vec::new();
+    let mut pending = Vec::new();
     let mut variables = CurlVariables::default();
     let mut proto_default: Option<u16> = None;
     let mut i = 0;
@@ -1312,7 +1343,7 @@ pub(super) fn curl_positional_destination_values(
         let arg = canonical.as_ref();
         if arg == "--" {
             for value in &raw_args[i + 1..] {
-                out.push((value.clone(), proto_default));
+                pending.push(value.clone());
             }
             break;
         }
@@ -1320,6 +1351,7 @@ pub(super) fn curl_positional_destination_values(
             continue;
         }
         if arg == "--next" || arg == "-:" {
+            flush_curl_destinations(&mut pending, proto_default, &mut out);
             proto_default = None;
             i += 1;
             continue;
@@ -1358,9 +1390,10 @@ pub(super) fn curl_positional_destination_values(
             i += if takes_next { 2 } else { 1 };
             continue;
         }
-        out.push((raw_arg.clone(), proto_default));
+        pending.push(raw_arg.clone());
         i += 1;
     }
+    flush_curl_destinations(&mut pending, proto_default, &mut out);
     out
 }
 
@@ -2732,6 +2765,106 @@ mod tests {
         let analysis = analyze_network("curl", &[], &[], &chained, &[NetworkOperation::Send], None);
         assert!(analysis.domains.contains(&"blocked.example".to_string()));
         assert!(analysis.ports.contains(&8443), "{:?}", analysis.ports);
+    }
+
+    #[test]
+    fn curl_proto_default_applies_to_earlier_positional_urls() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let destination = "files.example/report";
+        for raw in [
+            args(&[destination, "--proto-default", "https"]),
+            args(&[destination, "--proto-default=https"]),
+            args(&[destination, "--expand-proto-default", "https"]),
+            args(&[
+                "--variable",
+                "proto=https",
+                destination,
+                "--expand-proto-default",
+                "{{proto}}",
+            ]),
+        ] {
+            assert_eq!(
+                curl_positional_destination_values(&raw),
+                vec![(destination.to_string(), Some(443))],
+                "{raw:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert_eq!(
+                analysis.domains,
+                vec!["files.example".to_string()],
+                "{raw:?}"
+            );
+            assert_eq!(analysis.ports, vec![443], "{raw:?}");
+            assert_eq!(analysis.targets, vec![destination.to_string()], "{raw:?}");
+        }
+
+        // Without --proto-default positional URLs keep the HTTP default port.
+        let plain = args(&[destination]);
+        assert_eq!(
+            curl_positional_destination_values(&plain),
+            vec![(destination.to_string(), None)]
+        );
+        let analysis = analyze_network("curl", &[], &[], &plain, &[NetworkOperation::Send], None);
+        assert_eq!(analysis.ports, vec![80], "{plain:?}");
+    }
+
+    #[test]
+    fn curl_overflow_recovers_authority_from_rejected_chunk() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let overflow = "a".repeat(CURL_VARIABLE_MAX_VALUE_BYTES);
+        let raw = args(&[
+            "--variable",
+            "host=blocked.example:8443",
+            "--expand-url",
+            &format!("https://{{{{host}}}}/{overflow}"),
+        ]);
+        let values = curl_destination_values(&raw);
+        assert!(
+            values
+                .iter()
+                .any(|(value, _)| value == "https://blocked.example:8443/unresolved-curl-expansion"),
+            "{values:?}"
+        );
+        let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+        assert!(analysis.domains.contains(&"blocked.example".to_string()));
+        assert!(analysis.ports.contains(&8443), "{:?}", analysis.ports);
+        assert!(analysis
+            .targets
+            .iter()
+            .any(|target| target.contains("blocked.example")
+                && target.contains("8443")
+                && target.contains("unresolved")));
+
+        let prefix = "files.example:8443/";
+        let mut substitution = String::from(prefix);
+        substitution.push_str(&"b".repeat(CURL_VARIABLE_MAX_VALUE_BYTES - prefix.len()));
+        assert_eq!(substitution.len(), CURL_VARIABLE_MAX_VALUE_BYTES);
+        let raw = args(&[
+            "--variable",
+            &format!("x={substitution}"),
+            "--expand-url",
+            "https://{{x}}",
+        ]);
+        let values = curl_destination_values(&raw);
+        assert!(
+            values
+                .iter()
+                .any(|(value, _)| value == "https://files.example:8443/unresolved-curl-expansion"),
+            "{values:?}"
+        );
+        let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+        assert!(analysis.domains.contains(&"files.example".to_string()));
+        assert!(analysis.ports.contains(&8443), "{:?}", analysis.ports);
+        assert!(analysis
+            .targets
+            .iter()
+            .any(|target| target.contains("files.example")
+                && target.contains("8443")
+                && target.contains("unresolved")));
     }
 
     #[test]

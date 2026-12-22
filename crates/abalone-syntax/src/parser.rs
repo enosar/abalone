@@ -432,6 +432,13 @@ impl<'a> Parser<'a> {
                         patterns.push(pat);
                         self.pos += 1;
                     }
+                    // The tokenizer treats `!` after `|` or `(` as pipeline
+                    // negation, but in a case pattern list those tokens separate
+                    // patterns and `!` is an ordinary literal pattern word.
+                    Some(Token::Bang) => {
+                        patterns.push(IrWord::literal("!"));
+                        self.pos += 1;
+                    }
                     _ => return Err(ParseError::new("expected pattern in `case` arm", None)),
                 }
                 if matches!(self.peek(), Some(Token::Pipe)) {
@@ -4305,6 +4312,134 @@ mod tests {
                 "{dialect}"
             );
         }
+    }
+
+    #[test]
+    fn case_pattern_bang_is_literal() {
+        let cases = [
+            (
+                "case x in x|!) echo ok;; esac\n",
+                0,
+                vec!["x", "!"],
+                vec!["echo", "ok"],
+            ),
+            (
+                "case x in !) echo bang;; esac\n",
+                0,
+                vec!["!"],
+                vec!["echo", "bang"],
+            ),
+            (
+                "case x in a) echo a;; !) echo bang;; esac\n",
+                1,
+                vec!["!"],
+                vec!["echo", "bang"],
+            ),
+            (
+                "case x in x|!|y) echo alt;; esac\n",
+                0,
+                vec!["x", "!", "y"],
+                vec!["echo", "alt"],
+            ),
+            (
+                "case x in (!) echo paren;; esac\n",
+                0,
+                vec!["!"],
+                vec!["echo", "paren"],
+            ),
+        ];
+
+        for (script, arm_index, expected_patterns, expected_body) in cases {
+            let program =
+                parse_script(script, ShellDialect::Bash).expect("case bang pattern should parse");
+            let IrStatement::List(list) = &program.statements[0] else {
+                panic!("expected a command list for {script:?}");
+            };
+            let IrPipelineElement::Compound { stmt, .. } = &list.first.elements[0] else {
+                panic!("expected a compound case statement for {script:?}");
+            };
+            let IrStatement::Case(ir_case) = stmt.as_ref() else {
+                panic!("expected a case statement for {script:?}");
+            };
+            let arm = &ir_case.arms[arm_index];
+            let actual_patterns = arm
+                .patterns
+                .iter()
+                .map(|pattern| pattern.display_text())
+                .collect::<Vec<_>>();
+            assert_eq!(actual_patterns, expected_patterns, "{script:?}");
+
+            let command = first_command(&arm.body);
+            let mut actual_body = vec![command.program.as_ref().expect("program").display_text()];
+            actual_body.extend(command.args.iter().map(|arg| arg.display_text()));
+            assert_eq!(actual_body, expected_body, "{script:?}");
+        }
+
+        // A bang at command start in a case body is still pipeline negation.
+        let program = parse_script("case x in x) ! echo neg;; esac\n", ShellDialect::Bash)
+            .expect("negated case body should parse");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &list.first.elements[0] else {
+            panic!("expected a compound case statement");
+        };
+        let IrStatement::Case(ir_case) = stmt.as_ref() else {
+            panic!("expected a case statement");
+        };
+        let IrStatement::List(body) = &ir_case.arms[0].body.statements[0] else {
+            panic!("expected a command list body");
+        };
+        assert!(body.first.negated);
+        let command = first_command(&ir_case.arms[0].body);
+        assert_eq!(
+            command.program.as_ref().expect("program").display_text(),
+            "echo"
+        );
+        assert_eq!(
+            command
+                .args
+                .iter()
+                .map(|arg| arg.display_text())
+                .collect::<Vec<_>>(),
+            vec!["neg".to_string()]
+        );
+    }
+
+    #[test]
+    fn bang_negation_preserved_in_pipelines_and_extended_tests() {
+        let program =
+            parse_script("! echo ok | cat\n", ShellDialect::Bash).expect("negated pipeline");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        assert!(list.first.negated);
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["echo".to_string(), "ok".to_string()],
+                vec!["cat".to_string()]
+            ]
+        );
+
+        let program = parse_script("[[ ! -f x ]]\n", ShellDialect::Bash)
+            .expect("extended test bang should parse");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &list.first.elements[0] else {
+            panic!("expected a compound extended test");
+        };
+        let IrStatement::ExtendedTest(words) = stmt.as_ref() else {
+            panic!("expected an extended test statement");
+        };
+        assert_eq!(
+            words
+                .iter()
+                .map(|word| word.display_text())
+                .collect::<Vec<_>>(),
+            vec!["!", "-f", "x"]
+        );
     }
 
     #[test]

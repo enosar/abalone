@@ -158,6 +158,8 @@ const GIT_CLONE_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
     ("recurse-submodules", OptionalInline),
     ("revision", RequiredValue),
     ("ref-format", RequiredValue),
+    ("ref-storage-format", RequiredValue),
+    ("object-storage-format", RequiredValue),
     ("bare", Flag),
     ("mirror", Flag),
     ("local", Flag),
@@ -1447,6 +1449,130 @@ mod tests {
             );
             let paths = command.affected_paths();
             assert!(paths.contains(&"repo".to_string()), "{script}: {paths:?}");
+        }
+    }
+
+    #[test]
+    fn git_clone_storage_format_options_consume_required_values() {
+        for option in ["ref-storage-format", "object-storage-format"] {
+            let separate = format!("--{option}");
+            let attached = format!("--{option}=files");
+            let resolved = git_resolve_long_option(Some("clone"), &separate).unwrap();
+            assert_eq!(resolved.option, option);
+            assert!(resolved.takes_value);
+            let attached = git_resolve_long_option(Some("clone"), &attached).unwrap();
+            assert_eq!(attached.option, option);
+            assert!(attached.takes_value);
+            assert_eq!(attached.inline_value, Some("files"));
+        }
+
+        let remote = "https://blocked.example:8443/project.git";
+        for option in ["ref-storage-format", "object-storage-format"] {
+            let separate = format!("--{option}");
+            let attached = format!("--{option}=files");
+            for raw in [
+                vec!["clone", separate.as_str(), "files", remote],
+                vec!["clone", attached.as_str(), remote],
+            ] {
+                assert_eq!(
+                    git_remote_operands(&args(&raw)),
+                    vec!["clone", remote],
+                    "{raw:?}"
+                );
+                let analysis = analyze_network(
+                    "git",
+                    &[],
+                    &[],
+                    &args(&raw),
+                    &[NetworkOperation::Send, NetworkOperation::Receive],
+                    None,
+                );
+                assert_eq!(
+                    analysis.domains,
+                    vec!["blocked.example".to_string()],
+                    "{raw:?}: {:?}",
+                    analysis.domains
+                );
+                assert_eq!(analysis.ports, vec![8443], "{raw:?}");
+                assert_eq!(analysis.targets, vec![remote.to_string()], "{raw:?}");
+                assert!(
+                    !analysis
+                        .targets
+                        .iter()
+                        .chain(analysis.domains.iter())
+                        .any(|value| value == "files"),
+                    "{raw:?}: {:?} / {:?}",
+                    analysis.targets,
+                    analysis.domains
+                );
+            }
+        }
+
+        for (script, expected_path) in [
+            (
+                "git clone --ref-storage-format files https://blocked.example:8443/project.git",
+                "project",
+            ),
+            (
+                "git clone --object-storage-format=files https://blocked.example:8443/project.git project.git",
+                "project.git",
+            ),
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.network_domains(),
+                vec!["blocked.example".to_string()],
+                "{script}"
+            );
+            assert_eq!(
+                command.network_targets(),
+                vec![remote.to_string()],
+                "{script}"
+            );
+            assert!(command.affected_ports().contains(&8443), "{script}");
+            let paths = command.affected_paths();
+            assert!(
+                !paths.iter().any(|path| path == "files"),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                paths.contains(&expected_path.to_string()),
+                "{script}: {paths:?}"
+            );
+        }
+
+        let bare =
+            "git clone --bare --ref-storage-format files https://blocked.example:8443/project.git";
+        let syntax = abalone_syntax::parse_script(bare, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(
+            command
+                .affected_paths()
+                .contains(&"project.git".to_string()),
+            "{bare}: {:?}",
+            command.affected_paths()
+        );
+        for negated in [
+            "git clone --no-bare --ref-storage-format files https://blocked.example:8443/project.git",
+            "git clone --recursive --no-recurse-submodules --object-storage-format files https://blocked.example:8443/project.git",
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(negated, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            let paths = command.affected_paths();
+            assert!(
+                paths.contains(&"project".to_string()),
+                "{negated}: {paths:?}"
+            );
+            assert!(
+                !paths.iter().any(|path| path == "files"),
+                "{negated}: {paths:?}"
+            );
         }
     }
 
