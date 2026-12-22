@@ -31,7 +31,7 @@ Tags are exposed in four places:
   a tag denylist for the delegated tool. Unrecognized BusyBox applets are treated as
   unmodeled external commands (`ExternalCommand` + `Unknown`, no delegated catalog
   tags), and `busybox --install ...` (including `env busybox --install ...`) preserves its installer
-  flags/destination while recording a write for the destination directory (`.` when omitted); `env busybox --install` retains `delegated_program = busybox`; a delegated applet argument named `--install` is not installer mode.
+  flags/destination while recording a write for the destination directory (`.` when omitted); `env busybox --install` and `env busybox <unknown>` retain `delegated_program = busybox`; installer mode makes `WriteFiles` primary and consumes only optional `-s` before the literal destination (including dash-prefixed directories); a delegated applet argument named `--install` is not installer mode.
   Unresolved `env -S`/ambiguous wrapper forms conservatively lower to `ArbitraryExec`
   and may not carry delegated tags; deny unknown/arbitrary-exec usage separately.
 - Commands outside the catalog have no tags and also emit `Effect::Unknown`

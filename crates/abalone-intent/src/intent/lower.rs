@@ -373,14 +373,24 @@ impl LowerCtx {
             } else {
                 entry.as_ref()
             };
-            let intents = classify_intents(
-                class_name,
-                &flags,
-                &positional_args,
-                &raw_args,
-                &redirects,
-                class_entry,
-            );
+            let intents = if let Some(targets) = wrapper_installer_targets.take() {
+                apply_redirect_intents(
+                    vec![IntentKind::WriteFiles {
+                        targets,
+                        append: false,
+                    }],
+                    &redirects,
+                )
+            } else {
+                classify_intents(
+                    class_name,
+                    &flags,
+                    &positional_args,
+                    &raw_args,
+                    &redirects,
+                    class_entry,
+                )
+            };
             (intents, family, flavor)
         };
         if let Some(runner) = wrapper_unresolved_runner {
@@ -400,13 +410,6 @@ impl LowerCtx {
             if program.contains('/') || !is_builtin_for_dialect(name, self.dialect) {
                 family = CoreutilFamily::External;
             }
-        }
-
-        if let Some(install_targets) = wrapper_installer_targets {
-            intents.push(IntentKind::WriteFiles {
-                targets: install_targets,
-                append: false,
-            });
         }
 
         let effects = effects_from_intents(

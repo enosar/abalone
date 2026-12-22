@@ -1,6 +1,6 @@
 # Top 250 External Commands & Utilities
 
-Catalog of **250** additional external CLI tools for `abalone` Layer 2 intent lowering, risk scoring, and primary-purpose command tags (`context.tags`; see [Command Tags](command-tags.md)). This list is **in addition to** the GNU coreutils (107), BSD coreutils (321), BusyBox applets (308), and shell built-ins (119 unique across `sh`/`bash`/`zsh`/`ash`) catalogs. It contains the first 250 entries of the former top-500 list: the complete Version Control, Networking, Containers, and Cloud Providers & Infrastructure as Code groups, plus the first 61 entries of the language toolchain group.
+Catalog of **250** additional external CLI tools for `abalone` Layer 2 intent lowering, risk scoring, and primary-purpose command tags (`context.tags`; see [Command Tags](command-tags.md)). This list is **in addition to** the GNU coreutils (107), BSD coreutils (321), BusyBox applets (309), and shell built-ins (119 unique across `sh`/`bash`/`zsh`/`ash`) catalogs. It contains the first 250 entries of the former top-500 list: the complete Version Control, Networking, Containers, and Cloud Providers & Infrastructure as Code groups, plus the first 61 entries of the language toolchain group.
 
 ## Version Control & Code Hosting (19)
 

@@ -656,7 +656,7 @@ fn environment_flavor_hints_select_catalog_flavor_and_reach_cedar_context() {
 fn catalog_inventories_cover_coreutils_busybox_builtins_and_top250() {
     assert_eq!(GNU_COREUTILS.len(), 107);
     assert_eq!(BSD_COREUTILS.len(), 321);
-    assert_eq!(BUSYBOX_APPLETS.len(), 308);
+    assert_eq!(BUSYBOX_APPLETS.len(), 309);
     assert_eq!(SHELL_BUILTINS.len(), 119);
     assert_eq!(TOP_250_COMMANDS.len(), 250);
 
@@ -962,6 +962,14 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
     assert!(busybox_base64.intents[0]
         .tags()
         .contains(CommandTag::Encoding));
+    let busybox_base32 = lower("busybox base32 file.bin", ShellDialect::Sh);
+    assert_eq!(
+        busybox_base32.intents[0].delegated_program.as_deref(),
+        Some("base32")
+    );
+    assert!(busybox_base32.intents[0]
+        .tags()
+        .contains(CommandTag::Encoding));
 
     let nested_wrapper = lower("env busybox uuencode file.bin", ShellDialect::Sh);
     assert_eq!(
@@ -986,6 +994,16 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
         .contains(CommandTag::Encoding));
 
     // Unknown BusyBox applets do not inherit modeled catalog behavior for the same name.
+    let unknown_nested = lower("env busybox git status", ShellDialect::Sh);
+    assert_eq!(
+        unknown_nested.intents[0].delegated_program.as_deref(),
+        Some("busybox")
+    );
+    assert!(unknown_nested.intents[0].has_unknown());
+    assert!(!unknown_nested.intents[0]
+        .tags()
+        .contains(CommandTag::VersionControl));
+
     let unknown_git = lower("busybox git status", ShellDialect::Sh);
     assert!(unknown_git.intents[0].has_unknown());
     assert!(!unknown_git.intents[0]
@@ -1034,6 +1052,7 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
     // Installer mode preserves the original flags/destination and models its write.
     let installer = lower("busybox --install -s /tmp/install", ShellDialect::Sh);
     assert_eq!(installer.intents[0].delegated_program, None);
+    assert_eq!(installer.intents[0].primary_intent_name(), "write_files");
     assert!(installer.intents[0]
         .flags
         .contains(&"--install".to_string()));
@@ -1046,6 +1065,10 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
         .contains(&"/tmp/install".to_string()));
 
     let installer_default = lower("busybox --install -s", ShellDialect::Sh);
+    assert_eq!(
+        installer_default.intents[0].primary_intent_name(),
+        "write_files"
+    );
     assert!(installer_default.intents[0].has_file_write());
     assert!(installer_default.intents[0].has_unknown());
     assert!(installer_default.intents[0]
@@ -1056,6 +1079,10 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
     assert_eq!(
         env_installer.intents[0].delegated_program.as_deref(),
         Some("busybox")
+    );
+    assert_eq!(
+        env_installer.intents[0].primary_intent_name(),
+        "write_files"
     );
     assert!(!env_installer.intents[0]
         .intents
@@ -1068,6 +1095,12 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
     assert!(env_installer.intents[0]
         .flags
         .contains(&"--install".to_string()));
+
+    let dash_installer = lower("busybox --install -tools", ShellDialect::Sh);
+    assert!(dash_installer.intents[0].has_file_write());
+    assert!(dash_installer.intents[0]
+        .affected_paths()
+        .contains(&"-tools".to_string()));
 
     let delegated_install_flag = lower("busybox echo --install /tmp/install", ShellDialect::Sh);
     assert_eq!(

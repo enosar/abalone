@@ -171,19 +171,11 @@ pub(super) fn busybox_install_targets(raw_args: &[String]) -> Option<Vec<String>
         }
     }
     let mut i = index + 1;
-    while i < raw_args.len() {
-        let arg = &raw_args[i];
-        if arg == "--" {
-            if let Some(directory) = raw_args.get(i + 1).filter(|arg| !arg.is_empty()) {
-                return Some(vec![(*directory).clone()]);
-            }
-            break;
-        }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return Some(vec![arg.clone()]);
+    if raw_args.get(i).is_some_and(|arg| arg == "-s") {
+        i += 1;
+    }
+    if let Some(directory) = raw_args.get(i) {
+        return Some(vec![directory.clone()]);
     }
     Some(vec![".".to_string()])
 }
@@ -307,7 +299,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     if !resolved {
         return None;
     }
-    let delegated_program = (unknown_applet.is_none()
+    let delegated_program = ((unknown_applet.is_none() || programs.len() > 1)
         && (installer_targets.is_none() || programs.len() > 1))
         .then_some(current_name);
     Some(WrapperResolution {
