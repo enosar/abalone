@@ -17,3 +17,23 @@ pub use intent::{
 };
 pub use network::classify_network_target;
 pub use vocab::{EnvironmentFlavor, IntentHints, IntentVerb, NetworkOperation, NetworkTargetKind};
+
+/// Maximum characters of a program label repeated in human-readable reports.
+const DISPLAY_PROGRAM_MAX_CHARS: usize = 128;
+
+/// Bound a program label when it is embedded repeatedly in generated actions
+/// or risk factors. Structured command fields retain the full program name.
+#[must_use]
+pub fn display_program_label(program: &str) -> std::borrow::Cow<'_, str> {
+    if program.chars().count() <= DISPLAY_PROGRAM_MAX_CHARS {
+        return std::borrow::Cow::Borrowed(program);
+    }
+    let mut end = 0;
+    for (seen, (index, ch)) in program.char_indices().enumerate() {
+        if seen == DISPLAY_PROGRAM_MAX_CHARS {
+            break;
+        }
+        end = index + ch.len_utf8();
+    }
+    std::borrow::Cow::Owned(format!("{}…", &program[..end]))
+}

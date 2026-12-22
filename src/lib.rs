@@ -210,8 +210,9 @@ impl Abalone {
 
         for intent in &intent_ir.intents {
             let actions = intent.describe_actions();
+            let program_label = abalone_intent::display_program_label(&intent.program);
             for a in &actions {
-                all_actions.push(format!("{}: {}", intent.program, a));
+                all_actions.push(format!("{program_label}: {a}"));
             }
             let violation = self
                 .validator

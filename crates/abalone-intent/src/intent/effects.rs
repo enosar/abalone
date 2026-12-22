@@ -198,6 +198,32 @@ impl Effect {
 /// Split a network URL into its scheme and the authority/path remainder,
 /// normalizing curl's accepted one- and three-slash separators to the
 /// canonical `scheme://` form. Returns `None` for non-URL inputs.
+/// Find the URL scheme colon while skipping colons inside `{{...}}`
+/// placeholders, so a template transform such as `{{S:trim}}` is not mistaken
+/// for the scheme separator.
+fn url_scheme_colon(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    let mut depth = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{') {
+            depth += 1;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b'}' && bytes.get(index + 1) == Some(&b'}') && depth > 0 {
+            depth -= 1;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b':' && depth == 0 {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
 fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
     if let Some((scheme, rest)) = crate::network::split_url_scheme(raw) {
         if !scheme.eq_ignore_ascii_case("file") && rest.starts_with('/') {
@@ -214,7 +240,7 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
     // recognize because it has no `://`. An unresolved scheme template
     // (`http{{S}}://...`) is URL-like too; sanitize it so userinfo cannot leak
     // through an explicit output filename.
-    let colon = raw.find(':')?;
+    let colon = url_scheme_colon(raw)?;
     let scheme = &raw[..colon];
     let template_scheme = scheme.contains("{{") || scheme.contains("}}");
     let mut chars = scheme.chars();
@@ -279,10 +305,7 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
 }
 
 pub(super) fn sanitize_file_target(raw: &str) -> String {
-    if crate::network::has_url_scheme(raw)
-        || raw.contains("://")
-        || (raw.contains(":/") && raw.contains("{{"))
-    {
+    if split_sanitized_url(raw).is_some() || raw.contains("://") {
         sanitize_network_target(raw)
     } else {
         raw.to_string()

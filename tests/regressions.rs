@@ -7085,3 +7085,60 @@ fn review44_expanded_assignment_range_and_explicit_filename_credentials() {
         );
     }
 }
+
+#[test]
+fn review46_template_scheme_credentials_and_bounded_reports() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+
+    // Explicit output filenames with unresolved scheme transforms or ordinary
+    // single-slash URL forms must redact credentials in both action APIs.
+    for script in [
+        "curl --variable '%S=s' -o 'http{{S:trim}}://alice:SECRET@example.org/' https://example.org/",
+        "curl --variable '%S=s' -o 'http{{S:trim}}:/alice:SECRET@example.org/' https://example.org/",
+        "curl -o 'https:/alice:SECRET@example.org/' https://example.org/",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        for effect in &cmd.effects {
+            let description = effect.describe();
+            assert!(!description.contains("SECRET") && !description.contains("alice"), "{script}: {description}");
+        }
+        let eval = engine.evaluate(script, ShellDialect::Sh).unwrap();
+        for action in &eval.all_actions {
+            assert!(!action.contains("SECRET") && !action.contains("alice"), "{script}: {action}");
+        }
+    }
+
+    // Repeated program labels in actions and risk factors stay bounded while
+    // structured program/effect fields keep full evidence.
+    let long_program = "p".repeat(8192);
+    let redirects: String = (0..300).map(|i| format!(" > f{i}")).collect();
+    let script = format!("{long_program}{redirects}");
+    let eval = engine.evaluate(&script, ShellDialect::Sh).unwrap();
+    assert_eq!(eval.intent_ir.intents[0].program.len(), 8192);
+    assert_eq!(eval.commands[0].program.len(), 8192);
+    assert_eq!(eval.intent_ir.intents[0].affected_paths().len(), 300);
+    let action_bytes: usize = eval.all_actions.iter().map(String::len).sum();
+    assert!(action_bytes < 300_000, "all_actions bytes {action_bytes}");
+    let risk_bytes: usize = eval
+        .commands
+        .iter()
+        .flat_map(|command| {
+            // Risk factors are evaluated once for the whole program; all_actions
+            // already carries the repeated action labels.
+            command.actions.iter().map(String::len)
+        })
+        .sum();
+    assert!(risk_bytes < 300_000, "command action bytes {risk_bytes}");
+
+    // Repeated dangerous flags with a long program bound risk reasons too.
+    let flag_script = format!("{long_program} {} file0", "-f ".repeat(300));
+    let risk = engine.score(&flag_script, ShellDialect::Sh).unwrap();
+    let risk_bytes: usize = risk.factors.iter().map(|factor| factor.reason.len()).sum();
+    assert!(risk_bytes < 300_000, "risk factor bytes {risk_bytes}");
+    assert!(risk.factors.len() > 100);
+    assert!(risk.score() <= 99);
+}

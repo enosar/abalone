@@ -173,10 +173,15 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
     };
     let mut risk = u16::from(profile.base_risk);
 
+    let program_name = abalone_intent::display_program_label(&intent.program);
     let program_label = if intent.delegated_program.is_some() {
-        format!("{} -> {scoring_program}", intent.program)
+        format!(
+            "{} -> {}",
+            program_name,
+            abalone_intent::display_program_label(scoring_program)
+        )
     } else {
-        intent.program.clone()
+        program_name.to_string()
     };
     factors.push(RiskFactor {
         category: "command".to_string(),
@@ -202,7 +207,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
                     factors.push(RiskFactor {
                         category: "flag".to_string(),
                         points: 15,
-                        reason: format!("recursive deletion in `{}`", intent.program),
+                        reason: format!("recursive deletion in `{program_name}`"),
                     });
                 }
                 if *force {
@@ -210,7 +215,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
                     factors.push(RiskFactor {
                         category: "flag".to_string(),
                         points: 10,
-                        reason: format!("forced deletion in `{}`", intent.program),
+                        reason: format!("forced deletion in `{program_name}`"),
                     });
                 }
                 delete_escalated = true;
@@ -229,7 +234,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
                 factors.push(RiskFactor {
                     category: "privilege".to_string(),
                     points: 10,
-                    reason: format!("privilege escalation via `{}`", intent.program),
+                    reason: format!("privilege escalation via `{program_name}`"),
                 });
                 privilege_escalated = true;
             }
@@ -244,7 +249,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
             factors.push(RiskFactor {
                 category: "dangerous_flag".to_string(),
                 points: 8,
-                reason: format!("sensitive flag `{flag}` on `{}`", intent.program),
+                reason: format!("sensitive flag `{flag}` on `{program_name}`"),
             });
         }
     }
@@ -264,7 +269,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
         factors.push(RiskFactor {
             category: "command_substitution".to_string(),
             points: 25,
-            reason: format!("command substitution in `{}`", intent.program),
+            reason: format!("command substitution in `{program_name}`"),
         });
     }
 
@@ -274,7 +279,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
         factors.push(RiskFactor {
             category: "network".to_string(),
             points: 10,
-            reason: format!("network activity on `{}`", intent.program),
+            reason: format!("network activity on `{program_name}`"),
         });
     }
 
@@ -283,7 +288,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
         factors.push(RiskFactor {
             category: "port_bind".to_string(),
             points: 15,
-            reason: format!("binds network port(s) on `{}`", intent.program),
+            reason: format!("binds network port(s) on `{program_name}`"),
         });
     }
 
@@ -293,7 +298,7 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
         factors.push(RiskFactor {
             category: "redirect_write".to_string(),
             points: 12,
-            reason: format!("file write redirection on `{}`", intent.program),
+            reason: format!("file write redirection on `{program_name}`"),
         });
     }
 
