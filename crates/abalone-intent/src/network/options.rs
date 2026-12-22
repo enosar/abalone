@@ -2848,7 +2848,7 @@ fn split_resolve_fields(spec: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
-pub(super) fn parse_curl_resolve(spec: &str) -> Option<(String, u16, Vec<String>)> {
+pub(super) fn parse_curl_resolve(spec: &str) -> Option<(Option<String>, u16, Vec<String>)> {
     let spec = spec.trim();
     if spec.is_empty() {
         return None;
@@ -2856,9 +2856,13 @@ pub(super) fn parse_curl_resolve(spec: &str) -> Option<(String, u16, Vec<String>
     let (host, port, raw_addresses) = split_resolve_fields(spec)?;
     let host = host.trim();
     let host = host.strip_prefix('+').unwrap_or(host);
-    if host.is_empty() || super::targets::classify_host(host).is_none() {
+    let host = if host == "*" {
+        None
+    } else if super::targets::classify_host(host).is_some() {
+        Some(host.to_string())
+    } else {
         return None;
-    }
+    };
     let port = port.trim().parse::<u16>().ok()?;
     let mut addresses = Vec::new();
     for raw in split_resolve_addresses(raw_addresses) {
@@ -2872,7 +2876,7 @@ pub(super) fn parse_curl_resolve(spec: &str) -> Option<(String, u16, Vec<String>
     if addresses.is_empty() {
         return None;
     }
-    Some((host.to_string(), port, addresses))
+    Some((host, port, addresses))
 }
 
 pub(super) fn parse_curl_connect_to(spec: &str) -> Option<(Option<String>, Option<u16>)> {
@@ -4875,7 +4879,7 @@ mod tests {
         assert_eq!(specs.len(), 2);
         let (host, port, addresses) =
             parse_curl_resolve(&specs[0]).expect("recovered resolve spec");
-        assert_eq!(host, "unknown.invalid");
+        assert_eq!(host.as_deref(), Some("unknown.invalid"));
         assert_eq!(port, 443);
         assert_eq!(addresses.len(), 4000);
         assert_eq!(addresses[0], "10.0.0.1");
@@ -4906,7 +4910,7 @@ mod tests {
         let specs = curl_resolve_specs(&overflow, &source);
         assert_eq!(specs.len(), 2);
         let (host, port, addresses) = parse_curl_resolve(&specs[0]).expect("bounded fallback spec");
-        assert_eq!(host, "front.example");
+        assert_eq!(host.as_deref(), Some("front.example"));
         assert_eq!(port, 8443);
         assert!(!addresses.is_empty());
         assert!(

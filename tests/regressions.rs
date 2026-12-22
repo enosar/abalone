@@ -7348,3 +7348,68 @@ fn review48_drive_relocation_transient_resolve_and_budget_scale() {
         "retained bytes {retained_bytes}"
     );
 }
+
+#[test]
+fn review49_nested_url_redaction_and_wildcard_resolver_ip() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.ip_addresses.contains("192.0.2.7") };
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+
+    for script in [
+        "curl --output-dir downloads -o 'https:/example.org/report?token=MARKER' https://example.org/",
+        "curl -o 'https://alice:SECRET@files.example/https://bob:OTHER@mirror.example/report' https://example.org/",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        for effect in &cmd.effects {
+            let description = effect.describe();
+            for token in ["SECRET", "alice", "OTHER", "bob", "MARKER"] {
+                assert!(!description.contains(token), "{script}: {description}");
+            }
+        }
+        let eval = engine.evaluate(script, ShellDialect::Sh).unwrap();
+        for action in &eval.all_actions {
+            for token in ["SECRET", "alice", "OTHER", "bob", "MARKER"] {
+                assert!(!action.contains(token), "{script}: {action}");
+            }
+        }
+    }
+    let nested_actions = engine
+        .evaluate(
+            "curl -o 'https://alice:SECRET@files.example/https://bob:OTHER@mirror.example/report' https://example.org/",
+            ShellDialect::Sh,
+        )
+        .unwrap();
+    assert!(nested_actions
+        .all_actions
+        .iter()
+        .any(|action| action.contains("files.example") && action.contains("mirror.example")));
+
+    for script in [
+        "curl --resolve '*:443:192.0.2.7' https://example.org",
+        "curl --resolve '+*:8443:192.0.2.7' https://example.org",
+        "curl --expand-resolve '*:443:192.0.2.7' https://example.org",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"example.org".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            !domains.iter().any(|domain| domain == "*"),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            cmd.network_ip_addresses()
+                .contains(&"192.0.2.7".to_string()),
+            "{script}"
+        );
+        let result = engine.check(script, ShellDialect::Sh).unwrap();
+        assert!(!result.allowed, "{script} must expose mapped IP to policy");
+    }
+}

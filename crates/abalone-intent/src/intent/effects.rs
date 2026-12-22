@@ -310,86 +310,138 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
     without_query.to_string()
 }
 
-fn embedded_scheme_is_valid(scheme: &str) -> bool {
-    if scheme.is_empty() {
-        return false;
-    }
-    if scheme.contains("{{") || scheme.contains("}}") {
-        return true;
-    }
-    let mut chars = scheme.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
-}
-
-fn sanitize_embedded_url_target(raw: &str) -> Option<String> {
-    if !raw.contains('@') {
-        return None;
-    }
+fn skip_placeholder(raw: &str, start: usize) -> Option<usize> {
     let bytes = raw.as_bytes();
-    let mut index = 0usize;
-    let mut last_slash = None;
-    let mut placeholder_depth = 0usize;
+    let mut index = start;
+    let mut depth = 0usize;
     while index < bytes.len() {
         if bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{') {
-            placeholder_depth += 1;
+            depth += 1;
             index += 2;
             continue;
         }
-        if bytes[index] == b'}' && bytes.get(index + 1) == Some(&b'}') && placeholder_depth > 0 {
-            placeholder_depth -= 1;
+        if bytes[index] == b'}' && bytes.get(index + 1) == Some(&b'}') && depth > 0 {
+            depth -= 1;
             index += 2;
-            continue;
-        }
-        if placeholder_depth > 0 {
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b'/' {
-            last_slash = Some(index);
-            index += 1;
-            continue;
-        }
-        if bytes[index] == b':' && bytes.get(index + 1) == Some(&b'/') {
-            if let Some(slash) = last_slash {
-                let scheme_start = slash + 1;
-                let scheme = &raw[scheme_start..index];
-                if embedded_scheme_is_valid(scheme) {
-                    let mut rest_start = index + 1;
-                    while bytes.get(rest_start) == Some(&b'/') {
-                        rest_start += 1;
-                    }
-                    let mut authority_end = rest_start;
-                    while authority_end < bytes.len()
-                        && !matches!(bytes[authority_end], b'/' | b'?' | b'#')
-                    {
-                        authority_end += 1;
-                    }
-                    if raw[rest_start..authority_end].contains('@') {
-                        let suffix = &raw[scheme_start..];
-                        let sanitized = sanitize_network_target(suffix);
-                        if sanitized != suffix {
-                            return Some(format!("{}{}", &raw[..scheme_start], sanitized));
-                        }
-                    }
-                    index = authority_end;
-                    continue;
-                }
+            if depth == 0 {
+                return Some(index);
             }
+            continue;
         }
         index += 1;
     }
     None
 }
 
+/// Recognize a URL-like scheme at `start`, returning the scheme colon index and
+/// the first authority byte after one-to-three slash separators. `file` schemes
+/// and one-character ordinary schemes (Windows drive prefixes) are excluded.
+fn embedded_url_start(raw: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+    let mut index = start;
+    let mut has_placeholder = false;
+    let mut seen_alpha = false;
+    let mut ordinary_len = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'{' && bytes.get(index + 1) == Some(&b'{') {
+            index = skip_placeholder(raw, index)?;
+            has_placeholder = true;
+            continue;
+        }
+        if byte == b':' {
+            break;
+        }
+        if !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
+            return None;
+        }
+        if !seen_alpha {
+            if !byte.is_ascii_alphabetic() {
+                return None;
+            }
+            seen_alpha = true;
+        }
+        ordinary_len += 1;
+        index += 1;
+    }
+    if index >= bytes.len() || index == start {
+        return None;
+    }
+    let scheme = &raw[start..index];
+    if !has_placeholder && ordinary_len == 1 {
+        return None;
+    }
+    if !has_placeholder && scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let mut rest_start = index + 1;
+    let mut slashes = 0usize;
+    while rest_start < bytes.len() && bytes[rest_start] == b'/' && slashes < 4 {
+        slashes += 1;
+        rest_start += 1;
+    }
+    if !(1..=3).contains(&slashes) || rest_start >= bytes.len() {
+        return None;
+    }
+    Some((index, rest_start))
+}
+
+/// Sanitize URL-like components in a human-readable file target in one linear
+/// pass. Structured targets are unchanged; only display strings use this.
 pub(super) fn sanitize_file_target(raw: &str) -> String {
-    if let Some(sanitized) = sanitize_embedded_url_target(raw) {
-        sanitized
-    } else if split_sanitized_url(raw).is_some() || raw.contains("://") {
-        sanitize_network_target(raw)
+    let bytes = raw.as_bytes();
+    let mut output: Option<String> = None;
+    let mut last_copy = 0usize;
+    let mut index = 0usize;
+    let mut at_boundary = true;
+    let mut saw_url = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if saw_url && (byte == b'?' || byte == b'#') {
+            if let Some(buffer) = output.as_mut() {
+                buffer.push_str(&raw[last_copy..index]);
+            }
+            return output.unwrap_or_else(|| raw[..index].to_string());
+        }
+        if at_boundary {
+            if let Some((colon, rest_start)) = embedded_url_start(raw, index) {
+                let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
+                buffer.push_str(&raw[last_copy..index]);
+                let scheme = &raw[index..colon];
+                let mut authority_end = rest_start;
+                while authority_end < bytes.len()
+                    && !matches!(bytes[authority_end], b'/' | b'?' | b'#')
+                {
+                    authority_end += 1;
+                }
+                let authority = &raw[rest_start..authority_end];
+                let host = authority
+                    .rsplit_once('@')
+                    .map_or(authority, |(_, host)| host);
+                buffer.push_str(scheme);
+                buffer.push_str("://");
+                buffer.push_str(host);
+                last_copy = authority_end;
+                index = authority_end;
+                saw_url = true;
+                at_boundary = false;
+                continue;
+            }
+        }
+        if byte == b'{' && bytes.get(index + 1) == Some(&b'{') {
+            index = skip_placeholder(raw, index).unwrap_or(bytes.len());
+            at_boundary = false;
+            continue;
+        }
+        at_boundary = byte == b'/';
+        index += 1;
+    }
+    if let Some(mut buffer) = output {
+        buffer.push_str(&raw[last_copy..]);
+        buffer
     } else {
         raw.to_string()
     }
@@ -1173,5 +1225,25 @@ mod tests {
                 "{script}: {targets:?}"
             );
         }
+    }
+
+    #[test]
+    fn file_target_sanitizer_keeps_local_at_names_and_scales_linearly() {
+        let mut raw = String::new();
+        for index in 0..20_000 {
+            raw.push_str(&format!("file:///name{index}@local/"));
+        }
+        assert_eq!(sanitize_file_target(&raw), raw);
+
+        let relocated = "downloads/https:/example.org/report?token=MARKER";
+        let sanitized = sanitize_file_target(relocated);
+        assert_eq!(sanitized, "downloads/https://example.org/report");
+
+        let nested = "https://alice:SECRET@files.example/https://bob:OTHER@mirror.example/report";
+        let sanitized = sanitize_file_target(nested);
+        assert_eq!(
+            sanitized,
+            "https://files.example/https://mirror.example/report"
+        );
     }
 }
