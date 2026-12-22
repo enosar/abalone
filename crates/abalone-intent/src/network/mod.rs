@@ -528,15 +528,36 @@ pub(crate) fn git_global_option_arity(arg: &str) -> Option<bool> {
     Some(false)
 }
 
+fn git_has_positional_repository(subcommand: &str, positionals: &[(usize, String)]) -> bool {
+    let values: Vec<&str> = positionals
+        .iter()
+        .map(|(_, value)| value.as_str())
+        .collect();
+    match subcommand {
+        "clone" | "fetch" | "pull" | "push" | "ls-remote" => !positionals.is_empty(),
+        "submodule" if values.first().copied() == Some("add") => positionals.get(1).is_some(),
+        "remote" if matches!(values.first().copied(), Some("add" | "set-url")) => {
+            positionals.get(2).is_some()
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
     let subcommand = git_subcommand(raw_args);
-    let mut operands = Vec::new();
+    let mut operands: Vec<(usize, String)> = Vec::new();
+    let mut positionals: Vec<(usize, String)> = Vec::new();
+    let mut repo_fallbacks: Vec<(usize, String)> = Vec::new();
     let mut i = 0;
     let mut seen_subcommand = false;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         if arg == "--" {
-            operands.extend(raw_args[i + 1..].iter().cloned());
+            for (offset, value) in raw_args[i + 1..].iter().enumerate() {
+                let index = i + 1 + offset;
+                operands.push((index, value.clone()));
+                positionals.push((index, value.clone()));
+            }
             break;
         }
         if !seen_subcommand {
@@ -545,7 +566,7 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
                 continue;
             }
             seen_subcommand = true;
-            operands.push(arg.clone());
+            operands.push((i, arg.clone()));
             i += 1;
             continue;
         }
@@ -557,7 +578,11 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
                 };
                 if let Some(value) = value {
                     if !value.is_empty() {
-                        operands.push(value);
+                        if option.option == "repo" {
+                            repo_fallbacks.push((i, value));
+                        } else {
+                            operands.push((i, value));
+                        }
                     }
                 }
                 i += consumed;
@@ -587,10 +612,15 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
             i += if consumes_next { 2 } else { 1 };
             continue;
         }
-        operands.push(arg.clone());
+        operands.push((i, arg.clone()));
+        positionals.push((i, arg.clone()));
         i += 1;
     }
-    operands
+    if !git_has_positional_repository(subcommand.as_deref().unwrap_or_default(), &positionals) {
+        operands.extend(repo_fallbacks);
+    }
+    operands.sort_by_key(|(index, _)| *index);
+    operands.into_iter().map(|(_, value)| value).collect()
 }
 
 fn looks_explicit_remote(arg: &str) -> bool {
@@ -608,6 +638,7 @@ fn git_source_operands(raw_args: &[String]) -> Vec<String> {
     let subcommand = git_subcommand(raw_args).unwrap_or_default();
     let mut sources: Vec<(usize, String)> = Vec::new();
     let mut positionals: Vec<(usize, String)> = Vec::new();
+    let mut repo_fallbacks: Vec<(usize, String)> = Vec::new();
     let mut i = 0;
     let mut seen_subcommand = false;
     while i < raw_args.len() {
@@ -669,7 +700,11 @@ fn git_source_operands(raw_args: &[String]) -> Vec<String> {
                 };
                 if let Some(value) = value {
                     if !value.is_empty() {
-                        sources.push((i, value));
+                        if option.option == "repo" {
+                            repo_fallbacks.push((i, value));
+                        } else {
+                            sources.push((i, value));
+                        }
                     }
                 }
                 i += consumed;
@@ -736,6 +771,9 @@ fn git_source_operands(raw_args: &[String]) -> Vec<String> {
                 }
             }
         }
+    }
+    if !git_has_positional_repository(&subcommand, &positionals) {
+        sources.extend(repo_fallbacks);
     }
     sources.sort_by_key(|(index, _)| *index);
     sources.into_iter().map(|(_, value)| value).collect()
@@ -1979,6 +2017,114 @@ mod tests {
             .targets
             .iter()
             .any(|target| target.contains("example:8443")));
+    }
+
+    #[test]
+    fn git_push_positional_repository_takes_precedence_over_repo_option() {
+        let unused = "https://unused.example:8443/r";
+        let active = "https://active.example/r";
+        for raw in [
+            args(&[
+                "push",
+                "--repo=https://unused.example:8443/r",
+                active,
+                "main",
+            ]),
+            args(&["push", "--repo", unused, active, "main"]),
+        ] {
+            assert_eq!(
+                git_remote_operands(&raw),
+                vec!["push".to_string(), active.to_string(), "main".to_string()],
+                "{raw:?}"
+            );
+            assert_eq!(git_source_operands(&raw), vec![active.to_string()]);
+
+            let analysis = analyze_network(
+                "git",
+                &[],
+                &[],
+                &raw,
+                &[NetworkOperation::Send, NetworkOperation::Receive],
+                None,
+            );
+            assert_eq!(analysis.domains, vec!["active.example".to_string()]);
+            assert_eq!(analysis.ports, vec![443]);
+            assert_eq!(analysis.targets, vec![active.to_string()]);
+            assert!(!analysis.ports.contains(&8443));
+            assert!(!analysis
+                .targets
+                .iter()
+                .chain(analysis.domains.iter())
+                .any(|value| value.contains("unused.example")));
+        }
+
+        for raw in [
+            args(&["push", "--repo=https://only.example:8443/r"]),
+            args(&["push", "--repo", "https://only.example:8443/r"]),
+        ] {
+            assert_eq!(
+                git_remote_operands(&raw),
+                vec![
+                    "push".to_string(),
+                    "https://only.example:8443/r".to_string()
+                ],
+                "{raw:?}"
+            );
+            assert_eq!(
+                git_source_operands(&raw),
+                vec!["https://only.example:8443/r".to_string()]
+            );
+            let analysis = analyze_network(
+                "git",
+                &[],
+                &[],
+                &raw,
+                &[NetworkOperation::Send, NetworkOperation::Receive],
+                None,
+            );
+            assert_eq!(analysis.domains, vec!["only.example".to_string()]);
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(analysis
+                .targets
+                .contains(&"https://only.example:8443/r".to_string()));
+        }
+
+        let bundle = "https://bundle.example:8443/base.bundle";
+        let allowed = "https://allowed.example/repo.git";
+        let raw = args(&["clone", "--bundle-uri", bundle, allowed]);
+        assert_eq!(git_remote_operands(&raw), vec!["clone", bundle, allowed]);
+        assert_eq!(git_source_operands(&raw), vec![bundle, allowed]);
+        let analysis = analyze_network(
+            "git",
+            &[],
+            &[],
+            &raw,
+            &[NetworkOperation::Send, NetworkOperation::Receive],
+            None,
+        );
+        assert!(analysis.domains.contains(&"bundle.example".to_string()));
+        assert!(analysis.domains.contains(&"allowed.example".to_string()));
+        assert!(analysis.ports.contains(&8443));
+        assert!(analysis.ports.contains(&443));
+        assert!(analysis.targets.contains(&bundle.to_string()));
+        assert!(analysis.targets.contains(&allowed.to_string()));
+
+        let script = "git push --repo=https://unused.example:8443/r https://active.example/r main";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert_eq!(
+            command.network_domains(),
+            vec!["active.example".to_string()],
+            "{script}"
+        );
+        assert!(command.affected_ports().contains(&443));
+        assert!(!command.affected_ports().contains(&8443));
     }
 
     #[test]

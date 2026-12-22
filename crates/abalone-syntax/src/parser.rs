@@ -2478,11 +2478,9 @@ fn read_paren_sub(
                     charge_parse_work(1)?;
                     j += 1;
                 }
-                if j < bytes.len() {
-                    charge_parse_work(1)?;
-                    j += 1;
-                }
                 at_word_start = true;
+                // Leave the terminating newline unconsumed so the main
+                // newline transition drains any pending here-documents.
                 continue;
             }
             b'\'' => {
@@ -6264,6 +6262,74 @@ mod tests {
         assert_eq!(
             redirect.here_doc_body.as_deref(),
             Some("${\n$(touch marker)\n)\n")
+        );
+        assert_eq!(
+            collect_commands(inner),
+            vec![
+                vec!["cat".to_string()],
+                vec!["echo".to_string(), "nested".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn heredoc_inside_command_substitution_with_trailing_comment() {
+        // A comment after the here-document delimiter must not consume the
+        // newline that starts the body, or the pending document is skipped at
+        // the wrong offset and reported as unterminated.
+        let script = "echo \"$(cat <<'END' # note\nEND\n)\"\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("commented heredoc should parse: {err}"));
+        let command = first_command(&program);
+        let IrWordPart::DoubleQuoted(parts) = &command.args[0].parts[0] else {
+            panic!("expected double-quoted word: {:?}", command.args[0].parts);
+        };
+        let IrWordPart::CommandSub(inner) = &parts[0] else {
+            panic!("expected command substitution: {parts:?}");
+        };
+        let redirect = first_redirect_of(inner);
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "END");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+        assert_eq!(collect_commands(inner), vec![vec!["cat".to_string()]]);
+
+        // Empty body with trailing commands after the delimiter line.
+        let script = "echo \"$(cat <<'END' # note\nEND\necho nested\n)\"\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("commented empty heredoc should parse: {err}"));
+        let command = first_command(&program);
+        let IrWordPart::DoubleQuoted(parts) = &command.args[0].parts[0] else {
+            panic!("expected double-quoted word: {:?}", command.args[0].parts);
+        };
+        let IrWordPart::CommandSub(inner) = &parts[0] else {
+            panic!("expected command substitution: {parts:?}");
+        };
+        let redirect = first_redirect_of(inner);
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+        assert_eq!(
+            collect_commands(inner),
+            vec![
+                vec!["cat".to_string()],
+                vec!["echo".to_string(), "nested".to_string()],
+            ]
+        );
+
+        // Literal parentheses and commands in the body cannot close the
+        // enclosing substitution or become inner commands.
+        let script = "echo \"$(cat <<'END' # note\n)\n(\n$(touch marker)\nEND\necho nested\n)\"\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("parenthesized commented heredoc should parse: {err}"));
+        let command = first_command(&program);
+        let IrWordPart::DoubleQuoted(parts) = &command.args[0].parts[0] else {
+            panic!("expected double-quoted word: {:?}", command.args[0].parts);
+        };
+        let IrWordPart::CommandSub(inner) = &parts[0] else {
+            panic!("expected command substitution: {parts:?}");
+        };
+        let redirect = first_redirect_of(inner);
+        assert_eq!(
+            redirect.here_doc_body.as_deref(),
+            Some(")\n(\n$(touch marker)\n")
         );
         assert_eq!(
             collect_commands(inner),

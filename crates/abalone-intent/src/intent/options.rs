@@ -472,15 +472,20 @@ impl CurlVariables {
                 break;
             };
             let expression = &after_open[..close];
-            let (lookup, trim) = match expression.split_once(':') {
-                Some((name, "trim")) => (Some(name), true),
-                Some(_) => (None, false),
-                None => (Some(expression), false),
+            let resolved = match expression.split_once(':') {
+                Some((name, transforms)) if curl_variable_transforms_are_trims(transforms) => {
+                    self.values.get(name).map(|source| (source, true))
+                }
+                Some(_) => None,
+                None => self.values.get(expression).map(|source| (source, false)),
             };
-            if let Some(source) = lookup.and_then(|name| self.values.get(name)) {
+            if let Some((source, trim)) = resolved {
                 if !self.charge_work(source.len()) {
                     return Self::overflow();
                 }
+                // `trim` is idempotent, so a supported chain of `trim`
+                // transformations composes to a single trim without rescanning
+                // the source for every chain segment.
                 let value = if trim { source.trim() } else { source.as_str() };
                 if !self.append_expansion(&mut out, value) {
                     return Self::overflow();
@@ -953,86 +958,6 @@ fn push_curl_form_reads(value: &str, reads: &mut Vec<String>) {
     }
 }
 
-fn curl_form_header_unresolved_may_read(raw_value: &str) -> bool {
-    let raw_value = raw_value.trim();
-    raw_value.starts_with('@') || raw_value.starts_with('<') || raw_value.starts_with("{{")
-}
-
-fn curl_form_unresolved_may_read(value: &str) -> bool {
-    let Some((_, content)) = value.split_once('=') else {
-        return true;
-    };
-    let start = curl_form_skip_blanks(content, 0);
-    if start >= content.len() {
-        return false;
-    }
-    let first = &content[start..];
-    if first.starts_with('@') || first.starts_with('<') || first.starts_with("{{") {
-        return true;
-    }
-    let primary = curl_form_word(content, start, None);
-    let mut pos = primary.end;
-    loop {
-        if !content[pos..].starts_with(';') {
-            return false;
-        }
-        pos += 1;
-        pos = curl_form_skip_blanks(content, pos);
-        if pos >= content.len() {
-            return false;
-        }
-        let rest = &content[pos..];
-        let name_end = rest.find(['=', ';']).unwrap_or(rest.len());
-        if rest[..name_end].contains("{{") {
-            // An unresolved attribute position may expand into a `headers=@file`
-            // attribute even when the current text has no `=`.
-            return true;
-        }
-        if curl_form_prefix_ci(rest, "headers=").is_some() {
-            let after = &rest["headers=".len()..];
-            if curl_form_header_unresolved_may_read(after) {
-                return true;
-            }
-            let mut p = pos + "headers=".len();
-            let after_raw = &content[p..];
-            if after_raw.starts_with('@') || after_raw.starts_with('<') {
-                p += 1;
-            }
-            p = curl_form_skip_blanks(content, p);
-            let word = curl_form_word(content, p, None);
-            pos = word.end;
-            continue;
-        }
-        if curl_form_prefix_ci(rest, "filename=").is_some()
-            || curl_form_prefix_ci(rest, "encoder=").is_some()
-        {
-            let keyword_len = if curl_form_prefix_ci(rest, "filename=").is_some() {
-                "filename=".len()
-            } else {
-                "encoder=".len()
-            };
-            let p = curl_form_skip_blanks(content, pos + keyword_len);
-            let word = curl_form_word(content, p, None);
-            pos = word.end;
-            continue;
-        }
-        if curl_form_prefix_ci(rest, "type=").is_some() {
-            let mut p = curl_form_skip_blanks(content, pos + "type=".len());
-            while p < content.len() {
-                let ch = content[p..].chars().next().unwrap();
-                if ch.is_ascii() && "()<>@,;:\\\"[]?=\r\n ".contains(ch) {
-                    break;
-                }
-                p += ch.len_utf8();
-            }
-            pos = p;
-            continue;
-        }
-        let word = curl_form_word(content, pos, None);
-        pos = word.end;
-    }
-}
-
 fn curl_unresolved_could_start_with_at(value: &str) -> bool {
     value.starts_with('@') || value.starts_with("{{")
 }
@@ -1324,9 +1249,14 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                             }
                             "form" => {
                                 if resolved.unresolved {
-                                    if curl_form_unresolved_may_read(&resolved.value) {
-                                        push_curl_read_path(&mut current.reads, ".");
-                                    }
+                                    // Multipart form grammar is delimiter- and
+                                    // quote-sensitive across the whole operand.
+                                    // An opaque expansion can introduce `@file` or
+                                    // `<file`, a `;headers=@file` attribute, or
+                                    // quotes exposing one even when no separator is
+                                    // currently visible; resolved literal-only and
+                                    // stdin operands still take the exact path below.
+                                    push_curl_read_path(&mut current.reads, ".");
                                 } else {
                                     push_curl_form_reads(&resolved.value, &mut current.reads);
                                 }
@@ -6593,24 +6523,33 @@ mod tests {
 
     #[test]
     fn curl_unresolved_list_and_write_out_expansions_emit_file_markers() {
-        for items in [
-            &[
-                "--variable",
-                "list=@urls.txt",
-                "--expand-url",
-                "{{list:trim,trim}}",
-            ][..],
-            &[
-                "--variable",
-                "list=@urls.txt",
-                "--expand-url={{list:trim,trim}}",
-            ][..],
-            &["--variable", "%LIST", "--expand-url", "{{LIST}}"][..],
-            &["--variable", "%LIST", "--expand-url={{LIST}}"][..],
+        for (items, expected_read) in [
+            (
+                &[
+                    "--variable",
+                    "list=@urls.txt",
+                    "--expand-url",
+                    "{{list:trim,trim}}",
+                ][..],
+                "urls.txt",
+            ),
+            (
+                &[
+                    "--variable",
+                    "list=@urls.txt",
+                    "--expand-url={{list:trim,trim}}",
+                ][..],
+                "urls.txt",
+            ),
+            (
+                &["--variable", "%LIST", "--expand-url", "{{LIST}}"][..],
+                ".",
+            ),
+            (&["--variable", "%LIST", "--expand-url={{LIST}}"][..], "."),
         ] {
             assert_eq!(
                 curl_url_list_read_paths(&args(items)),
-                vec![".".to_string()],
+                vec![expected_read.to_string()],
                 "{items:?}"
             );
             assert_eq!(
@@ -6623,14 +6562,20 @@ mod tests {
             );
         }
 
-        for items in [
-            &[
-                "--variable",
-                "list=@urls.txt",
-                "--expand-url",
-                "{{list:trim,trim}}",
-            ][..],
-            &["--variable", "%LIST", "--expand-url", "{{LIST}}"][..],
+        for (items, expected_read) in [
+            (
+                &[
+                    "--variable",
+                    "list=@urls.txt",
+                    "--expand-url",
+                    "{{list:trim,trim}}",
+                ][..],
+                "urls.txt",
+            ),
+            (
+                &["--variable", "%LIST", "--expand-url", "{{LIST}}"][..],
+                ".",
+            ),
         ] {
             for prefix in [&[][..], &["--output-dir", "downloads"][..]] {
                 let mut raw = args(prefix);
@@ -6642,7 +6587,7 @@ mod tests {
                 };
                 assert_eq!(
                     curl_url_list_read_paths(&raw),
-                    vec![".".to_string()],
+                    vec![expected_read.to_string()],
                     "{raw:?}"
                 );
                 assert_eq!(
@@ -6671,15 +6616,16 @@ mod tests {
                 let lowered = lower(&script);
                 let command = &lowered.intents[0];
                 assert!(command.has_file_write(), "{script}");
-                let mut expected_paths = vec![".".to_string()];
-                if !prefix.is_empty() {
+                let mut expected_paths = vec![expected_read.to_string()];
+                if expected_write != expected_read {
                     expected_paths.push(expected_write.to_string());
                 }
                 assert_eq!(command.affected_paths(), expected_paths, "{script}");
                 assert!(
                     command.effects.iter().any(|effect| matches!(
                         effect,
-                        Effect::FileRead { paths } if paths.contains(&".".to_string())
+                        Effect::FileRead { paths }
+                            if paths.contains(&expected_read.to_string())
                     )),
                     "{script}: {:?}",
                     command.effects
@@ -6696,25 +6642,31 @@ mod tests {
             }
         }
 
-        for items in [
-            &[
-                "--variable",
-                "fmt=@format.txt",
-                "--expand-write-out",
-                "{{fmt:trim,trim}}",
-                "https://example.com",
-            ][..],
-            &[
-                "--variable",
-                "%FMT",
-                "--expand-write-out",
-                "{{FMT}}",
-                "https://example.com",
-            ][..],
+        for (items, expected_read) in [
+            (
+                &[
+                    "--variable",
+                    "fmt=@format.txt",
+                    "--expand-write-out",
+                    "{{fmt:trim,trim}}",
+                    "https://example.com",
+                ][..],
+                "format.txt",
+            ),
+            (
+                &[
+                    "--variable",
+                    "%FMT",
+                    "--expand-write-out",
+                    "{{FMT}}",
+                    "https://example.com",
+                ][..],
+                ".",
+            ),
         ] {
             assert_eq!(
                 curl_input_read_paths(&args(items)),
-                vec![".".to_string()],
+                vec![expected_read.to_string()],
                 "{items:?}"
             );
             assert_eq!(
@@ -6727,33 +6679,33 @@ mod tests {
             );
         }
 
-        for (script, expect_read) in [
+        for (script, expected_read) in [
             (
                 "curl --variable list=@urls.txt --expand-url '{{list:trim,trim}}' https://files.example/",
-                true,
+                "urls.txt",
             ),
             (
                 "curl --output-dir downloads --variable %LIST --expand-url '{{LIST}}' https://files.example/",
-                true,
+                ".",
             ),
             (
                 "curl --variable fmt=@format.txt --expand-write-out '{{fmt:trim,trim}}' https://files.example/",
-                true,
+                "format.txt",
             ),
             (
                 "curl --variable %FMT --expand-write-out '{{FMT}}' https://files.example/",
-                true,
+                ".",
             ),
         ] {
             let lowered = lower(script);
             let command = &lowered.intents[0];
             assert!(command.has_file_write(), "{script}");
-            assert_eq!(
+            assert!(
                 command.effects.iter().any(|effect| matches!(
                     effect,
-                    Effect::FileRead { paths } if paths.contains(&".".to_string())
+                    Effect::FileRead { paths }
+                        if paths.contains(&expected_read.to_string())
                 )),
-                expect_read,
                 "{script}: {:?}",
                 command.effects
             );
@@ -6764,7 +6716,7 @@ mod tests {
         );
         assert_eq!(
             output_dir.intents[0].affected_paths(),
-            vec![".".to_string(), "downloads/.".to_string()]
+            vec!["urls.txt".to_string(), "downloads/.".to_string()]
         );
 
         // Unresolved expansions that cannot begin with `@` do not add file lists.
@@ -6913,6 +6865,68 @@ mod tests {
                     "--expand-form",
                     "submit=OK;{{attr:trim,trim}}",
                 ][..],
+                vec!["headers.txt".to_string()],
+            ),
+            (
+                &[
+                    "--variable",
+                    "attr=;headers=@headers.txt",
+                    "--expand-form",
+                    "submit=OK{{attr:trim,trim}}",
+                ][..],
+                vec!["headers.txt".to_string()],
+            ),
+            (
+                &["--expand-form", "field=literal{{missing}}"][..],
+                vec![".".to_string()],
+            ),
+            (
+                &["--expand-form", "submit=OK;headers=\"<{{missing}}\""][..],
+                vec![".".to_string()],
+            ),
+            (
+                &[
+                    "--variable",
+                    "attr=;headers=@headers.txt",
+                    "--expand-form",
+                    "submit=OK{{attr:trim,64dec}}",
+                ][..],
+                vec![".".to_string()],
+            ),
+            (
+                &[
+                    "--variable",
+                    "attr=$FORMAT",
+                    "--expand-form",
+                    "submit=OK{{attr:trim,trim}}",
+                ][..],
+                vec![".".to_string()],
+            ),
+            (
+                &[
+                    "--variable",
+                    "attr=;headers=@headers.txt",
+                    "--expand-form",
+                    "submit=OK{{attr:trim:trim}}",
+                ][..],
+                vec![".".to_string()],
+            ),
+            (
+                &[
+                    "--variable",
+                    "attr=;headers=@headers.txt",
+                    "--expand-form",
+                    "submit=OK{{attr:trim,}}",
+                ][..],
+                vec![".".to_string()],
+            ),
+            (
+                &[
+                    "--variable",
+                    "attr=;headers=@headers.txt",
+                    "--expand-form",
+                    "submit=OK{{attr",
+                ][..],
                 vec![".".to_string()],
             ),
         ] {
@@ -6921,8 +6935,24 @@ mod tests {
         for items in [
             &["--expand-url-query", "field={{missing}}"][..],
             &["--expand-url-query", "+{{missing}}"][..],
-            &["--expand-form", "field=literal{{missing}}"][..],
-            &["--expand-form", "submit=OK;headers=\"<{{missing}}\""][..],
+            &[
+                "--variable",
+                "attr=literal",
+                "--expand-form",
+                "submit=OK{{attr:trim,trim}}",
+            ][..],
+            &[
+                "--variable",
+                "attr=@-",
+                "--expand-form",
+                "field={{attr:trim,trim}}",
+            ][..],
+            &[
+                "--variable",
+                "attr=<-",
+                "--expand-form",
+                "field={{attr:trim,trim}}",
+            ][..],
         ] {
             assert!(
                 curl_input_read_paths(&args(items)).is_empty(),
@@ -6930,6 +6960,19 @@ mod tests {
                 curl_input_read_paths(&args(items))
             );
         }
+
+        let expanded_form = lower(
+            "curl --variable 'attr=;headers=@headers.txt' --expand-form 'submit=OK{{attr:trim,trim}}' https://example.org",
+        );
+        let command = &expanded_form.intents[0];
+        assert!(command.intents.iter().any(|intent| matches!(
+            intent,
+            IntentKind::ReadFiles { targets } if targets == &vec!["headers.txt".to_string()]
+        )));
+        assert!(command.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileRead { paths } if paths.contains(&"headers.txt".to_string())
+        )));
 
         let lowered = lower(
             "curl --url-query field@query.txt --form field=@upload.txt --form field=<content.txt https://files.example/",
@@ -7179,7 +7222,7 @@ mod tests {
                     "--expand-variable",
                     "{{spec:trim,trim}}",
                 ][..],
-                &["."][..],
+                &["report.txt"][..],
             ),
             (
                 &[
@@ -7193,11 +7236,29 @@ mod tests {
             (
                 &[
                     "--variable",
+                    "spec=body@report.txt",
+                    "--expand-variable",
+                    "{{spec:trim,64dec}}",
+                ][..],
+                &["."][..],
+            ),
+            (
+                &[
+                    "--variable",
+                    "spec=body@report.txt",
+                    "--expand-variable",
+                    "{{spec:trim,}}",
+                ][..],
+                &["."][..],
+            ),
+            (
+                &[
+                    "--variable",
                     "spec=%BODY@report.txt",
                     "--expand-variable",
                     "{{spec:trim,trim}}",
                 ][..],
-                &["."][..],
+                &["report.txt"][..],
             ),
             (
                 &["--variable", "%BODY", "--expand-variable", "{{BODY}}"][..],
@@ -7210,7 +7271,7 @@ mod tests {
                     "--expand-variable",
                     "{{prefix:trim,trim}}report.txt",
                 ][..],
-                &["."][..],
+                &["report.txt"][..],
             ),
             (
                 &[

@@ -6466,7 +6466,7 @@ fn review16_round28_fix_rows() {
     let cmd = &chained_list.intents[0];
     assert!(cmd.has_file_write(), "{:?}", cmd.affected_paths());
     assert!(cmd.affected_paths().contains(&".".to_string()));
-    assert!(intent_reads(cmd).contains(&".".to_string()));
+    assert!(intent_reads(cmd).contains(&"urls.txt".to_string()));
 
     let chained_list_dir = lower(
         "curl --output-dir downloads --variable list=@urls.txt --expand-url '{{list:trim,trim}}'",
@@ -6656,7 +6656,7 @@ fn review16_round30_fix_rows() {
         "curl --variable spec=body@report.txt --expand-variable '{{spec:trim,trim}}' --expand-data-raw '{{body}}' https://example.org",
         ShellDialect::Sh,
     );
-    assert!(intent_reads(&transformed_var.intents[0]).contains(&".".to_string()));
+    assert!(intent_reads(&transformed_var.intents[0]).contains(&"report.txt".to_string()));
 
     // Nested command substitution in double-quoted modifier keeps independent quotes.
     for dialect in [ShellDialect::Bash, ShellDialect::Zsh, ShellDialect::Sh] {
@@ -6728,15 +6728,17 @@ fn review16_round31_fix_rows() {
         .iter()
         .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
 
-    // Transformed/composed variable sources emit conservative reads.
-    for script in [
+    // Supported trim-chain and opaque transformed variable sources preserve reads.
+    let composed = lower(
         "curl --variable prefix=body@ --expand-variable '{{prefix:trim,trim}}report.txt' --expand-data-raw '{{body}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&composed.intents[0]).contains(&"report.txt".to_string()));
+    let opaque_decode = lower(
         "curl --variable spec=YUBi --expand-variable '{{spec:64dec}}' --expand-data-raw '{{a}}' https://example.org",
-    ] {
-        let lowered = lower(script, ShellDialect::Sh);
-        let reads = intent_reads(&lowered.intents[0]);
-        assert!(reads.contains(&".".to_string()), "{script}: {reads:?}");
-    }
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&opaque_decode.intents[0]).contains(&".".to_string()));
 
     // Multipart unquoted escaped semicolon still delimits attributes and reads.
     let escaped_semicolon = lower(
@@ -6759,11 +6761,71 @@ fn review16_round31_fix_rows() {
         );
     }
 
-    // Unresolved multipart attribute positions fail closed with read marker.
-    let unresolved_form = lower(
+    // Settled trim chains resolve multipart attributes precisely.
+    let resolved_form = lower(
         "curl --variable attr=headers=@headers.txt --expand-form 'submit=OK;{{attr:trim,trim}}' https://example.org",
         ShellDialect::Sh,
     );
-    let reads = intent_reads(&unresolved_form.intents[0]);
-    assert!(reads.contains(&".".to_string()), "{reads:?}");
+    let reads = intent_reads(&resolved_form.intents[0]);
+    assert!(reads.contains(&"headers.txt".to_string()), "{reads:?}");
+}
+
+#[test]
+fn astra_invariant_read_evidence_survives_settled_expansions() {
+    let policy = r#"
+        permit(
+            principal,
+            action == Abalone::Action::"execute",
+            resource
+        );
+        forbid(
+            principal,
+            action == Abalone::Action::"execute",
+            resource
+        ) when {
+            context.effects.contains("file_read")
+        };
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+
+    // Curl chained expansion can introduce the multipart attribute separator
+    // and header-file read; both intent IR and Cedar check must retain it.
+    for script in [
+        "curl --variable 'attr=;headers=@headers.txt' --expand-form 'submit=OK{{attr:trim,trim}}' https://example.org",
+        "curl --variable 'attr=headers=@headers.txt' --expand-form 'submit=OK;{{attr:trim,trim}}' https://example.org",
+        "curl -F 'submit=OK;headers=@headers.txt' https://example.org",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd
+            .intents
+            .iter()
+            .any(|kind| matches!(kind, IntentKind::ReadFiles { targets } if targets.contains(&"headers.txt".to_string()))), "{script}: {:?}", cmd.intents);
+        let result = engine.check(script, ShellDialect::Sh).unwrap();
+        assert!(!result.allowed, "{script} should retain read evidence");
+        let eval = engine.evaluate(script, ShellDialect::Sh).unwrap();
+        assert!(eval.commands.iter().any(|command| command.actions.iter().any(|action| action.contains("read file(s): headers.txt"))), "{script}: {:?}", eval.commands);
+    }
+    let plain = engine
+        .check("curl https://example.org", ShellDialect::Sh)
+        .unwrap();
+    assert!(plain.allowed, "{plain:?}");
+    let literal_script = "curl --form-string 'submit=OK;headers=@headers.txt' https://example.org";
+    let literal_lower = lower(literal_script, ShellDialect::Sh);
+    assert!(!intent_reads(&literal_lower.intents[0]).contains(&"headers.txt".to_string()));
+    let literal = engine.check(literal_script, ShellDialect::Sh).unwrap();
+    assert!(literal.allowed, "{:?}", literal_lower.intents[0].effects);
+
+    // Substitution comment followed by an empty heredoc must not hide the command.
+    let script = "echo \"$(cat <<'END' # note\nEND\n)\"";
+    let lowered = lower(script, ShellDialect::Bash);
+    assert!(lowered.intents.iter().any(|intent| intent.program == "cat"));
+    let eval = engine.evaluate(script, ShellDialect::Bash).unwrap();
+    assert!(
+        eval.commands
+            .iter()
+            .any(|command| !command.actions.is_empty()),
+        "{:?}",
+        eval.commands
+    );
 }

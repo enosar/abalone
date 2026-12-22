@@ -915,15 +915,20 @@ impl CurlVariables {
                 break;
             };
             let expression = &after_open[..close];
-            let (lookup, trim) = match expression.split_once(':') {
-                Some((name, "trim")) => (Some(name), true),
-                Some(_) => (None, false),
-                None => (Some(expression), false),
+            let resolved = match expression.split_once(':') {
+                Some((name, transforms)) if curl_variable_transforms_are_trims(transforms) => {
+                    self.values.get(name).map(|source| (source, true))
+                }
+                Some(_) => None,
+                None => self.values.get(expression).map(|source| (source, false)),
             };
-            if let Some(source) = lookup.and_then(|name| self.values.get(name)) {
+            if let Some((source, trim)) = resolved {
                 if !self.charge_work(source.len()) {
                     return self.overflow(out, source);
                 }
+                // `trim` is idempotent, so a supported chain of `trim`
+                // transformations composes to a single trim without rescanning
+                // the source for every chain segment.
                 let value = if trim { source.trim() } else { source.as_str() };
                 if !self.append_expansion(&mut out, value) {
                     return self.overflow(out, value);
@@ -1057,6 +1062,10 @@ fn curl_variable_assignment_name(assignment: &str) -> Option<&str> {
     let assignment = assignment.strip_prefix('%').unwrap_or(assignment);
     let name = &assignment[..curl_variable_name_end(assignment)];
     (!name.is_empty()).then_some(name)
+}
+
+fn curl_variable_transforms_are_trims(transforms: &str) -> bool {
+    !transforms.is_empty() && transforms.split(',').all(|transform| transform == "trim")
 }
 
 fn curl_variable_ranged_base(name: &str) -> Option<&str> {
@@ -3121,6 +3130,83 @@ mod tests {
     }
 
     #[test]
+    fn curl_trim_chains_resolve_expanded_network_destinations() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let trimmed_chain = args(&[
+            "--variable=url=  https://files.example:8443/report  ",
+            "--expand-url",
+            "{{url:trim,trim}}",
+        ]);
+        assert_eq!(
+            curl_destination_values(&trimmed_chain),
+            vec![("https://files.example:8443/report".to_string(), None)]
+        );
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &trimmed_chain,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.domains.contains(&"files.example".to_string()));
+        assert!(analysis.ports.contains(&8443), "{:?}", analysis.ports);
+        assert!(analysis
+            .targets
+            .contains(&"https://files.example:8443/report".to_string()));
+        assert!(!analysis.domains.contains(&"unknown.invalid".to_string()));
+
+        for items in [
+            &[
+                "--variable",
+                "url=https://blocked.example:8443",
+                "--expand-url",
+                "{{url:trim,64dec}}",
+            ][..],
+            &[
+                "--variable",
+                "url=https://blocked.example:8443",
+                "--expand-url",
+                "{{url:trim:trim}}",
+            ][..],
+            &[
+                "--variable",
+                "url=https://blocked.example:8443",
+                "--expand-url",
+                "{{url:trim,}}",
+            ][..],
+            &[
+                "--variable",
+                "url=$URL",
+                "--expand-url",
+                "{{url:trim,trim}}",
+            ][..],
+            &["--expand-url", "{{missing:trim,trim}}"][..],
+        ] {
+            let raw = args(items);
+            let values = curl_destination_values(&raw);
+            assert_eq!(values.len(), 1, "{items:?}: {values:?}");
+            assert!(
+                values[0].0.contains("unknown.invalid") && values[0].0.contains("unresolved"),
+                "{items:?}: {values:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{items:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                !analysis.domains.contains(&"blocked.example".to_string()),
+                "{items:?}: {:?}",
+                analysis.domains
+            );
+        }
+    }
+
+    #[test]
     fn docker_option_scan_end_handles_trailing_value_flags_without_panic() {
         for items in [
             &["run", "--name"][..],
@@ -3706,21 +3792,23 @@ mod tests {
 
     #[test]
     fn curl_trim_expansion_charges_work_budget() {
-        let mut variables = CurlVariables::default();
-        let spaces = " ".repeat(CURL_VARIABLE_MAX_VALUE_BYTES);
-        variables.observe(&format!("space={spaces}"), false);
-        let mut overflowed = false;
-        for _ in 0..(CURL_EXPANSION_MAX_WORK_BYTES / CURL_VARIABLE_MAX_VALUE_BYTES + 2) {
-            let resolved = variables.resolve("{{space:trim}}");
-            if resolved.unresolved {
-                assert_eq!(resolved.value, CURL_EXPANSION_OVERFLOW_MARKER);
-                overflowed = true;
-                break;
+        for expression in ["{{space:trim}}", "{{space:trim,trim}}"] {
+            let mut variables = CurlVariables::default();
+            let spaces = " ".repeat(CURL_VARIABLE_MAX_VALUE_BYTES);
+            variables.observe(&format!("space={spaces}"), false);
+            let mut overflowed = false;
+            for _ in 0..(CURL_EXPANSION_MAX_WORK_BYTES / CURL_VARIABLE_MAX_VALUE_BYTES + 2) {
+                let resolved = variables.resolve(expression);
+                if resolved.unresolved {
+                    assert_eq!(resolved.value, CURL_EXPANSION_OVERFLOW_MARKER);
+                    overflowed = true;
+                    break;
+                }
+                assert!(resolved.value.is_empty());
             }
-            assert!(resolved.value.is_empty());
+            assert!(overflowed, "{expression}");
+            assert!(variables.work.get() <= CURL_EXPANSION_MAX_WORK_BYTES);
         }
-        assert!(overflowed);
-        assert!(variables.work.get() <= CURL_EXPANSION_MAX_WORK_BYTES);
     }
 
     #[test]
