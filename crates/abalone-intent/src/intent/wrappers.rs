@@ -222,7 +222,9 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
                 }
                 if !catalog::BUSYBOX_APPLETS.contains(&applet.as_str()) {
                     unknown_applet = Some(applet);
-                    current = &current[next..];
+                    // Retain the unrecognized applet as an operand for Cedar
+                    // args/positional context without importing catalog behavior.
+                    current = &current[next - 1..];
                     resolved = true;
                     break;
                 }

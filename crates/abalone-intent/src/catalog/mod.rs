@@ -396,6 +396,16 @@ mod tests {
         let mkdosfs = lookup_catalog_entry("mkdosfs").unwrap();
         assert!(mkdosfs.tags.contains(CommandTag::Filesystem));
         assert!(mkdosfs.tags.contains(CommandTag::SystemAdministration));
+        for encoding in ["bintrans", "vis", "unvis"] {
+            assert!(lookup_catalog_entry(encoding)
+                .unwrap()
+                .tags
+                .contains(CommandTag::Encoding));
+        }
+        assert!(lookup_catalog_entry("bsdcat")
+            .unwrap()
+            .tags
+            .contains(CommandTag::ArchivesCompression));
     }
 
     #[test]

@@ -207,6 +207,7 @@ const TEXT_PROCESSING: &[&str] = &[
 
 const ARCHIVES_COMPRESSION: &[&str] = &[
     "ar",
+    "bsdcat",
     "bunzip2",
     "bzcat",
     "bzip2",
@@ -234,7 +235,7 @@ const ARCHIVES_COMPRESSION: &[&str] = &[
 
 const ENCODING: &[&str] = &[
     "age", "base32", "base64", "basenc", "bintrans", "gpg", "gpg2", "iconv", "makemime", "openssl",
-    "uudecode", "uuencode",
+    "uudecode", "unvis", "uuencode", "vis",
 ];
 
 const CRYPTOGRAPHY: &[&str] = &[

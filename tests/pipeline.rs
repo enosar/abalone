@@ -994,6 +994,19 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
     assert!(!unknown_git.intents[0]
         .tags()
         .contains(CommandTag::FileOperations));
+    assert!(unknown_git.intents[0]
+        .positional_args
+        .contains(&"git".to_string()));
+    assert!(unknown_git.intents[0]
+        .positional_args
+        .contains(&"status".to_string()));
+
+    let unknown_redirect = lower("busybox nonexistent > out.txt", ShellDialect::Sh);
+    assert!(unknown_redirect.intents[0].has_unknown());
+    assert!(unknown_redirect.intents[0].has_file_write());
+    assert!(unknown_redirect.intents[0]
+        .affected_paths()
+        .contains(&"out.txt".to_string()));
 
     // Repeated BusyBox dispatcher operands are consumed iteratively.
     let repeated_busybox = lower("busybox busybox base64 file.bin", ShellDialect::Sh);

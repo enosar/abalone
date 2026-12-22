@@ -344,7 +344,11 @@ impl LowerCtx {
                 .as_ref()
                 .map(|e| e.flavor)
                 .unwrap_or(EnvironmentFlavor::Auto);
-            (vec![IntentKind::ExternalCommand], family, flavor)
+            (
+                apply_redirect_intents(vec![IntentKind::ExternalCommand], &redirects),
+                family,
+                flavor,
+            )
         } else {
             let name = base_name.as_str();
             let entry = catalog::lookup_catalog_entry_with_flavor(name, self.hints.flavor);
