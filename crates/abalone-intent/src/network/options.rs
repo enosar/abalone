@@ -2855,6 +2855,7 @@ pub(super) fn parse_curl_resolve(spec: &str) -> Option<(String, u16, Vec<String>
     }
     let (host, port, raw_addresses) = split_resolve_fields(spec)?;
     let host = host.trim();
+    let host = host.strip_prefix('+').unwrap_or(host);
     if host.is_empty() || super::targets::classify_host(host).is_none() {
         return None;
     }

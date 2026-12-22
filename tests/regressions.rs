@@ -7230,8 +7230,10 @@ fn review47_url_redaction_and_recovered_destination_evidence() {
 
 #[test]
 fn review47_program_synthesis_budget_bounds_curl_retention() {
-    let value = format!("https://example.org/{}", "a".repeat(64 * 1024));
-    let expands = " --expand-url '{{v}}'".repeat(100);
+    let value = format!("https://example.org/{}", "a".repeat(60_000));
+    let expands: String = (0..100)
+        .map(|i| format!(" --expand-url '{{{{v}}}}?n={i}'"))
+        .collect();
     let one = format!("curl --variable v={value}{expands}");
     let script = std::iter::repeat_n(one.as_str(), 12)
         .collect::<Vec<_>>()
@@ -7239,6 +7241,10 @@ fn review47_program_synthesis_budget_bounds_curl_retention() {
     assert!(script.len() < 2_000_000, "compact input {}", script.len());
     let lowered = lower(&script, ShellDialect::Sh);
     assert_eq!(lowered.intents.len(), 12);
+    assert!(lowered.intents[0]
+        .network_targets()
+        .iter()
+        .any(|target| target.starts_with("https://example.org/") && target.contains("?n=0")));
     let retained_bytes: usize = lowered
         .intents
         .iter()
@@ -7258,5 +7264,87 @@ fn review47_program_synthesis_budget_bounds_curl_retention() {
     assert!(
         has_conservative,
         "program budget exhaustion must retain conservative evidence"
+    );
+}
+
+#[test]
+fn review48_drive_relocation_transient_resolve_and_budget_scale() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+
+    // Directory prefix that itself looks like a single-slash URL still redacts
+    // credentials in the embedded URL filename while keeping structured path.
+    let script = "curl --output-dir C:/downloads -o 'https://alice:SECRET@example.org/report' https://example.org/";
+    let lowered = lower(script, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    assert!(cmd
+        .affected_paths()
+        .iter()
+        .any(|p| p.starts_with("C:/downloads/https://")));
+    for effect in &cmd.effects {
+        let description = effect.describe();
+        assert!(
+            !description.contains("SECRET") && !description.contains("alice"),
+            "{description}"
+        );
+    }
+    let eval = engine.evaluate(script, ShellDialect::Sh).unwrap();
+    for action in &eval.all_actions {
+        assert!(
+            !action.contains("SECRET") && !action.contains("alice"),
+            "{action}"
+        );
+    }
+
+    // Transient `+` resolver entries remain valid for ordinary and expanded specs.
+    for script in [
+        "curl --resolve +front.example:8443:192.0.2.7 https://allowed.example",
+        "curl --expand-resolve '+front.example:8443:192.0.2.7' https://allowed.example",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"front.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            cmd.network_ip_addresses()
+                .contains(&"192.0.2.7".to_string()),
+            "{script}"
+        );
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+    }
+
+    // In-limit variables with distinct destinations resolve initially and
+    // degrade conservatively only after the program-wide synthesis budget.
+    let value = format!("https://example.org/{}", "a".repeat(60_000));
+    let expands: String = (0..100)
+        .map(|i| format!(" --expand-url '{{{{v}}}}?i={i}'"))
+        .collect();
+    let one = format!("curl --variable v={value}{expands}");
+    let script = std::iter::repeat_n(one.as_str(), 12)
+        .collect::<Vec<_>>()
+        .join(" ; ");
+    let lowered = lower(&script, ShellDialect::Sh);
+    assert_eq!(lowered.intents.len(), 12);
+    assert!(lowered.intents[0]
+        .network_targets()
+        .iter()
+        .any(|target| { target.starts_with("https://example.org/") && target.contains("?i=0") }));
+    assert!(lowered.intents.iter().skip(1).any(|command| command
+        .network_targets()
+        .iter()
+        .any(|target| target.contains("unknown.invalid") || target.contains("unresolved"))));
+    let retained_bytes: usize = lowered
+        .intents
+        .iter()
+        .map(|command| format!("{command:?}").len())
+        .sum();
+    assert!(
+        retained_bytes < 30_000_000,
+        "retained bytes {retained_bytes}"
     );
 }

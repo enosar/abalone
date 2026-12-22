@@ -310,32 +310,85 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
     without_query.to_string()
 }
 
+fn embedded_scheme_is_valid(scheme: &str) -> bool {
+    if scheme.is_empty() {
+        return false;
+    }
+    if scheme.contains("{{") || scheme.contains("}}") {
+        return true;
+    }
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
 fn sanitize_embedded_url_target(raw: &str) -> Option<String> {
-    if !raw.contains('@') && !raw.contains('?') && !raw.contains('#') {
+    if !raw.contains('@') {
         return None;
     }
-    let mut search = 0usize;
-    while let Some(relative) = raw[search..].find(":/") {
-        let colon = search + relative;
-        let scheme_start = raw[..colon].rfind('/').map_or(0, |slash| slash + 1);
-        if scheme_start > 0 {
-            let suffix = &raw[scheme_start..];
-            let sanitized = sanitize_network_target(suffix);
-            if sanitized != suffix {
-                return Some(format!("{}{}", &raw[..scheme_start], sanitized));
+    let bytes = raw.as_bytes();
+    let mut index = 0usize;
+    let mut last_slash = None;
+    let mut placeholder_depth = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{') {
+            placeholder_depth += 1;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b'}' && bytes.get(index + 1) == Some(&b'}') && placeholder_depth > 0 {
+            placeholder_depth -= 1;
+            index += 2;
+            continue;
+        }
+        if placeholder_depth > 0 {
+            index += 1;
+            continue;
+        }
+        if bytes[index] == b'/' {
+            last_slash = Some(index);
+            index += 1;
+            continue;
+        }
+        if bytes[index] == b':' && bytes.get(index + 1) == Some(&b'/') {
+            if let Some(slash) = last_slash {
+                let scheme_start = slash + 1;
+                let scheme = &raw[scheme_start..index];
+                if embedded_scheme_is_valid(scheme) {
+                    let mut rest_start = index + 1;
+                    while bytes.get(rest_start) == Some(&b'/') {
+                        rest_start += 1;
+                    }
+                    let mut authority_end = rest_start;
+                    while authority_end < bytes.len()
+                        && !matches!(bytes[authority_end], b'/' | b'?' | b'#')
+                    {
+                        authority_end += 1;
+                    }
+                    if raw[rest_start..authority_end].contains('@') {
+                        let suffix = &raw[scheme_start..];
+                        let sanitized = sanitize_network_target(suffix);
+                        if sanitized != suffix {
+                            return Some(format!("{}{}", &raw[..scheme_start], sanitized));
+                        }
+                    }
+                    index = authority_end;
+                    continue;
+                }
             }
         }
-        search = colon + 1;
+        index += 1;
     }
     None
 }
 
 pub(super) fn sanitize_file_target(raw: &str) -> String {
-    if split_sanitized_url(raw).is_some() {
-        sanitize_network_target(raw)
-    } else if let Some(sanitized) = sanitize_embedded_url_target(raw) {
+    if let Some(sanitized) = sanitize_embedded_url_target(raw) {
         sanitized
-    } else if raw.contains("://") {
+    } else if split_sanitized_url(raw).is_some() || raw.contains("://") {
         sanitize_network_target(raw)
     } else {
         raw.to_string()
