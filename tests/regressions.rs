@@ -7757,3 +7757,63 @@ fn review54_overlimit_templates_positional_proxy_and_local_at_display() {
         );
     }
 }
+
+#[test]
+fn review55_unknown_effect_is_policy_visible_and_allows_or_rejects() {
+    let deny_unknown = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.has_unknown || context.effects.contains("unknown") };
+    "#;
+    let allow_unknown = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let denying = Abalone::from_cedar_policy(deny_unknown).unwrap();
+    let allowing = Abalone::from_cedar_policy(allow_unknown).unwrap();
+
+    // Normal analyzed command is not marked unknown.
+    let normal = lower("echo hello", ShellDialect::Sh);
+    assert!(!normal.intents[0].has_unknown());
+    assert!(!normal.intents[0].effect_categories().contains(&"unknown"));
+    assert!(
+        denying
+            .check("echo hello", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    // Unknown external command is explicitly unknown and policy can decide.
+    let unknown = lower("mystery-tool --future-mode", ShellDialect::Sh);
+    assert!(unknown.intents[0].has_unknown());
+    assert!(unknown.intents[0].effect_categories().contains(&"unknown"));
+    assert!(unknown.intents[0]
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, IntentKind::ExternalCommand)));
+    assert!(unknown.intents[0].effects.iter().any(
+        |effect| matches!(effect, Effect::Unknown { reason } if reason.contains("mystery-tool"))
+    ));
+    let denied = denying
+        .check("mystery-tool --future-mode", ShellDialect::Sh)
+        .unwrap();
+    assert!(!denied.allowed);
+    let allowed = allowing
+        .check("mystery-tool --future-mode", ShellDialect::Sh)
+        .unwrap();
+    assert!(allowed.allowed);
+    let eval = denying
+        .evaluate("mystery-tool --future-mode", ShellDialect::Sh)
+        .unwrap();
+    assert!(!eval.allowed);
+    assert!(eval.commands.iter().any(|command| command
+        .actions
+        .iter()
+        .any(|action| action.contains("unknown/unsupported analysis"))));
+
+    // Conservative unresolved expansion is also represented as unknown.
+    let unresolved = lower(
+        "curl --expand-url 'https://{{missing}}/report' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(unresolved.intents[0].has_unknown());
+}

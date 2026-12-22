@@ -515,6 +515,10 @@ fn build_command_context(
             "has_file_delete".to_string(),
             RestrictedExpression::new_bool(has_file_delete),
         ),
+        (
+            "has_unknown".to_string(),
+            RestrictedExpression::new_bool(intent.has_unknown()),
+        ),
         ("flags".to_string(), flags_expr),
         ("args".to_string(), args_expr),
         (

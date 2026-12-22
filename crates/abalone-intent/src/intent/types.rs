@@ -201,6 +201,14 @@ impl CommandIntent {
         verbs
     }
 
+    /// Whether analysis relied on a conservative unknown/unresolved fallback.
+    #[must_use]
+    pub fn has_unknown(&self) -> bool {
+        self.effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Unknown { .. }))
+    }
+
     /// Return deduplicated effect category names for this command.
     #[must_use]
     pub fn effect_categories(&self) -> Vec<&'static str> {

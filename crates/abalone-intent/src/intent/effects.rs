@@ -43,6 +43,12 @@ pub enum Effect {
         keys: Vec<String>,
     },
     SystemRead,
+    /// Analysis could not determine the exact operation or target.
+    /// Policies can allow or reject this via `context.effects.contains("unknown")`
+    /// or `context.has_unknown`.
+    Unknown {
+        reason: String,
+    },
 }
 
 impl Effect {
@@ -61,6 +67,7 @@ impl Effect {
             Effect::PrivilegeChange => "privilege_change",
             Effect::EnvMutation { .. } => "env_mutation",
             Effect::SystemRead => "system_read",
+            Effect::Unknown { .. } => "unknown",
         }
     }
 
@@ -191,6 +198,7 @@ impl Effect {
                 format!("set/unset environment variable(s): {}", keys.join(", "))
             }
             Effect::SystemRead => "inspect system/process state".to_string(),
+            Effect::Unknown { reason } => format!("unknown/unsupported analysis: {reason}"),
         }
     }
 }
@@ -933,6 +941,42 @@ pub(super) fn effects_from_intents(
     }
     if !keys.is_empty() {
         effects.push(Effect::EnvMutation { keys });
+    }
+
+    let mut unknown_reasons: Vec<String> = Vec::new();
+    if intents
+        .iter()
+        .any(|intent| matches!(intent, IntentKind::ExternalCommand))
+    {
+        unknown_reasons.push(format!(
+            "command `{name}` is not fully modeled by the catalog"
+        ));
+    }
+    let has_unresolved_path = effects.iter().any(|effect| match effect {
+        Effect::FileRead { paths }
+        | Effect::FileWrite { paths, .. }
+        | Effect::FileDelete { paths, .. }
+        | Effect::FileMetadata { paths } => {
+            paths.iter().any(|path| path == "." || path.ends_with("/."))
+        }
+        _ => false,
+    });
+    if has_unresolved_path {
+        unknown_reasons.push("unresolved file target".to_string());
+    }
+    let has_unresolved_network = effects.iter().any(|effect| match effect {
+        Effect::Network { targets, .. } => targets
+            .iter()
+            .any(|target| target.contains("unknown.invalid") || target.contains("unresolved")),
+        _ => false,
+    });
+    if has_unresolved_network {
+        unknown_reasons.push("unresolved network target".to_string());
+    }
+    if !unknown_reasons.is_empty() {
+        effects.push(Effect::Unknown {
+            reason: unknown_reasons.join("; "),
+        });
     }
 
     let _ = flags;
