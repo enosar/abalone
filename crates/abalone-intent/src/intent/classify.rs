@@ -401,6 +401,8 @@ pub(super) fn classify_intents(
             | "uv"
             | "checkov"
             | "npm"
+            | "pnpm"
+            | "cargo"
     ) {
         strip_sensitive_operands(name, raw_args, positional)
     } else {
@@ -444,8 +446,12 @@ pub(super) fn classify_intents(
         Some(uv_filtered_raw_args(raw_args))
     } else if name == "checkov" {
         Some(strip_checkov_sensitive_raw_args(raw_args))
-    } else if name == "npm" {
+    } else if name == "npm" || name == "pnpm" {
         Some(strip_npm_sensitive_raw_args(raw_args))
+    } else if name == "vault" {
+        Some(strip_vault_sensitive_raw_args(raw_args))
+    } else if name == "cargo" {
+        Some(strip_cargo_sensitive_raw_args(raw_args))
     } else {
         None
     };
@@ -1189,6 +1195,23 @@ fn is_dynamic_value(value: &str) -> bool {
         || value.contains(">(")
 }
 
+fn uv_endpoint_network_value(value: &str) -> String {
+    if !is_dynamic_value(value) {
+        return value.to_string();
+    }
+    let static_authority = value.split_once("://").is_some_and(|(scheme, rest)| {
+        !scheme.is_empty() && !is_dynamic_value(scheme) && {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            !authority.is_empty() && !is_dynamic_value(authority)
+        }
+    });
+    if static_authority {
+        value.to_string()
+    } else {
+        "https://unknown.invalid/unresolved".to_string()
+    }
+}
+
 fn uv_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
     let mut index = 0usize;
     while index < raw_args.len() {
@@ -1298,11 +1321,7 @@ fn uv_publish_network_args(raw_args: &[String]) -> Vec<String> {
         if matches!(arg.as_str(), "--publish-url" | "--index" | "--check-url") {
             if let Some(value) = raw_args.get(index + 1) {
                 if !value.starts_with('-') || value == "-" {
-                    if is_dynamic_value(value) {
-                        endpoints.push("https://unknown.invalid/unresolved".to_string());
-                    } else {
-                        endpoints.push(value.clone());
-                    }
+                    endpoints.push(uv_endpoint_network_value(value));
                 }
             }
             index += 2;
@@ -1313,11 +1332,7 @@ fn uv_publish_network_args(raw_args: &[String]) -> Vec<String> {
             .find_map(|prefix| arg.strip_prefix(prefix))
         {
             if !value.is_empty() {
-                if is_dynamic_value(value) {
-                    endpoints.push("https://unknown.invalid/unresolved".to_string());
-                } else {
-                    endpoints.push(value.to_string());
-                }
+                endpoints.push(uv_endpoint_network_value(value));
             }
         }
         index += 1;
@@ -1395,6 +1410,55 @@ fn strip_checkov_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
 
 fn strip_checkov_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     let filtered = strip_checkov_sensitive_raw_args(raw_args);
+    non_option_operands(&filtered)
+}
+
+fn strip_vault_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+    raw_args
+        .iter()
+        .filter(|arg| arg.starts_with('-') || !arg.contains('='))
+        .cloned()
+        .collect()
+}
+
+fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    let mut after_login = false;
+    let mut login_token_skipped = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            filtered.extend(raw_args[index + 1..].iter().cloned());
+            break;
+        }
+        if matches!(arg.as_str(), "--token" | "--registry-token") {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--token=") || arg.starts_with("--registry-token=") {
+            index += 1;
+            continue;
+        }
+        if !arg.starts_with('-') && arg == "login" {
+            after_login = true;
+            filtered.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if after_login && !login_token_skipped && !arg.starts_with('-') && arg != "-" {
+            login_token_skipped = true;
+            index += 1;
+            continue;
+        }
+        filtered.push(arg.clone());
+        index += 1;
+    }
+    filtered
+}
+
+fn strip_cargo_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let filtered = strip_cargo_sensitive_raw_args(raw_args);
     non_option_operands(&filtered)
 }
 
@@ -1521,8 +1585,11 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
     if name == "checkov" {
         return strip_checkov_sensitive_operands(raw_args);
     }
-    if name == "npm" {
+    if name == "npm" || name == "pnpm" {
         return strip_npm_sensitive_operands(raw_args);
+    }
+    if name == "cargo" {
+        return strip_cargo_sensitive_operands(raw_args);
     }
     let sensitive: &[&str] = match name {
         "gpg" | "gpg2" => &[

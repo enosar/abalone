@@ -8539,6 +8539,64 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
         );
     }
 
+    let uv_static_dynamic = lower(
+        "uv publish --publish-url=\"https://blocked.example:8443/$PATH\" --token TOKENMARKER",
+        ShellDialect::Sh,
+    );
+    let cmd = &uv_static_dynamic.intents[0];
+    assert!(cmd.has_unknown(), "{:?}", cmd.effects);
+    assert!(
+        cmd.network_domains()
+            .contains(&"blocked.example".to_string()),
+        "{:?}",
+        cmd.network_domains()
+    );
+    assert!(
+        cmd.effects.iter().any(|effect| matches!(
+            effect,
+            abalone_intent::Effect::Network { ports, .. } if ports.contains(&8443)
+        )),
+        "{:?}",
+        cmd.effects
+    );
+    assert!(!cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("TOKENMARKER")));
+
+    for script in [
+        "vault kv put secret/creds 'password=pa$$@TOKENMARKER'",
+        "cargo login TOKENMARKER",
+        "cargo publish --token TOKENMARKER",
+        "pnpm config set //registry.npmjs.org/:_authToken TOKENMARKER",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains("TOKENMARKER"), "{script}: {actions}");
+        assert!(
+            !cmd.affected_paths()
+                .iter()
+                .any(|p| p.contains("TOKENMARKER")),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+        assert!(
+            !cmd.network_targets()
+                .iter()
+                .any(|t| t.contains("TOKENMARKER")),
+            "{script}: {:?}",
+            cmd.network_targets()
+        );
+        assert!(
+            !cmd.network_domains()
+                .iter()
+                .any(|d| d.contains("TOKENMARKER")),
+            "{script}: {:?}",
+            cmd.network_domains()
+        );
+    }
+
     // Vault command operands containing $ must not enter network actions.
     let vault_value = lower(
         "vault kv put -mount=secret creds 'password=pa$$word'",
