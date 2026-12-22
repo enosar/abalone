@@ -247,6 +247,7 @@ const CRYPTOGRAPHY: &[&str] = &[
     "enigma",
     "gpg",
     "gpg2",
+    "kubeseal",
     "mkcert",
     "mkpasswd",
     "openssl",
@@ -499,6 +500,7 @@ const SECURITY: &[&str] = &[
 
 const SECRETS: &[&str] = &[
     "age",
+    "kubeseal",
     "ansible-vault",
     "aws-vault",
     "gitleaks",

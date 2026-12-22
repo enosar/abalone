@@ -1052,6 +1052,24 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
         .affected_paths()
         .contains(&".".to_string()));
 
+    let env_installer = lower("env busybox --install -s /tmp/install", ShellDialect::Sh);
+    assert!(env_installer.intents[0].has_file_write());
+    assert!(env_installer.intents[0]
+        .affected_paths()
+        .contains(&"/tmp/install".to_string()));
+    assert!(env_installer.intents[0]
+        .flags
+        .contains(&"--install".to_string()));
+
+    let delegated_install_flag = lower("busybox echo --install /tmp/install", ShellDialect::Sh);
+    assert_eq!(
+        delegated_install_flag.intents[0]
+            .delegated_program
+            .as_deref(),
+        Some("echo")
+    );
+    assert!(!delegated_install_flag.intents[0].has_file_write());
+
     let qualified_echo = lower("/bin/echo hi", ShellDialect::Sh);
     assert_eq!(qualified_echo.intents[0].family, CoreutilFamily::External);
     assert!(!qualified_echo.intents[0]

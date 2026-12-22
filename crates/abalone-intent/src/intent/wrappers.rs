@@ -161,6 +161,33 @@ pub(super) fn parse_env_raw(raw_args: &[String]) -> EnvParse {
     }
 }
 
+pub(super) fn busybox_install_targets(raw_args: &[String]) -> Option<Vec<String>> {
+    let index = raw_args
+        .iter()
+        .position(|arg| arg == "--install" || arg.starts_with("--install="))?;
+    if let Some(directory) = raw_args[index].strip_prefix("--install=") {
+        if !directory.is_empty() {
+            return Some(vec![directory.to_string()]);
+        }
+    }
+    let mut i = index + 1;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            if let Some(directory) = raw_args.get(i + 1).filter(|arg| !arg.is_empty()) {
+                return Some(vec![(*directory).clone()]);
+            }
+            break;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(vec![arg.clone()]);
+    }
+    Some(vec![".".to_string()])
+}
+
 pub(super) fn parse_busybox_raw(raw_args: &[String]) -> Option<(String, usize)> {
     let mut i = 0;
     while i < raw_args.len() {
@@ -194,6 +221,8 @@ pub(super) struct WrapperResolution {
     pub(super) delegated_program: Option<String>,
     /// Unrecognized BusyBox applet operand, handled as an unmodeled external command.
     pub(super) unknown_applet: Option<String>,
+    /// BusyBox installer destinations when `--install` is active.
+    pub(super) installer_targets: Option<Vec<String>>,
     /// Wrapper chain names in resolution order, including intermediates.
     pub(super) programs: Vec<String>,
     pub(super) flags: Vec<String>,
@@ -212,6 +241,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     let mut resolved = false;
     let mut unresolved_runner = None;
     let mut unknown_applet = None;
+    let mut installer_targets = None;
     loop {
         if current_name == "busybox" {
             if let Some((applet, next)) = parse_busybox_raw(current) {
@@ -233,6 +263,10 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
                 current = &current[next..];
                 resolved = true;
                 continue;
+            }
+            if let Some(targets) = busybox_install_targets(current) {
+                installer_targets = Some(targets);
+                resolved = true;
             }
             break;
         }
@@ -274,8 +308,10 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
         return None;
     }
     Some(WrapperResolution {
-        delegated_program: unknown_applet.is_none().then_some(current_name),
+        delegated_program: (unknown_applet.is_none() && installer_targets.is_none())
+            .then_some(current_name),
         unknown_applet,
+        installer_targets,
         programs,
         flags: flags_from_raw(current),
         positional: positional_from_raw(current),

@@ -38,36 +38,6 @@ pub fn lower_to_intent_with_hints(
     }
 }
 
-fn busybox_install_targets(raw_args: &[String]) -> Vec<String> {
-    let Some(index) = raw_args
-        .iter()
-        .position(|arg| arg == "--install" || arg.starts_with("--install="))
-    else {
-        return Vec::new();
-    };
-    if let Some(directory) = raw_args[index].strip_prefix("--install=") {
-        if !directory.is_empty() {
-            return vec![directory.to_string()];
-        }
-    }
-    let mut i = index + 1;
-    while i < raw_args.len() {
-        let arg = &raw_args[i];
-        if arg == "--" {
-            if let Some(directory) = raw_args.get(i + 1).filter(|arg| !arg.is_empty()) {
-                return vec![(*directory).clone()];
-            }
-            break;
-        }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return vec![arg.clone()];
-    }
-    vec![".".to_string()]
-}
-
 pub(super) struct LowerCtx {
     dialect: ShellDialect,
     hints: IntentHints,
@@ -282,6 +252,7 @@ impl LowerCtx {
         let mut delegated_program = None;
         let mut wrapper_programs = Vec::new();
         let mut wrapper_unknown_applet = false;
+        let mut wrapper_installer_targets = None;
         let mut wrapper_unresolved_runner = None;
         if cmd.program.is_some() && matches!(base_name.as_str(), "busybox" | "env") {
             if let Some(resolved) = resolve_wrappers(&base_name, &raw_args) {
@@ -300,6 +271,7 @@ impl LowerCtx {
                 delegated_program = resolved.delegated_program;
                 wrapper_programs = resolved.programs;
                 wrapper_unknown_applet = resolved.unknown_applet.is_some();
+                wrapper_installer_targets = resolved.installer_targets;
                 wrapper_unresolved_runner = resolved.unresolved_runner;
             }
         }
@@ -430,14 +402,11 @@ impl LowerCtx {
             }
         }
 
-        if cmd.program.is_some() && base_name == "busybox" {
-            let install_targets = busybox_install_targets(&raw_args);
-            if !install_targets.is_empty() {
-                intents.push(IntentKind::WriteFiles {
-                    targets: install_targets,
-                    append: false,
-                });
-            }
+        if let Some(install_targets) = wrapper_installer_targets {
+            intents.push(IntentKind::WriteFiles {
+                targets: install_targets,
+                append: false,
+            });
         }
 
         let effects = effects_from_intents(

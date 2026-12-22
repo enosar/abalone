@@ -416,6 +416,9 @@ mod tests {
                 .tags
                 .contains(CommandTag::Security));
         }
+        let kubeseal = lookup_catalog_entry("kubeseal").unwrap();
+        assert!(kubeseal.tags.contains(CommandTag::Cryptography));
+        assert!(kubeseal.tags.contains(CommandTag::Secrets));
     }
 
     #[test]
