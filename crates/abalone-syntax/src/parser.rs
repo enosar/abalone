@@ -1727,7 +1727,7 @@ fn read_dollar(
             }
             Ok((
                 IrWordPart::Variable(VarExpansion {
-                    name: input[look + 1..j].to_string(),
+                    name: input[look..j].to_string(),
                     braced: false,
                     modifier: None,
                 }),
