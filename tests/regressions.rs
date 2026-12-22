@@ -7816,4 +7816,110 @@ fn review55_unknown_effect_is_policy_visible_and_allows_or_rejects() {
         ShellDialect::Sh,
     );
     assert!(unresolved.intents[0].has_unknown());
+
+    // Unresolved expanded output and dynamic shell targets are unknown too.
+    for script in [
+        "curl --variable %OUT --expand-output '{{OUT}}' https://example.org/file",
+        "cat \"$FILE\"",
+        "echo hello > \"$OUT\"",
+        "curl \"$URL\"",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.has_unknown(),
+            "{script}: {:?} {:?} {:?}",
+            cmd.effects,
+            cmd.positional_args,
+            cmd.flags
+        );
+        assert!(
+            !denying.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+        assert!(
+            allowing.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn review56_sensitive_operands_and_curl_output_uncertainty() {
+    let deny_has_unknown = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.has_unknown };
+    "#;
+    let deny_unknown_effect = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.effects.contains("unknown") };
+    "#;
+    let allow = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let deny_has = Abalone::from_cedar_policy(deny_has_unknown).unwrap();
+    let deny_effect = Abalone::from_cedar_policy(deny_unknown_effect).unwrap();
+    let allow = Abalone::from_cedar_policy(allow).unwrap();
+
+    // ssh-keygen passphrase operands are filtered from paths/effects/actions.
+    let keygen = "ssh-keygen -t ed25519 -f key.pem -N PASSMARKER -P OLDMARKER";
+    let lowered = lower(keygen, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(paths.iter().any(|path| path == "key.pem"), "{paths:?}");
+    assert!(
+        paths
+            .iter()
+            .all(|path| !path.contains("MARKER") && !path.contains("PASSMARKER")),
+        "{paths:?}"
+    );
+    for effect in &cmd.effects {
+        let description = effect.describe();
+        assert!(
+            !description.contains("MARKER") && !description.contains("PASSMARKER"),
+            "{description}"
+        );
+    }
+    let eval = allow.evaluate(keygen, ShellDialect::Sh).unwrap();
+    for action in &eval.all_actions {
+        assert!(
+            !action.contains("MARKER") && !action.contains("PASSMARKER"),
+            "{action}"
+        );
+    }
+
+    // Unresolved output directory, auxiliary file, and overflowed output all
+    // conservatively become unknown and can be rejected by either predicate.
+    let overflow_output = "{{e}}".repeat(1025);
+    let scripts = [
+        "curl --variable %DIR --expand-output-dir '{{DIR}}' --expand-output out.bin https://example.org".to_string(),
+        "curl --variable %JAR --expand-cookie-jar '{{JAR}}' https://example.org".to_string(),
+        format!(
+            "curl --variable e= --expand-output '{overflow_output}' https://example.org"
+        ),
+    ];
+    for script in &scripts {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_unknown(), "{script}: {:?}", cmd.effects);
+        assert!(
+            cmd.affected_paths().contains(&".".to_string()),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+        assert!(
+            !deny_has.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+        assert!(
+            !deny_effect.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+        assert!(
+            allow.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+    }
 }

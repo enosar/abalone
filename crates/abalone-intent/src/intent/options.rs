@@ -1082,6 +1082,7 @@ struct CurlSegment {
     reads: Vec<String>,
     outputs: Vec<CurlOutput>,
     output_dir: Option<String>,
+    output_dir_unresolved: bool,
     remote_all: bool,
     url_list_write: bool,
     write_out: Option<String>,
@@ -1183,8 +1184,12 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
                     if let Some(value) = value {
                         let resolved = resolve_curl_value(value, expanded, &variables);
-                        if !resolved.value.is_empty() {
+                        if resolved.unresolved {
+                            current.output_dir_unresolved = true;
+                            current.output_dir = Some(".".to_string());
+                        } else if !resolved.value.is_empty() {
                             current.output_dir = Some(normalize_output_dir(&resolved.value));
+                            current.output_dir_unresolved = false;
                         }
                     }
                     i += consumed;
@@ -1193,7 +1198,14 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                 "output" => {
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
                     let value = value
-                        .map(|value| resolve_curl_value(value, expanded, &variables).value)
+                        .map(|value| {
+                            let resolved = resolve_curl_value(value, expanded, &variables);
+                            if resolved.unresolved {
+                                ".".to_string()
+                            } else {
+                                resolved.value
+                            }
+                        })
                         .unwrap_or_default();
                     current.outputs.push(CurlOutput::File(value));
                     i += consumed;
@@ -1333,12 +1345,12 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                         let literal_dash = CURL_AUX_LITERAL_DASH_LONG
                             .iter()
                             .any(|aux| aux.strip_prefix("--") == Some(option));
-                        push_auxiliary_file_target(
-                            &resolved.value,
-                            false,
-                            literal_dash,
-                            &mut auxiliary,
-                        );
+                        let target = if resolved.unresolved {
+                            "."
+                        } else {
+                            resolved.value.as_str()
+                        };
+                        push_auxiliary_file_target(target, false, literal_dash, &mut auxiliary);
                     }
                     i += consumed;
                     continue;
@@ -2397,13 +2409,17 @@ pub(super) fn download_output_target_details(
             let mut path_budget = JoinedPathBudget::default();
             for segment in &segments {
                 if segment.url_list_write {
-                    push_joined_output(
-                        ".",
-                        segment.output_dir.as_deref(),
-                        false,
-                        &mut path_budget,
-                        &mut targets,
-                    );
+                    if segment.output_dir_unresolved {
+                        push_joined_output(".", None, false, &mut path_budget, &mut targets);
+                    } else {
+                        push_joined_output(
+                            ".",
+                            segment.output_dir.as_deref(),
+                            false,
+                            &mut path_budget,
+                            &mut targets,
+                        );
+                    }
                 }
             }
             targets.extend(auxiliary);
@@ -2411,7 +2427,17 @@ pub(super) fn download_output_target_details(
                 let output_dir = segment.output_dir.as_deref();
                 for output in &segment.outputs {
                     if let CurlOutput::File(path) = output {
-                        push_joined_output(path, output_dir, false, &mut path_budget, &mut targets);
+                        if segment.output_dir_unresolved {
+                            push_joined_output(".", None, false, &mut path_budget, &mut targets);
+                        } else {
+                            push_joined_output(
+                                path,
+                                output_dir,
+                                false,
+                                &mut path_budget,
+                                &mut targets,
+                            );
+                        }
                     }
                 }
                 let mut unknown_lists_before = 0usize;
@@ -2441,8 +2467,18 @@ pub(super) fn download_output_target_details(
                         url.remote_all || last_remote_name.is_some_and(|last| last >= earliest)
                     };
                     if derived_from_url {
-                        let file = derive_download_target_name(&url.value);
-                        push_joined_output(&file, output_dir, true, &mut path_budget, &mut targets);
+                        if segment.output_dir_unresolved {
+                            push_joined_output(".", None, true, &mut path_budget, &mut targets);
+                        } else {
+                            let file = derive_download_target_name(&url.value);
+                            push_joined_output(
+                                &file,
+                                output_dir,
+                                true,
+                                &mut path_budget,
+                                &mut targets,
+                            );
+                        }
                     }
                 }
                 if segment.urls.is_empty()
@@ -2451,7 +2487,11 @@ pub(super) fn download_output_target_details(
                         .iter()
                         .any(|output| matches!(output, CurlOutput::RemoteName))
                 {
-                    push_joined_output(".", output_dir, false, &mut path_budget, &mut targets);
+                    if segment.output_dir_unresolved {
+                        push_joined_output(".", None, false, &mut path_budget, &mut targets);
+                    } else {
+                        push_joined_output(".", output_dir, false, &mut path_budget, &mut targets);
+                    }
                 }
             }
         }
@@ -4897,10 +4937,8 @@ mod tests {
 
         let output = lower("curl --expand-output '{{missing}}' https://files.example/");
         let paths = output.intents[0].affected_paths();
-        assert!(
-            paths.iter().any(|path| path.contains("{{missing}}")),
-            "{paths:?}"
-        );
+        assert!(paths.contains(&".".to_string()), "{paths:?}");
+        assert!(output.intents[0].has_unknown());
 
         // A later literal write-out still overrides an unresolved expansion.
         assert!(download_output_target_details(

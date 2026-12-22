@@ -390,7 +390,7 @@ pub(super) fn classify_intents(
         return result;
     }
 
-    let filtered_positional = if matches!(name, "gpg" | "gpg2" | "openssl") {
+    let filtered_positional = if matches!(name, "gpg" | "gpg2" | "openssl" | "ssh-keygen") {
         strip_sensitive_operands(name, raw_args, positional)
     } else {
         positional.to_vec()
@@ -1014,6 +1014,35 @@ fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
 fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[String]) -> Vec<String> {
     if name == "openssl" {
         return strip_openssl_sensitive_operands(raw_args);
+    }
+    if name == "ssh-keygen" {
+        let mut filtered = Vec::new();
+        let mut skip_next = false;
+        for arg in raw_args {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if matches!(
+                arg.as_str(),
+                "-N" | "-P" | "--new-passphrase" | "--passphrase"
+            ) {
+                skip_next = true;
+                continue;
+            }
+            if (arg.starts_with("-N") || arg.starts_with("-P")) && arg.len() > 2 {
+                continue;
+            }
+            if let Some((flag, _)) = arg.split_once('=') {
+                if matches!(flag, "-N" | "-P" | "--new-passphrase" | "--passphrase") {
+                    continue;
+                }
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                filtered.push(arg.clone());
+            }
+        }
+        return filtered;
     }
     let sensitive: &[&str] = match name {
         "gpg" | "gpg2" => &[

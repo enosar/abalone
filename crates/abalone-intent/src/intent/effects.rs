@@ -956,21 +956,31 @@ pub(super) fn effects_from_intents(
         Effect::FileRead { paths }
         | Effect::FileWrite { paths, .. }
         | Effect::FileDelete { paths, .. }
-        | Effect::FileMetadata { paths } => {
-            paths.iter().any(|path| path == "." || path.ends_with("/."))
-        }
+        | Effect::FileMetadata { paths } => paths.iter().any(|path| {
+            path == "."
+                || path == "./"
+                || path.ends_with("/.")
+                || path.ends_with("/./")
+                || target_text_is_dynamic(path)
+        }),
         _ => false,
     });
     if has_unresolved_path {
         unknown_reasons.push("unresolved file target".to_string());
     }
     let has_unresolved_network = effects.iter().any(|effect| match effect {
-        Effect::Network { targets, .. } => targets
-            .iter()
-            .any(|target| target.contains("unknown.invalid") || target.contains("unresolved")),
+        Effect::Network { targets, .. } => targets.iter().any(|target| {
+            target.contains("unknown.invalid")
+                || target.contains("unresolved")
+                || target_text_is_dynamic(target)
+        }),
         _ => false,
     });
-    if has_unresolved_network {
+    let dynamic_network_operand = effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Network { .. }))
+        && positional.iter().any(|arg| target_text_is_dynamic(arg));
+    if has_unresolved_network || dynamic_network_operand {
         unknown_reasons.push("unresolved network target".to_string());
     }
     if !unknown_reasons.is_empty() {
@@ -981,6 +991,15 @@ pub(super) fn effects_from_intents(
 
     let _ = flags;
     effects
+}
+
+fn target_text_is_dynamic(value: &str) -> bool {
+    value.contains('$')
+        || value.contains('`')
+        || value.contains("{{")
+        || value.contains("}}")
+        || value.contains("<(")
+        || value.contains(">(")
 }
 
 #[cfg(test)]

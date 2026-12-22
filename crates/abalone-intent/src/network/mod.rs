@@ -1119,6 +1119,14 @@ pub(crate) fn analyze_network(
         } else if let Some(host) = scheme_less_host {
             collector.add_target(&value);
             collector.add_host(&host);
+        } else if value.contains('$')
+            || value.contains('`')
+            || value.contains("{{")
+            || value.contains("}}")
+            || value.contains("<(")
+            || value.contains(">(")
+        {
+            collector.add_target(&value);
         } else {
             collector.add_argument(&value);
         }
