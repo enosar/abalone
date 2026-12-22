@@ -196,7 +196,7 @@ struct CurlSegment {
 }
 
 fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOutputTarget>) {
-    use crate::network::{short_option_takes_arg, value_flags_for};
+    use crate::network::{long_option_takes_value, short_option_takes_arg, value_flags_for};
     let value_flags = value_flags_for("curl");
     let mut segments = Vec::new();
     let mut current = CurlSegment::default();
@@ -217,7 +217,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             i += 1;
             continue;
         }
-        if arg == "--url" {
+        if arg == "--url" || arg == "--expand-url" {
             if let Some(value) = raw_args.get(i + 1) {
                 if !value.is_empty() {
                     current.urls.push(value.clone());
@@ -226,7 +226,10 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             i += 2;
             continue;
         }
-        if let Some(value) = arg.strip_prefix("--url=") {
+        if let Some(value) = arg
+            .strip_prefix("--url=")
+            .or_else(|| arg.strip_prefix("--expand-url="))
+        {
             if !value.is_empty() {
                 current.urls.push(value.to_string());
             }
@@ -249,14 +252,17 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             i += 1;
             continue;
         }
-        if arg == "--output" {
+        if arg == "--output" || arg == "--expand-output" {
             current
                 .outputs
                 .push(Some(raw_args.get(i + 1).cloned().unwrap_or_default()));
             i += 2;
             continue;
         }
-        if let Some(value) = arg.strip_prefix("--output=") {
+        if let Some(value) = arg
+            .strip_prefix("--output=")
+            .or_else(|| arg.strip_prefix("--expand-output="))
+        {
             current.outputs.push(Some(value.to_string()));
             i += 1;
             continue;
@@ -298,7 +304,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             continue;
         }
         if arg.starts_with("--") {
-            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+            if long_option_takes_value("curl", value_flags, arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -455,10 +461,7 @@ fn scan_auxiliary_outputs(
             }
         }
         if arg.starts_with("--") {
-            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-            let takes_value = !arg.contains('=')
-                && canonical_auxiliary_long(name, flag)
-                    .is_some_and(|canonical| value_flags.contains(&canonical));
+            let takes_value = long_option_takes_value(name, value_flags, arg);
             i += if takes_value { 2 } else { 1 };
             continue;
         }
@@ -612,6 +615,7 @@ const WGET_LONG_OPTIONS: &[&str] = &[
     "--output-document",
     "--output-file",
     "--page-requisites",
+    "--passive-ftp",
     "--password",
     "--pinnedpubkey",
     "--post-data",
@@ -690,6 +694,10 @@ fn resolve_wget_long_option(flag: &str) -> Option<&'static str> {
         }
     }
     matched
+}
+
+fn long_option_takes_value(name: &str, value_flags: &[&str], arg: &str) -> bool {
+    crate::network::long_option_takes_value(name, value_flags, arg)
 }
 
 fn scan_httpie_outputs(raw_args: &[String]) -> Vec<String> {
@@ -834,7 +842,7 @@ fn scan_wget_outputs(raw_args: &[String]) -> (Vec<String>, bool) {
                     i += 1;
                     continue;
                 }
-                Some(canonical) if inline_value.is_none() && value_flags.contains(&canonical) => {
+                Some(_) if long_option_takes_value("wget", value_flags, arg) => {
                     i += 2;
                     continue;
                 }
@@ -988,16 +996,12 @@ fn has_unresolved_input_file(name: &str, raw_args: &[String]) -> bool {
             break;
         }
         if arg.starts_with("--") {
-            let (flag, inline_value) = match arg.split_once('=') {
-                Some((flag, value)) => (flag, Some(value)),
-                None => (arg.as_str(), None),
-            };
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
             let canonical = canonical_auxiliary_long(name, flag);
             if canonical == Some("--input-file") {
                 return true;
             }
-            let takes_value = inline_value.is_none()
-                && canonical.is_some_and(|canonical| value_flags.contains(&canonical));
+            let takes_value = long_option_takes_value(name, value_flags, arg);
             i += if takes_value { 2 } else { 1 };
             continue;
         }
@@ -1048,16 +1052,12 @@ fn has_unresolved_download_source(name: &str, raw_args: &[String]) -> bool {
             return true;
         }
         if arg.starts_with("--") {
-            let (flag, inline_value) = match arg.split_once('=') {
-                Some((flag, value)) => (flag, Some(value)),
-                None => (arg.as_str(), None),
-            };
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
             let canonical = canonical_auxiliary_long(name, flag);
             if input_option && canonical == Some("--input-file") {
                 return true;
             }
-            let takes_value = inline_value.is_none()
-                && canonical.is_some_and(|canonical| value_flags.contains(&canonical));
+            let takes_value = long_option_takes_value(name, value_flags, arg);
             i += if takes_value { 2 } else { 1 };
             continue;
         }
@@ -1121,8 +1121,7 @@ fn effective_download_dir(name: &str, raw_args: &[String]) -> Option<String> {
                 i += if inline_value.is_some() { 1 } else { 2 };
                 continue;
             }
-            let takes_value = inline_value.is_none()
-                && canonical.is_some_and(|canonical| value_flags.contains(&canonical));
+            let takes_value = long_option_takes_value(name, value_flags, arg);
             i += if takes_value { 2 } else { 1 };
             continue;
         }
@@ -2671,5 +2670,186 @@ mod tests {
         assert!(input_abbrev.intents[0]
             .affected_paths()
             .contains(&".".to_string()));
+    }
+
+    #[test]
+    fn wget_value_options_consume_option_looking_stdout_operand() {
+        for (script, items) in [
+            (
+                "wget --default-page -O- https://files.example/report",
+                &["--default-page", "-O-", "https://files.example/report"][..],
+            ),
+            (
+                "wget --default-p -O- https://files.example/report",
+                &["--default-p", "-O-", "https://files.example/report"][..],
+            ),
+            (
+                "wget --reject-regex -O- https://files.example/report",
+                &["--reject-regex", "-O-", "https://files.example/report"][..],
+            ),
+            (
+                "wget --reject-reg -O- https://files.example/report",
+                &["--reject-reg", "-O-", "https://files.example/report"][..],
+            ),
+        ] {
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "report".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.affected_paths(),
+                vec!["report".to_string()],
+                "{script}"
+            );
+            assert!(command.has_file_write(), "{script}");
+            assert!(
+                !command.affected_paths().contains(&"-".to_string()),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn wget_value_options_consume_option_looking_auxiliary_dir_and_input_operands() {
+        for items in [
+            &[
+                "--default-page",
+                "-o",
+                "/tmp/report.log",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--default-p",
+                "-o",
+                "/tmp/report.log",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--reject-regex",
+                "-a",
+                "/tmp/report.log",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--reject-reg",
+                "-a",
+                "/tmp/report.log",
+                "https://files.example/report",
+            ][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "report".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &[
+                "--default-page",
+                "-P",
+                "/tmp/prefix",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--default-p",
+                "-P",
+                "/tmp/prefix",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--reject-regex",
+                "-P",
+                "/tmp/prefix",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--reject-reg",
+                "-P",
+                "/tmp/prefix",
+                "https://files.example/report",
+            ][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "report".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &[
+                "--default-page",
+                "-i",
+                "/tmp/urls.txt",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--default-page",
+                "-i/tmp/urls.txt",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--default-p",
+                "-i/tmp/urls.txt",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--reject-regex",
+                "-i",
+                "/tmp/urls.txt",
+                "https://files.example/report",
+            ][..],
+            &[
+                "--reject-reg",
+                "-i/tmp/urls.txt",
+                "https://files.example/report",
+            ][..],
+        ] {
+            assert!(
+                !has_unresolved_input_file("wget", &args(items)),
+                "{items:?}"
+            );
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "report".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &["--default-page", "-i"][..],
+            &["--default-p", "-i"][..],
+            &["--reject-regex", "-i"][..],
+            &["--reject-reg", "-i"][..],
+        ] {
+            assert!(
+                !has_unresolved_input_file("wget", &args(items)),
+                "{items:?}"
+            );
+            assert!(
+                !has_unresolved_download_source("wget", &args(items)),
+                "{items:?}"
+            );
+            assert!(
+                download_output_target_details("wget", &args(items)).is_empty(),
+                "{items:?}"
+            );
+        }
     }
 }

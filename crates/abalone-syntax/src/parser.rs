@@ -880,9 +880,19 @@ fn is_valid_env_key(key: &str) -> bool {
 // Lex shell source text into a stream of tokens for `dialect`.
 fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError> {
     let bytes = input.as_bytes();
+    if let Some(pos) = bytes.iter().position(|&b| b == b'\0') {
+        return Err(ParseError::new("NUL byte is not allowed", Some(pos)));
+    }
     let mut i = 0;
     let mut tokens = Vec::new();
     let mut pending_heredocs: Vec<(usize, String, bool, bool)> = Vec::new();
+    // Track whether the next token begins a pipeline (start of input, after a
+    // separator/pipe, or after a control keyword), where `!` is reserved for
+    // pipeline negation instead of being an ordinary argument word.
+    let mut pipeline_leading = true;
+    // Set after a `for`, `select`, or `repeat` keyword at pipeline start so the
+    // following variable/count word keeps the next token at pipeline start.
+    let mut expect_header_word = false;
 
     while i < bytes.len() {
         charge_parse_work(1)?;
@@ -892,19 +902,17 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             b'\\' if bytes.get(i + 1) == Some(&b'\n') => {
                 i += 2;
             }
-            b'\0' => return Err(ParseError::new("NUL byte is not allowed", Some(i))),
             b' ' | b'\t' => i += 1,
             b'\n' => {
                 tokens.push(Token::Semi);
+                pipeline_leading = true;
                 i += 1;
                 if !pending_heredocs.is_empty() {
                     let drained = std::mem::take(&mut pending_heredocs);
-                    for (offset, (insert_idx, delim, strip_tabs, expand)) in
-                        drained.into_iter().enumerate()
-                    {
+                    for (slot, delim, strip_tabs, expand) in drained {
                         let (body, next_i) =
                             read_heredoc_body(input, i, &delim, strip_tabs, expand)?;
-                        tokens.insert(insert_idx + offset, Token::HereDocBody(body));
+                        tokens[slot] = Token::HereDocBody(body);
                         i = next_i;
                     }
                 }
@@ -931,6 +939,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     tokens.push(Token::Semi);
                     i += 1;
                 }
+                pipeline_leading = true;
             }
             b'#' => {
                 while i < bytes.len() && bytes[i] != b'\n' {
@@ -949,11 +958,13 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     tokens.push(Token::Pipe);
                     i += 1;
                 }
+                pipeline_leading = true;
             }
             b'&' => {
                 if bytes.get(i + 1) == Some(&b'&') {
                     tokens.push(Token::AndIf);
                     i += 2;
+                    pipeline_leading = true;
                 } else if bytes.get(i + 1) == Some(&b'>') && dialect.supports_bash_extensions() {
                     if bytes.get(i + 2) == Some(&b'>') {
                         tokens.push(Token::Redirect {
@@ -968,9 +979,11 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                         });
                         i += 2;
                     }
+                    pipeline_leading = false;
                 } else {
                     tokens.push(Token::Amp);
                     i += 1;
+                    pipeline_leading = true;
                 }
             }
             b'(' => {
@@ -990,14 +1003,17 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     }
                     tokens.push(Token::ArithCmd(expr));
                     i = next_i;
+                    pipeline_leading = false;
                 } else {
                     tokens.push(Token::LParen);
                     i += 1;
+                    pipeline_leading = true;
                 }
             }
             b')' => {
                 tokens.push(Token::RParen);
                 i += 1;
+                pipeline_leading = true;
             }
             b'[' if bytes.get(i + 1) == Some(&b'[')
                 && dialect.supports_bash_extensions()
@@ -1006,6 +1022,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 let (words, next_i) = read_extended_test(input, i + 2, dialect)?;
                 tokens.push(Token::ExtendedTest(words));
                 i = next_i;
+                pipeline_leading = false;
             }
             b'[' if bytes.get(i + 1) == Some(&b'[')
                 && !dialect.supports_bash_extensions()
@@ -1018,28 +1035,45 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             }
             b'!' => {
                 let look = skip_line_continuations(input, i + 1);
-                if matches!(
-                    bytes.get(look),
-                    None | Some(
-                        b' ' | b'\t' | b'\n' | b';' | b'(' | b')' | b'<' | b'>' | b'|' | b'&'
+                if pipeline_leading
+                    && matches!(
+                        bytes.get(look),
+                        None | Some(
+                            b' ' | b'\t' | b'\n' | b';' | b'(' | b')' | b'<' | b'>' | b'|' | b'&'
+                        )
                     )
-                ) {
+                {
                     tokens.push(Token::Bang);
                     i += 1;
                 } else {
                     let (word, next_i) = read_word(input, i, dialect, false)?;
-                    tokens.push(Token::Word(word));
+                    push_word_token(
+                        &mut tokens,
+                        &mut pipeline_leading,
+                        &mut expect_header_word,
+                        word,
+                    );
                     i = next_i;
                 }
             }
             b'<' if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() => {
                 let (word, next_i) = read_word(input, i, dialect, false)?;
-                tokens.push(Token::Word(word));
+                push_word_token(
+                    &mut tokens,
+                    &mut pipeline_leading,
+                    &mut expect_header_word,
+                    word,
+                );
                 i = next_i;
             }
             b'>' if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() => {
                 let (word, next_i) = read_word(input, i, dialect, false)?;
-                tokens.push(Token::Word(word));
+                push_word_token(
+                    &mut tokens,
+                    &mut pipeline_leading,
+                    &mut expect_header_word,
+                    word,
+                );
                 i = next_i;
             }
             b'<' | b'>' => {
@@ -1049,6 +1083,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
                     i = queue_heredoc(input, i, kind, dialect, &mut tokens, &mut pending_heredocs)?;
                 }
+                pipeline_leading = false;
             }
             b'0'..=b'9' => {
                 if let Some((fd, operator)) = parse_fd_redirect(input, i)? {
@@ -1065,15 +1100,26 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                             &mut pending_heredocs,
                         )?;
                     }
+                    pipeline_leading = false;
                 } else {
                     let (word, next_i) = read_word(input, i, dialect, false)?;
-                    tokens.push(Token::Word(word));
+                    push_word_token(
+                        &mut tokens,
+                        &mut pipeline_leading,
+                        &mut expect_header_word,
+                        word,
+                    );
                     i = next_i;
                 }
             }
             _ => {
                 let (word, next_i) = read_word(input, i, dialect, false)?;
-                tokens.push(Token::Word(word));
+                push_word_token(
+                    &mut tokens,
+                    &mut pipeline_leading,
+                    &mut expect_header_word,
+                    word,
+                );
                 i = next_i;
             }
         }
@@ -1089,9 +1135,61 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
     Ok(tokens)
 }
 
+// Append a word token and update pipeline-leading tracking for the next token.
+fn push_word_token(
+    tokens: &mut Vec<Token>,
+    pipeline_leading: &mut bool,
+    expect_header_word: &mut bool,
+    word: IrWord,
+) {
+    let was_leading = *pipeline_leading;
+    let starts_loop_header =
+        was_leading && matches!(word_literal(&word), Some("for" | "select" | "repeat"));
+    if *expect_header_word {
+        // The variable/count word follows a loop keyword; whatever comes next
+        // (`do`, `{`, or a body pipeline) begins at pipeline-leading position.
+        *pipeline_leading = true;
+        *expect_header_word = false;
+    } else {
+        *pipeline_leading = word_preserves_pipeline_leading(&word, was_leading, tokens);
+    }
+    if starts_loop_header {
+        *expect_header_word = true;
+    }
+    tokens.push(Token::Word(word));
+}
+
+// Return the literal text when a word consists of a single literal part.
+fn word_literal(word: &IrWord) -> Option<&str> {
+    match word.parts.as_slice() {
+        [IrWordPart::Literal(s)] => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+// Return true when a word emitted at a pipeline-leading position keeps the
+// next token at pipeline start, such as control keywords that introduce a
+// command list (`if ! cmd`, `do ! cmd`, `{ ! cmd; }`).
+fn word_preserves_pipeline_leading(word: &IrWord, was_leading: bool, tokens: &[Token]) -> bool {
+    match word_literal(word) {
+        Some("if" | "then" | "elif" | "else" | "while" | "until" | "do") => was_leading,
+        Some("{") => {
+            was_leading
+                || (tokens.len() >= 2
+                    && matches!(
+                        &tokens[tokens.len() - 2],
+                        Token::Word(w) if word_literal(w) == Some("function")
+                    )
+                    && matches!(&tokens[tokens.len() - 1], Token::Word(_)))
+        }
+        _ => false,
+    }
+}
+
 // Queue a here-document delimiter word and pending body for a `<<` or `<<-`
-// redirection, returning the offset after the delimiter word. Shared by
-// ordinary and numeric-FD redirection branches.
+// redirection, reserving a placeholder body token directly after the delimiter
+// so bodies can be filled in one pass with the final token order preserved.
+// Shared by ordinary and numeric-FD redirection branches.
 fn queue_heredoc(
     input: &str,
     mut i: usize,
@@ -1126,12 +1224,9 @@ fn queue_heredoc(
     let expand = !heredoc_delimiter_is_quoted(delimiter_raw);
     let delim = heredoc_delimiter_literal(delimiter_raw, dialect)?;
     tokens.push(Token::Word(IrWord::literal(delim.clone())));
-    pending_heredocs.push((
-        tokens.len(),
-        delim,
-        kind == RedirectKind::HereDocStrip,
-        expand,
-    ));
+    let slot = tokens.len();
+    tokens.push(Token::HereDocBody(String::new()));
+    pending_heredocs.push((slot, delim, kind == RedirectKind::HereDocStrip, expand));
     Ok(after_delim)
 }
 
@@ -1391,9 +1486,10 @@ fn read_heredoc_body(
         let (line, next_i, had_newline) = if expand {
             read_continued_line(input, i)?
         } else {
-            charge_parse_work(1)?;
             let line_end = input[i..].find('\n').map(|p| i + p).unwrap_or(input.len());
-            if line_end < input.len() {
+            let has_newline = line_end < input.len();
+            charge_parse_work(line_end - i + usize::from(has_newline))?;
+            if has_newline {
                 (input[i..line_end].to_string(), line_end + 1, true)
             } else {
                 (input[i..line_end].to_string(), line_end, false)
@@ -2033,7 +2129,8 @@ fn skip_line_continuations(input: &str, mut index: usize) -> usize {
     index
 }
 
-// Parse a `$`-prefixed construct (`$VAR`, `${...}`, `$(...)`, `$((...))`, `$'...'`).
+// Parse a `$`-prefixed construct (`$VAR`, `${...}`, `$(...)`, `$((...))`,
+// `$'...'`, and Bash/Zsh `$"..."` locale-translated double quotes).
 fn read_dollar(
     input: &str,
     i: usize,
@@ -2059,6 +2156,10 @@ fn read_dollar(
             }
             let decoded = decode_ansi_c(&input[start..j])?;
             Ok((IrWordPart::AnsiCQuoted(decoded), j + 1))
+        }
+        Some(b'"') if !in_double_quotes && dialect.supports_bash_extensions() => {
+            let (parts, next_i) = read_double_quoted(input, look + 1, dialect)?;
+            Ok((IrWordPart::DoubleQuoted(parts), next_i))
         }
         Some(b'(') => {
             let third = skip_line_continuations(input, look + 1);
@@ -3617,6 +3718,258 @@ mod tests {
             assert!(
                 parse_script(script, ShellDialect::Bash).is_err(),
                 "{script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn locale_quoted_words_are_dialect_aware() {
+        for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+            let program =
+                parse_script("find . $\"-exec\"\n", dialect).expect("locale quote should parse");
+            let command = first_command(&program);
+            assert_eq!(
+                collect_commands(&program),
+                vec![vec![
+                    "find".to_string(),
+                    ".".to_string(),
+                    "-exec".to_string()
+                ]],
+                "{dialect}"
+            );
+            assert_eq!(
+                command.args[1].parts,
+                vec![IrWordPart::DoubleQuoted(vec![IrWordPart::Literal(
+                    "-exec".to_string()
+                )])],
+                "{dialect}"
+            );
+            assert_eq!(command.args[1].display_text(), "-exec", "{dialect}");
+            // `find -exec` policy analysis compares argument display text.
+            assert!(
+                command.args.iter().any(|arg| arg.display_text() == "-exec"),
+                "{dialect}"
+            );
+
+            // Continued forms preserve locale quoting before and inside the word.
+            for script in ["find . $\\\n\"-exec\"\n", "find . $\"-ex\\\nec\"\n"] {
+                let program =
+                    parse_script(script, dialect).expect("continued locale quote should parse");
+                assert_eq!(
+                    collect_commands(&program),
+                    vec![vec![
+                        "find".to_string(),
+                        ".".to_string(),
+                        "-exec".to_string()
+                    ]],
+                    "{script:?} {dialect}"
+                );
+            }
+
+            // Variables and command substitutions inside locale quotes stay structured.
+            let program = parse_script("echo $\"$HOME\" $\"$(touch marker)\"\n", dialect)
+                .expect("locale quote contents should parse");
+            let command = first_command(&program);
+            assert_eq!(
+                command.args[0].parts,
+                vec![IrWordPart::DoubleQuoted(vec![IrWordPart::Variable(
+                    VarExpansion {
+                        name: "HOME".to_string(),
+                        braced: false,
+                        modifier: None,
+                    }
+                )])],
+                "{dialect}"
+            );
+            assert!(command.args[0].has_variable(), "{dialect}");
+            assert!(command.args[1].has_command_sub(), "{dialect}");
+            assert!(
+                matches!(
+                    command.args[1].parts.as_slice(),
+                    [IrWordPart::DoubleQuoted(parts)]
+                        if matches!(parts.as_slice(), [IrWordPart::CommandSub(_)])
+                ),
+                "{dialect}"
+            );
+        }
+
+        for dialect in [ShellDialect::Sh, ShellDialect::Dash, ShellDialect::Ash] {
+            let program = parse_script("find . $\"-exec\"\n", dialect)
+                .expect("POSIX literal dollar should parse");
+            let command = first_command(&program);
+            assert_eq!(command.args[1].display_text(), "$-exec", "{dialect}");
+            assert_eq!(
+                collect_commands(&program),
+                vec![vec![
+                    "find".to_string(),
+                    ".".to_string(),
+                    "$-exec".to_string()
+                ]],
+                "{dialect}"
+            );
+        }
+    }
+
+    #[test]
+    fn bang_is_reserved_only_at_pipeline_start() {
+        // A `!` after an argument stays an argument even before a redirect boundary.
+        let program = parse_script("printf '%s' !>log\n", ShellDialect::Bash)
+            .expect("non-leading bang argument should parse");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        assert!(!list.first.negated);
+        let command = first_command(&program);
+        assert_eq!(
+            command.program.as_ref().expect("program").display_text(),
+            "printf"
+        );
+        assert_eq!(
+            command
+                .args
+                .iter()
+                .map(|arg| arg.display_text())
+                .collect::<Vec<_>>(),
+            vec!["%s".to_string(), "!".to_string()]
+        );
+        assert_eq!(command.redirects.len(), 1);
+        assert_eq!(command.redirects[0].target.display_text(), "log");
+        assert_eq!(command.redirects[0].kind, RedirectKind::StdoutTruncate);
+
+        // At pipeline start, `!` before a redirect is still negation.
+        let program = parse_script("!>log touch marker\n", ShellDialect::Bash)
+            .expect("leading bang redirect should parse");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        assert!(list.first.negated);
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["touch".to_string(), "marker".to_string()]]
+        );
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.target.display_text(), "log");
+        assert_eq!(redirect.kind, RedirectKind::StdoutTruncate);
+
+        // A keyword-looking argument does not make a following `!` reserved.
+        let program = parse_script("echo then ! foo\n", ShellDialect::Bash)
+            .expect("keyword-like argument should keep bang as an argument");
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec![
+                "echo".to_string(),
+                "then".to_string(),
+                "!".to_string(),
+                "foo".to_string()
+            ]]
+        );
+
+        // List and control-structure pipeline positions still reserve `!`.
+        let program = parse_script("true && ! false\n", ShellDialect::Bash)
+            .expect("bang after list operator should negate");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        assert!(!list.first.negated);
+        assert!(list.rest[0].1.negated);
+
+        let program = parse_script("while ! false; do true; done\n", ShellDialect::Bash)
+            .expect("bang in while condition should negate");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &list.first.elements[0] else {
+            panic!("expected a compound while statement");
+        };
+        let IrStatement::While(loop_stmt) = stmt.as_ref() else {
+            panic!("expected while statement");
+        };
+        let IrStatement::List(condition) = &loop_stmt.condition.statements[0] else {
+            panic!("expected while condition list");
+        };
+        assert!(condition.first.negated);
+
+        let program = parse_script("repeat 3 do ! echo hi; done\n", ShellDialect::Zsh)
+            .expect("bang in repeat body should negate");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &list.first.elements[0] else {
+            panic!("expected a compound repeat statement");
+        };
+        let IrStatement::Repeat(repeat) = stmt.as_ref() else {
+            panic!("expected repeat statement");
+        };
+        let IrStatement::List(body) = &repeat.body.statements[0] else {
+            panic!("expected repeat body list");
+        };
+        assert!(body.first.negated);
+
+        let program = parse_script("for x do ! true; done\n", ShellDialect::Bash)
+            .expect("bang in for body should negate");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &list.first.elements[0] else {
+            panic!("expected a compound for statement");
+        };
+        let IrStatement::For(for_stmt) = stmt.as_ref() else {
+            panic!("expected for statement");
+        };
+        let IrStatement::List(body) = &for_stmt.body.statements[0] else {
+            panic!("expected for body list");
+        };
+        assert!(body.first.negated);
+    }
+
+    #[test]
+    fn heredoc_body_safeguards_reject_nul_charge_bytes_and_queue_bodies() {
+        // Raw NUL is rejected globally, including quoted and unquoted heredoc bodies.
+        for script in [
+            "cat <<'EOF'\nbefore\0after\nEOF\n",
+            "cat <<EOF\nbefore\0after\nEOF\n",
+            "cat <<-EOF\n\t\0\n\tEOF\n",
+            "echo ok # comment \0\n",
+        ] {
+            let err =
+                parse_script(script, ShellDialect::Bash).expect_err("raw NUL must be rejected");
+            assert!(err.message.contains("NUL"), "{script:?}: {err}");
+        }
+
+        // Quoted heredoc body bytes consume work budget consistently, so one
+        // oversized physical line is rejected rather than charged as a single unit.
+        let mut oversized = String::from("cat <<'EOF'\n");
+        oversized.push_str(&"a".repeat(super::MAX_PARSE_WORK + 1024));
+        oversized.push_str("\nEOF\n");
+        let err = parse_script(&oversized, ShellDialect::Bash)
+            .expect_err("oversized quoted heredoc body must exceed work budget");
+        assert!(err.message.contains("work budget"), "{err}");
+
+        // Multiple heredocs queued on one line retain delimiter/body token order.
+        let count = 64usize;
+        let mut script = String::from("cat");
+        for idx in 0..count {
+            script.push_str(&format!(" <<D{idx}"));
+        }
+        script.push('\n');
+        for idx in 0..count {
+            script.push_str(&format!("body-{idx}\nD{idx}\n"));
+        }
+        let program =
+            parse_script(&script, ShellDialect::Bash).expect("queued heredocs should parse");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        let IrPipelineElement::Command(command) = &list.first.elements[0] else {
+            panic!("expected a simple command");
+        };
+        assert_eq!(command.redirects.len(), count);
+        for (idx, redirect) in command.redirects.iter().enumerate() {
+            assert_eq!(redirect.target.display_text(), format!("D{idx}"));
+            let expected_body = format!("body-{idx}\n");
+            assert_eq!(
+                redirect.here_doc_body.as_deref(),
+                Some(expected_body.as_str())
             );
         }
     }

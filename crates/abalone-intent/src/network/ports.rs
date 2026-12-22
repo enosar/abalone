@@ -5,7 +5,7 @@ use super::options::{
     value_flags_for,
 };
 use super::push_unique;
-use super::targets::{has_url_scheme, parse_host_port, parse_url_host_port};
+use super::targets::{has_url_scheme, parse_host_port, parse_url_host_port, split_url_scheme};
 
 #[derive(Default)]
 pub(super) struct DockerPublication {
@@ -91,6 +91,7 @@ pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
     "--link-local-ip",
     "--dns-search",
     "--dns-option",
+    "--dns-opt",
     "--annotation",
     "--domainname",
     "--label-file",
@@ -444,10 +445,14 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
     let value_flags = value_flags_for("ssh");
     let mut flag_port = None;
     let mut config_port = None;
+    let mut uri_port = None;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         if arg == "--" {
+            if let Some(port) = raw_args.get(i + 1).and_then(|dest| ssh_uri_port(dest)) {
+                uri_port = Some(port);
+            }
             break;
         }
         if arg.starts_with("--") {
@@ -526,9 +531,22 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
             i += if consumes_next { 2 } else { 1 };
             continue;
         }
+        if let Some(port) = ssh_uri_port(arg) {
+            uri_port = Some(port);
+        }
         i += 1;
     }
-    flag_port.or(config_port).unwrap_or(22)
+    flag_port.or(config_port).or(uri_port).unwrap_or(22)
+}
+
+fn ssh_uri_port(arg: &str) -> Option<u16> {
+    let (scheme, _) = split_url_scheme(arg)?;
+    if !scheme.eq_ignore_ascii_case("ssh") {
+        return None;
+    }
+    parse_url_host_port(arg)
+        .and_then(|(_, port)| port)
+        .filter(|port| *port > 0)
 }
 
 pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
@@ -1084,9 +1102,14 @@ pub(super) fn extract_ports(
 
     for arg in &candidates {
         if has_url_scheme(arg) {
-            if let Some((_, Some(port))) = parse_url_host_port(arg) {
-                push_port(port);
+            if name != "ssh" {
+                if let Some((_, Some(port))) = parse_url_host_port(arg) {
+                    push_port(port);
+                }
             }
+            continue;
+        }
+        if name == "git" && super::split_scp_remote(arg).is_some() {
             continue;
         }
         if let Some(value) = arg

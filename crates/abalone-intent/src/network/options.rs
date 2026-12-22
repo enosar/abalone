@@ -177,6 +177,8 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--retry-delay",
             "--retry-max-time",
             "--limit-rate",
+            "--rate",
+            "--parallel-max",
             "--local-port",
             "--interface",
             "--dns-servers",
@@ -195,11 +197,14 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--proxy-capath",
             "--tls-max",
             "--pinnedpubkey",
+            "--proxy-pinnedpubkey",
             "--pubkey",
             "--engine",
             "--proxy-cacert",
             "--proxy-cert",
+            "--proxy-cert-type",
             "--proxy-key",
+            "--proxy-key-type",
             "--proxy-header",
             "--socks4",
             "--socks4a",
@@ -383,6 +388,10 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--verify",
             "--cert",
             "--cert-key",
+            "--cert-key-pass",
+            "--proxy-cert",
+            "--proxy-cert-key",
+            "--proxy-cert-key-pass",
             "--ciphers",
             "--ssl",
             "--max-redirects",
@@ -697,7 +706,7 @@ const WGET_LONG_OPTIONS: &[(&str, bool)] = &[
     ("xattr", false),
 ];
 
-fn wget_long_option_takes_value(flag: &str) -> Option<bool> {
+pub(crate) fn wget_long_option_takes_value(flag: &str) -> Option<bool> {
     if let Some(&(_, takes_value)) = WGET_LONG_OPTIONS.iter().find(|(name, _)| *name == flag) {
         return Some(takes_value);
     }
@@ -713,7 +722,7 @@ fn wget_long_option_takes_value(flag: &str) -> Option<bool> {
     matched
 }
 
-pub(super) fn long_option_takes_value(name: &str, value_flags: &[&str], arg: &str) -> bool {
+pub(crate) fn long_option_takes_value(name: &str, value_flags: &[&str], arg: &str) -> bool {
     if arg.contains('=') {
         return false;
     }
@@ -724,6 +733,9 @@ pub(super) fn long_option_takes_value(name: &str, value_flags: &[&str], arg: &st
         return false;
     }
     if value_flags.contains(&arg) {
+        return true;
+    }
+    if name == "curl" && flag.starts_with("expand-") {
         return true;
     }
     if matches!(name, "wget" | "wget2") {
@@ -1135,7 +1147,7 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
             continue;
         }
         if arg.starts_with("--") {
-            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+            if long_option_takes_value("curl", value_flags, arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -1242,7 +1254,7 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
             continue;
         }
         if arg.starts_with("--") {
-            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+            if long_option_takes_value("curl", value_flags, arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -1336,7 +1348,7 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
             continue;
         }
         if arg.starts_with("--") {
-            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+            if long_option_takes_value("curl", value_flags, arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -1599,6 +1611,64 @@ mod tests {
         assert!(!long_option_takes_value("wget", flags, "--quiet"));
         assert!(!long_option_takes_value("wget", flags, "--spid"));
         assert!(!long_option_takes_value("wget", flags, "--passw=secret"));
+        assert_eq!(wget_long_option_takes_value("passw"), Some(true));
+        assert_eq!(wget_long_option_takes_value("quiet"), Some(false));
+        assert_eq!(wget_long_option_takes_value("pass"), None);
+        assert!(crate::network::long_option_takes_value(
+            "wget", flags, "--passw"
+        ));
+        assert_eq!(
+            crate::network::wget_long_option_takes_value("passw"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn curl_value_and_expand_options_take_arguments() {
+        let flags = value_flags_for("curl");
+        for flag in [
+            "--rate",
+            "--proxy-cert-type",
+            "--proxy-key-type",
+            "--proxy-pinnedpubkey",
+            "--parallel-max",
+        ] {
+            assert!(flags.contains(&flag), "{flag}");
+            assert!(long_option_takes_value("curl", flags, flag), "{flag}");
+            let inline = format!("{flag}=value");
+            assert!(!long_option_takes_value("curl", flags, &inline), "{inline}");
+        }
+        for flag in [
+            "--expand-url",
+            "--expand-header",
+            "--expand-data",
+            "--expand-proxy",
+            "--expand-user",
+            "--expand-variable",
+            "--expand-output",
+            "--expand-upload-file",
+            "--expand-cert",
+            "--expand-key",
+        ] {
+            assert!(long_option_takes_value("curl", flags, flag), "{flag}");
+            let inline = format!("{flag}=value");
+            assert!(!long_option_takes_value("curl", flags, &inline), "{inline}");
+        }
+    }
+
+    #[test]
+    fn httpie_cert_key_password_options_take_arguments() {
+        for name in ["http", "https", "xh"] {
+            let flags = value_flags_for(name);
+            for flag in [
+                "--cert-key-pass",
+                "--proxy-cert",
+                "--proxy-cert-key",
+                "--proxy-cert-key-pass",
+            ] {
+                assert!(flags.contains(&flag), "{name}: {flag}");
+            }
+        }
     }
 
     #[test]
