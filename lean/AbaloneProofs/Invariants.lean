@@ -133,13 +133,107 @@ def NetworkTargetKind.isDnsResolveTarget : NetworkTargetKind -> Bool
 def NetworkTarget.isDnsResolveTarget (target : NetworkTarget) : Bool :=
   target.kind.isDnsResolveTarget
 
+/-- Standardized command tags mirroring the Rust command-tag names. -/
+inductive CommandTag where
+  | FileOperations
+  | Filesystem
+  | TextProcessing
+  | ArchivesCompression
+  | Encoding
+  | Cryptography
+  | Hashing
+  | Parsers
+  | Development
+  | ProgrammingLanguages
+  | ProgrammingLanguageShells
+  | BuildTools
+  | PackageManagement
+  | VersionControl
+  | Utilities
+  | ShellBuiltins
+  | Network
+  | Dns
+  | RemoteAccess
+  | Transfers
+  | Http
+  | Security
+  | Secrets
+  | Containers
+  | Orchestration
+  | CloudIac
+  | Deployment
+  | Virtualization
+  | ProcessManagement
+  | SystemAdministration
+  | Monitoring
+  deriving Repr, DecidableEq
+
+/-- Snake-case tag names matching the Rust command-tag string mapping. -/
+def CommandTag.asString : CommandTag -> String
+  | .FileOperations => "file_operations"
+  | .Filesystem => "filesystem"
+  | .TextProcessing => "text_processing"
+  | .ArchivesCompression => "archives_compression"
+  | .Encoding => "encoding"
+  | .Cryptography => "cryptography"
+  | .Hashing => "hashing"
+  | .Parsers => "parsers"
+  | .Development => "development"
+  | .ProgrammingLanguages => "programming_languages"
+  | .ProgrammingLanguageShells => "programming_language_shells"
+  | .BuildTools => "build_tools"
+  | .PackageManagement => "package_management"
+  | .VersionControl => "version_control"
+  | .Utilities => "utilities"
+  | .ShellBuiltins => "shell_builtins"
+  | .Network => "network"
+  | .Dns => "dns"
+  | .RemoteAccess => "remote_access"
+  | .Transfers => "transfers"
+  | .Http => "http"
+  | .Security => "security"
+  | .Secrets => "secrets"
+  | .Containers => "containers"
+  | .Orchestration => "orchestration"
+  | .CloudIac => "cloud_iac"
+  | .Deployment => "deployment"
+  | .Virtualization => "virtualization"
+  | .ProcessManagement => "process_management"
+  | .SystemAdministration => "system_administration"
+  | .Monitoring => "monitoring"
+
+/-- All 31 standardized command tags in declaration order. -/
+def allCommandTags : List CommandTag :=
+  [.FileOperations, .Filesystem, .TextProcessing, .ArchivesCompression,
+    .Encoding, .Cryptography, .Hashing, .Parsers, .Development,
+    .ProgrammingLanguages, .ProgrammingLanguageShells, .BuildTools,
+    .PackageManagement, .VersionControl, .Utilities, .ShellBuiltins,
+    .Network, .Dns, .RemoteAccess, .Transfers, .Http, .Security, .Secrets,
+    .Containers, .Orchestration, .CloudIac, .Deployment, .Virtualization,
+    .ProcessManagement, .SystemAdministration, .Monitoring]
+
+/-- Every command tag maps to its specified snake-case string. -/
+theorem command_tag_string_mapping_sound :
+    allCommandTags.map CommandTag.asString =
+      ["file_operations", "filesystem", "text_processing",
+        "archives_compression", "encoding", "cryptography", "hashing",
+        "parsers", "development", "programming_languages",
+        "programming_language_shells", "build_tools",
+        "package_management", "version_control", "utilities",
+        "shell_builtins", "network", "dns", "remote_access", "transfers",
+        "http", "security", "secrets", "containers", "orchestration",
+        "cloud_iac", "deployment", "virtualization", "process_management",
+        "system_administration", "monitoring"] := by
+  decide
+
 /--
 A lowered command intent: its program name, standardized intents with the
-primary intent first, and any exposed network targets.
+primary intent first, command tags, and any exposed network targets.
 -/
 structure CommandIntent where
   program : String
   intents : List IntentKind
+  tags : List CommandTag := []
   networkTargets : List NetworkTarget := []
   deriving Repr, DecidableEq
 
@@ -413,6 +507,8 @@ Static safety policy abstraction.
 
 - `allowCommands` / `denyCommands` model Cedar permit/forbid decisions on
   `Action::"execute"` for a command's program resource.
+- `denyTags` models Cedar forbid decisions on any command tag carried by the
+  intent.
 - `allowIntents` models the allowed `context.intent` set.
 - `allowPipe` models permission for multi-command pipelines (`has_pipe`).
 - `maxRiskScore` models `ValidationSpec::max_risk_score`.
@@ -421,6 +517,7 @@ Static safety policy abstraction.
 structure Policy where
   allowCommands : List String
   denyCommands : List String
+  denyTags : List CommandTag := []
   allowIntents : List IntentKind
   allowPipe : Bool
   maxRiskScore : Option RiskScore
@@ -430,6 +527,7 @@ structure Policy where
 def Policy.empty : Policy :=
   { allowCommands := [],
     denyCommands := [],
+    denyTags := [],
     allowIntents := [],
     allowPipe := false,
     maxRiskScore := none }
@@ -442,16 +540,33 @@ def Policy.withMaxRiskScore (p : Policy) (max : RiskScore) : Policy :=
 def intentsAllowed (p : Policy) (c : CommandIntent) : Bool :=
   c.intents.all (fun kind => p.allowIntents.contains kind)
 
+/-- A command is tag-denied when any of its tags is in `denyTags`. -/
+def tagsDenied (p : Policy) (c : CommandIntent) : Bool :=
+  c.tags.any (fun tag => p.denyTags.contains tag)
+
+/-- The Boolean deny-tag check agrees with membership in `denyTags`. -/
+theorem tagsDenied_eq_true_iff (p : Policy) (c : CommandIntent) :
+    tagsDenied p c = true ↔ ∃ tag ∈ c.tags, tag ∈ p.denyTags := by
+  unfold tagsDenied
+  rw [List.any_eq_true]
+  constructor
+  · rintro ⟨tag, hTag, hContains⟩
+    exact ⟨tag, hTag, List.elem_iff.mp hContains⟩
+  · rintro ⟨tag, hTag, hMem⟩
+    exact ⟨tag, hTag, List.elem_iff.mpr hMem⟩
+
 /--
 A command intent is permitted only when it is well-formed, its program is
-explicitly allowed and not explicitly denied, all of its standardized intents
-are in the allowed intent set, and its DNS resolve targets are valid.
+explicitly allowed and not explicitly denied, none of its tags are denied,
+all of its standardized intents are in the allowed intent set, and its DNS
+resolve targets are valid.
 -/
 def commandAllowed (p : Policy) (c : CommandIntent) : Bool :=
   c.wellFormedCheck &&
     (!(p.denyCommands.contains c.program) &&
-      (p.allowCommands.contains c.program &&
-        (intentsAllowed p c && c.dnsResolveTargetsValid)))
+      (!(tagsDenied p c) &&
+        (p.allowCommands.contains c.program &&
+          (intentsAllowed p c && c.dnsResolveTargetsValid))))
 
 /-- Every command in the pipeline must be permitted; multi-command pipelines
 also require `allowPipe`. -/
@@ -497,7 +612,7 @@ theorem commandAllowed_implies_all_intents_allowed
     (h : commandAllowed p c = true) :
     ∀ kind ∈ c.intents, p.allowIntents.contains kind = true := by
   simp only [commandAllowed, Bool.and_eq_true] at h
-  have hAll : intentsAllowed p c = true := h.2.2.2.1
+  have hAll : intentsAllowed p c = true := h.2.2.2.2.1
   unfold intentsAllowed at hAll
   exact List.all_eq_true.mp hAll
 
@@ -507,7 +622,7 @@ theorem commandAllowed_implies_dns_targets_valid
     (h : commandAllowed p c = true) :
     c.dnsResolveTargetsValid = true := by
   simp only [commandAllowed, Bool.and_eq_true] at h
-  exact h.2.2.2.2
+  exact h.2.2.2.2.2
 
 /-- A permitted command has a well-formed primary intent and standardized verb. -/
 theorem commandAllowed_implies_standard_primary_intent
@@ -540,6 +655,29 @@ theorem deny_overrides_allow (p : Policy) (c : CommandIntent)
   unfold commandAllowed
   rw [hDeny]
   simp
+
+/-- A denied tag overrides any allow decision for the command. -/
+theorem deny_tag_overrides_allow (p : Policy) (c : CommandIntent)
+    (tag : CommandTag) (hTag : tag ∈ c.tags)
+    (hDeny : tag ∈ p.denyTags) :
+    commandAllowed p c = false := by
+  have hTags : tagsDenied p c = true := by
+    unfold tagsDenied
+    rw [List.any_eq_true]
+    exact ⟨tag, hTag, List.elem_iff.mpr hDeny⟩
+  unfold commandAllowed
+  rw [hTags]
+  simp
+
+/-- A permitted command has no command tag present in `denyTags`. -/
+theorem commandAllowed_implies_no_denied_tags
+    (p : Policy) (c : CommandIntent)
+    (h : commandAllowed p c = true) :
+    ∀ tag ∈ c.tags, tag ∉ p.denyTags := by
+  intro tag hTag hDeny
+  have hDenied := deny_tag_overrides_allow p c tag hTag hDeny
+  rw [h] at hDenied
+  simp at hDenied
 
 /-- A script rejected by the syntax validity gate is denied regardless of
 policy or risk score. -/
@@ -632,6 +770,7 @@ sets the risk threshold to `50`.
 def witnessPolicy : Policy :=
   { allowCommands := ["echo", "cat", "dig", "curl", "rm"],
     denyCommands := ["rm", "curl"],
+    denyTags := [],
     allowIntents := [.textOutput, .readFiles, .dnsResolve],
     allowPipe := true,
     maxRiskScore := some (RiskScore.ofNat 50 (by decide)) }
@@ -686,6 +825,49 @@ def witnessDeniedDnsUrlScript : Script :=
               networkTargets :=
                 [ { kind := .url, value := "https://example.com" } ] } ] },
     risk := RiskScore.ofNat 10 (by decide) }
+
+/-- Policy with a `Cryptography` deny tag that still allows `openssl` and
+`base64` by name and allows their intents. -/
+def witnessTagDenyPolicy : Policy :=
+  { allowCommands := ["openssl", "base64"],
+    denyCommands := [],
+    denyTags := [.Cryptography],
+    allowIntents := [.arbitraryExec, .textOutput],
+    allowPipe := false,
+    maxRiskScore := none }
+
+/-- Same policy with no denied tags, to show the tag is the deciding factor. -/
+def witnessNoTagDenyPolicy : Policy :=
+  { witnessTagDenyPolicy with denyTags := [] }
+
+/-- An `openssl`-like command tagged `Cryptography`. -/
+def witnessOpensslIntent : CommandIntent :=
+  { program := "openssl",
+    intents := [.arbitraryExec],
+    tags := [.Cryptography] }
+
+/-- An `openssl`-like command carrying both `Encoding` and `Cryptography`. -/
+def witnessMixedTagIntent : CommandIntent :=
+  { program := "openssl",
+    intents := [.arbitraryExec],
+    tags := [.Encoding, .Cryptography] }
+
+/-- A `base64`-like command tagged `Encoding`. -/
+def witnessBase64Intent : CommandIntent :=
+  { program := "base64",
+    intents := [.textOutput],
+    tags := [.Encoding] }
+
+/-- Non-vacuous tag witness: a `Cryptography`-tagged command is denied when
+the tag is in `denyTags`, allowed when `denyTags` is empty, a command with any
+denied tag is denied, and an `Encoding`-tagged command is allowed under the
+same tag-deny policy. -/
+theorem command_tag_witness :
+    commandAllowed witnessTagDenyPolicy witnessOpensslIntent = false ∧
+      commandAllowed witnessNoTagDenyPolicy witnessOpensslIntent = true ∧
+      commandAllowed witnessTagDenyPolicy witnessMixedTagIntent = false ∧
+      commandAllowed witnessTagDenyPolicy witnessBase64Intent = true := by
+  decide
 
 /-- Non-vacuous consistency witness: read-only and DNS scripts are allowed,
 while delete, network, and invalid-DNS scripts are rejected by the same policy. -/
@@ -754,6 +936,11 @@ theorem intent_program_default_hints_auto (commands : List CommandIntent) :
 #print axioms check_allowed_implies
 #print axioms risk_above_threshold_denied
 #print axioms risk_at_threshold_permitted
+#print axioms command_tag_string_mapping_sound
+#print axioms tagsDenied_eq_true_iff
+#print axioms deny_tag_overrides_allow
+#print axioms commandAllowed_implies_no_denied_tags
+#print axioms command_tag_witness
 #print axioms consistency_witness
 #print axioms flavor_selection_witness
 #print axioms intent_program_default_hints_auto

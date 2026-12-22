@@ -12,4 +12,5 @@ This directory stores specifications, design decisions, and requirements for `ab
 - [Security Model & Alpha Limitations](security-model.md) — Threat model, fail-closed goals, and current alpha gaps.
 - [Trusted Computing Base](tcb.md) — Retained checker TCB and guarantee boundaries.
 - [Top 250 External Commands](top-250-commands.md) — Additional external command inventory beyond coreutils, BusyBox, and shell built-ins, including cloud/IaC, language toolchains, and developer tooling.
+- [Command Tags](command-tags.md) — Primary-purpose command tags and Cedar tag denylist policies.
 - [Decision Log](decisions/README.md) — Chronological record of accepted design decisions.

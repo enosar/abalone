@@ -2,6 +2,10 @@
 //! applets, sh/bash/zsh/ash built-ins, and an additional top-250 external list.
 
 mod sources;
+mod tags;
+
+pub use crate::vocab::CommandTag;
+pub use tags::CommandTagSet;
 
 pub use sources::{
     BSD_COREUTILS, BUSYBOX_APPLETS, GNU_COREUTILS, SHELL_ASH_BUILTINS, SHELL_BASH_BUILTINS,
@@ -106,6 +110,7 @@ pub struct CatalogEntry {
     pub default_port: Option<u16>,
     pub common_flags: &'static [&'static str],
     pub dangerous_flags: &'static [&'static str],
+    pub tags: CommandTagSet,
 }
 
 impl CatalogEntry {
@@ -127,6 +132,18 @@ impl CatalogEntry {
     #[must_use]
     pub fn network_capable(&self) -> bool {
         !self.network_operations().is_empty()
+    }
+
+    /// Returns `true` when the command carries `tag`.
+    #[must_use]
+    pub fn has_tag(&self, tag: CommandTag) -> bool {
+        self.tags.contains(tag)
+    }
+
+    /// Return canonical tag names in declaration order.
+    #[must_use]
+    pub fn tag_names(&self) -> Vec<&'static str> {
+        self.tags.names()
     }
 }
 
@@ -209,15 +226,17 @@ pub fn lookup_catalog_entry_with_flavor(
 ) -> Option<CatalogEntry> {
     let clean = name.rsplit('/').next().unwrap_or(name);
     let spec = lookup_spec(clean)?;
+    let family = family_for(clean);
     Some(CatalogEntry {
         name: spec.name,
-        family: family_for(clean),
+        family,
         base_risk: spec.base_risk,
         intents: spec.intents,
         flavor: resolve_flavor(clean, flavor),
         default_port: spec.default_port,
         common_flags: DEFAULT_COMMON_FLAGS,
         dangerous_flags: spec.dangerous_flags,
+        tags: tags::tags_for(clean, family, spec.intents),
     })
 }
 
@@ -264,6 +283,123 @@ mod tests {
                 !entry.common_flags.is_empty(),
                 "no common flags for `{name}`"
             );
+            assert!(!entry.tags.is_empty(), "no tags for `{name}`");
+            assert!(
+                entry.tags.len() <= 3,
+                "expected primary-purpose tags (<=3) for `{name}`, got {:?}",
+                entry.tags
+            );
+        }
+    }
+
+    #[test]
+    fn tag_vocabulary_is_complete_and_unique() {
+        assert_eq!(CommandTag::ALL.len(), 31);
+        let names = CommandTag::ALL
+            .iter()
+            .map(|tag| tag.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(names.len(), 31);
+        let all = CommandTag::ALL
+            .iter()
+            .copied()
+            .fold(CommandTagSet::EMPTY, |tags, tag| {
+                tags.union(CommandTagSet::from_tag(tag))
+            });
+        assert_eq!(all.len(), 31);
+        assert_eq!(CommandTagSet::from_tags(CommandTag::ALL), all);
+        assert_eq!(all.names().len(), 31);
+        assert!(!all.is_empty());
+    }
+
+    #[test]
+    fn command_tags_capture_primary_purposes() {
+        for (name, expected) in [
+            (
+                "base64",
+                &[CommandTag::Encoding, CommandTag::FileOperations][..],
+            ),
+            (
+                "openssl",
+                &[
+                    CommandTag::Cryptography,
+                    CommandTag::Encoding,
+                    CommandTag::FileOperations,
+                ][..],
+            ),
+            (
+                "sed",
+                &[
+                    CommandTag::TextProcessing,
+                    CommandTag::Parsers,
+                    CommandTag::FileOperations,
+                ][..],
+            ),
+            (
+                "grep",
+                &[CommandTag::TextProcessing, CommandTag::Parsers][..],
+            ),
+            ("sh", &[CommandTag::ProgrammingLanguageShells][..]),
+            ("bash", &[CommandTag::ProgrammingLanguageShells][..]),
+            ("zsh", &[CommandTag::ProgrammingLanguageShells][..]),
+            ("ash", &[CommandTag::ProgrammingLanguageShells][..]),
+        ] {
+            let tags = lookup_catalog_entry(name).unwrap().tags;
+            for tag in expected {
+                assert!(tags.contains(*tag), "{name} missing {tag:?}: {tags:?}");
+            }
+        }
+        assert!(
+            !lookup_catalog_entry("openssl")
+                .unwrap()
+                .tags
+                .contains(CommandTag::Network),
+            "openssl should keep primary purposes focused on crypto/encoding/file operations"
+        );
+        assert_eq!(
+            lookup_catalog_entry("bash").unwrap().tag_names(),
+            vec!["programming_language_shells"]
+        );
+        assert!(lookup_catalog_entry("git")
+            .unwrap()
+            .tags
+            .contains(CommandTag::VersionControl));
+        assert!(lookup_catalog_entry("curl")
+            .unwrap()
+            .tags
+            .contains(CommandTag::Http));
+        assert!(lookup_catalog_entry("dig")
+            .unwrap()
+            .tags
+            .contains(CommandTag::Dns));
+    }
+
+    #[test]
+    fn every_spec_has_primary_tags_and_external_commands_are_explicit() {
+        for group in specs::all_groups() {
+            for spec in group {
+                let family = family_for(spec.name);
+                let tags = tags::tags_for(spec.name, family, spec.intents);
+                assert!(
+                    (1..=3).contains(&tags.len()),
+                    "expected 1..=3 primary tags for `{}`, got {tags:?}",
+                    spec.name
+                );
+                if family == CoreutilFamily::External {
+                    assert!(
+                        !tags::explicit_tags(spec.name).is_empty(),
+                        "external command `{}` needs an explicit primary-purpose tag",
+                        spec.name
+                    );
+                }
+                if family == CoreutilFamily::ShellBuiltin {
+                    assert!(
+                        tags.contains(CommandTag::ShellBuiltins),
+                        "shell builtin `{}` missing shell_builtins: {tags:?}",
+                        spec.name
+                    );
+                }
+            }
         }
     }
 

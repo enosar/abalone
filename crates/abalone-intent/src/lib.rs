@@ -17,7 +17,9 @@ pub use intent::{
     RedirectIntent,
 };
 pub use network::classify_network_target;
-pub use vocab::{EnvironmentFlavor, IntentHints, IntentVerb, NetworkOperation, NetworkTargetKind};
+pub use vocab::{
+    CommandTag, EnvironmentFlavor, IntentHints, IntentVerb, NetworkOperation, NetworkTargetKind,
+};
 
 /// Maximum characters of a program label repeated in human-readable reports.
 const DISPLAY_PROGRAM_MAX_CHARS: usize = 128;

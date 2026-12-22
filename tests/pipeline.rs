@@ -5,8 +5,8 @@ use abalone::catalog::{
 };
 use abalone::{
     classify_network_target, lower_to_intent, lower_to_intent_with_hints, parse_script, Abalone,
-    CoreutilFamily, EnvironmentFlavor, IntentHints, IntentKind, IntentVerb, IrProgram, IrStatement,
-    NetworkOperation, NetworkTargetKind, ShellDialect, ValidationSpec, IR_VERSION,
+    CommandTag, CoreutilFamily, EnvironmentFlavor, IntentHints, IntentKind, IntentVerb, IrProgram,
+    IrStatement, NetworkOperation, NetworkTargetKind, ShellDialect, ValidationSpec, IR_VERSION,
 };
 
 #[test]
@@ -911,4 +911,132 @@ fn shell_dialect_supports_flavor_feature_matrix() {
     }
     assert!(!ShellDialect::Bash.supports_repeat());
     assert!(ShellDialect::Zsh.supports_repeat());
+}
+
+#[test]
+fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
+    let lower = |script: &str, dialect: ShellDialect| {
+        let syntax = parse_script(script, dialect).unwrap();
+        lower_to_intent(&syntax, dialect)
+    };
+
+    let base64 = lower("base64 file.bin", ShellDialect::Sh);
+    assert!(base64.intents[0].tags().contains(CommandTag::Encoding));
+    assert!(base64.intents[0]
+        .tags()
+        .contains(CommandTag::FileOperations));
+    assert!(!base64.intents[0].tags().contains(CommandTag::Cryptography));
+
+    let openssl = lower(
+        "openssl enc -base64 -in input.bin -out output.txt",
+        ShellDialect::Sh,
+    );
+    assert!(openssl.intents[0].tags().contains(CommandTag::Cryptography));
+    assert!(openssl.intents[0].tags().contains(CommandTag::Encoding));
+    assert!(!openssl.intents[0].tags().contains(CommandTag::Network));
+
+    let shell = lower("bash -c true", ShellDialect::Sh);
+    assert_eq!(
+        shell.intents[0].tag_names(),
+        vec!["programming_language_shells"]
+    );
+    let ash = lower("ash -c true", ShellDialect::Sh);
+    assert!(ash.intents[0]
+        .tags()
+        .contains(CommandTag::ProgrammingLanguageShells));
+
+    let busybox_encoding = lower("busybox uuencode file.bin", ShellDialect::Sh);
+    assert_eq!(
+        busybox_encoding.intents[0].delegated_program.as_deref(),
+        Some("uuencode")
+    );
+    assert!(busybox_encoding.intents[0]
+        .tags()
+        .contains(CommandTag::Encoding));
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.tags.contains("cryptography")
+        };
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+    assert!(
+        engine
+            .check("base64 file.bin", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !engine
+            .check(
+                "openssl enc -base64 -in input.bin -out output.txt",
+                ShellDialect::Sh
+            )
+            .unwrap()
+            .allowed
+    );
+    let eval = engine
+        .evaluate(
+            "openssl enc -base64 -in input.bin -out output.txt",
+            ShellDialect::Sh,
+        )
+        .unwrap();
+    assert!(!eval.allowed);
+    assert!(eval.commands[0].tags.contains(&"cryptography".to_string()));
+    assert!(eval.commands[0].tags.contains(&"encoding".to_string()));
+
+    let encoding_policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.tags.contains("encoding")
+        };
+    "#;
+    let encoding_engine = Abalone::from_cedar_policy(encoding_policy).unwrap();
+    assert!(
+        !encoding_engine
+            .check("base64 file.bin", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !encoding_engine
+            .check("busybox uuencode file.bin", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !encoding_engine
+            .check(
+                "env openssl enc -base64 -in input.bin -out output.txt",
+                ShellDialect::Sh
+            )
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        encoding_engine
+            .check("echo encoding", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    let tag_permit_policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.tags.contains("encoding")
+        };
+    "#;
+    let tag_permit_engine = Abalone::from_cedar_policy(tag_permit_policy).unwrap();
+    assert!(
+        tag_permit_engine
+            .check("base64 file.bin", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !tag_permit_engine
+            .check("ls -la", ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
 }

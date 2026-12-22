@@ -36,8 +36,13 @@ Rust.  Each definition maps to the retained source paths documented below.
   `host`.  `NetworkTargetKind.isDnsResolveTarget` accepts only `domain` and
   `ipAddress`.
 - `NetworkTarget`: a classified target value with kind and string value.
+- `CommandTag`: 31 standardized command tags mirroring the Rust names
+  (`FileOperations` through `Monitoring`), with `CommandTag.asString` mapping
+  each tag to its snake-case string (`file_operations`, ..., `monitoring`).
+  `allCommandTags` lists all 31 in declaration order.
 - `CommandIntent`: carries `program : String`, `intents : List IntentKind`
-  (primary intent first), and `networkTargets : List NetworkTarget`.  A
+  (primary intent first), `tags : List CommandTag` (default empty), and
+  `networkTargets : List NetworkTarget`.  A
   well-formed cataloged command has a nonempty `intents` list
   (`CommandIntent.IsWellFormed`); `CommandIntent.wellFormedCheck` is its
   Boolean decision procedure and `primaryIntentVerb?` returns the primary
@@ -74,6 +79,7 @@ maximum risk threshold.
 - `Policy`:
   - `allowCommands` / `denyCommands`: permit/forbid decisions on the
     `Abalone::Command::"<program>"` resource for `Action::"execute"`;
+  - `denyTags`: command tags forbidden by policy (default empty);
   - `allowIntents`: allowed `context.intent` kinds; every intent in a
     command's standardized intent list must be allowed;
   - `allowPipe`: whether multi-command pipelines are permitted, abstracting
@@ -81,9 +87,10 @@ maximum risk threshold.
   - `maxRiskScore`: optional threshold from `ValidationSpec::max_risk_score`.
   `Policy.empty` is fail-closed (default-deny), and `denyCommands` overrides
   `allowCommands`.
+- `tagsDenied`: true when any tag on a command is in `Policy.denyTags`.
 - `commandAllowed`: requires a well-formed intent list, no explicit program
-  deny, an allowed program, all standardized intents allowed, and valid DNS
-  resolve targets.
+  deny, no denied tag (`!tagsDenied`), an allowed program, all standardized
+  intents allowed, and valid DNS resolve targets; deny tags override allow.
 - `pipelineAllowed`: every command permitted, with pipe permission for
   multi-command pipelines.
 - `riskWithinThreshold` and `checkScript`: combined deterministic decision
@@ -110,6 +117,10 @@ maximum risk threshold.
   a domain or IP address.
 - `dns_resolve_only_domain_or_ip_targets`: a valid DNS resolve intent exposes
   only domain or IP-address target kinds.
+- `command_tag_string_mapping_sound`: all 31 `CommandTag` constructors map to
+  their specified snake-case strings in declaration order.
+- `tagsDenied_eq_true_iff`: `tagsDenied` is true exactly when some command tag
+  is present in `Policy.denyTags`.
 
 ### Environment flavor selection
 
@@ -134,11 +145,20 @@ maximum risk threshold.
 - `commandAllowed_implies_wellformed`,
   `commandAllowed_implies_all_intents_allowed`,
   `commandAllowed_implies_dns_targets_valid`,
-  `commandAllowed_implies_standard_primary_intent`, and
-  `commandAllowed_implies_dns_targets_are_domain_or_ip`: properties of
-  permitted commands under the standardized model.
+  `commandAllowed_implies_standard_primary_intent`,
+  `commandAllowed_implies_dns_targets_are_domain_or_ip`, and
+  `commandAllowed_implies_no_denied_tags`: properties of permitted commands
+  under the standardized model, including that no permitted command carries a
+  tag from `denyTags`.
 - `empty_policy_denies_all`: an empty policy denies every command.
 - `deny_overrides_allow`: an explicit command deny makes the command denied.
+- `deny_tag_overrides_allow`: if a command carries a tag in `denyTags`, the
+  command is denied regardless of allow decisions.
+- `command_tag_witness`: non-vacuous executable witness using `Cryptography`
+  and `Encoding` tags; `openssl` (tagged `Cryptography`) is denied by a
+  `Cryptography` deny tag and allowed when `denyTags` is empty, a mixed
+  `Encoding`/`Cryptography` command is denied, and `base64` (tagged
+  `Encoding`) is allowed under the tag-deny policy.
 - `invalid_syntax_denied`: an invalid-syntax script is denied unconditionally.
 - `pipeline_allowed_implies_every_command_allowed` and
   `validated_pipeline_commands_allowed`: every command in a permitted pipeline
@@ -188,18 +208,21 @@ exercise `sh`, `dash`, `ash`, `bash`, and `zsh` against the Rust matrix.
   `zsh`, and `ash`.
 - `default_shell_syntax_hints_flavor_sh`: default shell hint is `sh`.
 
-Every key theorem, both consistency witnesses, the flavor-selection witness,
-the shell matrix witnesses, and the safety-check theorems have `#print axioms`
-output during the build.  The development uses no `sorry`, `admit`, custom
-axioms, or disabled warnings; executable witnesses depend on no axioms, and
-other theorems depend only on Lean's standard `propext`/`Quot.sound`.
+Every key theorem, both consistency witnesses, the command-tag witness, the
+flavor-selection witness, the shell matrix witnesses, and the safety-check
+theorems have `#print axioms` output during the build.  The development uses
+no `sorry`, `admit`, custom axioms, or disabled warnings; executable witnesses
+depend on no axioms, and other theorems depend only on Lean's standard
+`propext`/`Quot.sound`.
 
 ## Assumptions and limitations
 
-- Cedar policies are abstracted to static command/intent/pipe allow-deny rules
-  and a risk threshold; arbitrary Cedar policy expressions, entities, schemas,
-  effects, paths, ports, network runtime context, and the full catalog command
-  table are outside these models.
+- Cedar policies are abstracted to static command/intent/tag/pipe allow-deny
+  rules and a risk threshold; arbitrary Cedar policy expressions, entities,
+  schemas, effects, paths, ports, network runtime context, and the full
+  catalog command table are outside these models.  Command tags are modeled as
+  a `List CommandTag` per intent; one tag in `Policy.denyTags` is sufficient to
+  deny, matching deny-overrides-allow.
 - Syntax validity is an abstract Boolean gate covering parser acceptance and
   Cedar syntax-policy denial; the safety-check model does not formalize shell
   parsing.  `ShellSyntax.lean` models only the flavor/feature support matrix,

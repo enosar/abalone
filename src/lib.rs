@@ -32,9 +32,10 @@ pub use abalone_syntax::{ir, parser};
 
 use abalone_policy::CedarValidator;
 
+pub use abalone_intent::catalog::CommandTagSet;
 pub use abalone_intent::{
-    classify_network_target, EnvironmentFlavor, IntentHints, IntentVerb, NetworkOperation,
-    NetworkTargetKind,
+    classify_network_target, CommandTag, EnvironmentFlavor, IntentHints, IntentVerb,
+    NetworkOperation, NetworkTargetKind,
 };
 pub use coreutils::{classify_command, CommandProfile, CoreutilFamily};
 pub use error::{AbaloneError, ParseError, ValidationViolation};
@@ -70,6 +71,7 @@ pub struct CommandEvaluation {
     pub family: CoreutilFamily,
     pub intents: Vec<IntentKind>,
     pub flavor: EnvironmentFlavor,
+    pub tags: Vec<String>,
     pub effects: Vec<Effect>,
     pub actions: Vec<String>,
     pub affected_paths: Vec<String>,
@@ -227,6 +229,7 @@ impl Abalone {
                 family: intent.family,
                 intents: intent.intents.clone(),
                 flavor: intent.flavor,
+                tags: intent.tag_names().into_iter().map(str::to_string).collect(),
                 effects: intent.effects.clone(),
                 actions,
                 affected_paths: intent.affected_paths(),

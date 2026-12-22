@@ -59,12 +59,13 @@ Nested command/process/backtick substitutions, parameter-expansion modifiers, an
 - `IntentVerb`: `read`, `write`, `modify`, `delete`, `send`, `receive`, `resolve`, `listen`, `execute`, `signal`, `elevate`, `inspect`, `output`, `check`, `assign`.
 - `NetworkOperation`: `send`, `receive`, `resolve`, `listen`.
 - `NetworkTargetKind`: `domain`, `ip_address`, `url`, `host`; `classify_network_target(raw)` classifies raw target arguments.
+- `CommandTag` / `CommandTagSet`: 31 primary-purpose tags (`file_operations`, `filesystem`, `text_processing`, `archives_compression`, `encoding`, `cryptography`, `hashing`, `parsers`, `development`, `programming_languages`, `programming_language_shells`, `build_tools`, `package_management`, `version_control`, `utilities`, `shell_builtins`, `network`, `dns`, `remote_access`, `transfers`, `http`, `security`, `secrets`, `containers`, `orchestration`, `cloud_iac`, `deployment`, `virtualization`, `process_management`, `system_administration`, `monitoring`). `CatalogEntry.tags` exposes them for catalog lookups; `CommandIntent::tags()` unites wrapper and delegated-program tags; see [Command Tags](command-tags.md).
 
 ### Intent program and commands
 
 - `IntentProgram { dialect, hints, intents: Vec<CommandIntent>, has_pipes, has_conditionals, has_subshells, has_background }`. `hints` records the lowering hints.
 - `CommandIntent`:
-  - `program`, `family: CoreutilFamily`, `flavor: EnvironmentFlavor`;
+  - `program`, `family: CoreutilFamily`, `flavor: EnvironmentFlavor`; `tags()`/`tag_names()` expose primary-purpose tags (including delegated wrapper tags);
   - `intents: Vec<IntentKind>` — primary intent first; every lowered command has at least one intent (`ExternalCommand` fallback, preserved as primary for unknown commands even with redirects);
   - `delegated_program: Option<String>` — target command for wrappers such as `busybox <applet>` and `env [opts] <command>` (used for delegated risk scoring while `program` retains wrapper identity);
   - `effects: Vec<Effect>`;

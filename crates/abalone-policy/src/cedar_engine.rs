@@ -412,6 +412,13 @@ fn build_command_context(
             .into_iter()
             .map(|name| RestrictedExpression::new_string(name.to_string())),
     );
+    let tags_expr = RestrictedExpression::new_set(
+        intent
+            .tags()
+            .names()
+            .into_iter()
+            .map(|name| RestrictedExpression::new_string(name.to_string())),
+    );
     let verbs_expr = RestrictedExpression::new_set(
         intent
             .verbs()
@@ -463,6 +470,7 @@ fn build_command_context(
             RestrictedExpression::new_string(intent.primary_intent_name().to_string()),
         ),
         ("intents".to_string(), intents_expr),
+        ("tags".to_string(), tags_expr),
         ("verbs".to_string(), verbs_expr),
         (
             "family".to_string(),

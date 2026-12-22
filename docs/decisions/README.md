@@ -9,3 +9,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0003](0003-standard-intents-catalog-flavors.md) | 2026-12-21 | Accepted | Standardized Layer 2 intents, source-inventory catalogs, and shell/environment flavor hints |
 | [0004](0004-supported-scope-and-unknown.md) | 2026-12-22 | Accepted | ~90% common-command scope, documented known gaps, and policy-visible Unknown effects |
 | [0005](0005-top-250-command-catalog.md) | 2026-12-22 | Accepted | Top-250 external command catalog with standardized intents for new tools |
+| [0006](0006-command-tags.md) | 2026-12-22 | Accepted | Primary-purpose command tags and Cedar tag denylists |

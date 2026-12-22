@@ -144,6 +144,123 @@ impl NetworkOperation {
     }
 }
 
+/// Standardized primary-purpose tag attached to cataloged commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CommandTag {
+    FileOperations,
+    Filesystem,
+    TextProcessing,
+    ArchivesCompression,
+    Encoding,
+    Cryptography,
+    Hashing,
+    Parsers,
+    Development,
+    ProgrammingLanguages,
+    ProgrammingLanguageShells,
+    BuildTools,
+    PackageManagement,
+    VersionControl,
+    Utilities,
+    ShellBuiltins,
+    Network,
+    Dns,
+    RemoteAccess,
+    Transfers,
+    Http,
+    Security,
+    Secrets,
+    Containers,
+    Orchestration,
+    CloudIac,
+    Deployment,
+    Virtualization,
+    ProcessManagement,
+    SystemAdministration,
+    Monitoring,
+}
+
+impl CommandTag {
+    /// All command tags in declaration order.
+    pub const ALL: &'static [CommandTag] = &[
+        CommandTag::FileOperations,
+        CommandTag::Filesystem,
+        CommandTag::TextProcessing,
+        CommandTag::ArchivesCompression,
+        CommandTag::Encoding,
+        CommandTag::Cryptography,
+        CommandTag::Hashing,
+        CommandTag::Parsers,
+        CommandTag::Development,
+        CommandTag::ProgrammingLanguages,
+        CommandTag::ProgrammingLanguageShells,
+        CommandTag::BuildTools,
+        CommandTag::PackageManagement,
+        CommandTag::VersionControl,
+        CommandTag::Utilities,
+        CommandTag::ShellBuiltins,
+        CommandTag::Network,
+        CommandTag::Dns,
+        CommandTag::RemoteAccess,
+        CommandTag::Transfers,
+        CommandTag::Http,
+        CommandTag::Security,
+        CommandTag::Secrets,
+        CommandTag::Containers,
+        CommandTag::Orchestration,
+        CommandTag::CloudIac,
+        CommandTag::Deployment,
+        CommandTag::Virtualization,
+        CommandTag::ProcessManagement,
+        CommandTag::SystemAdministration,
+        CommandTag::Monitoring,
+    ];
+
+    /// Return the canonical snake_case tag name.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            CommandTag::FileOperations => "file_operations",
+            CommandTag::Filesystem => "filesystem",
+            CommandTag::TextProcessing => "text_processing",
+            CommandTag::ArchivesCompression => "archives_compression",
+            CommandTag::Encoding => "encoding",
+            CommandTag::Cryptography => "cryptography",
+            CommandTag::Hashing => "hashing",
+            CommandTag::Parsers => "parsers",
+            CommandTag::Development => "development",
+            CommandTag::ProgrammingLanguages => "programming_languages",
+            CommandTag::ProgrammingLanguageShells => "programming_language_shells",
+            CommandTag::BuildTools => "build_tools",
+            CommandTag::PackageManagement => "package_management",
+            CommandTag::VersionControl => "version_control",
+            CommandTag::Utilities => "utilities",
+            CommandTag::ShellBuiltins => "shell_builtins",
+            CommandTag::Network => "network",
+            CommandTag::Dns => "dns",
+            CommandTag::RemoteAccess => "remote_access",
+            CommandTag::Transfers => "transfers",
+            CommandTag::Http => "http",
+            CommandTag::Security => "security",
+            CommandTag::Secrets => "secrets",
+            CommandTag::Containers => "containers",
+            CommandTag::Orchestration => "orchestration",
+            CommandTag::CloudIac => "cloud_iac",
+            CommandTag::Deployment => "deployment",
+            CommandTag::Virtualization => "virtualization",
+            CommandTag::ProcessManagement => "process_management",
+            CommandTag::SystemAdministration => "system_administration",
+            CommandTag::Monitoring => "monitoring",
+        }
+    }
+}
+
+impl fmt::Display for CommandTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Raw classification of a network endpoint or target argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NetworkTargetKind {

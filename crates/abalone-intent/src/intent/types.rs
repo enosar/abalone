@@ -167,6 +167,29 @@ impl CommandIntent {
         self.intents.first()
     }
 
+    /// Return deduplicated task tags for this command.
+    ///
+    /// Tags are the union of the wrapper program and delegated program, so a
+    /// wrapper cannot bypass a tag denylist for the delegated tool.
+    #[must_use]
+    pub fn tags(&self) -> crate::catalog::CommandTagSet {
+        let mut tags = crate::catalog::CommandTagSet::EMPTY;
+        for program in
+            std::iter::once(self.program.as_str()).chain(self.delegated_program.as_deref())
+        {
+            if let Some(entry) = crate::catalog::lookup_catalog_entry(program) {
+                tags = tags.union(entry.tags);
+            }
+        }
+        tags
+    }
+
+    /// Return canonical snake_case tag names in declaration order.
+    #[must_use]
+    pub fn tag_names(&self) -> Vec<&'static str> {
+        self.tags().names()
+    }
+
     /// Return the primary intent name, defaulting to `external_command`.
     #[must_use]
     pub fn primary_intent_name(&self) -> &'static str {
