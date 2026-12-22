@@ -5,12 +5,15 @@ use cedar_policy::{
     Schema,
 };
 
-use crate::error::{AbaloneError, ValidationViolation};
-use crate::intent::{CommandIntent, Effect, IntentProgram};
-use crate::ir::{IrListOp, IrPipelineElement, IrProgram, IrStatement, IrWord, ShellDialect};
-use crate::scorer::RiskScore;
+use abalone_intent::intent::{CommandIntent, Effect, IntentProgram};
+use abalone_scorer::RiskScore;
+use abalone_syntax::ir::{
+    IrListOp, IrPipelineElement, IrProgram, IrStatement, IrWord, ShellDialect,
+};
 
-/// Cedar-based validation specification for an [`crate::Abalone`] instance.
+use crate::error::{PolicyError, ValidationViolation};
+
+/// Cedar-based validation specification for an `abalone` `Abalone` instance.
 #[derive(Debug, Clone)]
 pub struct ValidationSpec {
     /// Cedar policy set text (e.g. `permit(...) when { ... };` / `forbid(...);`).
@@ -82,7 +85,11 @@ impl ValidationSpec {
     }
 }
 
-pub(crate) struct CedarValidator {
+/// Compiled Cedar policy validator shared with the `abalone` facade.
+///
+/// The `evaluate*` methods perform Cedar policy checks only; the facade applies
+/// the configured `max_risk_score` threshold when producing combined decisions.
+pub struct CedarValidator {
     policy_set: PolicySet,
     schema: Option<Schema>,
     entities: Entities,
@@ -94,28 +101,27 @@ pub(crate) struct CedarValidator {
 
 impl CedarValidator {
     /// Compile a [`ValidationSpec`] into a Cedar policy set, schema, and entity store.
-    pub fn new(spec: &ValidationSpec) -> Result<Self, AbaloneError> {
+    pub fn new(spec: &ValidationSpec) -> Result<Self, PolicyError> {
         let policy_set = PolicySet::from_str(&spec.policy_src)
-            .map_err(|e| AbaloneError::CedarSpec(format!("invalid Cedar policy: {e}")))?;
+            .map_err(|e| PolicyError::new(format!("invalid Cedar policy: {e}")))?;
 
         let schema = match &spec.schema_src {
             Some(src) => Some(
                 Schema::from_cedarschema_str(src)
-                    .map_err(|e| AbaloneError::CedarSpec(format!("invalid Cedar schema: {e}")))?
+                    .map_err(|e| PolicyError::new(format!("invalid Cedar schema: {e}")))?
                     .0,
             ),
             None => None,
         };
 
         let entities = match &spec.entities_json {
-            Some(json) => Entities::from_json_str(json, schema.as_ref()).map_err(|e| {
-                AbaloneError::CedarSpec(format!("invalid Cedar entities JSON: {e}"))
-            })?,
+            Some(json) => Entities::from_json_str(json, schema.as_ref())
+                .map_err(|e| PolicyError::new(format!("invalid Cedar entities JSON: {e}")))?,
             None => Entities::empty(),
         };
 
         let principal = EntityUid::from_str(&spec.principal).map_err(|e| {
-            AbaloneError::CedarSpec(format!("invalid principal `{}`: {e}", spec.principal))
+            PolicyError::new(format!("invalid principal `{}`: {e}", spec.principal))
         })?;
 
         Ok(Self {
@@ -135,7 +141,7 @@ impl CedarValidator {
     }
 
     /// Evaluate Cedar `Action::"execute"` for a single lowered [`CommandIntent`].
-    pub(crate) fn evaluate_single_command(
+    pub fn evaluate_single_command(
         &self,
         intent: &CommandIntent,
         intent_prog: &IntentProgram,
@@ -215,7 +221,7 @@ impl CedarValidator {
     }
 
     /// Evaluate Cedar `Action::"syntax"` on Layer 1 Syntax IR and return any violations.
-    pub(crate) fn evaluate_syntax_only(
+    pub fn evaluate_syntax_only(
         &self,
         syntax_ir: &IrProgram,
         dialect: ShellDialect,
@@ -591,7 +597,7 @@ impl SyntaxFeatures {
     }
 
     // Walk a pipeline and record pipe, negation, and redirect features.
-    fn visit_pipeline(&mut self, pl: &crate::ir::IrPipeline) {
+    fn visit_pipeline(&mut self, pl: &abalone_syntax::ir::IrPipeline) {
         if pl.negated {
             self.has_negation = true;
         }
@@ -616,8 +622,8 @@ impl SyntaxFeatures {
                     for r in &cmd.redirects {
                         if matches!(
                             r.kind,
-                            crate::ir::RedirectKind::HereDoc
-                                | crate::ir::RedirectKind::HereDocStrip
+                            abalone_syntax::ir::RedirectKind::HereDoc
+                                | abalone_syntax::ir::RedirectKind::HereDocStrip
                         ) {
                             self.has_heredoc = true;
                         }
@@ -631,8 +637,8 @@ impl SyntaxFeatures {
                     for r in redirects {
                         if matches!(
                             r.kind,
-                            crate::ir::RedirectKind::HereDoc
-                                | crate::ir::RedirectKind::HereDocStrip
+                            abalone_syntax::ir::RedirectKind::HereDoc
+                                | abalone_syntax::ir::RedirectKind::HereDocStrip
                         ) {
                             self.has_heredoc = true;
                         }
@@ -654,13 +660,13 @@ impl SyntaxFeatures {
         }
         if w.parts
             .iter()
-            .any(|p| matches!(p, crate::ir::IrWordPart::ProcessSub { .. }))
+            .any(|p| matches!(p, abalone_syntax::ir::IrWordPart::ProcessSub { .. }))
         {
             self.has_process_sub = true;
         }
         if w.parts
             .iter()
-            .any(|p| matches!(p, crate::ir::IrWordPart::Arithmetic(_)))
+            .any(|p| matches!(p, abalone_syntax::ir::IrWordPart::Arithmetic(_)))
         {
             self.has_arithmetic = true;
         }

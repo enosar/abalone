@@ -12,17 +12,24 @@
 //!
 //! It is a static safety checker only: it determines whether a command is safe to execute
 //! and does not generate, escape, assemble, or execute shell commands.
+//!
+//! The implementation is split into workspace sub-crates (`abalone-syntax`,
+//! `abalone-intent`, `abalone-scorer`, `abalone-policy`) with this crate providing the
+//! stable facade and [`Abalone`] API.
 
-pub mod catalog;
-pub mod cedar_engine;
-pub mod coreutils;
+pub mod cedar_engine {
+    //! Cedar policy validation types.
+
+    pub use abalone_policy::ValidationSpec;
+}
 pub mod error;
-pub mod intent;
-pub mod ir;
-pub mod parser;
-pub mod scorer;
 
-pub use cedar_engine::ValidationSpec;
+pub use abalone_intent::{catalog, coreutils, intent};
+pub use abalone_scorer as scorer;
+pub use abalone_syntax::{ir, parser};
+
+use abalone_policy::CedarValidator;
+
 pub use coreutils::{classify_command, CommandProfile, CoreutilFamily};
 pub use error::{AbaloneError, ParseError, ValidationViolation};
 pub use intent::{
@@ -37,7 +44,7 @@ pub use ir::{
 pub use parser::parse_script;
 pub use scorer::{score_intent_program, RiskFactor, RiskLevel, RiskScore};
 
-use cedar_engine::CedarValidator;
+pub use cedar_engine::ValidationSpec;
 
 /// Result of checking a shell command against an [`Abalone`] instance.
 #[derive(Debug, Clone, PartialEq, Eq)]

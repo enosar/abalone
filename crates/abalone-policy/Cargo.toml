@@ -1,0 +1,12 @@
+[package]
+name = "abalone-policy"
+version.workspace = true
+edition.workspace = true
+description = "Cedar policy validation for abalone static safety checks."
+license.workspace = true
+
+[dependencies]
+abalone-intent.workspace = true
+abalone-scorer.workspace = true
+abalone-syntax.workspace = true
+cedar-policy.workspace = true

@@ -1,6 +1,7 @@
 use std::fmt;
 
-use crate::ir::SourceSpan;
+pub use abalone_policy::ValidationViolation;
+pub use abalone_syntax::ParseError;
 
 /// Top-level error type for the abalone pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,50 +39,12 @@ impl From<ParseError> for AbaloneError {
     }
 }
 
-/// Error produced while converting a shell script into IR.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseError {
-    pub message: String,
-    pub position: Option<usize>,
-    pub span: Option<SourceSpan>,
-}
-
-impl ParseError {
-    /// Create a new shell parse error with an optional byte offset.
-    pub fn new(message: impl Into<String>, position: Option<usize>) -> Self {
-        Self {
-            message: message.into(),
-            position,
-            span: None,
-        }
-    }
-
-    /// Create a new shell parse error with an exact [`SourceSpan`].
-    pub fn with_span(message: impl Into<String>, span: SourceSpan) -> Self {
-        Self {
-            message: message.into(),
-            position: Some(span.start),
-            span: Some(span),
-        }
+impl From<abalone_policy::PolicyError> for AbaloneError {
+    // Convert a policy construction error into an AbaloneError::CedarSpec.
+    fn from(e: abalone_policy::PolicyError) -> Self {
+        AbaloneError::CedarSpec(e.to_string())
     }
 }
-
-impl fmt::Display for ParseError {
-    // Format ParseError with its optional source span or byte position.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (&self.span, self.position) {
-            (Some(s), _) => write!(
-                f,
-                "{} (at line {}, col {}, bytes {}..{})",
-                self.message, s.line, s.column, s.start, s.end
-            ),
-            (None, Some(pos)) => write!(f, "{} (at byte {})", self.message, pos),
-            (None, None) => write!(f, "{}", self.message),
-        }
-    }
-}
-
-impl std::error::Error for ParseError {}
 
 /// Error produced while parsing a permissions script.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,29 +69,3 @@ impl fmt::Display for PermissionParseError {
         write!(f, "line {}: {}", self.line, self.message)
     }
 }
-
-/// A single policy violation discovered while validating IR.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidationViolation {
-    pub rule: String,
-    pub detail: String,
-}
-
-impl ValidationViolation {
-    /// Create a new policy validation violation for a rule and detail message.
-    pub fn new(rule: impl Into<String>, detail: impl Into<String>) -> Self {
-        Self {
-            rule: rule.into(),
-            detail: detail.into(),
-        }
-    }
-}
-
-impl fmt::Display for ValidationViolation {
-    // Format ValidationViolation as `rule: detail`.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.rule, self.detail)
-    }
-}
-
-impl std::error::Error for ValidationViolation {}

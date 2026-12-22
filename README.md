@@ -13,7 +13,7 @@ This project is an experiment: I wanted a way to secure shell execution from mod
 ## Pipeline
 
 1. **Layer 1 — Syntax IR (`abalone::parse_script`)**: Parses `sh`, `bash`, and `zsh` scripts into `IrProgram`, covering pipelines (`|`, `|&`, `!`), conditionals (`if/elif/else/fi`, `case/in/esac`, `&&`, `||`, `[ ... ]`, `[[ ... ]]`), loops (`for`, `while`, `until`), functions, arithmetic (`(( ... ))`, `$(( ... ))`), variables (`$VAR`, `${VAR:-default}`), command/process substitutions (`$(...)`, `<(...)`), ANSI-C quotes (`$'...'`), and redirections (`<`, `>`, `>>`, `2>&1`, `&>`, `<<<`, `<<`).
-2. **Layer 2 — Intent IR (`abalone::lower_to_intent`)**: Lowers Syntax IR into `IntentProgram`, classifying GNU/BSD coreutils, shell builtins, and 500+ common non-coreutils CLI tools (`src/catalog.rs`) into semantic intents and annotating structured `Effect`s (`FileRead`, `FileWrite`, `FileDelete`, `FileMetadata`, `Network`, `PortBind`, `ProcessSignal`, `ProcessExec`, `PrivilegeChange`, `EnvMutation`, `SystemRead`).
+2. **Layer 2 — Intent IR (`abalone::lower_to_intent`)**: Lowers Syntax IR into `IntentProgram`, classifying GNU/BSD coreutils, shell builtins, and 500+ common non-coreutils CLI tools (`crates/abalone-intent/src/catalog.rs`) into semantic intents and annotating structured `Effect`s (`FileRead`, `FileWrite`, `FileDelete`, `FileMetadata`, `Network`, `PortBind`, `ProcessSignal`, `ProcessExec`, `PrivilegeChange`, `EnvMutation`, `SystemRead`).
 3. **Risk Scoring (`abalone::score_intent_program`)**: Computes a deterministic `0..=99` risk score (`RiskScore`) from intents, flags, effects, variables, substitutions, pipes, and redirections.
 4. **Cedar Validation (`abalone::Abalone`)**: Evaluates Cedar policies against both **Layer 1 Syntax IR** (`Abalone::Action::"syntax"`) and **Layer 2 Intent IR** (`Abalone::Action::"execute"`), plus optional max risk thresholds. `Abalone::check` returns the overall allow/deny decision and violations, `Abalone::evaluate` returns per-command actions, effects, and decisions, and `Abalone::score` returns the risk score alone.
 
@@ -57,7 +57,11 @@ assert!(eval.commands[0].actions.iter().any(|a| a.contains("read file(s)")));
 
 ## Repository Layout
 
-- `src/` — Rust library crate (`lib.rs`, `ir.rs`, `parser.rs`, `coreutils.rs`, `catalog.rs`, `intent.rs`, `scorer.rs`, `cedar_engine.rs`, `error.rs`)
+- `src/` — Root `abalone` facade crate (`lib.rs` public API/re-exports, `error.rs`, `Abalone` engine)
+- `crates/abalone-syntax/` — Layer 1 Syntax IR (`ir.rs`), shell parser (`parser.rs`), and parse errors
+- `crates/abalone-intent/` — Layer 2 Intent IR (`intent.rs`), command catalog (`catalog.rs`), and coreutils classification (`coreutils.rs`)
+- `crates/abalone-scorer/` — Deterministic `0..=99` risk scoring for Intent IR
+- `crates/abalone-policy/` — Cedar policy validation (`cedar_engine.rs`) and validation violations
 - `tests/` — Integration tests (`pipeline.rs` and the 1,000-command/script `corpus_1000.rs`)
 - `docs/` — Specifications, architecture notes, alpha security model, decision log, and [`top-500-commands.md`](docs/top-500-commands.md)
 - `lean/` — Lean 4 formal model and proofs for the retained safety-check rules
@@ -65,9 +69,9 @@ assert!(eval.commands[0].actions.iter().any(|a| a.contains("read file(s)")));
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
 ```
 
 If Lean 4 (`elan` / `lake`) is installed:

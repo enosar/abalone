@@ -1,0 +1,10 @@
+[package]
+name = "abalone-syntax"
+version.workspace = true
+edition.workspace = true
+description = "Layer 1 Syntax IR and shell parser for abalone."
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

@@ -128,12 +128,9 @@ impl IrProgram {
     }
 
     /// Deserialize an [`IrProgram`] from canonical JSON.
-    pub fn from_canonical_json(json: &str) -> Result<Self, crate::error::AbaloneError> {
+    pub fn from_canonical_json(json: &str) -> Result<Self, crate::error::ParseError> {
         serde_json::from_str(json).map_err(|e| {
-            crate::error::AbaloneError::Parse(crate::error::ParseError::new(
-                format!("invalid canonical IR JSON: {e}"),
-                None,
-            ))
+            crate::error::ParseError::new(format!("invalid canonical IR JSON: {e}"), None)
         })
     }
 

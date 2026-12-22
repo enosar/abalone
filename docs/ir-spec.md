@@ -1,6 +1,6 @@
 # IR Specification
 
-The Intermediate Representation (`src/ir.rs`) models a restricted, statically analyzable subset of POSIX-like shell commands.
+The Intermediate Representation (`crates/abalone-syntax/src/ir.rs`) models a restricted, statically analyzable subset of POSIX-like shell commands.
 
 ## Core Types
 

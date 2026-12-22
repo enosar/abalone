@@ -7,7 +7,7 @@
 The TCB consists of:
 1. **Rust standard library & `rustc` compiler**
 2. **`cedar-policy` evaluator** (`4.16.0`) and the caller-supplied policy, optional schema, and optional entities in `ValidationSpec`
-3. **Abalone's parser, intent lowering, scorer, and Cedar checker** (`src/parser.rs`, `src/intent.rs`, `src/scorer.rs`, `src/cedar_engine.rs`, `src/lib.rs`)
+3. **Abalone's parser, intent lowering, scorer, and Cedar checker** (`crates/abalone-syntax/src/parser.rs`, `crates/abalone-syntax/src/ir.rs`, `crates/abalone-intent/src/intent.rs`, `crates/abalone-scorer/src/lib.rs`, `crates/abalone-policy/src/cedar_engine.rs`, `src/lib.rs`)
 
 ## Claimed Guarantees and Their Limits
 

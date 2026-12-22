@@ -1,0 +1,10 @@
+[package]
+name = "abalone-intent"
+version.workspace = true
+edition.workspace = true
+description = "Layer 2 Intent IR, command catalog, and coreutils classification for abalone."
+license.workspace = true
+
+[dependencies]
+abalone-syntax.workspace = true
+serde.workspace = true

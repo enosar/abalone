@@ -1,5 +1,5 @@
 use crate::coreutils::{classify_command, CoreutilFamily};
-use crate::ir::{
+use abalone_syntax::ir::{
     IrCommand, IrList, IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrStatement, IrWord,
     IrWordPart, RedirectKind, ShellDialect,
 };
@@ -421,14 +421,16 @@ impl LowerCtx {
 
     // Lower a list of pipelines joined by `&&`, `||`, `;`, or `&`.
     fn lower_list(&mut self, list: &IrList, in_cond: bool, in_sub: bool, in_bg: bool) {
-        let list_has_cond = list
-            .rest
-            .iter()
-            .any(|(op, _)| matches!(op, crate::ir::IrListOp::And | crate::ir::IrListOp::Or));
+        let list_has_cond = list.rest.iter().any(|(op, _)| {
+            matches!(
+                op,
+                abalone_syntax::ir::IrListOp::And | abalone_syntax::ir::IrListOp::Or
+            )
+        });
         let list_has_bg = list
             .rest
             .iter()
-            .any(|(op, _)| matches!(op, crate::ir::IrListOp::Background));
+            .any(|(op, _)| matches!(op, abalone_syntax::ir::IrListOp::Background));
         if list_has_cond {
             self.has_conditionals = true;
         }

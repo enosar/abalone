@@ -18,7 +18,7 @@ rules) is not part of this specification.
 - `RiskScore` as `Fin 100`, representing the deterministic `0..=99` score from
   `score_intent_program`.
 - `IntentKind` and `CommandIntent`, mirroring the lowered intent IR in
-  `src/intent.rs` (`program` plus semantic intent kind).
+  `crates/abalone-intent/src/intent.rs` (`program` plus semantic intent kind).
 - `IrPipeline`, a simplified command sequence; the Rust library's full syntax
   IR and multi-statement program are abstracted into one pipeline per script.
 - `Policy`, the static policy abstraction:
@@ -73,8 +73,8 @@ disabled warnings.
 - The risk score is an abstract `0..=99` value; the Lean model does not
   formalize `score_intent_program`'s command-specific scoring heuristics.
 - Correspondences to the Rust implementation are stated by mapping definitions
-  to the retained source (`src/lib.rs`, `src/cedar_engine.rs`,
-  `src/intent.rs`, `src/scorer.rs`); they are not mechanically extracted or
+  to the retained source (`src/lib.rs`, `crates/abalone-policy/src/cedar_engine.rs`,
+  `crates/abalone-intent/src/intent.rs`, `crates/abalone-scorer/src/lib.rs`); they are not mechanically extracted or
   verified end-to-end against the Rust code.
 
 ## Building

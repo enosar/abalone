@@ -5,3 +5,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | ID | Date | Status | Title |
 | --- | --- | --- | --- |
 | [0001](0001-safety-checker-only.md) | 2026-12-21 | Accepted | Restrict abalone to static command safety checking |
+| [0002](0002-workspace-subcrates.md) | 2026-12-21 | Accepted | Split the pipeline into workspace sub-crates with a facade |

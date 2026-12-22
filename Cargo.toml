@@ -1,11 +1,30 @@
-[package]
-name = "abalone"
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
 version = "0.1.0-alpha.1"
 edition = "2021"
-description = "Alpha library to parse shell commands into IR, classify intent/effects, score risk, and validate against Cedar safety policies."
 license = "MIT OR Apache-2.0"
 
-[dependencies]
+[workspace.dependencies]
 cedar-policy = "4.16.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+abalone-syntax = { version = "0.1.0-alpha.1", path = "crates/abalone-syntax" }
+abalone-intent = { version = "0.1.0-alpha.1", path = "crates/abalone-intent" }
+abalone-scorer = { version = "0.1.0-alpha.1", path = "crates/abalone-scorer" }
+abalone-policy = { version = "0.1.0-alpha.1", path = "crates/abalone-policy" }
+
+[package]
+name = "abalone"
+version.workspace = true
+edition.workspace = true
+description = "Alpha library to parse shell commands into IR, classify intent/effects, score risk, and validate against Cedar safety policies."
+license.workspace = true
+
+[dependencies]
+abalone-syntax.workspace = true
+abalone-intent.workspace = true
+abalone-scorer.workspace = true
+abalone-policy.workspace = true

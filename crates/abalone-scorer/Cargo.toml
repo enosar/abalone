@@ -1,0 +1,9 @@
+[package]
+name = "abalone-scorer"
+version.workspace = true
+edition.workspace = true
+description = "Deterministic risk scoring for abalone Intent IR."
+license.workspace = true
+
+[dependencies]
+abalone-intent.workspace = true

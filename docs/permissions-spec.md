@@ -1,6 +1,6 @@
 # Permissions & Cedar Policy Specification
 
-`abalone` uses [Cedar](https://www.cedarpolicy.com/) via `ValidationSpec` (`src/cedar_engine.rs`) to evaluate Layer 2 **Intent IR** (`IntentProgram`).
+`abalone` uses [Cedar](https://www.cedarpolicy.com/) via `ValidationSpec` (`crates/abalone-policy/src/cedar_engine.rs`) to evaluate Layer 2 **Intent IR** (`IntentProgram`).
 
 The Cedar check plus the optional maximum risk threshold is the library's combined safety decision: `Abalone::check` returns `allowed = true` only when no syntax, execute, or risk-threshold violations are present. `abalone` does not generate or execute commands.
 

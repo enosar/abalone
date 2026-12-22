@@ -1,5 +1,7 @@
-use crate::coreutils::classify_command;
-use crate::intent::{CommandIntent, IntentKind, IntentProgram};
+//! Deterministic risk scoring for `abalone` Intent IR.
+
+use abalone_intent::coreutils::classify_command;
+use abalone_intent::intent::{CommandIntent, IntentKind, IntentProgram};
 
 /// Qualitative risk tier corresponding to a 0–99 numeric score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
