@@ -11,7 +11,9 @@ pub(super) struct DockerPublication {
     pub(super) listen: bool,
 }
 
-const DOCKER_RUN_VALUE_LONG: &[&str] = &[
+pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
+    "-p",
+    "--publish",
     "-e",
     "--env",
     "--env-file",
@@ -326,7 +328,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
                 i += 1;
                 continue;
             }
-            if !arg.contains('=') && DOCKER_RUN_VALUE_LONG.contains(&arg.as_str()) {
+            if !arg.contains('=') && DOCKER_RUN_VALUE_FLAGS.contains(&arg.as_str()) {
                 i += 2;
                 continue;
             }
@@ -392,22 +394,38 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
     publication
 }
 
+fn ssh_option_value(spec: &str, name: &str) -> Option<String> {
+    let (key, value) = split_ssh_option(spec)?;
+    if key.eq_ignore_ascii_case(name) {
+        let value = value.trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    } else {
+        None
+    }
+}
+
+fn ssh_option_port(spec: &str) -> Option<u16> {
+    let value = ssh_option_value(spec, "port")?;
+    value
+        .split_whitespace()
+        .next()
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port > 0)
+}
+
 pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
     let value_flags = value_flags_for("ssh");
+    let mut flag_port = None;
+    let mut config_port = None;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         if arg == "--" {
             break;
-        }
-        if arg == "-p" {
-            if let Some(value) = raw_args.get(i + 1) {
-                if let Ok(port) = value.parse::<u16>() {
-                    return port;
-                }
-            }
-            i += 2;
-            continue;
         }
         if arg.starts_with("--") {
             if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
@@ -418,42 +436,172 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
-            let mut consumes_next = false;
-            let mut found = None;
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                if ch == 'p' {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        if let Ok(port) = value.parse::<u16>() {
+                            flag_port = Some(port);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                if ch == 'o' {
+                    if let Some(spec) = raw_args.get(i + 1) {
+                        if let Some(port) = ssh_option_port(spec) {
+                            config_port = Some(port);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += if short_option_takes_arg("ssh", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
             let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
             while let Some(ch) = chars.next() {
                 if ch == 'p' {
                     let rest: String = chars.collect();
-                    let value = if rest.is_empty() {
+                    if rest.is_empty() {
                         consumes_next = true;
-                        raw_args.get(i + 1).map(String::as_str)
-                    } else {
-                        Some(rest.as_str())
-                    };
-                    if let Some(value) = value {
-                        if let Ok(port) = value.parse::<u16>() {
-                            found = Some(port);
+                        if let Some(value) = raw_args.get(i + 1) {
+                            if let Ok(port) = value.parse::<u16>() {
+                                flag_port = Some(port);
+                            }
                         }
+                    } else if let Ok(port) = rest.parse::<u16>() {
+                        flag_port = Some(port);
+                    }
+                    break;
+                }
+                if ch == 'o' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        if let Some(spec) = raw_args.get(i + 1) {
+                            if let Some(port) = ssh_option_port(spec) {
+                                config_port = Some(port);
+                            }
+                        }
+                    } else if let Some(port) = ssh_option_port(&rest) {
+                        config_port = Some(port);
                     }
                     break;
                 }
                 if short_option_takes_arg("ssh", ch) {
                     let rest: String = chars.collect();
-                    if rest.is_empty() {
-                        consumes_next = true;
-                    }
+                    consumes_next = rest.is_empty();
                     break;
                 }
-            }
-            if let Some(port) = found {
-                return port;
             }
             i += if consumes_next { 2 } else { 1 };
             continue;
         }
         i += 1;
     }
-    22
+    flag_port.or(config_port).unwrap_or(22)
+}
+
+fn push_ssh_jump_spec(jumps: &mut Vec<String>, spec: &str) {
+    for entry in spec.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() || entry.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        push_unique(jumps, entry.to_string());
+    }
+}
+
+pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
+    let value_flags = value_flags_for("ssh");
+    let mut jumps = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                if ch == 'J' {
+                    if let Some(spec) = raw_args.get(i + 1) {
+                        push_ssh_jump_spec(&mut jumps, spec);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if ch == 'o' {
+                    if let Some(spec) = raw_args.get(i + 1) {
+                        if let Some(value) = ssh_option_value(spec, "proxyjump") {
+                            push_ssh_jump_spec(&mut jumps, &value);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += if short_option_takes_arg("ssh", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == 'J' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        if let Some(spec) = raw_args.get(i + 1) {
+                            push_ssh_jump_spec(&mut jumps, spec);
+                        }
+                    } else {
+                        push_ssh_jump_spec(&mut jumps, &rest);
+                    }
+                    break;
+                }
+                if ch == 'o' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        if let Some(spec) = raw_args.get(i + 1) {
+                            if let Some(value) = ssh_option_value(spec, "proxyjump") {
+                                push_ssh_jump_spec(&mut jumps, &value);
+                            }
+                        }
+                    } else if let Some(value) = ssh_option_value(&rest, "proxyjump") {
+                        push_ssh_jump_spec(&mut jumps, &value);
+                    }
+                    break;
+                }
+                if short_option_takes_arg("ssh", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    jumps
 }
 
 pub(super) fn socat_listen_ports(positional: &[String]) -> Vec<u16> {
@@ -627,6 +775,11 @@ fn apply_ssh_option(
     }
 }
 
+fn is_unix_socket_path(field: &str) -> bool {
+    let field = field.trim();
+    field.starts_with('/') || field.starts_with('.') || field.starts_with('~')
+}
+
 fn apply_ssh_forward(
     option: char,
     spec: &str,
@@ -637,6 +790,17 @@ fn apply_ssh_forward(
     let fields = split_colon_fields(spec);
     if option == 'D' {
         if let Some(port) = fields.last().and_then(|p| p.parse::<u16>().ok()) {
+            push_unique(bind, port);
+        }
+    } else if fields.len() >= 2
+        && fields
+            .last()
+            .is_some_and(|field| is_unix_socket_path(field))
+    {
+        if let Some(port) = fields
+            .get(fields.len() - 2)
+            .and_then(|field| field.trim().parse::<u16>().ok())
+        {
             push_unique(bind, port);
         }
     } else if fields.len() >= 3 {
@@ -726,6 +890,15 @@ pub(super) fn extract_ports(
         if arg.starts_with('-') && arg != "-" {
             if arg.len() == 2 {
                 let ch = arg[1..].chars().next().unwrap();
+                if name == "ssh" && ch == 'o' {
+                    if let Some(spec) = raw_args.get(raw_index + 1) {
+                        if let Some(port) = ssh_option_port(spec) {
+                            push_port(port);
+                        }
+                    }
+                    raw_index += 2;
+                    continue;
+                }
                 if short_option_takes_arg(name, ch) {
                     if short_port_flag(name, ch) {
                         has_port_flag = true;
@@ -748,6 +921,20 @@ pub(super) fn extract_ports(
             let mut consumes_next = false;
             let mut port_value = None;
             while let Some(ch) = chars.next() {
+                if name == "ssh" && ch == 'o' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        if let Some(spec) = raw_args.get(raw_index + 1) {
+                            if let Some(port) = ssh_option_port(spec) {
+                                push_port(port);
+                            }
+                        }
+                    } else if let Some(port) = ssh_option_port(&rest) {
+                        push_port(port);
+                    }
+                    break;
+                }
                 if short_option_takes_arg(name, ch) {
                     let rest: String = chars.collect();
                     if short_port_flag(name, ch) {

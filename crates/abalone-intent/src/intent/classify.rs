@@ -708,6 +708,58 @@ fn nc_exec_runner(name: &str, raw_args: &[String]) -> Option<String> {
     None
 }
 
+fn git_long_option_prefix(arg: &str, full_option: &str) -> bool {
+    let Some(option) = arg.strip_prefix("--") else {
+        return false;
+    };
+    let flag = option.split_once('=').map_or(option, |(flag, _)| flag);
+    !flag.is_empty() && full_option.starts_with(flag)
+}
+
+fn git_global_short_cluster_override(arg: &str) -> Option<(bool, bool)> {
+    let option = arg.strip_prefix('-')?;
+    if option.is_empty() || option.starts_with('-') {
+        return None;
+    }
+    let mut chars = option.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            'c' => return Some((true, false)),
+            'C' => return Some((false, chars.peek().is_none())),
+            'p' | 'P' | 'v' | 'h' => {}
+            _ => return Some((false, false)),
+        }
+    }
+    Some((false, false))
+}
+
+fn git_subcommand_short_cluster_override(subcommand: &str, arg: &str) -> Option<(bool, bool)> {
+    let option = arg.strip_prefix('-')?;
+    if option.is_empty() || option.starts_with('-') {
+        return None;
+    }
+    let mut chars = option.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if subcommand == "clone" && matches!(ch, 'c' | 'u') {
+            return Some((true, false));
+        }
+        if git_subcommand_short_option_takes_value(subcommand, ch) {
+            return Some((false, chars.peek().is_none()));
+        }
+    }
+    Some((false, false))
+}
+
+fn git_subcommand_short_option_takes_value(subcommand: &str, ch: char) -> bool {
+    match subcommand {
+        "clone" => matches!(ch, 'b' | 'o' | 'j' | 'u' | 'c'),
+        "fetch" => matches!(ch, 'j' | 'o'),
+        "pull" => matches!(ch, 's' | 'X' | 'j' | 'o'),
+        "push" | "ls-remote" => ch == 'o',
+        _ => false,
+    }
+}
+
 fn git_execution_override(raw_args: &[String]) -> bool {
     let mut i = 0;
     let mut subcommand = None;
@@ -721,29 +773,32 @@ fn git_execution_override(raw_args: &[String]) -> bool {
             }
             break;
         }
-        if arg == "-c"
-            || (arg.starts_with("-c") && arg.len() > 2 && !arg.starts_with("--"))
-            || arg == "--config-env"
-            || arg.starts_with("--config-env=")
-            || arg == "--exec-path"
-            || arg.starts_with("--exec-path=")
-        {
+        if git_long_option_prefix(arg, "config-env") || git_long_option_prefix(arg, "exec-path") {
             return true;
         }
-        if matches!(
-            arg,
-            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
-        ) {
-            i += 2;
+        if let Some((override_option, consumes_next)) = git_global_short_cluster_override(arg) {
+            if override_option {
+                return true;
+            }
+            i += if consumes_next { 2 } else { 1 };
             continue;
         }
-        if arg.starts_with("--git-dir=")
-            || arg.starts_with("--work-tree=")
-            || arg.starts_with("--namespace=")
-            || arg.starts_with("--super-prefix=")
-            || (arg.starts_with("-C") && arg.len() > 2)
-        {
-            i += 1;
+        if arg.starts_with("--") {
+            if !arg.contains('=')
+                && [
+                    "git-dir",
+                    "work-tree",
+                    "namespace",
+                    "super-prefix",
+                    "attr-source",
+                ]
+                .iter()
+                .any(|name| git_long_option_prefix(arg, name))
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
@@ -770,30 +825,27 @@ fn git_execution_override(raw_args: &[String]) -> bool {
         }
         let is_override = match subcommand {
             "clone" => {
-                arg == "--config"
-                    || arg.starts_with("--config=")
-                    || arg == "--upload-pack"
-                    || arg.starts_with("--upload-pack=")
-                    || arg == "-u"
-                    || (arg.starts_with("-u") && arg.len() > 2 && !arg.starts_with("--"))
-                    || arg == "-c"
-                    || (arg.starts_with("-c") && arg.len() > 2 && !arg.starts_with("--"))
+                git_long_option_prefix(arg, "config") || git_long_option_prefix(arg, "upload-pack")
             }
-            "fetch" | "ls-remote" | "pull" => {
-                arg == "--upload-pack" || arg.starts_with("--upload-pack=")
-            }
+            "fetch" | "ls-remote" | "pull" => git_long_option_prefix(arg, "upload-pack"),
             "push" => {
-                arg == "--receive-pack"
-                    || arg.starts_with("--receive-pack=")
-                    || arg == "--exec"
-                    || arg.starts_with("--exec=")
+                git_long_option_prefix(arg, "receive-pack") || git_long_option_prefix(arg, "exec")
             }
             _ => false,
         };
         if is_override {
             return true;
         }
-        if git_subcommand_option_takes_value(subcommand, arg) {
+        let mut consumes_next = false;
+        if let Some((override_option, consumes)) =
+            git_subcommand_short_cluster_override(subcommand, arg)
+        {
+            if override_option {
+                return true;
+            }
+            consumes_next = consumes;
+        }
+        if consumes_next || git_subcommand_option_takes_value(subcommand, arg) {
             i += 2;
         } else {
             i += 1;
@@ -879,6 +931,9 @@ fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
 }
 
 fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[String]) -> Vec<String> {
+    if name == "openssl" {
+        return strip_openssl_sensitive_operands(raw_args);
+    }
     let sensitive: &[&str] = match name {
         "gpg" | "gpg2" => &[
             "--passphrase",
@@ -886,7 +941,6 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
             "--passphrase-fd",
             "--passwd",
         ],
-        "openssl" => &["-passin", "-passout", "-pass", "-k", "-K"],
         _ => return positional.to_vec(),
     };
     let mut filtered = Vec::new();
@@ -896,25 +950,14 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
             skip_next = false;
             continue;
         }
-        if name == "openssl" {
-            match openssl_sensitive_operand(arg) {
-                Some(OpenSslSensitiveOperand::Inline) => continue,
-                Some(OpenSslSensitiveOperand::Separated) => {
-                    skip_next = true;
-                    continue;
-                }
-                None => {}
-            }
-        } else {
-            if let Some((flag, _)) = arg.split_once('=') {
-                if sensitive.contains(&flag) {
-                    continue;
-                }
-            }
-            if sensitive.contains(&arg.as_str()) {
-                skip_next = true;
+        if let Some((flag, _)) = arg.split_once('=') {
+            if sensitive.contains(&flag) {
                 continue;
             }
+        }
+        if sensitive.contains(&arg.as_str()) {
+            skip_next = true;
+            continue;
         }
         if !arg.starts_with('-') || arg == "-" {
             filtered.push(arg.clone());
@@ -928,14 +971,117 @@ enum OpenSslSensitiveOperand {
     Separated,
 }
 
-fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
-    // OpenSSL accepts both single- and double-dash spellings for its options.
+enum OpenSslOptionValue {
+    Inline,
+    Separated,
+}
+
+const OPENSSL_VALUE_OPTIONS: &[&str] = &[
+    "in",
+    "out",
+    "key",
+    "keyform",
+    "inkey",
+    "kdf",
+    "iv",
+    "S",
+    "md",
+    "iter",
+    "config",
+    "extensions",
+    "reqexts",
+    "subj",
+    "days",
+    "set_serial",
+    "name",
+    "certfile",
+    "CAfile",
+    "CApath",
+    "untrusted",
+    "provider",
+    "propquery",
+    "rand",
+    "engine",
+];
+
+fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let mut filtered = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if let Some(value_option) = openssl_value_option(arg) {
+            match value_option {
+                OpenSslOptionValue::Separated => {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        if !value.starts_with('-') || value == "-" {
+                            filtered.push(value.clone());
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                OpenSslOptionValue::Inline => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        match openssl_sensitive_operand(arg) {
+            Some(OpenSslSensitiveOperand::Inline) => {
+                i += 1;
+                continue;
+            }
+            Some(OpenSslSensitiveOperand::Separated) => {
+                i += 2;
+                continue;
+            }
+            None => {}
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            filtered.push(arg.clone());
+        }
+        i += 1;
+    }
+    filtered
+}
+
+fn openssl_value_option(arg: &str) -> Option<OpenSslOptionValue> {
     let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    if option.is_empty() {
+        return None;
+    }
     let (flag, has_equals) = match option.split_once('=') {
         Some((flag, _)) => (flag, true),
         None => (option, false),
     };
-    if matches!(flag, "passin" | "passout" | "pass" | "k" | "K") {
+    if OPENSSL_VALUE_OPTIONS.contains(&flag) {
+        return Some(if has_equals {
+            OpenSslOptionValue::Inline
+        } else {
+            OpenSslOptionValue::Separated
+        });
+    }
+    if !has_equals
+        && OPENSSL_VALUE_OPTIONS
+            .iter()
+            .any(|name| flag.starts_with(name) && flag.len() > name.len())
+    {
+        return Some(OpenSslOptionValue::Inline);
+    }
+    None
+}
+
+fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
+    // OpenSSL accepts both single- and double-dash spellings for its options.
+    let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    if option.is_empty() {
+        return None;
+    }
+    let (flag, has_equals) = match option.split_once('=') {
+        Some((flag, _)) => (flag, true),
+        None => (option, false),
+    };
+    if matches!(flag, "passin" | "passout" | "pass" | "password" | "k" | "K") {
         return Some(if has_equals {
             OpenSslSensitiveOperand::Inline
         } else {
@@ -945,7 +1091,7 @@ fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
     if has_equals {
         return None;
     }
-    if ["passin", "passout", "pass"]
+    if ["passin", "passout", "pass", "password"]
         .iter()
         .any(|prefix| flag.starts_with(prefix) && flag.len() > prefix.len())
     {
@@ -1101,6 +1247,96 @@ mod tests {
     }
 
     #[test]
+    fn strip_sensitive_operands_filters_openssl_password_options() {
+        for raw in [
+            &[
+                "pkcs12",
+                "-password",
+                "pass:MARKER",
+                "-in",
+                "cert.p12",
+                "-out",
+                "cert.pem",
+            ][..],
+            &[
+                "pkcs12",
+                "--password",
+                "pass:MARKER",
+                "-in",
+                "cert.p12",
+                "-out",
+                "cert.pem",
+            ][..],
+            &[
+                "pkcs12",
+                "-password=pass:MARKER",
+                "-in",
+                "cert.p12",
+                "-out",
+                "cert.pem",
+            ][..],
+            &[
+                "pkcs12",
+                "--password=pass:MARKER",
+                "-in",
+                "cert.p12",
+                "-out",
+                "cert.pem",
+            ][..],
+            &[
+                "pkcs12",
+                "-passwordpass:MARKER",
+                "-in",
+                "cert.p12",
+                "-out",
+                "cert.pem",
+            ][..],
+        ] {
+            let filtered = strip_sensitive_operands("openssl", &args(raw), &args(&[]));
+            assert_eq!(
+                filtered,
+                args(&["pkcs12", "cert.p12", "cert.pem"]),
+                "unexpected filtered operands for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_sensitive_operands_respects_openssl_option_arity() {
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "enc",
+                "-aes-256-cbc",
+                "-out",
+                "--k",
+                "--k",
+                "secret",
+                "-in",
+                "input.txt",
+            ]),
+            &args(&["enc", "--k", "secret", "input.txt"]),
+        );
+        assert_eq!(filtered, args(&["enc", "input.txt"]));
+
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "enc",
+                "-aes-256-cbc",
+                "-out",
+                "file",
+                "-k",
+                "secret",
+                "-in",
+                "input.txt",
+            ]),
+            &args(&["enc", "--k", "secret", "input.txt"]),
+        );
+        assert_eq!(filtered, args(&["enc", "file", "input.txt"]));
+    }
+
+    #[test]
     fn git_execution_override_is_subcommand_aware() {
         let overrides = [
             &[
@@ -1169,6 +1405,47 @@ mod tests {
             &["push", "--receive-pack", "/tmp/helper", "origin", "main"][..],
             &["push", "--exec=/tmp/helper", "origin", "main"][..],
             &["push", "--exec", "/tmp/helper", "origin", "main"][..],
+            &["fetch", "--upload-p=/tmp/helper", "/local/repo"][..],
+            &["fetch", "--upload-p", "/tmp/helper", "/local/repo"][..],
+            &["pull", "--upload-p=/tmp/helper", "origin"][..],
+            &["ls-remote", "--upload-p", "/tmp/helper", "origin"][..],
+            &["push", "--receive-p=/tmp/helper", "origin", "main"][..],
+            &["push", "--receive-p", "/tmp/helper", "origin", "main"][..],
+            &["push", "--exe=/tmp/helper", "origin", "main"][..],
+            &["push", "--exe", "/tmp/helper", "origin", "main"][..],
+            &[
+                "clone",
+                "--conf",
+                "core.sshCommand=echo",
+                "https://example.com/repo.git",
+            ][..],
+            &[
+                "clone",
+                "--conf=core.sshCommand=echo",
+                "https://example.com/repo.git",
+            ][..],
+            &[
+                "clone",
+                "--upload-p",
+                "/tmp/up",
+                "https://example.com/repo.git",
+            ][..],
+            &[
+                "clone",
+                "--upload-p=/tmp/up",
+                "https://example.com/repo.git",
+            ][..],
+            &[
+                "clone",
+                "-qc",
+                "core.sshCommand=/tmp/helper",
+                "git@host.example:repo.git",
+            ][..],
+            &["clone", "-qu", "helper", "https://example.com/repo.git"][..],
+            &["--config-e=core.sshCommand=EVIL", "status"][..],
+            &["--config-e", "core.sshCommand=EVIL", "status"][..],
+            &["--exec-p=/tmp/evil", "status"][..],
+            &["--exec-p", "/tmp/evil", "status"][..],
         ];
         for case in overrides {
             assert!(
@@ -1180,9 +1457,23 @@ mod tests {
         let non_overrides = [
             &["status", "-uno"][..],
             &["push", "-u", "origin", "main"][..],
+            &["push", "-qu", "origin", "main"][..],
             &["fetch", "-u", "origin"][..],
             &["pull", "-u", "origin"][..],
             &["fetch", "-u", "--depth", "1", "origin"][..],
+            &["fetch", "-qo", "--upload-pack=/tmp/helper", "origin"][..],
+            &[
+                "clone",
+                "-qo",
+                "--upload-pack=/tmp/helper",
+                "https://example.com/repo.git",
+            ][..],
+            &["clone", "-bconfig", "https://example.com/repo.git"][..],
+            &["clone", "-bu", "helper", "https://example.com/repo.git"][..],
+            &["clone", "--dep", "1", "https://example.com/repo.git"][..],
+            &["clone", "--bran", "main", "https://example.com/repo.git"][..],
+            &["fetch", "--refm", "refs/heads/*:refs/remotes/*", "origin"][..],
+            &["push", "--rep", "origin", "main"][..],
             &["push", "--", "--receive-pack=/tmp/helper", "origin", "main"][..],
             &[
                 "clone",
@@ -1260,6 +1551,49 @@ mod tests {
     }
 
     #[test]
+    fn openssl_password_options_do_not_leak_into_actions_or_paths() {
+        for script in [
+            "openssl pkcs12 -password pass:MARKER -in cert.p12 -out cert.pem",
+            "openssl pkcs12 --password pass:MARKER -in cert.p12 -out cert.pem",
+            "openssl pkcs12 -password=pass:MARKER -in cert.p12 -out cert.pem",
+            "openssl pkcs12 --password=pass:MARKER -in cert.p12 -out cert.pem",
+            "openssl enc -aes-256-cbc -out --k --k secret -in input.txt",
+            "openssl enc -aes-256-cbc -out file -k secret -in input.txt",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let leaked = |text: &str| text.contains("MARKER") || text.contains("secret");
+
+            assert!(
+                command
+                    .describe_actions()
+                    .iter()
+                    .all(|action| !leaked(action)),
+                "credential leaked in action description for {script:?}"
+            );
+            assert!(
+                command.affected_paths().iter().all(|path| !leaked(path)),
+                "credential leaked in affected paths for {script:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !leaked(&format!("{effect:?}"))),
+                "credential leaked in effects for {script:?}"
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !leaked(&format!("{intent:?}"))),
+                "credential leaked in intents for {script:?}"
+            );
+        }
+    }
+
+    #[test]
     fn git_fetch_upload_pack_override_becomes_arbitrary_exec() {
         let script = "git fetch --upload-pack=/tmp/helper /local/repo";
         let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
@@ -1269,6 +1603,89 @@ mod tests {
             command.primary_intent(),
             Some(IntentKind::ArbitraryExec { runner }) if runner == "git execution override"
         ));
+    }
+
+    #[test]
+    fn git_abbreviated_and_clustered_overrides_become_arbitrary_exec() {
+        for script in [
+            "git fetch --upload-p=/tmp/helper /local/repo",
+            "git clone --conf core.sshCommand=/tmp/helper https://example.com/repo.git",
+            "git clone -qc core.sshCommand=/tmp/helper git@host.example:repo.git",
+            "git clone -qu helper https://example.com/repo.git",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            assert!(
+                matches!(
+                    command.primary_intent(),
+                    Some(IntentKind::ArbitraryExec { runner }) if runner == "git execution override"
+                ),
+                "expected git execution override for {script:?}"
+            );
+        }
+
+        for script in [
+            "git push -u origin main",
+            "git fetch -u origin",
+            "git status -uno",
+            "git clone --dep 1 https://example.com/repo.git",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            assert!(
+                !command
+                    .intents
+                    .iter()
+                    .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
+                "unexpected arbitrary_exec intent for {script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_clone_separate_git_dir_adds_write_target() {
+        let cases: [(&str, &[&str]); 5] = [
+            (
+                "git clone --separate-git-dir=/restricted/metadata https://example.com/org/repo.git",
+                &["repo", "/restricted/metadata"],
+            ),
+            (
+                "git clone --separate-git-dir /restricted/metadata https://example.com/org/repo.git",
+                &["repo", "/restricted/metadata"],
+            ),
+            (
+                "git clone --separate-git-dir=/restricted/metadata https://example.com/org/repo.git worktree",
+                &["worktree", "/restricted/metadata"],
+            ),
+            (
+                "git clone --separate-git-dir /restricted/metadata https://example.com/org/repo.git worktree",
+                &["worktree", "/restricted/metadata"],
+            ),
+            (
+                "git clone --separate-git-dir=repo https://example.com/org/repo.git",
+                &["repo"],
+            ),
+        ];
+        for (script, expected) in cases {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let write_targets = command
+                .intents
+                .iter()
+                .find_map(|intent| match intent {
+                    IntentKind::WriteFiles { targets, .. } => Some(targets.clone()),
+                    _ => None,
+                })
+                .expect("clone write targets");
+            assert_eq!(
+                write_targets,
+                args(expected),
+                "unexpected clone write targets for {script:?}"
+            );
+        }
     }
 
     #[test]

@@ -2083,3 +2083,251 @@ fn review8_astra_fix_rows() {
         );
     }
 }
+
+#[test]
+fn review9_round2_fix_rows() {
+    // Individual arithmetic parenthesis nesting and continued groupings.
+    let nested_arith = lower(
+        "echo $(( (\\\n(1) + 2) )); touch marker; # ))",
+        ShellDialect::Sh,
+    );
+    assert!(
+        nested_arith
+            .intents
+            .iter()
+            .any(|intent| intent.program == "touch"),
+        "{:?}",
+        nested_arith
+            .intents
+            .iter()
+            .map(|intent| &intent.program)
+            .collect::<Vec<_>>()
+    );
+
+    // Locale quoting is dialect-gated for heredoc delimiter quote removal.
+    let dash_locale = lower(
+        "cat <<$\"true\"\n$true\ntouch marker\ntrue\n",
+        ShellDialect::Dash,
+    );
+    assert!(
+        dash_locale
+            .intents
+            .iter()
+            .any(|intent| intent.program == "touch"),
+        "{:?}",
+        dash_locale
+            .intents
+            .iter()
+            .map(|intent| &intent.program)
+            .collect::<Vec<_>>()
+    );
+    let bash_locale = lower(
+        "cat <<$\"true\"\n$true\ntouch marker\ntrue\n",
+        ShellDialect::Bash,
+    );
+    assert!(!bash_locale
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+
+    // Numeric-FD heredocs share validation and termination handling.
+    assert!(parse_script("cat 0<<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    assert!(parse_script("cat 0<<EOF\nhi\n", ShellDialect::Bash).is_err());
+    assert!(parse_script("cat 0<<'EOF'\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_ok());
+    assert!(parse_script("cat 0<<-EOF\n\thi\n\tEOF\n", ShellDialect::Bash).is_ok());
+
+    // Continued ANSI-C delimiter and braced variable identifier continuations.
+    let continued_delim = lower(
+        "cat <<$\\\n'EOF'\nhi\nEOF\ntouch marker\n",
+        ShellDialect::Bash,
+    );
+    assert!(continued_delim
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+    for script in ["echo ${SE\\\nCRET}", "echo ${SE\\\nCRET:-fallback}"] {
+        let parsed = parse_script(script, ShellDialect::Sh).unwrap();
+        assert!(
+            parsed.collect_dynamic_expressions().iter().any(|expr| {
+                matches!(
+                    &expr.kind,
+                    DynamicKind::VariableExpansion { name, .. } if name == "SECRET"
+                )
+            }),
+            "{script}"
+        );
+    }
+
+    // OpenSSL password and option-like filename cases remain filtered.
+    let marker = ["MARK", "ER"].concat();
+    for script in [
+        format!("openssl pkcs12 -password pass:{marker} -in cert.p12 -out cert.pem"),
+        format!("openssl pkcs12 --password pass:{marker} -in cert.p12 -out cert.pem"),
+        format!("openssl enc -aes-256-cbc -out --k --k {marker} -in input.txt"),
+    ] {
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(!paths.contains(&marker), "{script}: {paths:?}");
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains(&marker), "{script}: {actions}");
+    }
+
+    // Abbreviated and clustered Git overrides plus non-clone push overrides.
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    for script in [
+        "git fetch --upload-p=/tmp/helper /local/repo",
+        "git clone -qc core.sshCommand=/tmp/helper git@host.example:repo.git",
+        "git clone -qu helper https://repo.example/project.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert_eq!(
+            lowered.intents[0].primary_intent_name(),
+            "arbitrary_exec",
+            "{script}"
+        );
+        assert!(
+            !engine.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script}"
+        );
+    }
+    let clustered_clone = lower(
+        "git clone -qu helper https://repo.example/project.git work",
+        ShellDialect::Sh,
+    );
+    let paths = clustered_clone.intents[0].affected_paths();
+    assert!(paths.contains(&"work".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"helper".to_string()), "{paths:?}");
+
+    // Git push --repo destinations and consumed non-destination option values.
+    for script in [
+        "git push --repo=https://blocked.example:8443/repo.git",
+        "git push --repo https://blocked.example:8443/repo.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_domains()
+                .contains(&"blocked.example".to_string()),
+            "{script}"
+        );
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+    }
+    let push_options = lower(
+        "git push --push-option=https://blocked.example:8443/x --receive-pack=https://other.example:9443/y origin main",
+        ShellDialect::Sh,
+    );
+    let cmd = &push_options.intents[0];
+    assert!(!cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(!cmd.network_domains().contains(&"other.example".to_string()));
+    assert!(!cmd.affected_ports().contains(&8443));
+    assert!(!cmd.affected_ports().contains(&9443));
+
+    // Git --separate-git-dir writes metadata in separated and equals forms.
+    for script in [
+        "git clone --separate-git-dir=/restricted/metadata https://example.com/repo.git work",
+        "git clone --separate-git-dir /restricted/metadata https://example.com/repo.git work",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&"work".to_string()), "{script}: {paths:?}");
+        assert!(
+            paths.contains(&"/restricted/metadata".to_string()),
+            "{script}: {paths:?}"
+        );
+    }
+
+    // Curl --url-query is an operand, not a URL or destination endpoint.
+    for script in [
+        "curl --output-dir /tmp/restricted -O --url-query meta.example:8443/note https://files.example/report",
+        "curl --output-dir /tmp/restricted -O --url-query=meta.example:8443/note https://files.example/report",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(
+            paths.contains(&"/tmp/restricted/report".to_string()),
+            "{script}: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"/tmp/restricted/note".to_string()),
+            "{script}: {paths:?}"
+        );
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"files.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            !domains.contains(&"meta.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(!cmd.affected_ports().contains(&8443), "{script}");
+    }
+
+    // Curl last write-out wins; wget --append-output carries append semantics.
+    let overwritten = lower(
+        "curl -w '%output{unused}' -w '%{http_code}' https://example.com",
+        ShellDialect::Sh,
+    );
+    assert!(!overwritten.intents[0]
+        .affected_paths()
+        .contains(&"unused".to_string()));
+    let wget_append = lower(
+        "wget -a report.log -O - https://example.com",
+        ShellDialect::Sh,
+    );
+    assert!(wget_append.intents[0].effects.iter().any(|effect| matches!(
+        effect,
+        Effect::FileWrite { paths, append } if paths.contains(&"report.log".to_string()) && *append
+    )));
+
+    // SSH config transport port, jump host, and Unix-socket reverse bind.
+    let ssh_config_port = lower("ssh -o Port=2222 bastion.example", ShellDialect::Sh);
+    let cmd = &ssh_config_port.intents[0];
+    assert!(cmd.affected_ports().contains(&2222));
+    assert!(!cmd.affected_ports().contains(&22));
+    let ssh_jump = lower("ssh -J jump.example:2201 bastion.example", ShellDialect::Sh);
+    let cmd = &ssh_jump.intents[0];
+    assert!(cmd.network_domains().contains(&"jump.example".to_string()));
+    assert!(cmd
+        .network_domains()
+        .contains(&"bastion.example".to_string()));
+    assert!(cmd.affected_ports().contains(&2201));
+    let ssh_unix = lower(
+        "ssh -R 127.0.0.1:9000:/tmp/service.sock bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_unix.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports.contains(&9000)
+    )));
+    assert!(!cmd.network_domains().contains(&"9000".to_string()));
+
+    // Docker container config operands are not outbound destinations.
+    let docker_cfg = lower(
+        "docker run --network app --ip 192.0.2.9 -p 8080:80 image",
+        ShellDialect::Sh,
+    );
+    let cmd = &docker_cfg.intents[0];
+    assert!(cmd.has_network_listen());
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports.contains(&8080)
+    )));
+    assert!(!cmd
+        .network_ip_addresses()
+        .contains(&"192.0.2.9".to_string()));
+    assert!(!cmd.network_targets().iter().any(|target| {
+        target.contains("192.0.2.9") || target == "app" || target.contains("app:")
+    }));
+}

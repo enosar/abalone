@@ -76,6 +76,20 @@ pub(crate) fn git_subcommand(raw_args: &[String]) -> Option<String> {
     None
 }
 
+pub(crate) fn git_short_option_takes_value(subcommand: Option<&str>, ch: char) -> bool {
+    match ch {
+        'C' | 'c' => true,
+        'b' | 'u' => subcommand == Some("clone"),
+        'o' => matches!(
+            subcommand,
+            Some("clone" | "fetch" | "ls-remote" | "pull" | "push")
+        ),
+        'j' => matches!(subcommand, Some("clone" | "fetch" | "pull")),
+        's' | 'X' => subcommand == Some("pull"),
+        _ => false,
+    }
+}
+
 pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
     let subcommand = git_subcommand(raw_args);
     let mut operands = Vec::new();
@@ -86,7 +100,7 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
             operands.extend(raw_args[i + 1..].iter().cloned());
             break;
         }
-        if arg == "--bundle-uri" {
+        if arg == "--bundle-uri" || arg == "--repo" {
             if let Some(value) = raw_args.get(i + 1) {
                 if !value.is_empty() {
                     operands.push(value.clone());
@@ -95,7 +109,10 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
             i += 2;
             continue;
         }
-        if let Some(value) = arg.strip_prefix("--bundle-uri=") {
+        if let Some(value) = arg
+            .strip_prefix("--bundle-uri=")
+            .or_else(|| arg.strip_prefix("--repo="))
+        {
             if !value.is_empty() {
                 operands.push(value.to_string());
             }
@@ -122,6 +139,9 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
                 | "--separate-git-dir"
                 | "--template"
                 | "--upload-pack"
+                | "--push-option"
+                | "--receive-pack"
+                | "--exec"
                 | "--shallow-since"
                 | "--shallow-exclude"
                 | "--filter"
@@ -132,6 +152,18 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
         ) || (arg == "-u" && subcommand.as_deref() == Some("clone"))
         {
             i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+            let mut consumes_next = false;
+            let mut chars = arg[1..].chars();
+            while let Some(ch) = chars.next() {
+                if git_short_option_takes_value(subcommand.as_deref(), ch) {
+                    consumes_next = chars.next().is_none();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
             continue;
         }
         if arg.starts_with('-') {
@@ -268,6 +300,7 @@ pub(crate) fn analyze_network(
     let mut ports = extract_ports(flags, positional, effective_raw_args, name, listen);
     let mut bind_ports = Vec::new();
     let mut ssh_hosts = Vec::new();
+    let mut ssh_jumps = Vec::new();
 
     if name == "socat" {
         bind_ports = socat_listen_ports(positional);
@@ -290,6 +323,7 @@ pub(crate) fn analyze_network(
         if listen || ports.is_empty() {
             push_unique(&mut ports, transport);
         }
+        ssh_jumps = ssh_jump_destinations(raw_args);
     } else if name == "docker" {
         if let Some(publication) = docker_publication {
             bind_ports = publication.bind;
@@ -350,6 +384,10 @@ pub(crate) fn analyze_network(
     for host in &ssh_hosts {
         collector.add_target(host);
         collector.add_host(host);
+    }
+
+    for jump in &ssh_jumps {
+        collector.add_argument(jump);
     }
 
     if name != "socat" {
@@ -898,5 +936,453 @@ mod tests {
             .targets
             .iter()
             .any(|target| target.contains("blocked.example")));
+    }
+
+    #[test]
+    fn git_push_repo_option_is_a_destination_without_reviving_other_options() {
+        for raw in [
+            vec!["push", "--repo=https://blocked.example:8443/repo.git"],
+            vec!["push", "--repo", "https://blocked.example:8443/repo.git"],
+        ] {
+            assert_eq!(
+                git_remote_operands(&args(&raw)),
+                vec![
+                    "push".to_string(),
+                    "https://blocked.example:8443/repo.git".to_string(),
+                ],
+                "{raw:?}"
+            );
+            let analysis = analyze_network(
+                "git",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send, NetworkOperation::Receive],
+                None,
+            );
+            assert_eq!(analysis.domains, vec!["blocked.example".to_string()]);
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(analysis
+                .targets
+                .contains(&"https://blocked.example:8443/repo.git".to_string()));
+        }
+
+        let raw = [
+            "push",
+            "--push-option",
+            "https://pushopt.example:8443",
+            "--push-option=https://pushopt-eq.example:8443",
+            "--receive-pack",
+            "https://receive.example:8443",
+            "--receive-pack=https://receive-eq.example:8443",
+            "--exec",
+            "https://exec.example:8443",
+            "--exec=https://exec-eq.example:8443",
+            "--repo",
+            "https://dest.example/repo.git",
+        ];
+        assert_eq!(
+            git_remote_operands(&args(&raw)),
+            vec!["push", "https://dest.example/repo.git"]
+        );
+        let analysis = analyze_network(
+            "git",
+            &[],
+            &[],
+            &args(&raw),
+            &[NetworkOperation::Send, NetworkOperation::Receive],
+            None,
+        );
+        assert_eq!(analysis.domains, vec!["dest.example".to_string()]);
+        assert!(analysis.ports.contains(&443));
+        assert!(!analysis.ports.contains(&8443));
+        assert!(!analysis
+            .targets
+            .iter()
+            .any(|target| target.contains("example:8443")));
+    }
+
+    #[test]
+    fn git_clustered_short_options_consume_their_operands() {
+        let helper = args(&["clone", "-qu", "helper", "https://repo.example/project.git"]);
+        assert_eq!(
+            git_remote_operands(&helper),
+            vec!["clone", "https://repo.example/project.git"]
+        );
+
+        let helper_url = args(&[
+            "clone",
+            "-qu",
+            "https://blocked.example:8443/git-upload-pack",
+            "https://repo.example/project.git",
+        ]);
+        assert_eq!(
+            git_remote_operands(&helper_url),
+            vec!["clone", "https://repo.example/project.git"]
+        );
+        let analysis = analyze_network(
+            "git",
+            &[],
+            &[],
+            &helper_url,
+            &[NetworkOperation::Send, NetworkOperation::Receive],
+            None,
+        );
+        assert_eq!(analysis.domains, vec!["repo.example".to_string()]);
+        assert!(analysis.ports.contains(&443));
+        assert!(!analysis.ports.contains(&8443));
+        assert!(!analysis
+            .targets
+            .iter()
+            .any(|target| target.contains("blocked.example")));
+
+        let config = args(&[
+            "clone",
+            "-qc",
+            "core.sshCommand=echo",
+            "https://repo.example/project.git",
+        ]);
+        assert_eq!(
+            git_remote_operands(&config),
+            vec!["clone", "https://repo.example/project.git"]
+        );
+
+        let attached = args(&[
+            "clone",
+            "-quhttps://blocked.example:8443/git-upload-pack",
+            "https://repo.example/project.git",
+        ]);
+        assert_eq!(
+            git_remote_operands(&attached),
+            vec!["clone", "https://repo.example/project.git"]
+        );
+
+        assert_eq!(
+            git_remote_operands(&args(&[
+                "fetch",
+                "-qo",
+                "https://blocked.example:8443/server-option",
+                "https://repo.example/project.git",
+            ])),
+            vec!["fetch", "https://repo.example/project.git"]
+        );
+        assert_eq!(
+            git_remote_operands(&args(&[
+                "fetch",
+                "-qj",
+                "4",
+                "https://repo.example/project.git",
+            ])),
+            vec!["fetch", "https://repo.example/project.git"]
+        );
+        assert_eq!(
+            git_remote_operands(&args(&[
+                "clone",
+                "-qb",
+                "main",
+                "https://repo.example/project.git",
+            ])),
+            vec!["clone", "https://repo.example/project.git"]
+        );
+    }
+
+    #[test]
+    fn curl_url_query_operand_is_not_a_destination() {
+        let raw = args(&[
+            "--output-dir",
+            "/tmp/restricted",
+            "-O",
+            "--url-query",
+            "name=val",
+            "https://example.com/report",
+        ]);
+        let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+        assert_eq!(analysis.domains, vec!["example.com".to_string()]);
+        assert_eq!(analysis.ports, vec![443]);
+        assert_eq!(
+            analysis.targets,
+            vec!["https://example.com/report".to_string()]
+        );
+
+        let blocked = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--url-query",
+                "https://blocked.example:8443",
+                "https://example.com/report",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(blocked.domains, vec!["example.com".to_string()]);
+        assert!(!blocked.ports.contains(&8443));
+        assert!(!blocked
+            .targets
+            .iter()
+            .any(|target| target.contains("blocked.example")));
+
+        for script in [
+            "curl --output-dir /tmp/restricted -O --url-query name=val https://example.com/report",
+            "curl --output-dir /tmp/restricted -O --url-query=name=val https://example.com/report",
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.network_domains(),
+                vec!["example.com".to_string()],
+                "{script}"
+            );
+            assert_eq!(
+                command.network_targets(),
+                vec!["https://example.com/report".to_string()],
+                "{script}"
+            );
+            assert_eq!(command.affected_ports(), vec![443], "{script}");
+            assert_eq!(
+                command.network_operations(),
+                vec![NetworkOperation::Send, NetworkOperation::Receive],
+                "{script}"
+            );
+            let paths = command.affected_paths();
+            assert!(
+                paths.contains(&"/tmp/restricted/report".to_string()),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                !paths.iter().any(|path| path.contains("name=val")),
+                "{script}: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn docker_run_skips_configuration_values_but_keeps_publication_and_host() {
+        let analysis = analyze_network(
+            "docker",
+            &[],
+            &[],
+            &args(&[
+                "run",
+                "--network",
+                "192.0.2.7",
+                "--ip",
+                "192.0.2.9",
+                "-e",
+                "ENDPOINT=https://blocked.example:8443",
+                "-v",
+                "/host:/container",
+                "--mount",
+                "type=bind,source=/tmp,target=/app",
+                "--add-host",
+                "blocked2.example:1.2.3.4",
+                "-p",
+                "8080:80",
+                "image",
+            ]),
+            &[NetworkOperation::Listen],
+            None,
+        );
+        assert!(
+            analysis.bind_ports.contains(&8080),
+            "{:?}",
+            analysis.bind_ports
+        );
+        assert!(analysis.ports.contains(&80), "{:?}", analysis.ports);
+        assert!(!analysis
+            .ip_addresses
+            .iter()
+            .any(|ip| ip == "192.0.2.7" || ip == "192.0.2.9"));
+        assert!(!analysis
+            .targets
+            .iter()
+            .any(|target| target.contains("192.0.2") || target.contains("blocked")));
+        assert!(!analysis
+            .domains
+            .iter()
+            .any(|domain| domain.contains("blocked")));
+
+        let published = analyze_network(
+            "docker",
+            &[],
+            &[],
+            &args(&["run", "--network", "app", "--publish", "9090:90", "image"]),
+            &[NetworkOperation::Listen],
+            None,
+        );
+        assert!(published.bind_ports.contains(&9090));
+        assert!(published.ports.contains(&90));
+
+        let daemon = analyze_network(
+            "docker",
+            &[],
+            &[],
+            &args(&["--host", "tcp://daemon.example:2375", "ps"]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(daemon.domains, vec!["daemon.example".to_string()]);
+        assert!(daemon.ports.contains(&2375), "{:?}", daemon.ports);
+        assert!(daemon
+            .targets
+            .contains(&"tcp://daemon.example:2375".to_string()));
+    }
+
+    #[test]
+    fn ssh_transport_port_parses_config_and_flag_forms() {
+        assert_eq!(ssh_transport_port(&args(&["bastion.example"])), 22);
+        assert_eq!(
+            ssh_transport_port(&args(&["-p", "2222", "bastion.example"])),
+            2222
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["-p2222", "bastion.example"])),
+            2222
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["-o", "Port=2222", "bastion.example"])),
+            2222
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["-oPort=2222", "bastion.example"])),
+            2222
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["-o", "Port 2222", "bastion.example"])),
+            2222
+        );
+
+        for raw in [
+            vec!["-p", "2222", "bastion.example"],
+            vec!["-o", "Port=2222", "bastion.example"],
+            vec!["-oPort=2222", "bastion.example"],
+            vec!["-o", "Port 2222", "bastion.example"],
+        ] {
+            let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
+            assert_eq!(analysis.ports, vec![2222], "{raw:?}: {:?}", analysis.ports);
+            assert!(analysis.bind_ports.is_empty(), "{raw:?}");
+            assert!(analysis.domains.contains(&"bastion.example".to_string()));
+        }
+
+        let syntax = abalone_syntax::parse_script(
+            "ssh -o 'Port 2222' bastion.example",
+            abalone_syntax::ShellDialect::Sh,
+        )
+        .unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert_eq!(command.affected_ports(), vec![2222]);
+    }
+
+    #[test]
+    fn ssh_jump_hosts_are_outbound_destinations_with_ports() {
+        for raw in [
+            vec!["-J", "jump.example:2201", "bastion.example"],
+            vec!["-Jjump.example:2201", "bastion.example"],
+            vec!["-o", "ProxyJump=jump.example:2201", "bastion.example"],
+            vec!["-o", "ProxyJump jump.example:2201", "bastion.example"],
+        ] {
+            let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
+            assert!(
+                analysis.domains.contains(&"jump.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(analysis.domains.contains(&"bastion.example".to_string()));
+            assert_eq!(
+                analysis.ports.iter().copied().collect::<HashSet<_>>(),
+                HashSet::from([22, 2201]),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(analysis.bind_ports.is_empty(), "{raw:?}");
+            assert!(!analysis.listen, "{raw:?}");
+        }
+
+        let multiple = analyze_network(
+            "ssh",
+            &[],
+            &[],
+            &args(&[
+                "-J",
+                "user@jump1.example:2201,jump2.example:2202",
+                "bastion.example",
+            ]),
+            &[],
+            None,
+        );
+        for domain in ["jump1.example", "jump2.example", "bastion.example"] {
+            assert!(
+                multiple.domains.contains(&domain.to_string()),
+                "{domain}: {:?}",
+                multiple.domains
+            );
+        }
+        assert_eq!(
+            multiple.ports.iter().copied().collect::<HashSet<_>>(),
+            HashSet::from([22, 2201, 2202])
+        );
+        assert!(multiple.bind_ports.is_empty());
+        assert!(multiple
+            .targets
+            .contains(&"user@jump1.example:2201".to_string()));
+
+        let configured = analyze_network(
+            "ssh",
+            &[],
+            &[],
+            &args(&[
+                "-o",
+                "Port=2222",
+                "-J",
+                "jump.example:2201",
+                "bastion.example",
+            ]),
+            &[],
+            None,
+        );
+        assert_eq!(
+            configured.ports.iter().copied().collect::<HashSet<_>>(),
+            HashSet::from([2201, 2222])
+        );
+        assert!(configured.bind_ports.is_empty());
+    }
+
+    #[test]
+    fn ssh_unix_socket_forward_reports_bind_port_without_host_confusion() {
+        for raw in [
+            vec!["-R", "127.0.0.1:9000:/tmp/service.sock", "bastion.example"],
+            vec!["-R", "9000:/tmp/service.sock", "bastion.example"],
+            vec![
+                "-o",
+                "RemoteForward 127.0.0.1:9000 /tmp/service.sock",
+                "bastion.example",
+            ],
+        ] {
+            let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
+            assert_eq!(
+                analysis.bind_ports,
+                vec![9000],
+                "{raw:?}: {:?}",
+                analysis.bind_ports
+            );
+            assert!(
+                analysis.ports.contains(&22),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(!analysis.ports.contains(&9000), "{raw:?}");
+            assert!(!analysis.targets.contains(&"9000".to_string()), "{raw:?}");
+            assert!(!analysis.domains.contains(&"9000".to_string()), "{raw:?}");
+            assert!(analysis.domains.contains(&"bastion.example".to_string()));
+            assert!(analysis.listen, "{raw:?}");
+        }
     }
 }

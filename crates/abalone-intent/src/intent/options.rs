@@ -131,8 +131,12 @@ fn push_download_target(targets: &mut Vec<DownloadOutputTarget>, path: &str, app
 }
 
 fn push_curl_output_file(value: &str, targets: &mut Vec<DownloadOutputTarget>) {
+    push_auxiliary_file_target(value, false, targets);
+}
+
+fn push_auxiliary_file_target(value: &str, append: bool, targets: &mut Vec<DownloadOutputTarget>) {
     if !value.is_empty() && value != "-" {
-        push_download_target(targets, value, false);
+        push_download_target(targets, value, append);
     }
 }
 
@@ -182,6 +186,7 @@ struct CurlSegment {
     outputs: Vec<Option<String>>,
     output_dir: Option<String>,
     remote_all: bool,
+    write_out: Option<String>,
 }
 
 fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOutputTarget>) {
@@ -262,13 +267,13 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
         }
         if arg == "--write-out" || arg == "-w" {
             if let Some(value) = raw_args.get(i + 1) {
-                extract_curl_write_out_outputs(value, &mut auxiliary);
+                current.write_out = Some(value.clone());
             }
             i += 2;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--write-out=") {
-            extract_curl_write_out_outputs(value, &mut auxiliary);
+            current.write_out = Some(value.to_string());
             i += 1;
             continue;
         }
@@ -346,7 +351,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                         Some(rest)
                     };
                     if let Some(value) = value {
-                        extract_curl_write_out_outputs(&value, &mut auxiliary);
+                        current.write_out = Some(value);
                     }
                     break;
                 }
@@ -377,8 +382,17 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
         }
         i += 1;
     }
-    if !current.urls.is_empty() || !current.outputs.is_empty() || current.remote_all {
+    if !current.urls.is_empty()
+        || !current.outputs.is_empty()
+        || current.remote_all
+        || current.write_out.is_some()
+    {
         segments.push(current);
+    }
+    for segment in &segments {
+        if let Some(format) = &segment.write_out {
+            extract_curl_write_out_outputs(format, &mut auxiliary);
+        }
     }
     (segments, auxiliary)
 }
@@ -388,7 +402,9 @@ fn scan_auxiliary_outputs(
     raw_args: &[String],
     long_flags: &[&str],
     short_flags: &[char],
-) -> Vec<String> {
+    append_long_flags: &[&str],
+    append_short_flags: &[char],
+) -> Vec<DownloadOutputTarget> {
     use crate::network::{short_option_takes_arg, value_flags_for};
     let value_flags = value_flags_for(name);
     let mut targets = Vec::new();
@@ -400,14 +416,18 @@ fn scan_auxiliary_outputs(
         }
         if let Some((flag, value)) = arg.split_once('=') {
             if long_flags.contains(&flag) {
-                push_output_file(value, &mut targets);
+                push_auxiliary_file_target(value, append_long_flags.contains(&flag), &mut targets);
                 i += 1;
                 continue;
             }
         }
         if long_flags.contains(&arg.as_str()) {
             if let Some(value) = raw_args.get(i + 1) {
-                push_output_file(value, &mut targets);
+                push_auxiliary_file_target(
+                    value,
+                    append_long_flags.contains(&arg.as_str()),
+                    &mut targets,
+                );
             }
             i += 2;
             continue;
@@ -425,7 +445,11 @@ fn scan_auxiliary_outputs(
                 let ch = arg[1..].chars().next().unwrap();
                 if short_flags.contains(&ch) {
                     if let Some(value) = raw_args.get(i + 1) {
-                        push_output_file(value, &mut targets);
+                        push_auxiliary_file_target(
+                            value,
+                            append_short_flags.contains(&ch),
+                            &mut targets,
+                        );
                     }
                     i += 2;
                 } else {
@@ -449,7 +473,11 @@ fn scan_auxiliary_outputs(
                         Some(rest)
                     };
                     if let Some(value) = value {
-                        push_output_file(&value, &mut targets);
+                        push_auxiliary_file_target(
+                            &value,
+                            append_short_flags.contains(&ch),
+                            &mut targets,
+                        );
                     }
                     break;
                 }
@@ -763,9 +791,11 @@ pub(super) fn download_output_target_details(
                     "--hsts-file",
                 ],
                 &['o', 'a'],
+                &["--append-output"],
+                &['a'],
             );
             for target in auxiliary {
-                push_download_target(&mut targets, &target, false);
+                push_download_target(&mut targets, &target.path, target.append);
             }
             if !explicit {
                 let urls = crate::network::download_url_candidates(name, raw_args);
@@ -788,9 +818,11 @@ pub(super) fn download_output_target_details(
                 raw_args,
                 &["--log", "--save-session", "--save-cookies"],
                 &[],
+                &[],
+                &[],
             );
             for target in auxiliary {
-                push_download_target(&mut targets, &target, false);
+                push_download_target(&mut targets, &target.path, target.append);
             }
             if !explicit {
                 let urls = crate::network::download_url_candidates(name, raw_args);
@@ -1019,5 +1051,178 @@ mod tests {
             !paths.contains(&"/tmp/restricted/note.txt".to_string()),
             "{paths:?}"
         );
+    }
+
+    #[test]
+    fn curl_last_write_out_wins_per_segment() {
+        let overwritten = lower("curl -w '%output{unused}' -w '%{http_code}' https://example.com");
+        assert!(!overwritten.intents[0].has_file_write());
+        assert!(!overwritten.intents[0]
+            .affected_paths()
+            .contains(&"unused".to_string()));
+
+        let details = download_output_target_details(
+            "curl",
+            &args(&[
+                "-w",
+                "%output{unused.log}",
+                "--write-out=%output{>>final.log}%output{kept.log}",
+                "https://example.com",
+            ]),
+        );
+        assert_eq!(
+            details,
+            vec![
+                DownloadOutputTarget {
+                    path: "final.log".to_string(),
+                    append: true,
+                },
+                DownloadOutputTarget {
+                    path: "kept.log".to_string(),
+                    append: false,
+                },
+            ]
+        );
+
+        for items in [
+            &[
+                "-sw",
+                "%output{unused.log}",
+                "-w",
+                "%output{kept.log}",
+                "https://example.com",
+            ][..],
+            &[
+                "-w%output{unused.log}",
+                "-w%output{kept.log}",
+                "https://example.com",
+            ][..],
+            &[
+                "--write-out",
+                "%output{unused.log}",
+                "--write-out",
+                "%output{kept.log}",
+                "https://example.com",
+            ][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("curl", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "kept.log".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        let segments = download_output_target_details(
+            "curl",
+            &args(&[
+                "-w",
+                "%output{unused-first.log}",
+                "-w",
+                "%output{first.log}",
+                "https://example.com/first",
+                "--next",
+                "--write-out=%output{second.log}",
+                "https://example.com/second",
+            ]),
+        );
+        assert_eq!(
+            segments,
+            vec![
+                DownloadOutputTarget {
+                    path: "first.log".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "second.log".to_string(),
+                    append: false,
+                },
+            ]
+        );
+
+        let appended =
+            lower("curl -w '%output{>>stale.log}' -w '%output{>>report.log}' https://example.com");
+        assert!(!appended.intents[0]
+            .affected_paths()
+            .contains(&"stale.log".to_string()));
+        assert!(appended.intents[0].effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileWrite { paths, append } if paths.contains(&"report.log".to_string()) && *append
+        )));
+    }
+
+    #[test]
+    fn wget_append_output_marks_append_semantics() {
+        let details = download_output_target_details(
+            "wget",
+            &args(&[
+                "-o",
+                "truncate.log",
+                "--output-file=other.log",
+                "-a",
+                "report.log",
+                "--append-output",
+                "second.log",
+                "--append-output=third.log",
+                "-afourth.log",
+                "-qafifth.log",
+                "-O",
+                "-",
+                "https://example.com",
+            ]),
+        );
+        assert_eq!(
+            details,
+            vec![
+                DownloadOutputTarget {
+                    path: "truncate.log".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "other.log".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "report.log".to_string(),
+                    append: true,
+                },
+                DownloadOutputTarget {
+                    path: "second.log".to_string(),
+                    append: true,
+                },
+                DownloadOutputTarget {
+                    path: "third.log".to_string(),
+                    append: true,
+                },
+                DownloadOutputTarget {
+                    path: "fourth.log".to_string(),
+                    append: true,
+                },
+                DownloadOutputTarget {
+                    path: "fifth.log".to_string(),
+                    append: true,
+                },
+            ]
+        );
+
+        let lowered = lower("wget -a report.log -O - https://example.com");
+        let effects = &lowered.intents[0].effects;
+        assert!(
+            effects.contains(&Effect::FileWrite {
+                paths: vec!["report.log".to_string()],
+                append: true,
+            }),
+            "{effects:?}"
+        );
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileWrite { paths, append: false } if paths.contains(&"report.log".to_string())
+        )));
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileWrite { paths, .. } if paths.contains(&"-".to_string())
+        )));
     }
 }

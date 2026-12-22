@@ -1,5 +1,7 @@
 //! Command option scanning and scheme defaults for network analysis.
 
+use super::ports::DOCKER_RUN_VALUE_FLAGS;
+
 pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
     match name {
         "curl" => &[
@@ -77,6 +79,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "-P",
             "--ftp-port",
             "--url",
+            "--url-query",
             "--resolve",
             "--connect-to",
             "--connect-timeout",
@@ -302,7 +305,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--config",
         ],
         "tcpdump" | "tshark" => &["-i", "-r", "-w", "-c", "-s", "-f", "-F", "-T", "-Y"],
-        "docker" => &["-p", "--publish", "-v", "--volume", "-e", "--env"],
+        "docker" => DOCKER_RUN_VALUE_FLAGS,
         "kubectl" => &[
             "-n",
             "--namespace",

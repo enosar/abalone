@@ -124,12 +124,29 @@ pub(super) fn git_local_targets(args: &[String], _clone: bool) -> Vec<String> {
 
 pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
     let mut non_options = Vec::new();
+    let mut separate_git_dirs = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
             non_options.extend(args[i + 1..].iter().cloned());
             break;
+        }
+        if let Some(git_dir) = arg.strip_prefix("--separate-git-dir=") {
+            if !git_dir.is_empty() {
+                push_unique(&mut separate_git_dirs, git_dir.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--separate-git-dir" {
+            if let Some(git_dir) = args.get(i + 1) {
+                if !git_dir.is_empty() {
+                    push_unique(&mut separate_git_dirs, git_dir.clone());
+                }
+            }
+            i += 2;
+            continue;
         }
         if matches!(
             arg.as_str(),
@@ -142,7 +159,6 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
                 | "-c"
                 | "--reference"
                 | "--reference-if-able"
-                | "--separate-git-dir"
                 | "--template"
                 | "--upload-pack"
                 | "-u"
@@ -158,6 +174,18 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
             i += 2;
             continue;
         }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+            let mut consumes_next = false;
+            let mut chars = arg[1..].chars();
+            while let Some(ch) = chars.next() {
+                if crate::network::git_short_option_takes_value(Some("clone"), ch) {
+                    consumes_next = chars.next().is_none();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
         if arg.starts_with('-') {
             i += 1;
             continue;
@@ -165,33 +193,44 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
         non_options.push(arg.clone());
         i += 1;
     }
-    if let Some(destination) = non_options.get(1) {
+    let destination = if let Some(destination) = non_options.get(1) {
         if !looks_remote_target(destination) {
-            return vec![destination.clone()];
+            Some(destination.clone())
+        } else {
+            None
         }
-    }
-    if let Some(remote) = non_options.first() {
-        if looks_remote_target(remote) {
-            let no_query = remote.split(['?', '#']).next().unwrap_or(remote);
-            let path = if let Some((_, rest)) = crate::network::split_url_scheme(no_query) {
-                rest.split_once('/').map(|(_, path)| path)
-            } else if let Some((authority, path)) = no_query.split_once(':') {
-                if authority.contains('@') && !path.is_empty() {
-                    Some(path)
-                } else {
-                    None
-                }
+    } else {
+        None
+    };
+    let destination = destination.or_else(|| {
+        let remote = non_options.first()?;
+        if !looks_remote_target(remote) {
+            return None;
+        }
+        let no_query = remote.split(['?', '#']).next().unwrap_or(remote);
+        let path = if let Some((_, rest)) = crate::network::split_url_scheme(no_query) {
+            rest.split_once('/').map(|(_, path)| path)
+        } else if let Some((authority, path)) = no_query.split_once(':') {
+            if authority.contains('@') && !path.is_empty() {
+                Some(path)
             } else {
                 None
-            };
-            if let Some(path) = path {
-                let file = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-                let directory = file.trim_end_matches(".git");
-                if !directory.is_empty() {
-                    return vec![directory.to_string()];
-                }
             }
+        } else {
+            None
+        }?;
+        let file = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        let directory = file.trim_end_matches(".git");
+        if directory.is_empty() {
+            None
+        } else {
+            Some(directory.to_string())
         }
+    });
+    let mut targets = Vec::new();
+    push_unique(&mut targets, destination.unwrap_or_else(|| ".".to_string()));
+    for git_dir in separate_git_dirs {
+        push_unique(&mut targets, git_dir);
     }
-    vec![".".to_string()]
+    targets
 }
