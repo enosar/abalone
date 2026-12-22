@@ -245,6 +245,8 @@ const GIT_PULL_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
     ("refmap", RequiredValue),
     ("server-option", RequiredValue),
     ("negotiation-tip", RequiredValue),
+    ("negotiation-restrict", RequiredValue),
+    ("negotiation-include", RequiredValue),
     ("bundle-uri", RequiredValue),
     ("filter", RequiredValue),
     ("recurse-submodules", OptionalInline),
@@ -2324,6 +2326,22 @@ mod tests {
                 "RemoteForward 127.0.0.1:9000 /tmp/service.sock",
                 "bastion.example",
             ],
+            vec![
+                "-o",
+                "LocalForward 127.0.0.1:9000 run/service.sock",
+                "bastion.example",
+            ],
+            vec![
+                "-o",
+                "LocalForward 127.0.0.1:9000 ./service.sock",
+                "bastion.example",
+            ],
+            vec![
+                "-o",
+                "LocalForward 127.0.0.1:9000 ~/service.sock",
+                "bastion.example",
+            ],
+            vec!["-L", "127.0.0.1:9000:run/service.sock", "bastion.example"],
         ] {
             let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
             assert_eq!(
@@ -2340,6 +2358,16 @@ mod tests {
             assert!(!analysis.ports.contains(&9000), "{raw:?}");
             assert!(!analysis.targets.contains(&"9000".to_string()), "{raw:?}");
             assert!(!analysis.domains.contains(&"9000".to_string()), "{raw:?}");
+            assert!(
+                !analysis
+                    .targets
+                    .iter()
+                    .chain(analysis.domains.iter())
+                    .any(|value| value.contains("service.sock")),
+                "{raw:?}: {:?} / {:?}",
+                analysis.targets,
+                analysis.domains
+            );
             assert!(analysis.domains.contains(&"bastion.example".to_string()));
             assert!(analysis.listen, "{raw:?}");
         }
@@ -2437,6 +2465,98 @@ mod tests {
                 "{script}: {paths:?}"
             );
             assert!(paths.contains(&".git".to_string()), "{script}: {paths:?}");
+        }
+    }
+
+    #[test]
+    fn git_pull_negotiation_options_consume_required_values() {
+        let remote = "https://example.org/repo.git";
+        for option in ["negotiation-restrict", "negotiation-include"] {
+            let separate = format!("--{option}");
+            let attached = format!("--{option}=HEAD");
+            let resolved = git_resolve_long_option(Some("pull"), &separate).unwrap();
+            assert_eq!(resolved.option, option);
+            assert!(resolved.takes_value, "{separate}");
+            let resolved = git_resolve_long_option(Some("pull"), &attached).unwrap();
+            assert_eq!(resolved.option, option);
+            assert!(resolved.takes_value, "{attached}");
+            assert_eq!(resolved.inline_value, Some("HEAD"), "{attached}");
+
+            for raw in [
+                vec!["pull", separate.as_str(), "HEAD", remote],
+                vec!["pull", attached.as_str(), remote],
+            ] {
+                assert_eq!(
+                    git_remote_operands(&args(&raw)),
+                    vec!["pull", remote],
+                    "{raw:?}"
+                );
+                let analysis = analyze_network(
+                    "git",
+                    &[],
+                    &[],
+                    &args(&raw),
+                    &[NetworkOperation::Send, NetworkOperation::Receive],
+                    None,
+                );
+                assert_eq!(
+                    analysis.domains,
+                    vec!["example.org".to_string()],
+                    "{raw:?}: {:?}",
+                    analysis.domains
+                );
+                assert_eq!(analysis.ports, vec![443], "{raw:?}");
+                assert_eq!(
+                    analysis.targets,
+                    vec![remote.to_string()],
+                    "{raw:?}: {:?}",
+                    analysis.targets
+                );
+                assert!(
+                    !analysis
+                        .targets
+                        .iter()
+                        .chain(analysis.domains.iter())
+                        .any(|value| value == "HEAD"),
+                    "{raw:?}: {:?} / {:?}",
+                    analysis.targets,
+                    analysis.domains
+                );
+            }
+
+            for script in [
+                format!("git pull --{option} HEAD {remote}"),
+                format!("git pull --{option}=HEAD {remote}"),
+            ] {
+                let syntax =
+                    abalone_syntax::parse_script(&script, abalone_syntax::ShellDialect::Sh)
+                        .unwrap();
+                let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+                let command = &lowered.intents[0];
+                assert_eq!(
+                    command.network_domains(),
+                    vec!["example.org".to_string()],
+                    "{script}"
+                );
+                assert_eq!(
+                    command.network_targets(),
+                    vec![remote.to_string()],
+                    "{script}"
+                );
+                assert!(
+                    command.affected_ports().contains(&443),
+                    "{script}: {:?}",
+                    command.affected_ports()
+                );
+                let paths = command.affected_paths();
+                assert!(paths.contains(&".git".to_string()), "{script}: {paths:?}");
+                assert!(
+                    !paths
+                        .iter()
+                        .any(|path| path == "HEAD" || path == "repo.git"),
+                    "{script}: {paths:?}"
+                );
+            }
         }
     }
 

@@ -1718,6 +1718,10 @@ pub(super) fn download_output_target_details(
                     }
                 }
                 let mut unknown_lists_before = 0usize;
+                let last_remote_name = segment
+                    .outputs
+                    .iter()
+                    .rposition(|output| matches!(output, CurlOutput::RemoteName));
                 for (index, url) in segment.urls.iter().enumerate() {
                     if url.unknown_list {
                         unknown_lists_before += 1;
@@ -1737,13 +1741,7 @@ pub(super) fn download_output_target_details(
                         // option at all). Record the derived write when any
                         // possible pairing writes.
                         let earliest = index.saturating_sub(unknown_lists_before);
-                        url.remote_all
-                            || segment
-                                .outputs
-                                .get(earliest..)
-                                .unwrap_or(&[])
-                                .iter()
-                                .any(|output| matches!(output, CurlOutput::RemoteName))
+                        url.remote_all || last_remote_name.is_some_and(|last| last >= earliest)
                     };
                     if derived_from_url {
                         let file = derive_download_target_name(&url.value);
@@ -4865,7 +4863,11 @@ mod tests {
             let command = &lowered.intents[0];
             assert_eq!(
                 command.affected_paths(),
-                vec![".".to_string(), "report".to_string()],
+                vec![
+                    "urls.txt".to_string(),
+                    ".".to_string(),
+                    "report".to_string()
+                ],
                 "{script}"
             );
             assert!(
@@ -4893,7 +4895,11 @@ mod tests {
         ] {
             let lowered = lower(script);
             let command = &lowered.intents[0];
-            assert_eq!(command.affected_paths(), vec![".".to_string()], "{script}");
+            assert_eq!(
+                command.affected_paths(),
+                vec!["urls.txt".to_string(), ".".to_string()],
+                "{script}"
+            );
             assert!(
                 command
                     .network_targets()
@@ -4913,17 +4919,56 @@ mod tests {
     }
 
     #[test]
+    fn curl_url_list_pairing_many_following_urls_is_linear() {
+        const URL_LISTS: usize = 32;
+        const KNOWN_URLS: usize = 100_000;
+        let mut raw = Vec::new();
+        for _ in 0..URL_LISTS {
+            raw.push("--url".to_string());
+            raw.push("@urls.txt".to_string());
+        }
+        for index in 0..KNOWN_URLS {
+            raw.push("-o-".to_string());
+            raw.push(format!("https://files.example/file{index}"));
+        }
+        raw.push("-o".to_string());
+        raw.push("report".to_string());
+        raw.push("https://example.org/report".to_string());
+
+        let started = std::time::Instant::now();
+        let details = download_output_target_details("curl", &raw);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            details,
+            vec![
+                DownloadOutputTarget {
+                    path: ".".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "report".to_string(),
+                    append: false,
+                },
+            ]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "pairing {KNOWN_URLS} following URLs after {URL_LISTS} lists took {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn curl_url_list_operands_emit_unresolved_remote_name_write() {
-        for script in [
-            "curl --url @urls.txt",
-            "curl --url=@urls.txt",
-            "curl --url @-",
-            "curl --url=@-",
+        for (script, expected_paths) in [
+            ("curl --url @urls.txt", &["urls.txt", "."][..]),
+            ("curl --url=@urls.txt", &["urls.txt", "."][..]),
+            ("curl --url @-", &["."][..]),
+            ("curl --url=@-", &["."][..]),
         ] {
             let lowered = lower(script);
             let command = &lowered.intents[0];
             assert!(command.has_file_write(), "{script}");
-            assert_eq!(command.affected_paths(), vec![".".to_string()], "{script}");
+            assert_eq!(command.affected_paths(), args(expected_paths), "{script}");
             assert!(
                 !command.network_targets().is_empty(),
                 "{script}: {:?}",
@@ -4954,7 +4999,11 @@ mod tests {
         );
         assert_eq!(
             combined.intents[0].affected_paths(),
-            vec![".".to_string(), "report".to_string()]
+            vec![
+                "urls.txt".to_string(),
+                ".".to_string(),
+                "report".to_string()
+            ]
         );
         assert!(combined.intents[0]
             .network_domains()
@@ -4964,7 +5013,10 @@ mod tests {
             .contains(&"example.com".to_string()));
 
         let remote = lower("curl -O --url @urls.txt");
-        assert_eq!(remote.intents[0].affected_paths(), vec![".".to_string()]);
+        assert_eq!(
+            remote.intents[0].affected_paths(),
+            vec!["urls.txt".to_string(), ".".to_string()]
+        );
     }
 
     #[test]
@@ -5137,26 +5189,30 @@ mod tests {
 
     #[test]
     fn curl_url_list_write_joins_output_dir() {
-        for (items, expected) in [
+        for (items, expected_paths) in [
             (
                 &["--output-dir", "downloads", "--url", "@urls.txt"][..],
-                "downloads/.",
+                &["urls.txt", "downloads/."][..],
             ),
             (
                 &["--output-dir", "downloads/", "--url=@urls.txt"][..],
-                "downloads/.",
+                &["urls.txt", "downloads/."][..],
             ),
             (
                 &["--url", "@-", "--output-dir", "downloads"][..],
-                "downloads/.",
+                &["downloads/."][..],
             ),
-            (&["--output-dir", "/", "--url", "@urls.txt"][..], "/."),
+            (
+                &["--output-dir", "/", "--url", "@urls.txt"][..],
+                &["urls.txt", "/."][..],
+            ),
         ] {
             let raw = args(items);
+            let expected_output = expected_paths[expected_paths.len() - 1];
             assert_eq!(
                 download_output_target_details("curl", &raw),
                 vec![DownloadOutputTarget {
-                    path: expected.to_string(),
+                    path: expected_output.to_string(),
                     append: false,
                 }],
                 "{items:?}"
@@ -5164,7 +5220,7 @@ mod tests {
             let script = format!("curl {}", items.join(" "));
             let lowered = lower(&script);
             let paths = lowered.intents[0].affected_paths();
-            assert_eq!(paths, vec![expected.to_string()], "{script}");
+            assert_eq!(paths, args(expected_paths), "{script}");
             assert!(!paths.contains(&".".to_string()), "{script}");
         }
 

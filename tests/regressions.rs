@@ -5494,3 +5494,191 @@ fn review16_round22_fix_rows() {
         .iter()
         .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
 }
+
+#[test]
+fn review16_round23_fix_rows() {
+    // Git pull negotiation options consume required operands.
+    for script in [
+        "git pull --negotiation-restrict HEAD https://example.org/repo.git",
+        "git pull --negotiation-restrict=HEAD https://example.org/repo.git",
+        "git pull --negotiation-include HEAD https://example.org/repo.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"example.org".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            cmd.network_targets().iter().any(|t| t.contains("repo.git")),
+            "{script}: {:?}",
+            cmd.network_targets()
+        );
+    }
+
+    // SSH relative socket forward preserves bind port without host confusion.
+    let relative_socket = lower(
+        "ssh -o 'LocalForward 127.0.0.1:9000 run/service.sock' bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &relative_socket.intents[0];
+    let ports = cmd.affected_ports();
+    assert!(ports.contains(&9000), "{ports:?}");
+    assert!(ports.contains(&22), "{ports:?}");
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"bastion.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(!domains.iter().any(|d| d.contains("service.sock")));
+
+    // OpenSSL portless proxy inherits connect endpoint service.
+    let proxy_inherit = lower(
+        "openssl s_client -connect api.example:8443 -proxy proxy.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &proxy_inherit.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"api.example".to_string()), "{domains:?}");
+    assert!(
+        domains.contains(&"proxy.example".to_string()),
+        "{domains:?}"
+    );
+    let ports = cmd.affected_ports();
+    assert!(ports.contains(&8443), "{ports:?}");
+    assert!(!ports.contains(&4433), "{ports:?}");
+    let proxy_explicit = lower(
+        "openssl s_client -connect api.example:8443 -proxy proxy.example:9443",
+        ShellDialect::Sh,
+    );
+    assert!(proxy_explicit.intents[0].affected_ports().contains(&9443));
+
+    // OpenSSL mixed numeric/service endpoints preserve encounter order.
+    let mixed = lower(
+        "openssl s_client -connect a.example:443 -connect b.example:https -connect c.example:8443",
+        ShellDialect::Sh,
+    );
+    let domains = mixed.intents[0].network_domains();
+    assert_eq!(
+        domains,
+        vec![
+            "a.example".to_string(),
+            "b.example".to_string(),
+            "c.example".to_string()
+        ]
+    );
+    let targets = mixed.intents[0].network_targets();
+    let expected_targets = ["a.example:443", "b.example:https", "c.example:8443"];
+    let positions: Vec<usize> = expected_targets
+        .iter()
+        .map(|needle| {
+            targets
+                .iter()
+                .position(|target| target == needle)
+                .unwrap_or_else(|| panic!("missing {needle}: {targets:?}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "{targets:?}"
+    );
+
+    // Curl URL-list files are recorded as ReadFiles, excluding stdin.
+    for script in [
+        "curl --url @urls.txt https://example.org/",
+        "curl --url=@urls.txt https://example.org/",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let read_targets: Vec<&String> = cmd
+            .intents
+            .iter()
+            .filter_map(|intent| match intent {
+                IntentKind::ReadFiles { targets } => Some(targets.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            read_targets.iter().any(|target| *target == "urls.txt"),
+            "{script}: {read_targets:?}"
+        );
+    }
+    let stdin_list = lower("curl --url @- https://example.org/", ShellDialect::Sh);
+    let stdin_reads: Vec<String> = stdin_list.intents[0]
+        .intents
+        .iter()
+        .filter_map(|intent| match intent {
+            IntentKind::ReadFiles { targets } => Some(targets.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        !stdin_reads.iter().any(|target| target == "-"),
+        "{stdin_reads:?}"
+    );
+    let relocated = lower(
+        "curl --output-dir downloads --url @urls.txt https://example.org/",
+        ShellDialect::Sh,
+    );
+    let relocated_reads: Vec<String> = relocated.intents[0]
+        .intents
+        .iter()
+        .filter_map(|intent| match intent {
+            IntentKind::ReadFiles { targets } => Some(targets.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(relocated_reads.iter().any(|target| target == "urls.txt"));
+    assert!(!relocated_reads
+        .iter()
+        .any(|target| target == "downloads/urls.txt"));
+
+    // DNS overflow recovery keeps complete static resolver IP inline and separated.
+    for inline in [false, true] {
+        let mut dns_args = vec![
+            "curl".to_string(),
+            "--variable".to_string(),
+            "p=a".to_string(),
+        ];
+        for _ in 0..20 {
+            dns_args.push("--expand-variable".to_string());
+            dns_args.push("p={{p}}{{p}}".to_string());
+        }
+        dns_args.push(if inline {
+            "--expand-dns-servers='192.0.2.53:{{p:url}}'".to_string()
+        } else {
+            "--expand-dns-servers".to_string()
+        });
+        if !inline {
+            dns_args.push("'192.0.2.53:{{p:url}}'".to_string());
+        }
+        dns_args.push("https://files.example".to_string());
+        let dns_joined = dns_args
+            .iter()
+            .map(|arg| {
+                if arg.contains('{') && !arg.starts_with('\'') && !arg.starts_with("--expand-") {
+                    format!("'{arg}'")
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let dns = lower(&dns_joined, ShellDialect::Sh);
+        let cmd = &dns.intents[0];
+        assert!(
+            cmd.network_ip_addresses()
+                .contains(&"192.0.2.53".to_string()),
+            "{dns_joined}: {:?}",
+            cmd.network_ip_addresses()
+        );
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+    }
+}

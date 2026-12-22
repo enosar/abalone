@@ -1198,8 +1198,10 @@ fn apply_ssh_option(
 }
 
 fn is_unix_socket_path(field: &str) -> bool {
-    let field = field.trim();
-    field.starts_with('/') || field.starts_with('.') || field.starts_with('~')
+    // OpenSSH marks a forwarding field as a Unix-domain socket path whenever
+    // it contains a slash, which also disambiguates relative paths such as
+    // `run/service.sock` from bare hostnames and `host:port` destinations.
+    field.trim().contains('/')
 }
 
 fn apply_ssh_forward(
@@ -1809,6 +1811,64 @@ mod tests {
                 "{spec}"
             );
             assert_eq!(ssh_transport_port(&raw), 22, "{spec}");
+        }
+    }
+
+    #[test]
+    fn ssh_unix_socket_paths_preserve_bind_ports_and_tcp_destinations() {
+        for path in [
+            "/tmp/service.sock",
+            "./service.sock",
+            "../service.sock",
+            "~/service.sock",
+            "run/service.sock",
+        ] {
+            for spec in [
+                format!("LocalForward 127.0.0.1:9000 {path}"),
+                format!("LocalForward 9000 {path}"),
+                format!("RemoteForward 127.0.0.1:9000 {path}"),
+                format!("RemoteForward 9000 {path}"),
+            ] {
+                let raw = args(&["-o", &spec, "bastion.example"]);
+                assert_eq!(
+                    ssh_forward_ports(&raw),
+                    (vec![9000], vec![], vec![]),
+                    "{spec}"
+                );
+            }
+        }
+
+        for (spec, bind_port) in [
+            ("LocalForward 8080 db.example:5432", 8080),
+            ("LocalForward 127.0.0.1:8080 db.example:5432", 8080),
+            ("RemoteForward 9000 db.example:5432", 9000),
+            ("RemoteForward 127.0.0.1:9000 db.example:5432", 9000),
+        ] {
+            let raw = args(&["-o", spec, "bastion.example"]);
+            assert_eq!(
+                ssh_forward_ports(&raw),
+                (vec![bind_port], vec![5432], vec!["db.example".to_string()]),
+                "{spec}"
+            );
+        }
+        for raw in [
+            args(&["-L", "127.0.0.1:8080:db.example:5432", "bastion.example"]),
+            args(&["-R", "127.0.0.1:9000:db.example:5432", "bastion.example"]),
+        ] {
+            let expected_bind = if raw.iter().any(|arg| arg == "-L") {
+                8080
+            } else {
+                9000
+            };
+            assert_eq!(
+                ssh_forward_ports(&raw),
+                (
+                    vec![expected_bind],
+                    vec![5432],
+                    vec!["db.example".to_string()]
+                ),
+                "{raw:?}"
+            );
         }
     }
 

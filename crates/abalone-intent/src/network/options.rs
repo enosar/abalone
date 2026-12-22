@@ -2271,10 +2271,32 @@ fn push_curl_dns_server_entries(servers: &mut Vec<String>, value: &str, recover_
     }
 }
 
+/// Recover a complete host field from the final comma-delimited entry of a
+/// size-capped fallback prefix. The trailing field was potentially cut, so only
+/// host fields terminated by a delimiter within the prefix are trusted.
+fn push_curl_dns_server_truncated_entry(servers: &mut Vec<String>, entry: &str) {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return;
+    }
+    let host = match split_dns_server_host_port(entry) {
+        Some((host_field, Some(_))) => static_resolve_address(host_field),
+        // A closed bracketed IPv6 literal is terminated even without a port.
+        Some((_, None)) if entry.starts_with('[') && entry.ends_with(']') => {
+            static_resolve_address(entry)
+        }
+        _ => None,
+    };
+    if let Some(host) = host {
+        servers.push(format_connect_to_host(Some(&host)));
+    }
+}
+
 /// Recover static DNS-server fields from a bounded original-source prefix when
-/// expansion overflows, mirroring resolve recovery. The final comma-delimited
-/// entry is dropped when the prefix was cut so a truncated address is never
-/// mistaken for complete static evidence.
+/// expansion overflows, mirroring resolve recovery. When the final
+/// comma-delimited entry was cut, only its independently terminated fields are
+/// recovered so a truncated address or port is never mistaken for complete
+/// static evidence.
 fn push_curl_dns_server_expansion(
     servers: &mut Vec<String>,
     resolved: &CurlExpansion,
@@ -2283,11 +2305,12 @@ fn push_curl_dns_server_expansion(
     if resolved.value == CURL_EXPANSION_OVERFLOW_MARKER {
         let (prefix, truncated) = curl_expansion_fallback_prefix(source);
         let mut entries = split_resolve_addresses(prefix);
-        if truncated {
-            entries.pop();
-        }
+        let truncated_entry = if truncated { entries.pop() } else { None };
         for entry in entries {
             push_curl_dns_server_entry(servers, entry, true);
+        }
+        if let Some(entry) = truncated_entry {
+            push_curl_dns_server_truncated_entry(servers, entry);
         }
     } else {
         push_curl_dns_server_entries(servers, &resolved.value, resolved.unresolved);
@@ -4509,6 +4532,45 @@ mod tests {
             assert!(
                 servers.iter().any(|server| server == "unknown.invalid"),
                 "{raw:?}: {servers:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.ip_addresses.contains(&"192.0.2.53".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+        }
+    }
+
+    #[test]
+    fn curl_expand_dns_servers_oversized_overflow_preserves_static_host() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let placeholders =
+            "{{missing}}".repeat(CURL_VARIABLE_MAX_VALUE_BYTES / "{{missing}}".len() + 1);
+        let value = format!("192.0.2.53:{placeholders}");
+        assert!(value.len() > CURL_VARIABLE_MAX_VALUE_BYTES);
+        let inline = format!("--expand-dns-servers={value}");
+        assert!(inline.len() > CURL_VARIABLE_MAX_VALUE_BYTES);
+        for raw in [
+            args(&[
+                "--expand-dns-servers",
+                value.as_str(),
+                "https://front.example",
+            ]),
+            args(&[inline.as_str(), "https://front.example"]),
+        ] {
+            let servers = curl_dns_servers(&raw);
+            assert_eq!(
+                servers,
+                vec!["192.0.2.53".to_string(), "unknown.invalid".to_string()],
+                "{raw:?}"
             );
             let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
             assert!(
