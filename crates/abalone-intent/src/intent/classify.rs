@@ -407,7 +407,7 @@ pub(super) fn classify_intents(
     let network_raw_args = openssl_s_client_endpoint_args
         .as_deref()
         .unwrap_or(raw_args);
-    let analysis = analyze_network(
+    let mut analysis = analyze_network(
         name,
         flags,
         positional,
@@ -415,6 +415,11 @@ pub(super) fn classify_intents(
         &network_operations,
         default_port,
     );
+    if let Some(endpoints) = openssl_s_client_endpoint_args.as_deref() {
+        for endpoint in endpoints {
+            register_openssl_s_client_service_endpoint(&mut analysis, endpoint);
+        }
+    }
 
     let transfer_like = matches!(
         name,
@@ -1403,6 +1408,48 @@ fn push_openssl_s_client_endpoint(endpoints: &mut Vec<String>, value: &str, port
     let endpoint = openssl_s_client_normalize_endpoint(value, port);
     if !endpoint.is_empty() {
         endpoints.push(endpoint);
+    }
+}
+
+fn openssl_s_client_service_endpoint_host(endpoint: &str) -> Option<&str> {
+    let endpoint = endpoint.trim();
+    if endpoint.is_empty() || endpoint.contains("://") {
+        return None;
+    }
+    let (host, service) = if let Some(rest) = endpoint.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        (host, after.strip_prefix(':')?)
+    } else {
+        let (host, service) = endpoint.rsplit_once(':')?;
+        if host.contains(':') {
+            return None;
+        }
+        (host, service)
+    };
+    if host.is_empty() || service.is_empty() || service.parse::<u16>().is_ok() {
+        return None;
+    }
+    Some(host)
+}
+
+fn register_openssl_s_client_service_endpoint(analysis: &mut NetworkAnalysis, endpoint: &str) {
+    let Some(host) = openssl_s_client_service_endpoint_host(endpoint) else {
+        return;
+    };
+    match crate::network::classify_network_target(host) {
+        crate::vocab::NetworkTargetKind::Domain => {
+            let domain = host.trim_end_matches('.').to_ascii_lowercase();
+            push_unique(&mut analysis.targets, endpoint.to_string());
+            push_unique(&mut analysis.domains, domain);
+        }
+        crate::vocab::NetworkTargetKind::IpAddress => {
+            let address = host
+                .parse::<std::net::IpAddr>()
+                .map_or_else(|_| host.to_string(), |address| address.to_string());
+            push_unique(&mut analysis.targets, endpoint.to_string());
+            push_unique(&mut analysis.ip_addresses, address);
+        }
+        _ => {}
     }
 }
 
@@ -3279,6 +3326,10 @@ mod tests {
                 &["host.example:443"][..],
             ),
             (
+                &["openssl", "s_client", "-connect", "example.org:https"][..],
+                &["example.org:https"][..],
+            ),
+            (
                 &["openssl", "s_client", "-connect", "blocked.example"][..],
                 &["blocked.example:4433"][..],
             ),
@@ -3674,6 +3725,52 @@ mod tests {
                 }),
                 "endpoint/credential operands leaked into intents for {script:?}: {:?}",
                 command.intents
+            );
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_service_names_preserve_host_without_default_port() {
+        for (script, expected_endpoint, expected_domain) in [
+            (
+                "openssl s_client -connect example.org:https",
+                "example.org:https",
+                "example.org",
+            ),
+            (
+                "openssl s_client -host example.org:https",
+                "example.org:https",
+                "example.org",
+            ),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .any(|target| target == expected_endpoint),
+                "network endpoint missing for {script:?}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .iter()
+                    .any(|domain| domain == expected_domain),
+                "network domain missing for {script:?}: {:?}",
+                command.network_domains()
+            );
+            assert!(
+                command.affected_ports().is_empty(),
+                "unexpected numeric port for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                command.has_network_effect(),
+                "expected network effect for {script:?}"
             );
         }
     }

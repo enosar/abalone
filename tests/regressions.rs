@@ -5285,3 +5285,97 @@ fn review16_round20_fix_rows() {
             .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
     }
 }
+
+#[test]
+fn review16_round21_fix_rows() {
+    // Whitespace before dash after dup redirect still splits following command.
+    for script in [">& -touch true", ">&\t-touch true"] {
+        let lowered = lower(script, ShellDialect::Bash);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(paths.contains(&"true".to_string()), "{script}: {paths:?}");
+        assert!(
+            !paths.contains(&"-touch".to_string()),
+            "{script}: {paths:?}"
+        );
+    }
+
+    // OpenSSL named-service endpoint retains host independently of numeric port.
+    let named = lower(
+        "openssl s_client -connect example.org:https",
+        ShellDialect::Sh,
+    );
+    let cmd = &named.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"example.org".to_string()), "{domains:?}");
+    let targets = cmd.network_targets();
+    assert!(
+        targets.iter().any(|t| t.contains("example.org")),
+        "{targets:?}"
+    );
+    assert!(!cmd.affected_ports().contains(&443));
+
+    // Curl raw port scanner stops at colon and does not expose credential digits.
+    let raw_port = lower(
+        "curl https://first.example -s:o --proxy-pass --expand-port=8443 https://second.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &raw_port.intents[0];
+    assert!(
+        !cmd.affected_ports().contains(&8443),
+        "{:?}",
+        cmd.affected_ports()
+    );
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"first.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"second.example".to_string()),
+        "{domains:?}"
+    );
+
+    // Unresolved DNS-server port still preserves static resolver IP.
+    for script in [
+        "curl --variable p=5353 --expand-dns-servers '192.0.2.53:{{p:url}}' https://files.example",
+        "curl --variable p=5353 --expand-dns-servers='192.0.2.53:{{p:url}}' https://files.example",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_ip_addresses()
+                .contains(&"192.0.2.53".to_string()),
+            "{script}: {:?}",
+            cmd.network_ip_addresses()
+        );
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("192.0.2.53")));
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+    }
+
+    // Independent full-range docker commands obey per-program expansion budget.
+    let mut script = String::new();
+    for _ in 0..8 {
+        script.push_str("docker run -p 1-65535:1-65535 nginx; ");
+    }
+    let lowered = lower(&script, ShellDialect::Sh);
+    assert_eq!(lowered.intents.len(), 8);
+    let total_ports: usize = lowered
+        .intents
+        .iter()
+        .map(|intent| intent.affected_ports().len())
+        .sum();
+    assert!(
+        total_ports <= 2 * 65535 + 8 * 512,
+        "total ports {total_ports}"
+    );
+    for intent in &lowered.intents {
+        assert!(intent.has_network_listen());
+    }
+}

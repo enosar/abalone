@@ -1164,11 +1164,12 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
     Ok(tokens)
 }
 
-// Consume a lexically unquoted leading `-` immediately after a descriptor
-// duplication operator (`>&`, `<&`, with or without a numeric fd) as the
-// complete redirect target word. Bash lexes `>&-touch true` as closing stdout
-// and then running `touch true`, while quoted or escaped leading dashes stay
-// part of a filename word (`>&"-report"`, `>&\-report`).
+// Consume a lexically unquoted leading `-` after a descriptor duplication
+// operator (`>&`, `<&`, with or without a numeric fd), skipping logical
+// horizontal whitespace and line continuations first, as the complete redirect
+// target word. Bash lexes `>&-touch true` and `>& -touch true` as closing
+// stdout and then running `touch true`, while quoted or escaped leading dashes
+// stay part of a filename word (`>&"-report"`, `>&\-report`).
 fn consume_dup_dash_target(
     input: &str,
     i: usize,
@@ -1180,7 +1181,7 @@ fn consume_dup_dash_target(
     if !matches!(kind, RedirectKind::DupIn | RedirectKind::DupOut) {
         return Ok(i);
     }
-    let dash = skip_line_continuations(input, i)?;
+    let dash = skip_horizontal_whitespace(input, i)?;
     if input.as_bytes().get(dash) != Some(&b'-') {
         return Ok(i);
     }
@@ -1252,27 +1253,14 @@ fn word_preserves_pipeline_leading(word: &IrWord, was_leading: bool, tokens: &[T
 // Shared by ordinary and numeric-FD redirection branches.
 fn queue_heredoc(
     input: &str,
-    mut i: usize,
+    i: usize,
     kind: RedirectKind,
     dialect: ShellDialect,
     tokens: &mut Vec<Token>,
     pending_heredocs: &mut Vec<(usize, String, bool, bool)>,
 ) -> Result<usize, ParseError> {
-    let bytes = input.as_bytes();
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' => {
-                charge_parse_work(1)?;
-                i += 1;
-            }
-            b'\\' if bytes.get(i + 1) == Some(&b'\n') => {
-                i = skip_line_continuations(input, i)?;
-            }
-            _ => break,
-        }
-    }
-    let delimiter_start = i;
-    let (delim_word, after_delim) = read_word(input, i, dialect, false)?;
+    let delimiter_start = skip_horizontal_whitespace(input, i)?;
+    let (delim_word, after_delim) = read_word(input, delimiter_start, dialect, false)?;
     let delimiter_raw = &input[delimiter_start..after_delim];
     if delimiter_raw.is_empty() {
         return Err(ParseError::new(
@@ -2361,6 +2349,25 @@ fn skip_line_continuations(input: &str, mut index: usize) -> Result<usize, Parse
         index += 2;
     }
     Ok(index)
+}
+
+// Skip logical horizontal whitespace: spaces, tabs, and backslash-newline
+// continuations in any combination.
+fn skip_horizontal_whitespace(input: &str, mut index: usize) -> Result<usize, ParseError> {
+    let bytes = input.as_bytes();
+    loop {
+        match bytes.get(index) {
+            Some(b' ' | b'\t') => {
+                charge_parse_work(1)?;
+                index += 1;
+            }
+            Some(b'\\') if bytes.get(index + 1) == Some(&b'\n') => {
+                charge_parse_work(1)?;
+                index += 2;
+            }
+            _ => return Ok(index),
+        }
+    }
 }
 
 // Parse a `$`-prefixed construct (`$VAR`, `${...}`, `$(...)`, `$((...))`,
@@ -4473,6 +4480,94 @@ mod tests {
         ));
 
         let redirect = first_redirect("echo ok >&\\-report");
+        assert_eq!(redirect.kind, RedirectKind::DupOut);
+        assert_eq!(redirect.target.display_text(), "-report");
+        assert!(matches!(
+            redirect.target.parts.first(),
+            Some(IrWordPart::SingleQuoted(text)) if text == "-"
+        ));
+    }
+
+    #[test]
+    fn whitespace_before_unquoted_dash_after_dup_redirect_splits_following_words() {
+        let cases = [
+            (
+                ">& -touch true\n",
+                None,
+                RedirectKind::DupOut,
+                "touch",
+                "true",
+            ),
+            (
+                ">&\t-touch true\n",
+                None,
+                RedirectKind::DupOut,
+                "touch",
+                "true",
+            ),
+            (
+                "2>& -file arg\n",
+                Some(2),
+                RedirectKind::DupOut,
+                "file",
+                "arg",
+            ),
+            ("<& -file arg\n", None, RedirectKind::DupIn, "file", "arg"),
+            (
+                ">& \\\n-touch true\n",
+                None,
+                RedirectKind::DupOut,
+                "touch",
+                "true",
+            ),
+            (
+                "2>&\t\\\n-file arg\n",
+                Some(2),
+                RedirectKind::DupOut,
+                "file",
+                "arg",
+            ),
+        ];
+        for (script, fd, kind, program_name, arg) in cases {
+            let program = parse_script(script, ShellDialect::Bash)
+                .expect("horizontal whitespace before descriptor close should parse");
+            let command = first_command(&program);
+            assert_eq!(
+                collect_commands(&program),
+                vec![vec![program_name.to_string(), arg.to_string()]],
+                "{script:?}"
+            );
+            assert_eq!(command.redirects.len(), 1, "{script:?}");
+            assert_eq!(command.redirects[0].fd, fd, "{script:?}");
+            assert_eq!(command.redirects[0].kind, kind, "{script:?}");
+            assert_eq!(
+                command.redirects[0].target.display_text(),
+                "-",
+                "{script:?}"
+            );
+            assert_eq!(
+                command
+                    .program
+                    .as_ref()
+                    .map(IrWord::display_text)
+                    .as_deref(),
+                Some(program_name),
+                "{script:?}"
+            );
+            assert_eq!(command.args.len(), 1, "{script:?}");
+            assert_eq!(command.args[0].display_text(), arg, "{script:?}");
+        }
+
+        // Quoted and escaped leading dashes preceded by space remain operands.
+        let redirect = first_redirect("echo ok >& \"-report\"");
+        assert_eq!(redirect.kind, RedirectKind::DupOut);
+        assert_eq!(redirect.target.display_text(), "-report");
+        assert!(matches!(
+            redirect.target.parts.first(),
+            Some(IrWordPart::DoubleQuoted(_))
+        ));
+
+        let redirect = first_redirect("echo ok >& \\-report");
         assert_eq!(redirect.kind, RedirectKind::DupOut);
         assert_eq!(redirect.target.display_text(), "-report");
         assert!(matches!(

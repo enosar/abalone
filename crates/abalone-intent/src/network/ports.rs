@@ -1,8 +1,11 @@
 //! Port extraction, listener detection, and forwarding/publish parsing.
 
+use std::cell::Cell;
+use std::collections::HashSet;
+
 use super::options::{
     candidate_target_args, canonical_curl_option, docker_value_flags, long_option_takes_value,
-    short_option_takes_arg, value_flags_for,
+    short_option_takes_arg, value_flags_for, walk_curl_short_cluster,
 };
 use super::push_unique;
 use super::targets::{has_url_scheme, parse_host_port, parse_url_host_port, split_url_scheme};
@@ -189,14 +192,86 @@ fn merge_port_ranges(mut ranges: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
     merged
 }
 
-fn expand_port_ranges(ranges: &[(u16, u16)]) -> Vec<u16> {
-    let total: usize = ranges
+/// Aggregate expanded-port budget per lowered/analyzed program.
+///
+/// One docker command can publish both a bind range and a remote range, each
+/// covering all 65535 nonzero ports, so this allows one maximal command to
+/// expand exactly (preserving single-command behavior, including repeated
+/// merged `-p` specs). Once a program's budget is exhausted, later independent
+/// range-bearing commands fail closed to bounded range endpoints while keeping
+/// `listen` true rather than silently dropping the publication.
+const DOCKER_PROGRAM_EXPANDED_PORT_BUDGET: usize = 2 * (u16::MAX as usize);
+
+/// Maximum number of compact range endpoints retained after budget exhaustion.
+const DOCKER_COMPACT_RANGE_ENDPOINT_LIMIT: usize = 256;
+
+thread_local! {
+    /// `None` means no active program guard: standalone `docker_run_publication`
+    /// / `analyze_network` calls each get a fresh sufficient budget.
+    static DOCKER_PORT_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+pub(crate) struct DockerPortBudgetGuard {
+    previous: Option<usize>,
+}
+
+impl Drop for DockerPortBudgetGuard {
+    fn drop(&mut self) {
+        DOCKER_PORT_BUDGET.with(|budget| budget.set(self.previous));
+    }
+}
+
+/// Start a fresh aggregate docker port budget for the duration of one lowered
+/// program. Nested guards restore the enclosing budget when dropped.
+pub(crate) fn docker_port_budget_guard() -> DockerPortBudgetGuard {
+    let previous =
+        DOCKER_PORT_BUDGET.with(|budget| budget.replace(Some(DOCKER_PROGRAM_EXPANDED_PORT_BUDGET)));
+    DockerPortBudgetGuard { previous }
+}
+
+fn consume_docker_port_budget(expanded_ports: usize) -> bool {
+    DOCKER_PORT_BUDGET.with(|budget| match budget.get() {
+        None => true,
+        Some(remaining) if expanded_ports <= remaining => {
+            budget.set(Some(remaining - expanded_ports));
+            true
+        }
+        Some(_) => {
+            // Fail closed for the rest of the program once a command cannot fit.
+            budget.set(Some(0));
+            false
+        }
+    })
+}
+
+fn port_range_count(ranges: &[(u16, u16)]) -> usize {
+    ranges
         .iter()
         .map(|(start, end)| usize::from(end - start) + 1)
-        .sum();
+        .sum()
+}
+
+fn expand_port_ranges(ranges: &[(u16, u16)]) -> Vec<u16> {
+    let total = port_range_count(ranges);
     let mut ports = Vec::with_capacity(total);
     for &(start, end) in ranges {
         ports.extend(start..=end);
+    }
+    ports
+}
+
+fn compact_port_range_endpoints(ranges: &[(u16, u16)]) -> Vec<u16> {
+    let mut ports = Vec::new();
+    let mut seen = HashSet::new();
+    for &(start, end) in ranges {
+        for port in [start, end] {
+            if ports.len() >= DOCKER_COMPACT_RANGE_ENDPOINT_LIMIT {
+                return ports;
+            }
+            if seen.insert(port) {
+                ports.push(port);
+            }
+        }
     }
     ports
 }
@@ -421,8 +496,19 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
             }
         }
     }
-    publication.bind = expand_port_ranges(&merge_port_ranges(bind_ranges));
-    publication.remote = expand_port_ranges(&merge_port_ranges(remote_ranges));
+    let bind_ranges = merge_port_ranges(bind_ranges);
+    let remote_ranges = merge_port_ranges(remote_ranges);
+    let expanded_ports =
+        port_range_count(&bind_ranges).saturating_add(port_range_count(&remote_ranges));
+    if consume_docker_port_budget(expanded_ports) {
+        publication.bind = expand_port_ranges(&bind_ranges);
+        publication.remote = expand_port_ranges(&remote_ranges);
+    } else {
+        // Budget exhausted: retain bounded range endpoints and listener evidence
+        // instead of expanding or silently dropping the publication.
+        publication.bind = compact_port_range_endpoints(&bind_ranges);
+        publication.remote = compact_port_range_endpoints(&remote_ranges);
+    }
     publication.listen = publish_all
         || saw_publish
         || !publication.remote.is_empty()
@@ -1231,6 +1317,11 @@ pub(super) fn extract_ports(
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
+            if name == "curl" {
+                let consumes_next = walk_curl_short_cluster(arg, &mut || {});
+                raw_index += if consumes_next { 2 } else { 1 };
+                continue;
+            }
             if arg.len() == 2 {
                 let ch = arg[1..].chars().next().unwrap();
                 if short_option_takes_arg(name, ch) {
@@ -1826,5 +1917,140 @@ mod tests {
             assert!(analysis.bind_ports.is_empty(), "{raw:?}");
             assert!(analysis.ports.is_empty(), "{raw:?}");
         }
+    }
+
+    #[test]
+    fn curl_short_cluster_colon_protects_credential_operand_from_port_scan() {
+        let raw = args(&[
+            "https://first.example",
+            "-s:o",
+            "--proxy-pass",
+            "--expand-port=8443",
+            "https://second.example",
+        ]);
+        let analysis = crate::network::analyze_network(
+            "curl",
+            &[],
+            &[],
+            &raw,
+            &[crate::vocab::NetworkOperation::Send],
+            None,
+        );
+        assert!(!analysis.ports.contains(&8443), "{:?}", analysis.ports);
+        assert!(
+            analysis.domains.contains(&"first.example".to_string()),
+            "{:?}",
+            analysis.domains
+        );
+        assert!(
+            analysis.domains.contains(&"second.example".to_string()),
+            "{:?}",
+            analysis.domains
+        );
+
+        let script =
+            "curl https://first.example -s:o --proxy-pass --expand-port=8443 https://second.example";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        let ports = command.affected_ports();
+        assert!(!ports.contains(&8443), "{ports:?}");
+        let domains = command.network_domains();
+        assert!(
+            domains.contains(&"first.example".to_string()),
+            "{domains:?}"
+        );
+        assert!(
+            domains.contains(&"second.example".to_string()),
+            "{domains:?}"
+        );
+    }
+
+    #[test]
+    fn docker_large_port_ranges_are_bounded_across_commands() {
+        let full = args(&["run", "-p", "1-65535:1-65535", "nginx"]);
+        let publication = docker_run_publication(&full);
+        assert!(publication.listen);
+        assert_eq!(publication.bind.len(), 65535);
+        assert_eq!(publication.remote.len(), 65535);
+        assert!(publication.bind.contains(&1));
+        assert!(publication.bind.contains(&65535));
+        assert!(publication.remote.contains(&1));
+        assert!(publication.remote.contains(&65535));
+
+        let repeated = format!("docker run {} nginx", "-p 1-65535:1-65535 ".repeat(8));
+        let syntax =
+            abalone_syntax::parse_script(&repeated, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered_repeated = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let repeated_ports = lowered_repeated.intents[0].affected_ports();
+        assert_eq!(repeated_ports.len(), 65535);
+        assert!(repeated_ports.contains(&1));
+        assert!(repeated_ports.contains(&65535));
+
+        let mixed = docker_run_publication(&args(&[
+            "run",
+            "-p",
+            "1-65535:1-65535",
+            "-p",
+            "8000-8300:8000-8300",
+            "nginx",
+        ]));
+        assert_eq!(mixed.bind.len(), 65535);
+        assert_eq!(mixed.remote.len(), 65535);
+        assert!(mixed.bind.contains(&8080));
+        assert!(mixed.bind.contains(&65535));
+
+        let small = docker_run_publication(&args(&["run", "-p", "8080-8082:80-82", "nginx"]));
+        assert_eq!(small.bind, vec![8080, 8081, 8082]);
+        assert_eq!(small.remote, vec![80, 81, 82]);
+
+        let script = (0..8)
+            .map(|_| "docker run -p 1-65535:1-65535 nginx")
+            .collect::<Vec<_>>()
+            .join("; ");
+        let syntax =
+            abalone_syntax::parse_script(&script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        assert_eq!(lowered.intents.len(), 8);
+        let first_ports = lowered.intents[0].affected_ports();
+        assert_eq!(first_ports.len(), 65535);
+        assert!(first_ports.contains(&1));
+        assert!(first_ports.contains(&65535));
+        let affected_total: usize = lowered
+            .intents
+            .iter()
+            .map(|command| command.affected_ports().len())
+            .sum();
+        assert!(
+            affected_total <= 65535 + 7 * 2 * DOCKER_COMPACT_RANGE_ENDPOINT_LIMIT,
+            "affected ports retain {affected_total} entries"
+        );
+        for command in &lowered.intents[1..] {
+            assert!(command.has_network_listen());
+            let ports = command.affected_ports();
+            assert!(ports.contains(&1), "{ports:?}");
+            assert!(ports.contains(&65535), "{ports:?}");
+            assert!(
+                ports.len() <= 2 * DOCKER_COMPACT_RANGE_ENDPOINT_LIMIT,
+                "{ports:?}"
+            );
+        }
+
+        // Each separate lowering program gets a fresh budget.
+        for _ in 0..2 {
+            let syntax = abalone_syntax::parse_script(
+                "docker run -p 1-65535:1-65535 nginx",
+                abalone_syntax::ShellDialect::Sh,
+            )
+            .unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            assert_eq!(lowered.intents[0].affected_ports().len(), 65535);
+        }
+        // Standalone analysis/publication calls outside a lowering guard are not
+        // charged against a previous program's exhausted budget.
+        let publication = docker_run_publication(&full);
+        assert_eq!(publication.bind.len(), 65535);
+        assert_eq!(publication.remote.len(), 65535);
     }
 }

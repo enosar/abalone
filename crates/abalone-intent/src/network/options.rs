@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::ports::DOCKER_RUN_VALUE_FLAGS;
 
@@ -1314,7 +1314,7 @@ fn curl_short_cluster_end(arg: &str) -> CurlShortClusterEnd<'_> {
 /// separator, ignoring any remaining characters and consuming no next
 /// argument. Returns whether the cluster consumes the following argument as
 /// its option value.
-fn walk_curl_short_cluster(arg: &str, on_separator: &mut dyn FnMut()) -> bool {
+pub(super) fn walk_curl_short_cluster(arg: &str, on_separator: &mut dyn FnMut()) -> bool {
     match curl_short_cluster_end(arg) {
         CurlShortClusterEnd::Separator => {
             on_separator();
@@ -1933,6 +1933,49 @@ fn format_resolve_spec(host: Option<&str>, port: Option<u16>, addresses: &[Strin
     format!("{host}:{port}:{addresses}")
 }
 
+/// Inspect an unresolved `--resolve` value, recovering static fields and
+/// deduplicating addresses with order-preserving hash membership. When
+/// `truncated` is set, the final comma-delimited address token may have been
+/// cut by the fallback size cap, so it is discarded instead of being mistaken
+/// for complete static evidence.
+fn parse_curl_resolve_recovery(
+    value: &str,
+    truncated: bool,
+) -> Option<(Option<String>, Option<u16>, Vec<String>)> {
+    let value = value.trim();
+    let (host, port, raw_addresses) = split_resolve_fields(value)?;
+    let host = static_resolve_host(host);
+    let port = static_connect_to_port(port);
+    let mut raw_addresses = split_resolve_addresses(raw_addresses);
+    if truncated {
+        raw_addresses.pop();
+    }
+    let mut addresses = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_addresses {
+        if let Some(address) = static_resolve_address(raw) {
+            if seen.insert(address.clone()) {
+                addresses.push(address);
+            }
+        }
+    }
+    (host.is_some() || port.is_some() || !addresses.is_empty()).then_some((host, port, addresses))
+}
+
+/// Bound the original-source fallback scan to the same size cap used for
+/// expanded values. Oversized sources fail closed to the unresolved marker and
+/// at most this bounded prefix of static fields.
+fn curl_resolve_fallback_prefix(source: &str) -> (&str, bool) {
+    if source.len() <= CURL_VARIABLE_MAX_VALUE_BYTES {
+        return (source, false);
+    }
+    let mut end = CURL_VARIABLE_MAX_VALUE_BYTES;
+    while !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&source[..end], true)
+}
+
 /// Recover independently known fields from an unresolved `--resolve`
 /// expansion (`[+]host:port:address[,address...]`). Validated addresses,
 /// static hosts, and ports are preserved in a normalized spec alongside the
@@ -1944,24 +1987,11 @@ fn curl_resolve_specs(resolved: &CurlExpansion, source: &str) -> Vec<String> {
         return vec![resolved.value.clone()];
     }
     let mut specs = Vec::new();
-    let parsed = [resolved.value.as_str(), source]
-        .into_iter()
-        .find_map(|value| {
-            let value = value.trim();
-            let (host, port, raw_addresses) = split_resolve_fields(value)?;
-            let host = static_resolve_host(host);
-            let port = static_connect_to_port(port);
-            let mut addresses = Vec::new();
-            for raw in split_resolve_addresses(raw_addresses) {
-                if let Some(address) = static_resolve_address(raw) {
-                    if !addresses.contains(&address) {
-                        addresses.push(address);
-                    }
-                }
-            }
-            (host.is_some() || port.is_some() || !addresses.is_empty())
-                .then_some((host, port, addresses))
-        });
+    let mut parsed = parse_curl_resolve_recovery(&resolved.value, false);
+    if parsed.is_none() {
+        let (source, truncated) = curl_resolve_fallback_prefix(source);
+        parsed = parse_curl_resolve_recovery(source, truncated);
+    }
     if let Some((host, port, addresses)) = parsed {
         let spec = format_resolve_spec(host.as_deref(), port, &addresses);
         if spec != "unknown.invalid:443:unknown.invalid" {
@@ -2169,10 +2199,64 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
     endpoints
 }
 
-fn push_curl_dns_server_entries(servers: &mut Vec<String>, value: &str) {
+fn split_dns_server_host_port(entry: &str) -> Option<(&str, Option<&str>)> {
+    let bytes = entry.as_bytes();
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut colon = None;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                brace_depth += 1;
+                index += 2;
+                continue;
+            }
+            b'}' if bytes.get(index + 1) == Some(&b'}') && brace_depth > 0 => {
+                brace_depth -= 1;
+                index += 2;
+                continue;
+            }
+            b'[' if brace_depth == 0 => bracket_depth += 1,
+            b']' if brace_depth == 0 => bracket_depth = bracket_depth.saturating_sub(1),
+            b':' if brace_depth == 0 && bracket_depth == 0 => {
+                if colon.is_some() {
+                    return None;
+                }
+                colon = Some(index);
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    Some(match colon {
+        Some(pos) => (&entry[..pos], Some(&entry[pos + 1..])),
+        None => (entry, None),
+    })
+}
+
+fn push_curl_dns_server_entries(servers: &mut Vec<String>, value: &str, recover_unresolved: bool) {
     for entry in split_resolve_addresses(value) {
         let entry = entry.trim();
         if entry.is_empty() {
+            continue;
+        }
+        if recover_unresolved && (entry.contains("{{") || entry.contains("}}")) {
+            let Some((host_field, port_field)) = split_dns_server_host_port(entry) else {
+                continue;
+            };
+            let host = static_resolve_address(host_field);
+            let port = port_field.and_then(static_connect_to_port);
+            if let Some(host) = host {
+                let mut recovered = format_connect_to_host(Some(&host));
+                if let Some(port) = port {
+                    recovered.push(':');
+                    recovered.push_str(&port.to_string());
+                }
+                servers.push(recovered);
+            } else if let Some(port) = port {
+                servers.push(format!("unknown.invalid:{port}"));
+            }
             continue;
         }
         let (host, _) = super::targets::parse_host_port(entry);
@@ -2200,9 +2284,9 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
         }
         if let Some(value) = arg.strip_prefix("--dns-servers=") {
             let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-            push_curl_dns_server_entries(&mut servers, &resolved.value);
+            push_curl_dns_server_entries(&mut servers, &resolved.value, resolved.unresolved);
             if resolved.unresolved {
-                push_curl_dns_server_entries(&mut servers, "unknown.invalid");
+                push_curl_dns_server_entries(&mut servers, "unknown.invalid", false);
             }
             i += 1;
             continue;
@@ -2210,9 +2294,9 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
         if arg == "--dns-servers" {
             if let Some(value) = raw_args.get(i + 1) {
                 let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-                push_curl_dns_server_entries(&mut servers, &resolved.value);
+                push_curl_dns_server_entries(&mut servers, &resolved.value, resolved.unresolved);
                 if resolved.unresolved {
-                    push_curl_dns_server_entries(&mut servers, "unknown.invalid");
+                    push_curl_dns_server_entries(&mut servers, "unknown.invalid", false);
                 }
             }
             i += 2;
@@ -4258,6 +4342,123 @@ mod tests {
             "{:?}",
             analysis.domains
         );
+    }
+
+    #[test]
+    fn curl_expand_resolve_large_address_lists_are_bounded() {
+        let mut list = String::new();
+        for index in 0..4000u32 {
+            if index > 0 {
+                list.push(',');
+            }
+            let value = index + 1;
+            list.push_str(&format!(
+                "10.{}.{}.{}",
+                (value >> 16) & 0xff,
+                (value >> 8) & 0xff,
+                value & 0xff
+            ));
+        }
+        let expansion = CurlExpansion {
+            value: format!("{{{{h:url}}}}:443:{list}"),
+            unresolved: true,
+            known_authority: None,
+        };
+        let specs = curl_resolve_specs(&expansion, &expansion.value);
+        assert_eq!(specs.len(), 2);
+        let (port, addresses) = parse_curl_resolve(&specs[0]).expect("recovered resolve spec");
+        assert_eq!(port, 443);
+        assert_eq!(addresses.len(), 4000);
+        assert_eq!(addresses[0], "10.0.0.1");
+        assert_eq!(addresses[3999], "10.0.15.160");
+        assert!(specs[1].contains("unknown.invalid"));
+
+        let mut huge_list = String::new();
+        for index in 0..10000u32 {
+            if index > 0 {
+                huge_list.push(',');
+            }
+            let value = index + 1;
+            huge_list.push_str(&format!(
+                "10.{}.{}.{}",
+                (value >> 16) & 0xff,
+                (value >> 8) & 0xff,
+                value & 0xff
+            ));
+        }
+        let source = format!("front.example:8443:{huge_list}");
+        assert!(source.len() > CURL_VARIABLE_MAX_VALUE_BYTES);
+        let overflow = CurlExpansion {
+            value: CURL_EXPANSION_OVERFLOW_MARKER.to_string(),
+            unresolved: true,
+            known_authority: None,
+        };
+        let specs = curl_resolve_specs(&overflow, &source);
+        assert_eq!(specs.len(), 2);
+        let (port, addresses) = parse_curl_resolve(&specs[0]).expect("bounded fallback spec");
+        assert_eq!(port, 8443);
+        assert!(!addresses.is_empty());
+        assert!(
+            addresses.len() < 10000,
+            "oversized fallback was not bounded: {}",
+            addresses.len()
+        );
+        assert_eq!(addresses[0], "10.0.0.1");
+        assert!(specs[1].contains("unknown.invalid"));
+    }
+
+    #[test]
+    fn curl_expand_dns_servers_recovers_static_host_with_unresolved_port() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for raw in [
+            args(&[
+                "--variable",
+                "p=5353",
+                "--expand-dns-servers",
+                "192.0.2.53:{{p:url}}",
+                "https://front.example",
+            ]),
+            args(&[
+                "--variable",
+                "p=5353",
+                "--expand-dns-servers=192.0.2.53:{{p:url}}",
+                "https://front.example",
+            ]),
+        ] {
+            let servers = curl_dns_servers(&raw);
+            assert!(
+                servers.iter().any(|server| server == "192.0.2.53"),
+                "{raw:?}: {servers:?}"
+            );
+            assert!(
+                servers.iter().any(|server| server == "unknown.invalid"),
+                "{raw:?}: {servers:?}"
+            );
+            assert!(
+                servers
+                    .iter()
+                    .all(|server| !server.contains("p:url") && !server.contains("5353")),
+                "{raw:?}: {servers:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.ip_addresses.contains(&"192.0.2.53".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                !analysis.ports.contains(&5353),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+        }
     }
 
     #[test]
