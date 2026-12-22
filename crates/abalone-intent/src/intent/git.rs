@@ -196,7 +196,15 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
         } else {
             crate::network::split_scp_remote(no_query).map(|(_, path)| path)
         }?;
-        let file = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        let path = path.trim_end_matches('/');
+        if path.is_empty() {
+            return None;
+        }
+        let mut segments = path.rsplit('/');
+        let mut file = segments.next().unwrap_or("");
+        if file == ".git" {
+            file = segments.next().unwrap_or("");
+        }
         if file.is_empty() {
             return None;
         }
@@ -207,7 +215,10 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
                 format!("{file}.git")
             }
         } else {
-            file.trim_end_matches(".git").to_string()
+            file.strip_suffix(".git")
+                .filter(|stripped| !stripped.is_empty())
+                .unwrap_or(file)
+                .to_string()
         };
         if directory.is_empty() {
             None
@@ -320,6 +331,58 @@ mod tests {
         assert_eq!(
             git_clone_targets(&args(&["git@blocked.example:group/project@v2.git"])),
             vec!["project@v2"]
+        );
+    }
+
+    #[test]
+    fn git_clone_implicit_destination_handles_dot_git_sources() {
+        assert_eq!(
+            git_clone_targets(&args(&["https://host.example/project/.git"])),
+            vec!["project"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["https://host.example/org/project/.git?ref=main"])),
+            vec!["project"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["https://host.example/project/.git/"])),
+            vec!["project"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["https://host.example/project.git.git"])),
+            vec!["project.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["host.example:project/.git"])),
+            vec!["project"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["host.example:group/project.git.git"])),
+            vec!["project.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["git@host.example:project/.git"])),
+            vec!["project"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["--bare", "https://host.example/project/.git"])),
+            vec!["project.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["--mirror", "host.example:project.git.git"])),
+            vec!["project.git.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["https://host.example/project/.git", "custom"])),
+            vec!["custom"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&[
+                "--bare",
+                "host.example:project/.git",
+                "custom.git"
+            ])),
+            vec!["custom.git"]
         );
     }
 

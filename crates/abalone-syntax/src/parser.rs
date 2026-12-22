@@ -987,7 +987,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 }
             }
             b'(' => {
-                let second = skip_line_continuations(input, i + 1);
+                let second = skip_line_continuations(input, i + 1)?;
                 let arithmetic =
                     if bytes.get(second) == Some(&b'(') && dialect.supports_bash_extensions() {
                         read_arith_cmd(input, second + 1).ok()
@@ -1034,7 +1034,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 ));
             }
             b'!' => {
-                let look = skip_line_continuations(input, i + 1);
+                let look = skip_line_continuations(input, i + 1)?;
                 if pipeline_leading
                     && matches!(
                         bytes.get(look),
@@ -1206,8 +1206,7 @@ fn queue_heredoc(
                 i += 1;
             }
             b'\\' if bytes.get(i + 1) == Some(&b'\n') => {
-                charge_parse_work(1)?;
-                i += 2;
+                i = skip_line_continuations(input, i)?;
             }
             _ => break,
         }
@@ -1221,8 +1220,9 @@ fn queue_heredoc(
             Some(delimiter_start),
         ));
     }
-    let expand = !heredoc_delimiter_is_quoted(delimiter_raw);
-    let delim = heredoc_delimiter_literal(delimiter_raw, dialect)?;
+    let quoted = heredoc_delimiter_is_quoted(delimiter_raw)?;
+    let expand = !quoted;
+    let delim = heredoc_delimiter_literal(delimiter_raw, dialect, quoted)?;
     tokens.push(Token::Word(IrWord::literal(delim.clone())));
     let slot = tokens.len();
     tokens.push(Token::HereDocBody(String::new()));
@@ -1233,31 +1233,101 @@ fn queue_heredoc(
 // Return true when a here-document delimiter word contains active quoting or
 // escaping. Backslash-newline continuations are removed before quote status is
 // determined, so a continuation alone does not make the delimiter quoted.
-fn heredoc_delimiter_is_quoted(raw: &str) -> bool {
+// Quotes and backslashes inside `${...}` braces belong to the expansion text and
+// do not mark the outer delimiter word as quoted.
+fn heredoc_delimiter_is_quoted(raw: &str) -> Result<bool, ParseError> {
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'\'' | b'"' => return true,
-            b'\\' => {
-                if bytes.get(i + 1) == Some(&b'\n') {
-                    i += 2;
+            b'$' => {
+                let look = skip_line_continuations(raw, i + 1)?;
+                if bytes.get(look) == Some(&b'{') {
+                    i = skip_braced_param(raw, look + 1);
                 } else {
-                    return true;
+                    i = look;
                 }
+            }
+            b'\'' | b'"' => return Ok(true),
+            b'\\' => {
+                let next = skip_line_continuations(raw, i)?;
+                if next == i {
+                    return Ok(true);
+                }
+                i = next;
             }
             _ => i += 1,
         }
     }
-    false
+    Ok(false)
+}
+
+// Return the offset just past a balanced `${...}` expansion whose opening
+// brace is immediately before `start`, mirroring `read_dollar` brace scanning.
+fn skip_braced_param(raw: &str, start: usize) -> usize {
+    let bytes = raw.as_bytes();
+    let mut i = start;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b'\\' => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
 }
 
 // Perform shell quote removal on a here-document delimiter word. Delimiter
 // words undergo quote removal but no parameter expansion, so literal text such
 // as `${END-x}` or `$EOF` must be preserved exactly apart from quotes and
-// unquoted escapes.
-fn heredoc_delimiter_literal(raw: &str, dialect: ShellDialect) -> Result<String, ParseError> {
+// unquoted escapes. When the word has no active quoting, Bash preserves it
+// verbatim (including quotes inside `${...}` expansions) apart from line
+// continuations; quoted delimiters undergo full quote removal.
+fn heredoc_delimiter_literal(
+    raw: &str,
+    dialect: ShellDialect,
+    quoted: bool,
+) -> Result<String, ParseError> {
     let bytes = raw.as_bytes();
+    if !quoted {
+        let mut out = String::with_capacity(raw.len());
+        let mut i = 0;
+        let mut quote = None::<u8>;
+        while i < bytes.len() {
+            charge_parse_work(1)?;
+            let b = bytes[i];
+            match (quote, b) {
+                (None, b'\\') | (Some(b'"'), b'\\') if bytes.get(i + 1) == Some(&b'\n') => {
+                    i += 2;
+                    continue;
+                }
+                (None, b'\\') | (Some(b'"'), b'\\') => {
+                    let ch = raw[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    if i < bytes.len() {
+                        charge_parse_work(1)?;
+                        let next = raw[i..].chars().next().unwrap();
+                        out.push(next);
+                        i += next.len_utf8();
+                    }
+                    continue;
+                }
+                (None, b'\'') => quote = Some(b'\''),
+                (None, b'"') => quote = Some(b'"'),
+                (Some(b'\''), b'\'') => quote = None,
+                (Some(b'"'), b'"') => quote = None,
+                _ => {}
+            }
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        return Ok(out);
+    }
     let mut out = String::new();
     let mut i = 0;
     while i < bytes.len() {
@@ -1327,7 +1397,7 @@ fn heredoc_delimiter_literal(raw: &str, dialect: ShellDialect) -> Result<String,
                 i += 1;
             }
             b'$' => {
-                let look = skip_line_continuations(raw, i + 1);
+                let look = skip_line_continuations(raw, i + 1)?;
                 match bytes.get(look) {
                     Some(b'\'') => {
                         let start = look + 1;
@@ -1606,7 +1676,7 @@ fn read_arith_cmd(input: &str, start: usize) -> Result<(String, usize), ParseErr
                 i += 1;
                 continue;
             }
-            let next = skip_line_continuations(input, i + 1);
+            let next = skip_line_continuations(input, i + 1)?;
             if bytes.get(next) == Some(&b')') {
                 return Ok((expr.trim().to_string(), next + 1));
             }
@@ -1698,11 +1768,7 @@ fn parse_fd_redirect(input: &str, i: usize) -> Result<Option<(u32, usize)>, Pars
             overflow = true;
         }
         j += 1;
-        let continued = skip_line_continuations(input, j);
-        if continued != j {
-            charge_parse_work(continued - j)?;
-            j = continued;
-        }
+        j = skip_line_continuations(input, j)?;
     }
 
     if !matches!(bytes.get(j), Some(b'<' | b'>')) {
@@ -1724,9 +1790,9 @@ fn read_redirect_op(
     let bytes = input.as_bytes();
     match bytes[i] {
         b'<' => {
-            let after_lt = skip_line_continuations(input, i + 1);
+            let after_lt = skip_line_continuations(input, i + 1)?;
             if bytes.get(after_lt) == Some(&b'<') {
-                let after_second = skip_line_continuations(input, after_lt + 1);
+                let after_second = skip_line_continuations(input, after_lt + 1)?;
                 if bytes.get(after_second) == Some(&b'<') {
                     if !dialect.supports_bash_extensions() {
                         return Err(ParseError::new(
@@ -1747,7 +1813,7 @@ fn read_redirect_op(
             }
         }
         b'>' => {
-            let after_gt = skip_line_continuations(input, i + 1);
+            let after_gt = skip_line_continuations(input, i + 1)?;
             if bytes.get(after_gt) == Some(&b'>') {
                 Ok((RedirectKind::StdoutAppend, after_gt + 1))
             } else if bytes.get(after_gt) == Some(&b'&') {
@@ -2121,12 +2187,13 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
     Ok(out)
 }
 
-fn skip_line_continuations(input: &str, mut index: usize) -> usize {
+fn skip_line_continuations(input: &str, mut index: usize) -> Result<usize, ParseError> {
     let bytes = input.as_bytes();
     while bytes.get(index) == Some(&b'\\') && bytes.get(index + 1) == Some(&b'\n') {
+        charge_parse_work(1)?;
         index += 2;
     }
-    index
+    Ok(index)
 }
 
 // Parse a `$`-prefixed construct (`$VAR`, `${...}`, `$(...)`, `$((...))`,
@@ -2138,7 +2205,7 @@ fn read_dollar(
     in_double_quotes: bool,
 ) -> Result<(IrWordPart, usize), ParseError> {
     let bytes = input.as_bytes();
-    let look = skip_line_continuations(input, i + 1);
+    let look = skip_line_continuations(input, i + 1)?;
     let next = bytes.get(look).copied();
     match next {
         Some(b'\'') if !in_double_quotes => {
@@ -2162,7 +2229,7 @@ fn read_dollar(
             Ok((IrWordPart::DoubleQuoted(parts), next_i))
         }
         Some(b'(') => {
-            let third = skip_line_continuations(input, look + 1);
+            let third = skip_line_continuations(input, look + 1)?;
             if bytes.get(third) == Some(&b'(') {
                 let (expr, next_i) = read_arith_cmd(input, third + 1)?;
                 if expr.contains("$(") || expr.contains("${") || expr.contains('`') {
@@ -2219,7 +2286,7 @@ fn read_dollar(
             name.push(c as char);
             let mut j = look + 1;
             loop {
-                let next = skip_line_continuations(input, j);
+                let next = skip_line_continuations(input, j)?;
                 match bytes.get(next) {
                     Some(&ch) if ch.is_ascii_alphanumeric() || ch == b'_' => {
                         charge_parse_work(1)?;
@@ -2258,7 +2325,7 @@ fn parse_braced_var(
         let mut name = String::new();
         let mut i = 0;
         loop {
-            let char_index = skip_line_continuations(body, i);
+            let char_index = skip_line_continuations(body, i)?;
             match bytes.get(char_index) {
                 Some(&ch) if ch.is_ascii_alphanumeric() || ch == b'_' => {
                     name.push(ch as char);
@@ -2272,7 +2339,7 @@ fn parse_braced_var(
         let mut name = String::new();
         let mut i = 0;
         loop {
-            let char_index = skip_line_continuations(body, i);
+            let char_index = skip_line_continuations(body, i)?;
             match bytes.get(char_index) {
                 Some(&ch) if ch.is_ascii_digit() => {
                     name.push(ch as char);
@@ -2288,7 +2355,7 @@ fn parse_braced_var(
         (String::new(), 0)
     };
     let after_name_index = if name_end > 0 {
-        skip_line_continuations(body, name_end)
+        skip_line_continuations(body, name_end)?
     } else {
         name_end
     };
@@ -3103,6 +3170,84 @@ mod tests {
         assert_eq!(redirect.target.display_text(), "EOF");
         let redirect = first_redirect("cat <<$'EOF'\nhi\nEOF\n");
         assert_eq!(redirect.target.display_text(), "EOF");
+    }
+
+    #[test]
+    fn heredoc_delimiter_quotes_inside_braced_modifiers_stay_unquoted_and_literal() {
+        // Quotes inside `${...}` do not mark the outer delimiter as quoted, and
+        // the literal delimiter retains them; the expanding body therefore
+        // rejects dynamic command substitution instead of matching `${v:-END}`.
+        let err = parse_script(
+            "cat <<${v:-'END'}\n$(touch marker)\n${v:-END}\n",
+            ShellDialect::Bash,
+        )
+        .expect_err("dynamic body through unquoted braced delimiter must be rejected");
+        assert!(
+            err.message.contains("here-document") || err.message.contains("dynamic"),
+            "{err}"
+        );
+
+        let err = parse_script(
+            "cat <<${v:-'END'}\n$(touch marker)\n${v:-'END'}\n",
+            ShellDialect::Bash,
+        )
+        .expect_err("dynamic body must be rejected");
+        assert!(err.message.contains("dynamic here-document"), "{err}");
+
+        let script = "cat <<${v:-'END'}\n$HOME\n${v:-'END'}\ntouch marker\n";
+        let program = parse_script(script, ShellDialect::Bash).expect("expanding braced delimiter");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "${v:-'END'}");
+        assert!(redirect.target.is_fully_static());
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$HOME\n"));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
+
+        // Ordinary top-level quotes and escapes still mark the delimiter quoted
+        // and undergo quote removal.
+        let redirect = first_redirect("cat <<'EOF'\n$(touch marker)\nEOF\n");
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
+        let redirect = first_redirect("cat <<\\EOF\n$(touch marker)\nEOF\n");
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
+        let redirect = first_redirect("cat <<\"EOF\"\n$(touch marker)\nEOF\n");
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
+
+        // A quote inside a top-level quoted delimiter still undergoes quote
+        // removal, matching Bash.
+        let redirect = first_redirect("cat <<a${v:-'E'}b'X'\nbody\na${v:-E}bX\n");
+        assert_eq!(redirect.target.display_text(), "a${v:-E}bX");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("body\n"));
+        assert!(parse_script(
+            "cat <<a${v:-'E'}b'X'\n$(touch marker)\na${v:-E}bX\n",
+            ShellDialect::Bash
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn heredoc_operator_continuation_scans_charge_work_budget() {
+        let mut oversized = String::from("cat <");
+        for _ in 0..(super::MAX_PARSE_WORK + 16) {
+            oversized.push_str("\\\n");
+        }
+        oversized.push_str("<EOF\nEOF\n");
+        let err = parse_script(&oversized, ShellDialect::Bash)
+            .expect_err("oversized continuation sequence must exceed work budget");
+        assert!(err.message.contains("work budget"), "{err}");
+
+        let redirect = first_redirect("cat <\\\n<EOF\nhi\nEOF\n");
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Port extraction, listener detection, and forwarding/publish parsing.
 
 use super::options::{
-    candidate_target_args, docker_value_flags, long_option_takes_value, short_option_takes_arg,
-    value_flags_for,
+    candidate_target_args, canonical_curl_option, docker_value_flags, long_option_takes_value,
+    short_option_takes_arg, value_flags_for,
 };
 use super::push_unique;
 use super::targets::{has_url_scheme, parse_host_port, parse_url_host_port, split_url_scheme};
@@ -382,10 +382,10 @@ fn ssh_option_value(spec: &str, name: &str) -> Option<String> {
 
 fn ssh_option_port(spec: &str) -> Option<u16> {
     let value = ssh_option_value(spec, "port")?;
-    value
-        .split_whitespace()
-        .next()
-        .and_then(|port| port.parse::<u16>().ok())
+    let token = value.split_whitespace().next()?;
+    normalize_ssh_config_quotes(token)
+        .parse::<u16>()
+        .ok()
         .filter(|port| *port > 0)
 }
 
@@ -826,14 +826,31 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
     (bind, remote, hosts)
 }
 
+fn normalize_ssh_config_quotes(value: &str) -> &str {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 {
+        let quote = bytes[0];
+        if (quote == b'"' || quote == b'\'') && bytes[bytes.len() - 1] == quote {
+            return value[1..value.len() - 1].trim();
+        }
+    }
+    value
+}
+
 fn split_ssh_option(spec: &str) -> Option<(&str, &str)> {
     let spec = spec.trim();
     if let Some((key, value)) = spec.split_once('=') {
-        return Some((key.trim(), value.trim()));
+        let key = key.trim();
+        let value = normalize_ssh_config_quotes(value);
+        if key.is_empty() || value.is_empty() {
+            return None;
+        }
+        return Some((key, value));
     }
     let split_at = spec.find(char::is_whitespace)?;
     let key = spec[..split_at].trim();
-    let value = spec[split_at..].trim();
+    let value = normalize_ssh_config_quotes(&spec[split_at..]);
     if key.is_empty() || value.is_empty() {
         return None;
     }
@@ -989,7 +1006,14 @@ pub(super) fn extract_ports(
 
     let mut raw_index = 0;
     while raw_index < raw_args.len() {
-        let arg = &raw_args[raw_index];
+        let raw_arg = &raw_args[raw_index];
+        let canonical;
+        let arg = if name == "curl" {
+            canonical = canonical_curl_option(raw_arg);
+            canonical.as_ref()
+        } else {
+            raw_arg.as_str()
+        };
         if arg == "--" {
             break;
         }
@@ -1003,7 +1027,7 @@ pub(super) fn extract_ports(
                 continue;
             }
         }
-        if matches!(arg.as_str(), "--port" | "--dport" | "--sport") {
+        if matches!(arg, "--port" | "--dport" | "--sport") {
             has_port_flag = true;
             if let Some(value) = raw_args.get(raw_index + 1) {
                 if let Some(port) = parse_port_value(value) {
@@ -1014,7 +1038,7 @@ pub(super) fn extract_ports(
             continue;
         }
         if arg.starts_with("--") {
-            if long_option_takes_value(name, value_flags, arg) {
+            if long_option_takes_value(name, value_flags, raw_arg) {
                 raw_index += 2;
             } else {
                 raw_index += 1;

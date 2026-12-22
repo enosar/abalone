@@ -295,14 +295,25 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
     }
 }
 
+/// Return `true` when a `>&` target is a Bash descriptor operand rather than a
+/// combined-output filename. Bash treats `-` (and words beginning with `-`) as
+/// closing the descriptor, and digits with an optional trailing `-` as a
+/// descriptor duplication or move/close.
+fn is_descriptor_dup_target(target: &str) -> bool {
+    if target.starts_with('-') {
+        return true;
+    }
+    let digits = target.strip_suffix('-').unwrap_or(target);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 pub(super) fn lower_redirect(r: &IrRedirect, dialect: ShellDialect) -> RedirectIntent {
     let target = r.target.display_text();
     let mut kind = r.kind;
     if kind == RedirectKind::DupOut
-        && r.fd.is_none()
         && dialect.supports_bash_extensions()
-        && target != "-"
-        && target.parse::<u32>().is_err()
+        && (r.fd.is_none() || r.fd == Some(1))
+        && !is_descriptor_dup_target(&target)
     {
         kind = RedirectKind::StdoutStderrTruncate;
     }
@@ -610,4 +621,73 @@ pub(super) fn effects_from_intents(
 
     let _ = flags;
     effects
+}
+
+#[cfg(test)]
+mod tests {
+    use abalone_syntax::parse_script;
+
+    use super::*;
+
+    fn lower_command(script: &str) -> crate::intent::CommandIntent {
+        let syntax = parse_script(script, ShellDialect::Bash).expect("script should parse");
+        crate::intent::lower_to_intent(&syntax, ShellDialect::Bash)
+            .intents
+            .into_iter()
+            .next()
+            .expect("script should lower to a command")
+    }
+
+    #[test]
+    fn descriptor_moves_and_dups_are_not_file_writes() {
+        for script in [
+            "echo ok >&2-",
+            "echo ok >&2",
+            "echo ok >&-",
+            "echo ok >&02-",
+            "echo ok >&-file",
+            "echo ok 2>&1",
+        ] {
+            let cmd = lower_command(script);
+            assert!(!cmd.has_file_write(), "{script}: {cmd:?}");
+            assert!(
+                cmd.redirects.iter().all(|redirect| !redirect.is_write),
+                "{script}"
+            );
+            assert!(cmd.affected_paths().is_empty(), "{script}");
+            assert_eq!(cmd.redirects[0].kind, RedirectKind::DupOut, "{script}");
+        }
+        assert_eq!(lower_command("echo ok 2>&1").redirects[0].fd, Some(2));
+    }
+
+    #[test]
+    fn combined_output_redirects_remain_file_writes() {
+        for (script, append, fd) in [
+            ("echo ok &>file", false, None),
+            ("echo ok &>>file", true, None),
+            ("echo ok >&report", false, None),
+            ("echo ok 1>&report", false, Some(1)),
+        ] {
+            let cmd = lower_command(script);
+            assert!(cmd.has_file_write(), "{script}: {cmd:?}");
+            assert_eq!(cmd.redirects.len(), 1, "{script}");
+            assert_eq!(cmd.redirects[0].fd, fd, "{script}");
+            assert_eq!(
+                cmd.redirects[0].kind,
+                if append {
+                    RedirectKind::StdoutStderrAppend
+                } else {
+                    RedirectKind::StdoutStderrTruncate
+                },
+                "{script}"
+            );
+            assert!(cmd.redirects[0].is_write, "{script}");
+            let target = if script.contains("report") {
+                "report"
+            } else {
+                "file"
+            };
+            assert_eq!(cmd.affected_paths(), vec![target.to_string()], "{script}");
+        }
+    }
 }

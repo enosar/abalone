@@ -153,6 +153,29 @@ const CURL_AUX_LONG: &[&str] = &[
 ];
 const CURL_AUX_SHORT: &[char] = &['D', 'c'];
 
+/// Canonicalize curl's `--expand-<option>` spelling to `--<option>`, returning
+/// the option name without the leading `--` and any inline `=value`.
+fn canonical_curl_option(arg: &str) -> Option<(&str, Option<&str>)> {
+    let (flag, inline_value) = match arg.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (arg, None),
+    };
+    let name = flag.strip_prefix("--")?;
+    let name = name.strip_prefix("expand-").unwrap_or(name);
+    Some((name, inline_value))
+}
+
+fn long_option_operand<'a>(
+    raw_args: &'a [String],
+    index: usize,
+    inline_value: Option<&'a str>,
+) -> (Option<&'a str>, usize) {
+    match inline_value {
+        Some(value) => (Some(value), 1),
+        None => (raw_args.get(index + 1).map(String::as_str), 2),
+    }
+}
+
 fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut Vec<DownloadOutputTarget>) {
     if value.starts_with('@') {
         // `@file` and `@-` read the write-out format from an external source
@@ -212,93 +235,81 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             }
             break;
         }
-        if arg == "--next" || arg == "-:" {
+        if arg == "-:" {
             segments.push(std::mem::take(&mut current));
             i += 1;
             continue;
         }
-        if arg == "--url" || arg == "--expand-url" {
-            if let Some(value) = raw_args.get(i + 1) {
-                if !value.is_empty() {
-                    current.urls.push(value.clone());
+        if let Some((option, inline_value)) = canonical_curl_option(arg) {
+            match option {
+                "next" if inline_value.is_none() => {
+                    segments.push(std::mem::take(&mut current));
+                    i += 1;
+                    continue;
                 }
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(value) = arg
-            .strip_prefix("--url=")
-            .or_else(|| arg.strip_prefix("--expand-url="))
-        {
-            if !value.is_empty() {
-                current.urls.push(value.to_string());
-            }
-            i += 1;
-            continue;
-        }
-        if arg == "--output-dir" {
-            if let Some(value) = raw_args.get(i + 1) {
-                if !value.is_empty() {
-                    current.output_dir = Some(value.clone());
+                "url" => {
+                    let (value, consumed) = long_option_operand(raw_args, i, inline_value);
+                    if let Some(value) = value {
+                        if !value.is_empty() {
+                            current.urls.push(value.to_string());
+                        }
+                    }
+                    i += consumed;
+                    continue;
                 }
+                "output-dir" => {
+                    let (value, consumed) = long_option_operand(raw_args, i, inline_value);
+                    if let Some(value) = value {
+                        if !value.is_empty() {
+                            current.output_dir = Some(value.to_string());
+                        }
+                    }
+                    i += consumed;
+                    continue;
+                }
+                "output" => {
+                    let (value, consumed) = long_option_operand(raw_args, i, inline_value);
+                    current
+                        .outputs
+                        .push(Some(value.unwrap_or_default().to_string()));
+                    i += consumed;
+                    continue;
+                }
+                "remote-name" if inline_value.is_none() => {
+                    current.outputs.push(None);
+                    i += 1;
+                    continue;
+                }
+                "remote-name-all" if inline_value.is_none() => {
+                    current.remote_all = true;
+                    i += 1;
+                    continue;
+                }
+                "write-out" => {
+                    let (value, consumed) = long_option_operand(raw_args, i, inline_value);
+                    if let Some(value) = value {
+                        current.write_out = Some(value.to_string());
+                    }
+                    i += consumed;
+                    continue;
+                }
+                _ if CURL_AUX_LONG
+                    .iter()
+                    .any(|aux| aux.strip_prefix("--") == Some(option)) =>
+                {
+                    let (value, consumed) = long_option_operand(raw_args, i, inline_value);
+                    if let Some(value) = value {
+                        push_curl_output_file(value, &mut auxiliary);
+                    }
+                    i += consumed;
+                    continue;
+                }
+                _ => {}
             }
-            i += 2;
-            continue;
         }
-        if let Some(value) = arg.strip_prefix("--output-dir=") {
-            if !value.is_empty() {
-                current.output_dir = Some(value.to_string());
-            }
-            i += 1;
-            continue;
-        }
-        if arg == "--output" || arg == "--expand-output" {
-            current
-                .outputs
-                .push(Some(raw_args.get(i + 1).cloned().unwrap_or_default()));
-            i += 2;
-            continue;
-        }
-        if let Some(value) = arg
-            .strip_prefix("--output=")
-            .or_else(|| arg.strip_prefix("--expand-output="))
-        {
-            current.outputs.push(Some(value.to_string()));
-            i += 1;
-            continue;
-        }
-        if arg == "--remote-name" {
-            current.outputs.push(None);
-            i += 1;
-            continue;
-        }
-        if arg == "--remote-name-all" {
-            current.remote_all = true;
-            i += 1;
-            continue;
-        }
-        if arg == "--write-out" || arg == "-w" {
+        if arg == "-w" {
             if let Some(value) = raw_args.get(i + 1) {
                 current.write_out = Some(value.clone());
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--write-out=") {
-            current.write_out = Some(value.to_string());
-            i += 1;
-            continue;
-        }
-        if let Some((flag, value)) = arg.split_once('=') {
-            if CURL_AUX_LONG.contains(&flag) {
-                push_curl_output_file(value, &mut auxiliary);
-                i += 1;
-                continue;
-            }
-        }
-        if CURL_AUX_LONG.contains(&arg.as_str()) {
-            if let Some(value) = raw_args.get(i + 1) {
-                push_curl_output_file(value, &mut auxiliary);
             }
             i += 2;
             continue;
@@ -1254,6 +1265,7 @@ pub(super) fn download_output_target_details(
                     "--save-cookies",
                     "--warc-file",
                     "--hsts-file",
+                    "--rejected-log",
                 ],
                 &['o', 'a'],
                 &["--append-output"],
@@ -1532,6 +1544,109 @@ mod tests {
         assert!(
             !paths.contains(&"/tmp/restricted/note.txt".to_string()),
             "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn curl_expanded_options_route_to_ordinary_output_handlers() {
+        for (script, expected) in [
+            (
+                "curl --expand-write-out '%output{report.txt}done' https://example.com/source",
+                "report.txt",
+            ),
+            (
+                "curl '--expand-write-out=%output{report.txt}done' https://example.com/source",
+                "report.txt",
+            ),
+            (
+                "curl --expand-dump-header headers.log https://example.com/source",
+                "headers.log",
+            ),
+            (
+                "curl --expand-dump-header=headers.log https://example.com/source",
+                "headers.log",
+            ),
+            (
+                "curl --expand-cookie-jar jar.txt https://example.com/source",
+                "jar.txt",
+            ),
+            (
+                "curl --expand-cookie-jar=jar.txt https://example.com/source",
+                "jar.txt",
+            ),
+            (
+                "curl --expand-output file https://example.com/source",
+                "file",
+            ),
+            (
+                "curl --expand-output=file https://example.com/source",
+                "file",
+            ),
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.affected_paths(),
+                vec![expected.to_string()],
+                "{script}"
+            );
+            assert!(
+                command.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileWrite { paths, .. } if paths == &vec![expected.to_string()]
+                )),
+                "{script}: {:?}",
+                command.effects
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"example.com".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+        }
+
+        for (script, expected) in [
+            (
+                "curl --expand-output-dir /tmp/dir --expand-output file https://example.com/source",
+                "/tmp/dir/file",
+            ),
+            (
+                "curl --expand-output-dir=/tmp/dir --expand-output=file https://example.com/source",
+                "/tmp/dir/file",
+            ),
+            (
+                "curl --expand-output-dir /tmp/dir -O https://example.com/report",
+                "/tmp/dir/report",
+            ),
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.affected_paths(),
+                vec![expected.to_string()],
+                "{script}"
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"example.com".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+        }
+
+        let unresolved = lower("curl --expand-write-out @format.txt https://example.com/source");
+        let command = &unresolved.intents[0];
+        assert_eq!(command.affected_paths(), vec![".".to_string()]);
+        assert!(command.has_file_write());
+        assert!(
+            command
+                .network_domains()
+                .contains(&"example.com".to_string()),
+            "{:?}",
+            command.network_domains()
         );
     }
 
@@ -2326,6 +2441,107 @@ mod tests {
             effect,
             Effect::FileWrite { paths, .. } if paths.contains(&"-".to_string())
         )));
+    }
+
+    #[test]
+    fn wget_rejected_log_is_recorded_for_full_abbreviated_and_spider_forms() {
+        for (script, items) in [
+            (
+                "wget --rejected-log reject.log https://files.example/index.html",
+                &[
+                    "--rejected-log",
+                    "reject.log",
+                    "https://files.example/index.html",
+                ][..],
+            ),
+            (
+                "wget --rejected-log=reject.log https://files.example/index.html",
+                &[
+                    "--rejected-log=reject.log",
+                    "https://files.example/index.html",
+                ][..],
+            ),
+            (
+                "wget --rejected-l reject.log https://files.example/index.html",
+                &[
+                    "--rejected-l",
+                    "reject.log",
+                    "https://files.example/index.html",
+                ][..],
+            ),
+            (
+                "wget --rejected-l=reject.log https://files.example/index.html",
+                &[
+                    "--rejected-l=reject.log",
+                    "https://files.example/index.html",
+                ][..],
+            ),
+            (
+                "wget --rejected=reject.log https://files.example/index.html",
+                &["--rejected=reject.log", "https://files.example/index.html"][..],
+            ),
+        ] {
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![
+                    DownloadOutputTarget {
+                        path: "reject.log".to_string(),
+                        append: false,
+                    },
+                    DownloadOutputTarget {
+                        path: "index.html".to_string(),
+                        append: false,
+                    },
+                ],
+                "{items:?}"
+            );
+            let lowered = lower(script);
+            let paths = lowered.intents[0].affected_paths();
+            assert!(
+                paths.contains(&"reject.log".to_string()),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                paths.contains(&"index.html".to_string()),
+                "{script}: {paths:?}"
+            );
+        }
+
+        let spider = lower("wget -r --spider --rejected-log=reject.log https://files.example/");
+        let command = &spider.intents[0];
+        assert_eq!(command.affected_paths(), vec!["reject.log".to_string()]);
+        assert!(command.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileWrite { paths, append: false }
+                if paths == &vec!["reject.log".to_string()]
+        )));
+        assert!(
+            command
+                .network_domains()
+                .contains(&"files.example".to_string()),
+            "{:?}",
+            command.network_domains()
+        );
+        assert_eq!(
+            download_output_target_details(
+                "wget",
+                &args(&[
+                    "--spider",
+                    "--rejected-log",
+                    "reject.log",
+                    "https://files.example/",
+                ]),
+            ),
+            vec![DownloadOutputTarget {
+                path: "reject.log".to_string(),
+                append: false,
+            }]
+        );
+
+        // Auxiliary logs are still recorded when stdout is the download target.
+        let stdout = lower("wget -O - --rejected-log=reject.log https://files.example/");
+        let paths = stdout.intents[0].affected_paths();
+        assert_eq!(paths, vec!["reject.log".to_string()]);
     }
 
     #[test]

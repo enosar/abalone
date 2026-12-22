@@ -1086,6 +1086,7 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "sess_out",
     "sess_in",
     "status_file",
+    "msgfile",
     "keylogfile",
     "ctlogfile",
     "psk_session",
@@ -1334,7 +1335,9 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
         let arg = &raw_args[i];
         if arg == "--" {
             for value in &raw_args[i + 1..] {
-                push_openssl_s_client_endpoint(&mut endpoints, value, None);
+                if !value.trim().is_empty() {
+                    endpoints.push(value.clone());
+                }
             }
             break;
         }
@@ -1344,7 +1347,9 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
                 | OpenSslSClientEndpointOption::Proxy(value) => {
                     let (value, consumed) = openssl_endpoint_value(raw_args, i, value);
                     if let Some(value) = value {
-                        push_openssl_s_client_endpoint(&mut endpoints, &value, None);
+                        if !value.trim().is_empty() {
+                            endpoints.push(value);
+                        }
                     }
                     i += consumed;
                     continue;
@@ -1352,10 +1357,12 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
                 OpenSslSClientEndpointOption::Host(value) => {
                     let (value, consumed) = openssl_endpoint_value(raw_args, i, value);
                     if let Some(value) = value {
-                        if host_insert_index.is_none() {
-                            host_insert_index = Some(endpoints.len());
+                        if !value.trim().is_empty() {
+                            if host_insert_index.is_none() {
+                                host_insert_index = Some(endpoints.len());
+                            }
+                            host_endpoint = Some(value);
                         }
-                        host_endpoint = Some(value);
                     }
                     i += consumed;
                     continue;
@@ -1388,19 +1395,22 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
             i += 1;
             continue;
         }
-        push_openssl_s_client_endpoint(&mut endpoints, arg, None);
+        if !arg.trim().is_empty() {
+            endpoints.push(arg.clone());
+        }
         i += 1;
     }
     if let Some(host) = host_endpoint {
-        let endpoint = openssl_s_client_normalize_endpoint(&host, port.as_deref());
-        if !endpoint.is_empty() {
-            let index = host_insert_index
-                .unwrap_or(endpoints.len())
-                .min(endpoints.len());
-            endpoints.insert(index, endpoint);
-        }
+        let index = host_insert_index
+            .unwrap_or(endpoints.len())
+            .min(endpoints.len());
+        endpoints.insert(index, host);
     }
-    endpoints
+    let mut normalized = Vec::new();
+    for endpoint in &endpoints {
+        push_openssl_s_client_endpoint(&mut normalized, endpoint, port.as_deref());
+    }
+    normalized
 }
 
 fn openssl_kdfopt(arg: &str) -> Option<OpenSslKdfOpt<'_>> {
@@ -1675,6 +1685,9 @@ fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
         });
     }
     if has_equals {
+        return None;
+    }
+    if matches!(flag, "psk_identity" | "psk_identity_hint" | "psk_session") {
         return None;
     }
     if [
@@ -3226,6 +3239,125 @@ mod tests {
                 &[
                     "openssl",
                     "s_client",
+                    "-port",
+                    "8443",
+                    "-connect",
+                    "blocked.example",
+                ][..],
+                &["blocked.example:8443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-connect",
+                    "blocked.example",
+                    "-port",
+                    "8443",
+                ][..],
+                &["blocked.example:8443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-port",
+                    "8443",
+                    "-host",
+                    "blocked.example",
+                ][..],
+                &["blocked.example:8443"][..],
+            ),
+            (
+                &["openssl", "s_client", "-port", "8443", "positional.example"][..],
+                &["positional.example:8443"][..],
+            ),
+            (
+                &["openssl", "s_client", "positional.example", "-port", "8443"][..],
+                &["positional.example:8443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-port",
+                    "8443",
+                    "-connect",
+                    "blocked.example:9443",
+                ][..],
+                &["blocked.example:9443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-msg",
+                    "-msgfile",
+                    "trace.log",
+                    "-connect",
+                    "host.example:443",
+                ][..],
+                &["host.example:443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-msgfile=trace.log",
+                    "-connect",
+                    "host.example:443",
+                ][..],
+                &["host.example:443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-psk_identity",
+                    "customer.example",
+                    "-psk",
+                    "01234567",
+                    "-connect",
+                    "host.example:443",
+                ][..],
+                &["host.example:443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-psk_identity_hint",
+                    "hint.example",
+                    "-connect",
+                    "host.example:443",
+                ][..],
+                &["host.example:443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-psk_session",
+                    "session.pem",
+                    "-connect",
+                    "host.example:443",
+                ][..],
+                &["host.example:443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
+                    "-psksecret",
+                    "-connect",
+                    "host.example:443",
+                ][..],
+                &["host.example:443"][..],
+            ),
+            (
+                &[
+                    "openssl",
+                    "s_client",
                     "-in",
                     "input.pem",
                     "positional.example:9443",
@@ -3347,6 +3479,42 @@ mod tests {
                 4433,
             ),
             (
+                "openssl s_client -port 8443 -connect blocked.example",
+                "blocked.example:8443",
+                "blocked.example",
+                8443,
+            ),
+            (
+                "openssl s_client -connect blocked.example -port 8443",
+                "blocked.example:8443",
+                "blocked.example",
+                8443,
+            ),
+            (
+                "openssl s_client -port 8443 -host blocked.example",
+                "blocked.example:8443",
+                "blocked.example",
+                8443,
+            ),
+            (
+                "openssl s_client -port 8443 blocked.example",
+                "blocked.example:8443",
+                "blocked.example",
+                8443,
+            ),
+            (
+                "openssl s_client blocked.example -port 8443",
+                "blocked.example:8443",
+                "blocked.example",
+                8443,
+            ),
+            (
+                "openssl s_client -port 8443 -connect blocked.example:9443",
+                "blocked.example:9443",
+                "blocked.example",
+                9443,
+            ),
+            (
                 "openssl s_client blocked.example",
                 "blocked.example:4433",
                 "blocked.example",
@@ -3448,7 +3616,7 @@ mod tests {
             ),
             (
                 "openssl s_client --host=h2.example --port=7443 --proxy_user=USERMARKER -in=input.pem -cert=cert.pem --key=key.pem -out=out.pem p.example",
-                &["h2.example:7443", "p.example:4433"][..],
+                &["h2.example:7443", "p.example:7443"][..],
                 &["input.pem", "cert.pem", "key.pem", "out.pem"][..],
                 &["h2.example", "p.example", "7443", "USERMARKER"][..],
             ),
@@ -3529,6 +3697,133 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_psk_exact_options_precede_attached_prefix() {
+        let filtered = strip_sensitive_operands(
+            "openssl",
+            &args(&[
+                "s_client",
+                "-psk_identity",
+                "customer.example",
+                "-psk",
+                "01234567",
+                "-psk_session",
+                "session.pem",
+                "-connect",
+                "host.example:443",
+            ]),
+            &args(&[]),
+        );
+        assert_eq!(filtered, args(&["s_client", "session.pem"]));
+
+        for (script, expected_file) in [
+            (
+                "openssl s_client -psk_identity customer.example -psk 01234567 -connect host.example:443",
+                None,
+            ),
+            (
+                "openssl s_client -psk_identity_hint hint.example -connect host.example:443",
+                None,
+            ),
+            (
+                "openssl s_client -psk_session session.pem -connect host.example:443",
+                Some("session.pem"),
+            ),
+            (
+                "openssl s_client -psksecret -connect host.example:443",
+                None,
+            ),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let targets = command.network_targets();
+            let domains = command.network_domains();
+            let paths = command.affected_paths();
+
+            assert!(
+                targets.iter().any(|target| target == "host.example:443"),
+                "expected connect endpoint missing for {script:?}: {targets:?}"
+            );
+            assert!(
+                command.affected_ports().contains(&443),
+                "expected connect port missing for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                !command.affected_ports().contains(&4433),
+                "PSK option operand became a default-port endpoint for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            for forbidden in [
+                "customer.example",
+                "hint.example",
+                "01234567",
+                "psksecret",
+                "session.pem",
+            ] {
+                assert!(
+                    targets.iter().all(|target| !target.contains(forbidden)),
+                    "PSK operand {forbidden} leaked into network targets for {script:?}: {targets:?}"
+                );
+                assert!(
+                    domains.iter().all(|domain| !domain.contains(forbidden)),
+                    "PSK operand {forbidden} leaked into network domains for {script:?}: {domains:?}"
+                );
+            }
+            for forbidden in ["customer.example", "hint.example", "01234567", "psksecret"] {
+                assert!(
+                    paths.iter().all(|path| !path.contains(forbidden)),
+                    "PSK operand {forbidden} leaked into paths for {script:?}: {paths:?}"
+                );
+            }
+            if let Some(file) = expected_file {
+                assert!(
+                    paths.iter().any(|path| path == file),
+                    "PSK session file {file} missing from paths for {script:?}: {paths:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_diagnostic_file_options_become_file_operands_not_endpoints() {
+        for script in [
+            "openssl s_client -msg -msgfile trace.log -connect host.example:443",
+            "openssl s_client -msg -connect host.example:443 -msgfile trace.log",
+            "openssl s_client -msg -msgfile=trace.log -connect host.example:443",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let paths = command.affected_paths();
+            let targets = command.network_targets();
+            let domains = command.network_domains();
+            let ports = command.affected_ports();
+
+            assert!(
+                paths.iter().any(|path| path == "trace.log"),
+                "diagnostic file missing from paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                targets.iter().any(|target| target == "host.example:443"),
+                "connect endpoint missing for {script:?}: {targets:?}"
+            );
+            assert!(
+                targets.iter().all(|target| !target.contains("trace.log")),
+                "diagnostic file leaked into network targets for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().all(|domain| !domain.contains("trace.log")),
+                "diagnostic file leaked into network domains for {script:?}: {domains:?}"
+            );
+            assert!(
+                !ports.contains(&4433),
+                "diagnostic file became a default-port endpoint for {script:?}: {ports:?}"
+            );
         }
     }
 

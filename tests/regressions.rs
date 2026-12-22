@@ -3658,3 +3658,186 @@ fn review15_round8_fix_rows() {
         .iter()
         .any(|target| target.contains("ndots")));
 }
+
+#[test]
+fn review16_round9_fix_rows() {
+    // Heredoc nested modifier quote context stays fail-closed.
+    assert!(parse_script(
+        "cat <<${v:-'END'}\n$(touch marker)\n${v:-END}\n",
+        ShellDialect::Bash
+    )
+    .is_err());
+    assert!(parse_script(
+        "cat <<${v:-'END'}\n$HOME\n${v:-'END'}\n",
+        ShellDialect::Bash
+    )
+    .is_ok());
+
+    // OpenSSL s_client PSK exact options, -port precedence, and msgfile.
+    let marker = ["MARK", "ER"].concat();
+    let identity_script =
+        "openssl s_client -psk_identity customer.example -psk 01234567 -connect host.example:443";
+    let identity = lower(identity_script, ShellDialect::Sh);
+    let cmd = &identity.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"host.example".to_string()), "{domains:?}");
+    assert!(
+        !domains.contains(&"customer.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&443));
+
+    let session = lower(
+        "openssl s_client -psk_session session.pem -connect host.example:443",
+        ShellDialect::Sh,
+    );
+    let cmd = &session.intents[0];
+    assert!(cmd.affected_paths().contains(&"session.pem".to_string()));
+    assert!(cmd.network_domains().contains(&"host.example".to_string()));
+    assert!(!cmd.network_domains().contains(&"session.pem".to_string()));
+
+    let explicit_port = lower(
+        "openssl s_client -port 8443 -connect blocked.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &explicit_port.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+    assert!(!cmd.affected_ports().contains(&4433));
+
+    let msgfile = lower(
+        "openssl s_client -msg -msgfile trace.log -connect host.example:443",
+        ShellDialect::Sh,
+    );
+    let cmd = &msgfile.intents[0];
+    assert!(cmd.affected_paths().contains(&"trace.log".to_string()));
+    assert!(cmd.network_domains().contains(&"host.example".to_string()));
+    assert!(!cmd.network_domains().contains(&"trace.log".to_string()));
+    assert!(!cmd.network_domains().contains(&marker));
+
+    // Curl expanded destinations and expanded file outputs.
+    let expand_url = lower(
+        "curl --expand-url https://blocked.example:8443/report",
+        ShellDialect::Sh,
+    );
+    let cmd = &expand_url.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+
+    let expand_proxy_script =
+        "curl --expand-proxy http://user:pass@proxy.example:8080 https://allowed.example";
+    let expand_proxy = lower(expand_proxy_script, ShellDialect::Sh);
+    let cmd = &expand_proxy.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"proxy.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"allowed.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&8080));
+    let eval = Abalone::from_cedar_policy("permit(principal, action, resource);")
+        .unwrap()
+        .evaluate(expand_proxy_script, ShellDialect::Sh)
+        .unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains("user:pass"), "{all_actions}");
+
+    for (script, expected_path) in [
+        (
+            "curl --expand-write-out '%output{report.txt}done' https://files.example/",
+            "report.txt",
+        ),
+        (
+            "curl --expand-dump-header headers.log --expand-output /dev/null https://files.example/",
+            "headers.log",
+        ),
+        (
+            "curl --expand-cookie-jar jar.txt https://files.example/",
+            "jar.txt",
+        ),
+        (
+            "curl --expand-output-dir /tmp/dir -O https://files.example/report",
+            "/tmp/dir/report",
+        ),
+        (
+            "curl --expand-output out.bin https://files.example/",
+            "out.bin",
+        ),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(
+            paths.contains(&expected_path.to_string()),
+            "{script}: {paths:?}"
+        );
+    }
+    let expand_external = lower(
+        "curl --expand-write-out @format.txt https://files.example/",
+        ShellDialect::Sh,
+    );
+    assert!(expand_external.intents[0]
+        .affected_paths()
+        .contains(&".".to_string()));
+
+    // SSH config quote normalization.
+    let quoted_ssh = lower(
+        "ssh -o 'HostName=\"host.example\"' -o 'Port=\"2222\"' bastion.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &quoted_ssh.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"host.example".to_string()), "{domains:?}");
+    assert!(
+        domains.contains(&"bastion.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&2222));
+
+    // Git clone /.git and repeated .git suffix destinations.
+    for (script, expected) in [
+        ("git clone https://host.example/project/.git", "project"),
+        (
+            "git clone https://host.example/project.git.git",
+            "project.git",
+        ),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&expected.to_string()), "{script}: {paths:?}");
+    }
+
+    // Wget rejected-log writes including spider and abbreviations.
+    for script in [
+        "wget -r --spider --rejected-log=reject.log https://files.example/",
+        "wget -r --spider --rejected-log reject.log https://files.example/",
+        "wget -r --spider --rejected-lo=reject.log https://files.example/",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(
+            paths.contains(&"reject.log".to_string()),
+            "{script}: {paths:?}"
+        );
+    }
+
+    // Bash descriptor move vs explicit fd-1 file redirect.
+    let move_only = lower("echo ok >&2-", ShellDialect::Bash);
+    let cmd = &move_only.intents[0];
+    assert!(!cmd.has_file_write());
+    assert!(!cmd.affected_paths().contains(&"2-".to_string()));
+    let fd1_file = lower("echo ok 1>&report", ShellDialect::Bash);
+    let cmd = &fd1_file.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"report".to_string()));
+}

@@ -1,5 +1,7 @@
 //! Command option scanning and scheme defaults for network analysis.
 
+use std::borrow::Cow;
+
 use super::ports::DOCKER_RUN_VALUE_FLAGS;
 
 const DOCKER_BASIC_VALUE_FLAGS: &[&str] = &["-p", "--publish", "-v", "--volume", "-e", "--env"];
@@ -722,6 +724,25 @@ pub(crate) fn wget_long_option_takes_value(flag: &str) -> Option<bool> {
     matched
 }
 
+/// Canonicalize a curl `--expand-<option>` argument to its underlying
+/// `--<option>` spelling while preserving any inline `=value` suffix.
+pub(crate) fn canonical_curl_option(arg: &str) -> Cow<'_, str> {
+    let Some(rest) = arg.strip_prefix("--expand-") else {
+        return Cow::Borrowed(arg);
+    };
+    let (flag, inline_value) = match rest.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (rest, None),
+    };
+    if flag.is_empty() {
+        return Cow::Borrowed(arg);
+    }
+    match inline_value {
+        Some(value) => Cow::Owned(format!("--{flag}={value}")),
+        None => Cow::Owned(format!("--{flag}")),
+    }
+}
+
 pub(crate) fn long_option_takes_value(name: &str, value_flags: &[&str], arg: &str) -> bool {
     if arg.contains('=') {
         return false;
@@ -732,7 +753,12 @@ pub(crate) fn long_option_takes_value(name: &str, value_flags: &[&str], arg: &st
     if flag.is_empty() {
         return false;
     }
-    if value_flags.contains(&arg) {
+    let canonical: Cow<'_, str> = if name == "curl" {
+        canonical_curl_option(arg)
+    } else {
+        Cow::Borrowed(arg)
+    };
+    if value_flags.contains(&canonical.as_ref()) {
         return true;
     }
     if name == "curl" && flag.starts_with("expand-") {
@@ -873,7 +899,9 @@ pub(super) fn curl_proto_default_port(raw_args: &[String]) -> Option<u16> {
     let mut protocol: Option<String> = None;
     let mut i = 0;
     while i < raw_args.len() {
-        let arg = &raw_args[i];
+        let raw_arg = &raw_args[i];
+        let canonical = canonical_curl_option(raw_arg);
+        let arg = canonical.as_ref();
         if arg == "--" {
             break;
         }
@@ -895,7 +923,7 @@ pub(super) fn curl_proto_default_port(raw_args: &[String]) -> Option<u16> {
             continue;
         }
         if arg.starts_with("--") {
-            if long_option_takes_value("curl", value_flags, arg) {
+            if long_option_takes_value("curl", value_flags, raw_arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -952,7 +980,14 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
     let mut skip_http_method = is_http_tool(name);
     let mut i = 0;
     while i < raw_args.len() {
-        let arg = &raw_args[i];
+        let raw_arg = &raw_args[i];
+        let canonical;
+        let arg = if name == "curl" {
+            canonical = canonical_curl_option(raw_arg);
+            canonical.as_ref()
+        } else {
+            raw_arg.as_str()
+        };
         if arg == "--" {
             let mut values = raw_args[i + 1..].iter();
             if let Some(first) = values.next() {
@@ -967,11 +1002,10 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
         }
         if arg.starts_with('-') && arg != "-" {
             let takes_next = if arg.starts_with("--") {
-                long_option_takes_value(name, value_flags, arg)
-                    || (!arg.contains('=')
-                        && matches!(arg.as_str(), "--port" | "--dport" | "--sport"))
+                long_option_takes_value(name, value_flags, raw_arg)
+                    || (!raw_arg.contains('=') && matches!(arg, "--port" | "--dport" | "--sport"))
             } else if arg.len() == 2 {
-                value_flags.contains(&arg.as_str())
+                value_flags.contains(&arg)
             } else {
                 cluster_takes_next(name, arg)
             };
@@ -980,12 +1014,12 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
         }
         if skip_http_method {
             skip_http_method = false;
-            if is_http_method_token(arg) {
+            if is_http_method_token(raw_arg) {
                 i += 1;
                 continue;
             }
         }
-        out.push(arg.as_str());
+        out.push(raw_arg.as_str());
         i += 1;
     }
     out
@@ -1000,7 +1034,14 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
     let mut values = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
-        let arg = &raw_args[i];
+        let raw_arg = &raw_args[i];
+        let canonical;
+        let arg = if name == "curl" {
+            canonical = canonical_curl_option(raw_arg);
+            canonical.as_ref()
+        } else {
+            raw_arg.as_str()
+        };
         if arg == "--" {
             break;
         }
@@ -1064,7 +1105,7 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
             continue;
         }
         if arg.starts_with("--") {
-            if long_option_takes_value(name, value_flags, arg) {
+            if long_option_takes_value(name, value_flags, raw_arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -1121,7 +1162,9 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
     let mut connect_tos = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
-        let arg = &raw_args[i];
+        let raw_arg = &raw_args[i];
+        let canonical = canonical_curl_option(raw_arg);
+        let arg = canonical.as_ref();
         if arg == "--" {
             break;
         }
@@ -1147,7 +1190,7 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
             continue;
         }
         if arg.starts_with("--") {
-            if long_option_takes_value("curl", value_flags, arg) {
+            if long_option_takes_value("curl", value_flags, raw_arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -1223,7 +1266,9 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
     let mut endpoints = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
-        let arg = &raw_args[i];
+        let raw_arg = &raw_args[i];
+        let canonical = canonical_curl_option(raw_arg);
+        let arg = canonical.as_ref();
         if arg == "--" {
             break;
         }
@@ -1254,7 +1299,7 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
             continue;
         }
         if arg.starts_with("--") {
-            if long_option_takes_value("curl", value_flags, arg) {
+            if long_option_takes_value("curl", value_flags, raw_arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -1331,7 +1376,9 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
     let mut servers = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
-        let arg = &raw_args[i];
+        let raw_arg = &raw_args[i];
+        let canonical = canonical_curl_option(raw_arg);
+        let arg = canonical.as_ref();
         if arg == "--" {
             break;
         }
@@ -1348,7 +1395,7 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
             continue;
         }
         if arg.starts_with("--") {
-            if long_option_takes_value("curl", value_flags, arg) {
+            if long_option_takes_value("curl", value_flags, raw_arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -1621,6 +1668,23 @@ mod tests {
             crate::network::wget_long_option_takes_value("passw"),
             Some(true)
         );
+    }
+
+    #[test]
+    fn curl_expand_options_canonicalize_to_base_options() {
+        assert_eq!(canonical_curl_option("--expand-url"), "--url");
+        assert_eq!(
+            canonical_curl_option("--expand-proxy=http://proxy.example:8080"),
+            "--proxy=http://proxy.example:8080"
+        );
+        assert_eq!(
+            canonical_curl_option("--expand-header=blocked.example:8443"),
+            "--header=blocked.example:8443"
+        );
+        assert_eq!(canonical_curl_option("--expand-url=a=b"), "--url=a=b");
+        assert_eq!(canonical_curl_option("--url"), "--url");
+        assert_eq!(canonical_curl_option("--expand-"), "--expand-");
+        assert_eq!(canonical_curl_option("--expand-=value"), "--expand-=value");
     }
 
     #[test]
