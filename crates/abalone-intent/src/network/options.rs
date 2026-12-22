@@ -1963,6 +1963,15 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
             i += 2;
             continue;
         }
+        if name == "svn" && matches!(arg, "--old" | "--new") {
+            if let Some(value) = raw_args.get(i + 1) {
+                if !value.is_empty() {
+                    values.push(value.clone());
+                }
+            }
+            i += 2;
+            continue;
+        }
         if name == "docker" && (arg == "-H" || arg == "--host") {
             if let Some(value) = raw_args.get(i + 1) {
                 values.push(value.clone());
@@ -1990,6 +1999,7 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
                 ("curl", "--url") => Some(value),
                 ("kubectl", "--server") => Some(value),
                 ("docker", "--host") => Some(value),
+                ("svn", "--old" | "--new") => Some(value),
                 ("dig" | "host" | "nslookup", "--query") => Some(value),
                 _ => None,
             };
@@ -1998,7 +2008,7 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
                     let resolved =
                         resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
                     values.extend(curl_url_operand_targets(&resolved, value));
-                } else {
+                } else if name != "svn" || !value.is_empty() {
                     values.push(value.to_string());
                 }
                 i += 1;

@@ -1200,6 +1200,10 @@ pub(crate) fn analyze_network(
             } {
                 continue;
             }
+            if name == "git" && is_dynamic_target_text(arg) && !has_url_scheme(arg) {
+                collector.add_target(arg);
+                continue;
+            }
             if name == "git" {
                 let slash_before_colon = arg
                     .split_once(':')

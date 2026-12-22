@@ -428,6 +428,191 @@ fn svn_credentials_after_option_values_are_filtered() {
 }
 
 #[test]
+fn svn_remote_diff_preserves_old_and_new_targets_while_filtering_credentials() {
+    let trunk = "https://example.org/trunk";
+    let release = "https://example.org/branches/release";
+    for script in [
+        format!("svn diff --old {trunk} --new {release}"),
+        format!("svn diff --old={trunk} --new={release}"),
+        format!("svn diff --old {trunk} --new {release} --password TOKENMARKER"),
+        format!(
+            "svn diff --old={trunk} --new={release} --username USERMARKER --password=TOKENMARKER"
+        ),
+        format!(
+            "svn diff --old {trunk} --new {release} --config-option servers:global:http-proxy-password=TOKENMARKER"
+        ),
+    ] {
+        let command = lower(&script);
+        assert!(
+            command.has_network_effect(),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(command.has_network_send(), "{script}");
+        assert!(command.has_network_receive(), "{script}");
+        let targets = command.network_targets();
+        assert_eq!(
+            targets,
+            vec![trunk.to_string(), release.to_string()],
+            "{script}"
+        );
+        assert_eq!(
+            command.network_domains(),
+            vec!["example.org".to_string()],
+            "{script}"
+        );
+        assert_eq!(command.affected_ports(), vec![443], "{script}");
+
+        let send = command
+            .intents
+            .iter()
+            .find_map(|kind| match kind {
+                IntentKind::NetworkSend {
+                    targets,
+                    domains,
+                    ip_addresses,
+                    ports,
+                } => Some((
+                    targets.clone(),
+                    domains.clone(),
+                    ip_addresses.clone(),
+                    ports.clone(),
+                )),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing network_send intent for {script}"));
+        assert_eq!(send.0, vec![trunk.to_string(), release.to_string()]);
+        assert_eq!(send.1, vec!["example.org".to_string()]);
+        assert!(send.2.is_empty(), "{script}: {:?}", send.2);
+        assert_eq!(send.3, vec![443]);
+
+        let paths = command.affected_paths();
+        for url in [trunk, release] {
+            assert!(
+                paths.contains(&url.to_string()),
+                "{script}: {paths:?}"
+            );
+        }
+        let actions = command.describe_actions().join(" ");
+        let intents = format!("{:?}", command.intents);
+        let effects = format!("{:?}", command.effects);
+        for marker in ["TOKENMARKER", "USERMARKER"] {
+            assert!(
+                paths.iter().all(|path| !path.contains(marker)),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .all(|target| !target.contains(marker)),
+                "{script}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .iter()
+                    .all(|domain| !domain.contains(marker)),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+            assert!(!actions.contains(marker), "{script}: {actions}");
+            assert!(!intents.contains(marker), "{script}: {intents}");
+            assert!(!effects.contains(marker), "{script}: {effects}");
+        }
+    }
+
+    let local = lower("svn diff --old trunk --new branches/release");
+    assert!(!local.has_network_effect(), "{:?}", local.effects);
+}
+
+#[test]
+fn git_push_dynamic_repo_option_is_unknown_without_invented_destinations() {
+    let deny_unknown = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.has_unknown || context.effects.contains("unknown") };
+    "#;
+    let engine = Abalone::from_cedar_policy(deny_unknown).expect("valid policy");
+
+    for script in [
+        r#"git push --repo="$REMOTE""#,
+        "git push --repo=$REMOTE",
+        r#"git push --repo "$REMOTE""#,
+    ] {
+        let command = lower(script);
+        assert!(
+            command.has_network_effect(),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(command.has_network_send(), "{script}");
+        assert!(command.has_network_receive(), "{script}");
+        assert!(command.has_unknown(), "{script}: {:?}", command.effects);
+        assert!(
+            command.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("unresolved network")
+            )),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(
+            command.network_targets().contains(&"$REMOTE".to_string()),
+            "{script}: {:?}",
+            command.network_targets()
+        );
+        assert!(
+            command.network_domains().is_empty(),
+            "{script}: {:?}",
+            command.network_domains()
+        );
+        assert!(
+            command.network_ip_addresses().is_empty(),
+            "{script}: {:?}",
+            command.network_ip_addresses()
+        );
+        assert!(
+            command.affected_ports().is_empty(),
+            "{script}: {:?}",
+            command.affected_ports()
+        );
+        assert!(
+            !engine.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script} should be rejected by has_unknown policy"
+        );
+    }
+
+    let url = "https://example.org/repo.git";
+    for script in [
+        format!("git push --repo={url}"),
+        format!("git push --repo {url}"),
+    ] {
+        let command = lower(&script);
+        assert!(
+            command.has_network_effect(),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(command.has_network_send(), "{script}");
+        assert!(command.has_network_receive(), "{script}");
+        assert!(!command.has_unknown(), "{script}: {:?}", command.effects);
+        assert_eq!(command.network_targets(), vec![url.to_string()], "{script}");
+        assert_eq!(
+            command.network_domains(),
+            vec!["example.org".to_string()],
+            "{script}"
+        );
+        assert!(command.affected_ports().contains(&443), "{script}");
+        assert!(
+            engine.check(&script, ShellDialect::Sh).unwrap().allowed,
+            "{script} should be allowed without an unknown result"
+        );
+    }
+}
+
+#[test]
 fn network_denying_policy_covers_remote_vcs_but_allows_local_status() {
     let policy = r#"
         permit(principal, action == Abalone::Action::"syntax", resource);

@@ -399,7 +399,10 @@ pub(super) fn classify_intents(
         return result;
     }
 
-    let filtered_positional = if matches!(
+    let svn_filtered_args = (name == "svn").then(|| strip_svn_sensitive_raw_args(raw_args));
+    let filtered_positional = if let Some(filtered) = svn_filtered_args.as_deref() {
+        svn_destination_and_positional_operands(filtered)
+    } else if matches!(
         name,
         "gpg"
             | "gpg2"
@@ -412,7 +415,6 @@ pub(super) fn classify_intents(
             | "npm"
             | "pnpm"
             | "cargo"
-            | "svn"
     ) {
         strip_sensitive_operands(name, raw_args, positional)
     } else {
@@ -466,14 +468,13 @@ pub(super) fn classify_intents(
         Some(strip_vault_sensitive_raw_args(raw_args))
     } else if name == "cargo" {
         Some(strip_cargo_sensitive_raw_args(raw_args))
-    } else if name == "svn" {
-        Some(strip_svn_sensitive_raw_args(raw_args))
     } else {
         None
     };
     let network_raw_args = openssl_s_client_endpoint_args
         .as_deref()
         .or(sensitive_network_args.as_deref())
+        .or(svn_filtered_args.as_deref())
         .unwrap_or(raw_args);
     let mut analysis = analyze_network(
         name,
@@ -1942,6 +1943,7 @@ fn strip_ssh_keygen_sensitive_operands(raw_args: &[String]) -> Vec<String> {
 }
 
 const SVN_SENSITIVE_VALUE_OPTIONS: &[&str] = &["--username", "--password", "--config-option"];
+const SVN_DESTINATION_VALUE_OPTIONS: &[&str] = &["--old", "--new"];
 
 /// Return whether `arg` is an SVN option that takes a value (`Some(true)` when
 /// the value is attached inline, `Some(false)` when the next argument is the
@@ -1973,6 +1975,21 @@ fn svn_option_takes_value(arg: &str) -> Option<bool> {
     None
 }
 
+/// Return whether `arg` is an SVN option whose value identifies a remote
+/// repository destination (`Some(true)` when the value is attached inline,
+/// `Some(false)` when the next argument is the value).
+fn svn_destination_option_takes_value(arg: &str) -> Option<bool> {
+    if !arg.starts_with("--") || arg == "--" {
+        return None;
+    }
+    let (flag, inline) = arg
+        .split_once('=')
+        .map_or((arg, false), |(flag, _)| (flag, true));
+    SVN_DESTINATION_VALUE_OPTIONS
+        .contains(&flag)
+        .then_some(inline)
+}
+
 fn strip_svn_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
     let mut filtered = Vec::new();
     let mut index = 0usize;
@@ -1982,6 +1999,18 @@ fn strip_svn_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
             filtered.push(arg.clone());
             filtered.extend(raw_args[index + 1..].iter().cloned());
             break;
+        }
+        if let Some(inline) = svn_destination_option_takes_value(arg) {
+            filtered.push(arg.clone());
+            if !inline {
+                if let Some(value) = raw_args.get(index + 1) {
+                    filtered.push(value.clone());
+                    index += 2;
+                    continue;
+                }
+            }
+            index += 1;
+            continue;
         }
         if let Some(inline) = svn_option_takes_value(arg) {
             index += if inline { 1 } else { 2 };
@@ -1993,9 +2022,39 @@ fn strip_svn_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
     filtered
 }
 
-fn strip_svn_sensitive_operands(raw_args: &[String]) -> Vec<String> {
-    let filtered = strip_svn_sensitive_raw_args(raw_args);
-    non_option_operands(&filtered)
+fn svn_destination_and_positional_operands(filtered: &[String]) -> Vec<String> {
+    let mut operands = Vec::new();
+    let mut index = 0usize;
+    while index < filtered.len() {
+        let arg = &filtered[index];
+        if arg == "--" {
+            operands.extend(filtered[index + 1..].iter().cloned());
+            break;
+        }
+        if let Some(inline) = svn_destination_option_takes_value(arg) {
+            if inline {
+                if let Some((_, value)) = arg.split_once('=') {
+                    if !value.is_empty() {
+                        operands.push(value.to_string());
+                    }
+                }
+                index += 1;
+            } else {
+                if let Some(value) = filtered.get(index + 1) {
+                    if !value.is_empty() {
+                        operands.push(value.clone());
+                    }
+                }
+                index += 2;
+            }
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            operands.push(arg.clone());
+        }
+        index += 1;
+    }
+    operands
 }
 
 fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[String]) -> Vec<String> {
@@ -2022,9 +2081,6 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
     }
     if name == "cargo" {
         return strip_cargo_sensitive_operands(raw_args);
-    }
-    if name == "svn" {
-        return strip_svn_sensitive_operands(raw_args);
     }
     let sensitive: &[&str] = match name {
         "gpg" | "gpg2" => &[
