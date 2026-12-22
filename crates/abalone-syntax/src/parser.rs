@@ -1267,6 +1267,24 @@ fn queue_heredoc(
     tokens: &mut Vec<Token>,
     pending_heredocs: &mut Vec<(usize, String, bool, bool)>,
 ) -> Result<usize, ParseError> {
+    let (delim, strip_tabs, expand, after_delim) =
+        parse_heredoc_delimiter(input, i, kind, dialect)?;
+    tokens.push(Token::Word(IrWord::literal(delim.clone())));
+    let slot = tokens.len();
+    tokens.push(Token::HereDocBody(String::new()));
+    pending_heredocs.push((slot, delim, strip_tabs, expand));
+    Ok(after_delim)
+}
+
+// Parse a here-document delimiter word after its `<<`/`<<-` operator. Returns
+// the quote-removed literal delimiter, tab-stripping and expansion behavior,
+// and the offset just past the delimiter word.
+fn parse_heredoc_delimiter(
+    input: &str,
+    i: usize,
+    kind: RedirectKind,
+    dialect: ShellDialect,
+) -> Result<(String, bool, bool, usize), ParseError> {
     let delimiter_start = skip_horizontal_whitespace(input, i)?;
     let (delim_word, after_delim) = read_word(input, delimiter_start, dialect, false)?;
     let delimiter_raw = &input[delimiter_start..after_delim];
@@ -1280,11 +1298,12 @@ fn queue_heredoc(
     let quoted = heredoc_delimiter_is_quoted(delimiter_raw, &delim_word, dialect)?;
     let expand = !quoted;
     let delim = heredoc_delimiter_literal(delimiter_raw, dialect, quoted)?;
-    tokens.push(Token::Word(IrWord::literal(delim.clone())));
-    let slot = tokens.len();
-    tokens.push(Token::HereDocBody(String::new()));
-    pending_heredocs.push((slot, delim, kind == RedirectKind::HereDocStrip, expand));
-    Ok(after_delim)
+    Ok((
+        delim,
+        kind == RedirectKind::HereDocStrip,
+        expand,
+        after_delim,
+    ))
 }
 
 // Reject command and process substitutions anywhere in a here-document
@@ -1749,6 +1768,61 @@ fn heredoc_body_has_dynamic_content(body: &str) -> bool {
     false
 }
 
+// Read one here-document body line, removing line continuations for expanding
+// bodies and returning the line text, next offset, and whether a newline ended
+// the physical line.
+fn read_heredoc_line(
+    input: &str,
+    i: usize,
+    expand: bool,
+) -> Result<(String, usize, bool), ParseError> {
+    if expand {
+        read_continued_line(input, i)
+    } else {
+        let line_end = input[i..].find('\n').map(|p| i + p).unwrap_or(input.len());
+        let has_newline = line_end < input.len();
+        charge_parse_work(line_end - i + usize::from(has_newline))?;
+        if has_newline {
+            Ok((input[i..line_end].to_string(), line_end + 1, true))
+        } else {
+            Ok((input[i..line_end].to_string(), line_end, false))
+        }
+    }
+}
+
+// Skip a here-document body while locating its terminating delimiter line,
+// matching the line and delimiter rules used when the body is later read.
+fn skip_heredoc_body(
+    input: &str,
+    mut i: usize,
+    delim: &str,
+    strip_tabs: bool,
+    expand: bool,
+) -> Result<usize, ParseError> {
+    loop {
+        if i >= input.len() {
+            break;
+        }
+        let (line, next_i, had_newline) = read_heredoc_line(input, i, expand)?;
+        let trimmed = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line.as_str()
+        };
+        if trimmed == delim {
+            return Ok(next_i);
+        }
+        i = next_i;
+        if !had_newline && i >= input.len() {
+            break;
+        }
+    }
+    Err(ParseError::new(
+        format!("unterminated here-document (expected `{delim}`)"),
+        None,
+    ))
+}
+
 // Read a here-document body up to the matching delimiter line.
 fn read_heredoc_body(
     input: &str,
@@ -1763,18 +1837,7 @@ fn read_heredoc_body(
         if i >= input.len() {
             break;
         }
-        let (line, next_i, had_newline) = if expand {
-            read_continued_line(input, i)?
-        } else {
-            let line_end = input[i..].find('\n').map(|p| i + p).unwrap_or(input.len());
-            let has_newline = line_end < input.len();
-            charge_parse_work(line_end - i + usize::from(has_newline))?;
-            if has_newline {
-                (input[i..line_end].to_string(), line_end + 1, true)
-            } else {
-                (input[i..line_end].to_string(), line_end, false)
-            }
-        };
+        let (line, next_i, had_newline) = read_heredoc_line(input, i, expand)?;
         let trimmed = if strip_tabs {
             line.trim_start_matches('\t')
         } else {
@@ -2176,33 +2239,133 @@ fn flush_lit(lit: &mut String, parts: &mut Vec<IrWordPart>) {
     }
 }
 
+// Return the byte immediately before `pos`, skipping backslash-newline
+// continuations backward.
+fn previous_significant_byte(input: &str, pos: usize) -> Result<Option<(usize, u8)>, ParseError> {
+    let bytes = input.as_bytes();
+    let mut p = pos;
+    while p >= 2 && bytes[p - 2] == b'\\' && bytes[p - 1] == b'\n' {
+        charge_parse_work(1)?;
+        p -= 2;
+    }
+    if p == 0 {
+        Ok(None)
+    } else {
+        Ok(Some((p - 1, bytes[p - 1])))
+    }
+}
+
+// Return true when the `(` at `j` opens an arithmetic expansion/command, so
+// `<<` inside it is a shift operator rather than a here-document redirection.
+fn paren_opens_arithmetic(
+    input: &str,
+    j: usize,
+    dialect: ShellDialect,
+) -> Result<bool, ParseError> {
+    let bytes = input.as_bytes();
+    let next = skip_line_continuations(input, j + 1)?;
+    let next_is_paren = bytes.get(next) == Some(&b'(');
+    match previous_significant_byte(input, j)? {
+        Some((_, b'$')) if next_is_paren => Ok(true),
+        Some((prev_index, b'(')) => {
+            if matches!(
+                previous_significant_byte(input, prev_index)?,
+                Some((_, b'$'))
+            ) {
+                Ok(true)
+            } else {
+                Ok(dialect.supports_arithmetic_commands())
+            }
+        }
+        _ if next_is_paren => Ok(dialect.supports_arithmetic_commands()),
+        _ => Ok(false),
+    }
+}
+
+// Scan a double-quoted context inside a `(...)` substitution and return the
+// offset just past its closing quote. Nested command/braced substitutions and
+// backticks are scanned in their own contexts so quotes and parentheses inside
+// them do not terminate the enclosing quote or substitution.
+fn scan_double_quoted_in_sub(
+    input: &str,
+    mut i: usize,
+    dialect: ShellDialect,
+) -> Result<usize, ParseError> {
+    let start = i;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        charge_parse_work(1)?;
+        match bytes[i] {
+            b'"' => return Ok(i + 1),
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    charge_parse_work(1)?;
+                    i += 1;
+                }
+            }
+            b'$' => {
+                let look = skip_line_continuations(input, i + 1)?;
+                match bytes.get(look).copied() {
+                    Some(b'(') => {
+                        let (_, next_i) = read_paren_sub(input, look + 1, dialect)?;
+                        i = next_i;
+                    }
+                    Some(b'{') => {
+                        let (next_i, closed) = scan_braced_param(input, look + 1, true, dialect)?;
+                        if !closed {
+                            return Err(ParseError::new("unterminated `${...}`", Some(i)));
+                        }
+                        i = next_i;
+                    }
+                    _ => i = look,
+                }
+            }
+            b'`' => {
+                i = skip_backtick(input, i + 1)?;
+            }
+            _ => i += 1,
+        }
+    }
+    Err(ParseError::new(
+        "unterminated double-quoted string",
+        Some(start),
+    ))
+}
+
 // Read balanced `(...)` content for command or process substitution.
 // Unquoted `#` at the start of a word begins a comment in POSIX-compatible
 // shells, so parentheses inside comments must not affect nesting or terminate
 // the substitution. Quotes, escapes, line continuations, nested parentheses,
-// and `${...}` parameter-expansion modifiers keep their lexical meaning:
-// `#` inside an open parameter expansion is literal modifier text rather than
-// a comment delimiter.
+// nested command/braced substitutions (including inside double quotes), and
+// here-document bodies keep their lexical meaning: `#` inside an open parameter
+// expansion is literal modifier text rather than a comment delimiter, and
+// here-document body lines up to the delimiter are skipped for paren balancing.
 fn read_paren_sub(
     input: &str,
     start: usize,
     dialect: ShellDialect,
 ) -> Result<(&str, usize), ParseError> {
+    let _scope = enter_parse_scope()?;
     let bytes = input.as_bytes();
     let comments_allowed = dialect.is_posix_compatible();
     let mut depth = 1usize;
     let mut j = start;
     let mut at_word_start = true;
     // For each open `(`, whether it is part of a word (`$(`, `$((`, `<(`,
-    // `>(`) rather than a grouping/subshell delimiter, and the enclosing
-    // parameter-expansion brace depth to restore when it closes. Closing a
-    // word-part paren leaves the scanner inside that word, so an adjacent `#`
-    // is literal.
-    let mut paren_frames: Vec<(bool, usize)> = Vec::new();
+    // `>(`) rather than a grouping/subshell delimiter, the enclosing
+    // parameter-expansion brace depth, and the enclosing arithmetic context to
+    // restore when it closes. Closing a word-part paren leaves the scanner
+    // inside that word, so an adjacent `#` is literal.
+    let mut paren_frames: Vec<(bool, usize, bool)> = Vec::new();
     // Number of open `${...}` expansions in the current shell context. A
     // nested word-part substitution starts a fresh context where comments are
     // recognized independently of the enclosing modifier.
     let mut param_braces = 0usize;
+    let mut in_arithmetic = false;
+    // Here-document bodies queued on the current logical line, skipped in
+    // order after its newline so their literal text cannot affect paren depth.
+    let mut pending_heredocs: Vec<(String, bool, bool)> = Vec::new();
     while j < bytes.len() && depth > 0 {
         charge_parse_work(1)?;
         match bytes[j] {
@@ -2223,6 +2386,45 @@ fn read_paren_sub(
             b'}' if param_braces > 0 => {
                 param_braces -= 1;
                 at_word_start = false;
+            }
+            b'<' if param_braces == 0 && !in_arithmetic => {
+                let after_lt = skip_line_continuations(input, j + 1)?;
+                if bytes.get(after_lt) == Some(&b'<') {
+                    let after_second = skip_line_continuations(input, after_lt + 1)?;
+                    match bytes.get(after_second).copied() {
+                        Some(b'<') => {
+                            // A here-string operator is not a here-document;
+                            // consume all three angle brackets so the inner pair
+                            // is not misread as one.
+                            at_word_start = true;
+                            j = after_second;
+                        }
+                        Some(b'-') => {
+                            let (delim, strip_tabs, expand, after_delim) = parse_heredoc_delimiter(
+                                input,
+                                after_second + 1,
+                                RedirectKind::HereDocStrip,
+                                dialect,
+                            )?;
+                            pending_heredocs.push((delim, strip_tabs, expand));
+                            at_word_start = false;
+                            j = after_delim - 1;
+                        }
+                        _ => {
+                            let (delim, strip_tabs, expand, after_delim) = parse_heredoc_delimiter(
+                                input,
+                                after_lt + 1,
+                                RedirectKind::HereDoc,
+                                dialect,
+                            )?;
+                            pending_heredocs.push((delim, strip_tabs, expand));
+                            at_word_start = false;
+                            j = after_delim - 1;
+                        }
+                    }
+                } else {
+                    at_word_start = true;
+                }
             }
             b'(' => {
                 let mut scan = j;
@@ -2248,9 +2450,12 @@ fn read_paren_sub(
                     // are literal text, not shell grouping delimiters.
                     at_word_start = false;
                 } else {
-                    paren_frames.push((word_part, param_braces));
+                    paren_frames.push((word_part, param_braces, in_arithmetic));
                     if word_part {
                         param_braces = 0;
+                    }
+                    if !in_arithmetic {
+                        in_arithmetic = paren_opens_arithmetic(input, j, dialect)?;
                     }
                     depth += 1;
                     at_word_start = true;
@@ -2262,8 +2467,10 @@ fn read_paren_sub(
             }
             b')' => {
                 depth -= 1;
-                let (word_part, outer_param_braces) = paren_frames.pop().unwrap_or((false, 0));
+                let (word_part, outer_param_braces, outer_arithmetic) =
+                    paren_frames.pop().unwrap_or((false, 0, false));
                 param_braces = outer_param_braces;
+                in_arithmetic = outer_arithmetic;
                 at_word_start = !word_part;
             }
             b'#' if comments_allowed && at_word_start && param_braces == 0 => {
@@ -2288,13 +2495,24 @@ fn read_paren_sub(
             }
             b'"' => {
                 at_word_start = false;
-                j += 1;
-                while j < bytes.len() && bytes[j] != b'"' {
-                    charge_parse_work(1)?;
-                    if bytes[j] == b'\\' {
-                        j += 1;
+                j = scan_double_quoted_in_sub(input, j + 1, dialect)?;
+                continue;
+            }
+            b'`' => {
+                at_word_start = false;
+                j = skip_backtick(input, j + 1)?;
+                continue;
+            }
+            b'\n' => {
+                at_word_start = true;
+                if !pending_heredocs.is_empty() {
+                    let drained = std::mem::take(&mut pending_heredocs);
+                    let mut next = j + 1;
+                    for (delim, strip_tabs, expand) in drained {
+                        next = skip_heredoc_body(input, next, &delim, strip_tabs, expand)?;
                     }
-                    j += 1;
+                    j = next;
+                    continue;
                 }
             }
             b'\\' => {
@@ -2307,7 +2525,7 @@ fn read_paren_sub(
                     j += 1;
                 }
             }
-            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' => {
+            b' ' | b'\t' | b';' | b'&' | b'|' | b'<' | b'>' => {
                 at_word_start = true;
             }
             _ => at_word_start = false,
@@ -5991,5 +6209,194 @@ mod tests {
                 Some(expected_body.as_str())
             );
         }
+    }
+
+    #[test]
+    fn quoted_heredoc_inside_command_substitution_preserves_body_and_closes_substitution() {
+        // Literal `${` and `)` lines in a quoted here-document body must not
+        // open a parameter expansion or terminate the enclosing substitution.
+        let script = "echo \"$(cat <<'END'\n${\n)\nEND\n)\"\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("quoted heredoc in substitution should parse: {err}"));
+        let command = first_command(&program);
+        assert_eq!(command.args.len(), 1);
+        let IrWordPart::DoubleQuoted(parts) = &command.args[0].parts[0] else {
+            panic!("expected double-quoted word: {:?}", command.args[0].parts);
+        };
+        let IrWordPart::CommandSub(inner) = &parts[0] else {
+            panic!("expected command substitution: {parts:?}");
+        };
+        let redirect = first_redirect_of(inner);
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "END");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("${\n)\n"));
+        assert_eq!(collect_commands(inner), vec![vec!["cat".to_string()]]);
+
+        // `<<-` strips leading tabs from both body lines and the delimiter.
+        let script = "echo \"$(cat <<-'END'\n\t${\n\t)\n\tEND\n)\"\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("tab-stripping heredoc should parse: {err}"));
+        let command = first_command(&program);
+        let IrWordPart::DoubleQuoted(parts) = &command.args[0].parts[0] else {
+            panic!("expected double-quoted word: {:?}", command.args[0].parts);
+        };
+        let IrWordPart::CommandSub(inner) = &parts[0] else {
+            panic!("expected command substitution: {parts:?}");
+        };
+        let redirect = first_redirect_of(inner);
+        assert_eq!(redirect.kind, RedirectKind::HereDocStrip);
+        assert_eq!(redirect.target.display_text(), "END");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("${\n)\n"));
+
+        // Quoted body substitutions stay literal, and scanning resumes with
+        // commands after the delimiter line.
+        let script = "echo \"$(cat <<'END'\n${\n$(touch marker)\n)\nEND\necho nested\n)\"\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("heredoc with trailing command should parse: {err}"));
+        let command = first_command(&program);
+        let IrWordPart::DoubleQuoted(parts) = &command.args[0].parts[0] else {
+            panic!("expected double-quoted word: {:?}", command.args[0].parts);
+        };
+        let IrWordPart::CommandSub(inner) = &parts[0] else {
+            panic!("expected command substitution: {parts:?}");
+        };
+        let redirect = first_redirect_of(inner);
+        assert_eq!(
+            redirect.here_doc_body.as_deref(),
+            Some("${\n$(touch marker)\n)\n")
+        );
+        assert_eq!(
+            collect_commands(inner),
+            vec![
+                vec!["cat".to_string()],
+                vec!["echo".to_string(), "nested".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn unquoted_heredoc_inside_command_substitution_skips_body_and_validates_expansion() {
+        // An expanding body with a simple parameter expansion and a literal
+        // `)` line still parses and keeps the body text intact.
+        let script = "echo \"$(cat <<END\n${HOME}\n)\nEND\n)\"\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("unquoted heredoc in substitution should parse: {err}"));
+        let command = first_command(&program);
+        let IrWordPart::DoubleQuoted(parts) = &command.args[0].parts[0] else {
+            panic!("expected double-quoted word: {:?}", command.args[0].parts);
+        };
+        let IrWordPart::CommandSub(inner) = &parts[0] else {
+            panic!("expected command substitution: {parts:?}");
+        };
+        let redirect = first_redirect_of(inner);
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "END");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("${HOME}\n)\n"));
+        assert_eq!(collect_commands(inner), vec![vec!["cat".to_string()]]);
+
+        // Dynamic or unterminated expansions in an unquoted body are still
+        // rejected by the inner parser after the scanner skips the body.
+        for script in [
+            "echo \"$(cat <<END\n${\nEND\n)\"\n",
+            "echo \"$(cat <<END\n$(touch marker)\nEND\n)\"\n",
+        ] {
+            let err = parse_script(script, ShellDialect::Bash)
+                .expect_err("dynamic unquoted heredoc body must be rejected");
+            assert!(
+                err.message.contains("dynamic here-document"),
+                "{script:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_double_quoted_substitutions_track_inner_quotes_and_parens() {
+        for dialect in [ShellDialect::Bash, ShellDialect::Sh] {
+            let double_quoted = "echo \"$(echo \"$(echo \")\")\")\"\n";
+            let single_quoted = concat!("echo \"", "$(echo \"", "$(echo ')')", "\")\"\n",);
+            for (script, expect_double_quoted) in [(double_quoted, true), (single_quoted, false)] {
+                let program = parse_script(script, dialect)
+                    .unwrap_or_else(|err| panic!("{dialect} should parse {script:?}: {err}"));
+                let command = first_command(&program);
+                assert_eq!(command.args.len(), 1, "{dialect}: {script:?}");
+                let IrWordPart::DoubleQuoted(parts) = &command.args[0].parts[0] else {
+                    panic!(
+                        "expected double-quoted arg in {dialect} for {script:?}: {:?}",
+                        command.args[0].parts
+                    );
+                };
+                let IrWordPart::CommandSub(level1) = &parts[0] else {
+                    panic!("expected command substitution in {dialect} for {script:?}: {parts:?}");
+                };
+                let level1_command = first_command(level1);
+                let IrWordPart::DoubleQuoted(level1_parts) = &level1_command.args[0].parts[0]
+                else {
+                    panic!(
+                        "expected nested double-quoted arg in {dialect} for {script:?}: {:?}",
+                        level1_command.args[0].parts
+                    );
+                };
+                let IrWordPart::CommandSub(level2) = &level1_parts[0] else {
+                    panic!(
+                        "expected nested command substitution in {dialect} for {script:?}: {level1_parts:?}"
+                    );
+                };
+                let level2_command = first_command(level2);
+                assert_eq!(level2_command.args.len(), 1, "{dialect}: {script:?}");
+                if expect_double_quoted {
+                    assert!(
+                        matches!(
+                            level2_command.args[0].parts.as_slice(),
+                            [IrWordPart::DoubleQuoted(inner)]
+                                if matches!(inner.as_slice(), [IrWordPart::Literal(text)] if text == ")")
+                        ),
+                        "{dialect}: {script:?}: {:?}",
+                        level2_command.args[0].parts
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            level2_command.args[0].parts.as_slice(),
+                            [IrWordPart::SingleQuoted(text)] if text == ")"
+                        ),
+                        "{dialect}: {script:?}: {:?}",
+                        level2_command.args[0].parts
+                    );
+                }
+            }
+        }
+
+        // A single-quoted right parenthesis directly inside a substitution
+        // does not terminate it.
+        let program = parse_script("echo $(echo ')')\n", ShellDialect::Bash)
+            .expect("single-quoted paren in substitution should parse");
+        let command = first_command(&program);
+        let IrWordPart::CommandSub(inner) = &command.args[0].parts[0] else {
+            panic!("expected command substitution: {:?}", command.args[0].parts);
+        };
+        let inner_command = first_command(inner);
+        assert_eq!(
+            inner_command.args[0].parts,
+            vec![IrWordPart::SingleQuoted(")".to_string())]
+        );
+    }
+
+    #[test]
+    fn deeply_nested_double_quoted_substitutions_are_depth_bounded() {
+        let levels = super::MAX_PARSE_DEPTH + 8;
+        let mut script = String::from("echo ");
+        for _ in 0..levels {
+            script.push_str("\"$(echo ");
+        }
+        script.push_str("hi");
+        for _ in 0..levels {
+            script.push_str(")\"");
+        }
+        let err = parse_script(&script, ShellDialect::Bash)
+            .expect_err("deeply nested double-quoted substitutions must be depth bounded");
+        assert!(
+            err.message.contains("depth") || err.message.contains("work budget"),
+            "{err}"
+        );
     }
 }

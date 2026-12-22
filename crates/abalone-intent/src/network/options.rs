@@ -1174,8 +1174,10 @@ fn authority_host_part(authority: &str) -> (&str, Option<&str>) {
 
 /// Parse the static host portion of a URL authority independently of an
 /// unresolved port field. Returns the host display text (bracketed for IPv6)
-/// and any statically known port; a port containing placeholder syntax yields
-/// `None` for the port while preserving the validated host.
+/// and any statically known port; a trailing empty explicit port marker or a
+/// port containing placeholder syntax yields `None` for the port while
+/// preserving the validated host. Malformed nonempty ports still reject the
+/// authority.
 fn static_authority_host_port(authority: &str) -> Option<(String, Option<u16>)> {
     let authority = authority.trim();
     if authority.is_empty() {
@@ -1233,8 +1235,7 @@ fn static_authority_host_port(authority: &str) -> Option<(String, Option<u16>)> 
     }
     super::targets::classify_host(host_clean)?;
     let port = match port_field {
-        None => None,
-        Some("") => return None,
+        None | Some("") => None,
         Some(field) if field.contains("{{") || field.contains("}}") => None,
         Some(field) => Some(field.parse::<u16>().ok()?),
     };
@@ -1263,21 +1264,60 @@ fn curl_static_partial_target(value: &str) -> Option<String> {
     curl_static_partial_target_inner(value, true)
 }
 
+/// Recover a scheme-less authority that ends with an empty explicit port
+/// marker before a path/query/fragment delimiter. Without this check,
+/// `repo.example:/{{missing}}` would be normalized as a one-slash URL whose
+/// scheme is `repo.example`, losing the known host. Host-like validation keeps
+/// genuine one-slash schemes such as `https:/{{missing}}` from being mistaken
+/// for hosts.
+fn curl_schemeless_empty_port_target(value: &str, complete: bool) -> Option<String> {
+    let delimiter = value.find(['/', '?', '#']);
+    if delimiter.is_none() && !complete {
+        return None;
+    }
+    let end = delimiter.unwrap_or(value.len());
+    let authority = &value[..end];
+    if !authority.ends_with(':') {
+        return None;
+    }
+    let (host_part, _) = authority_host_part(authority);
+    let without_port = host_part.strip_suffix(':')?;
+    let host_like = without_port.contains('.')
+        || without_port.eq_ignore_ascii_case("localhost")
+        || super::targets::parse_ip_literal(without_port).is_some();
+    if !host_like {
+        return None;
+    }
+    let (host, port) = static_authority_host_port(host_part)?;
+    if port.is_some() {
+        return None;
+    }
+    let authority = format_static_authority_host_port(&host, port);
+    Some(format!("{authority}{CURL_UNRESOLVED_PATH}"))
+}
+
 fn curl_static_partial_target_inner(value: &str, complete: bool) -> Option<String> {
+    let original = value;
     let normalized = curl_normalized_url(value);
     let value = normalized.as_ref();
     if let Some((scheme, rest)) = super::targets::split_url_scheme(value) {
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..end];
-        if authority.is_empty() {
-            return None;
+        if !authority.is_empty() {
+            let (host_part, _) = authority_host_part(authority);
+            if let Some((host, port)) = static_authority_host_port(host_part) {
+                let authority = format_static_authority_host_port(&host, port);
+                let target = format!("{scheme}://{authority}{CURL_UNRESOLVED_PATH}");
+                if let Some((host, _)) = super::targets::parse_url_host_port(&target) {
+                    if super::targets::classify_host(&host).is_some() {
+                        return Some(target);
+                    }
+                }
+            }
         }
-        let (host_part, _) = authority_host_part(authority);
-        let (host, port) = static_authority_host_port(host_part)?;
-        let authority = format_static_authority_host_port(&host, port);
-        let target = format!("{scheme}://{authority}{CURL_UNRESOLVED_PATH}");
-        let (host, _) = super::targets::parse_url_host_port(&target)?;
-        super::targets::classify_host(&host)?;
+        return curl_schemeless_empty_port_target(original, complete);
+    }
+    if let Some(target) = curl_schemeless_empty_port_target(original, complete) {
         return Some(target);
     }
     let delimiter = value.find(['/', '?', '#']);
@@ -1305,10 +1345,13 @@ fn curl_static_partial_target_inner(value: &str, complete: bool) -> Option<Strin
 /// overflow. The authority must be terminated by a path/query/fragment
 /// delimiter so a partially expanded authority is never mistaken for static.
 fn curl_static_partial_prefix_target(prefix: &str) -> Option<String> {
+    let original = prefix;
     let normalized = curl_normalized_url(prefix);
     let prefix = normalized.as_ref();
     if let Some((_, rest)) = super::targets::split_url_scheme(prefix) {
-        rest.find(['/', '?', '#'])?;
+        if rest.find(['/', '?', '#']).is_none() {
+            return curl_schemeless_empty_port_target(original, false);
+        }
     }
     curl_static_partial_target_inner(prefix, false)
 }
@@ -5466,6 +5509,206 @@ mod tests {
                 analysis.targets
             );
         }
+    }
+
+    #[test]
+    fn curl_empty_explicit_port_partial_recovery_preserves_host() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for (operand, known) in [
+            (
+                "https://repo.example:/{{path:url}}",
+                "https://repo.example/unresolved-curl-expansion",
+            ),
+            (
+                "https:/repo.example:/{{path:url}}",
+                "https://repo.example/unresolved-curl-expansion",
+            ),
+            (
+                "https:///repo.example:/{{path:url}}",
+                "https://repo.example/unresolved-curl-expansion",
+            ),
+        ] {
+            let inline = format!("--expand-url={operand}");
+            for raw in [
+                args(&["--variable", "p=x", "--expand-url", operand]),
+                args(&["--variable", "p=x", inline.as_str()]),
+            ] {
+                let values = destination_option_values(&raw, "curl");
+                assert!(
+                    values.iter().any(|value| value == known),
+                    "{operand}: {values:?}"
+                );
+                assert!(
+                    values.iter().any(|value| {
+                        value.contains("unknown.invalid") && value.contains("unresolved")
+                    }),
+                    "{operand}: {values:?}"
+                );
+                assert!(
+                    values.iter().all(|value| !value.contains("path:url")),
+                    "{operand}: {values:?}"
+                );
+                let analysis =
+                    analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+                assert!(
+                    analysis.domains.contains(&"repo.example".to_string()),
+                    "{operand}: {:?}",
+                    analysis.domains
+                );
+                assert!(
+                    analysis.domains.contains(&"unknown.invalid".to_string()),
+                    "{operand}: {:?}",
+                    analysis.domains
+                );
+                assert!(
+                    analysis.ports.contains(&443),
+                    "{operand}: {:?}",
+                    analysis.ports
+                );
+                assert!(
+                    analysis.targets.iter().any(|target| target == known),
+                    "{operand}: {:?}",
+                    analysis.targets
+                );
+                assert!(
+                    analysis.targets.iter().any(|target| {
+                        target.contains("unknown.invalid") && target.contains("unresolved")
+                    }),
+                    "{operand}: {:?}",
+                    analysis.targets
+                );
+            }
+        }
+
+        let operand = "repo.example:/{{path:url}}";
+        let known = "repo.example/unresolved-curl-expansion";
+        let inline = format!("--expand-url={operand}");
+        for raw in [
+            args(&[
+                "--variable",
+                "p=x",
+                "--proto-default",
+                "https",
+                "--expand-url",
+                operand,
+            ]),
+            args(&[
+                "--variable",
+                "p=x",
+                "--proto-default",
+                "https",
+                inline.as_str(),
+            ]),
+        ] {
+            let values = destination_option_values(&raw, "curl");
+            assert!(
+                values.iter().any(|value| value == known),
+                "{operand}: {values:?}"
+            );
+            assert!(
+                values.iter().any(|value| {
+                    value.contains("unknown.invalid") && value.contains("unresolved")
+                }),
+                "{operand}: {values:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"repo.example".to_string()),
+                "{operand}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{operand}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{operand}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis
+                    .targets
+                    .iter()
+                    .any(|target| target.contains("repo.example") && target.contains("unresolved")),
+                "{operand}: {:?}",
+                analysis.targets
+            );
+        }
+
+        let huge = "a".repeat(CURL_VARIABLE_MAX_VALUE_BYTES - 1024);
+        let huge_assignment = format!("huge={huge}");
+        for (url, known) in [
+            (
+                "https://repo.example:/{{huge}}{{huge}}",
+                "https://repo.example/unresolved-curl-expansion",
+            ),
+            (
+                "https:/repo.example:/{{huge}}{{huge}}",
+                "https://repo.example/unresolved-curl-expansion",
+            ),
+            (
+                "https:///repo.example:/{{huge}}{{huge}}",
+                "https://repo.example/unresolved-curl-expansion",
+            ),
+            (
+                "repo.example:/{{huge}}{{huge}}",
+                "repo.example/unresolved-curl-expansion",
+            ),
+        ] {
+            let overflow = args(&[
+                "--proto-default",
+                "https",
+                "--variable",
+                huge_assignment.as_str(),
+                "--expand-url",
+                url,
+            ]);
+            let values = destination_option_values(&overflow, "curl");
+            assert!(
+                values.iter().any(|value| value == known),
+                "{url}: {values:?}"
+            );
+            assert!(
+                values.iter().any(|value| {
+                    value.contains("unknown.invalid") && value.contains("unresolved")
+                }),
+                "{url}: {values:?}"
+            );
+            let analysis =
+                analyze_network("curl", &[], &[], &overflow, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"repo.example".to_string()),
+                "{url}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{url}: {:?}",
+                analysis.domains
+            );
+            assert!(analysis.ports.contains(&443), "{url}: {:?}", analysis.ports);
+            assert!(
+                analysis
+                    .targets
+                    .iter()
+                    .any(|target| target.contains("repo.example") && target.contains("unresolved")),
+                "{url}: {:?}",
+                analysis.targets
+            );
+        }
+
+        assert_eq!(
+            curl_static_partial_target("https://repo.example:bad/{{missing}}"),
+            None
+        );
+        assert_eq!(
+            curl_static_partial_target("https://repo.example:99999/{{missing}}"),
+            None
+        );
     }
 
     #[test]

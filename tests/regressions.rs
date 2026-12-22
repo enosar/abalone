@@ -6684,3 +6684,86 @@ fn review16_round30_fix_rows() {
     );
     assert!(cmd.affected_ports().contains(&443));
 }
+
+#[test]
+fn review16_round31_fix_rows() {
+    // Git pull optional attached -S signing key preserves URL and upload-pack override.
+    let signed_pull = lower(
+        "git pull -Skeys https://repo.example:8443/project.git",
+        ShellDialect::Sh,
+    );
+    let cmd = &signed_pull.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"repo.example".to_string()), "{domains:?}");
+    assert!(cmd.affected_ports().contains(&8443));
+    let upload_pull = lower(
+        "git pull -Skeys --upload-pack=/tmp/helper origin",
+        ShellDialect::Sh,
+    );
+    assert!(upload_pull.intents[0]
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })));
+
+    // Quoted heredoc body inside command substitution is skipped while balancing.
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        let script = "echo \"$(cat <<'END'\n${\nEND\n)\"";
+        assert!(parse_script(script, dialect).is_ok(), "{dialect}");
+    }
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        assert!(parse_script("echo \"$(printf '%s' \")\")\"", dialect).is_ok());
+    }
+
+    // Partial URL empty explicit port keeps destination and default port.
+    let empty_port = lower(
+        "curl --variable p=x --expand-url 'https://repo.example:/{{path:url}}'",
+        ShellDialect::Sh,
+    );
+    let cmd = &empty_port.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"repo.example".to_string()), "{domains:?}");
+    assert!(cmd.affected_ports().contains(&443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+
+    // Transformed/composed variable sources emit conservative reads.
+    for script in [
+        "curl --variable prefix=body@ --expand-variable '{{prefix:trim,trim}}report.txt' --expand-data-raw '{{body}}' https://example.org",
+        "curl --variable spec=YUBi --expand-variable '{{spec:64dec}}' --expand-data-raw '{{a}}' https://example.org",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let reads = intent_reads(&lowered.intents[0]);
+        assert!(reads.contains(&".".to_string()), "{script}: {reads:?}");
+    }
+
+    // Multipart unquoted escaped semicolon still delimits attributes and reads.
+    let escaped_semicolon = lower(
+        "curl -F 'field=OK\\;headers=@headers.txt' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&escaped_semicolon.intents[0]).contains(&"headers.txt".to_string()));
+
+    // Multipart headers @- / <- are literal dash files, not stdin.
+    for script in [
+        "curl -F 'field=@body.txt;headers=@-' https://example.org",
+        "curl -F 'field=@body.txt;headers=<-' https://example.org",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let reads = intent_reads(&lowered.intents[0]);
+        assert!(reads.contains(&"-".to_string()), "{script}: {reads:?}");
+        assert!(
+            reads.contains(&"body.txt".to_string()),
+            "{script}: {reads:?}"
+        );
+    }
+
+    // Unresolved multipart attribute positions fail closed with read marker.
+    let unresolved_form = lower(
+        "curl --variable attr=headers=@headers.txt --expand-form 'submit=OK;{{attr:trim,trim}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    let reads = intent_reads(&unresolved_form.intents[0]);
+    assert!(reads.contains(&".".to_string()), "{reads:?}");
+}

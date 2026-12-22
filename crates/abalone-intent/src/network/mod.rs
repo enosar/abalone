@@ -499,11 +499,12 @@ pub(crate) fn git_short_option_takes_value(subcommand: Option<&str>, ch: char) -
     }
 }
 
-/// Git pull's `-r` accepts an attached optional rebase mode, such as
-/// `-rmerges` or `--rebase=merges`. The remainder of the cluster is that mode
-/// rather than further short flags.
+/// Git pull's `-r` and `-S` accept an attached optional value, such as
+/// `-rmerges`, `-Skeyid`, or `--rebase=merges`. The remainder of the cluster
+/// is that value rather than further short flags, and a bare option consumes
+/// no following argument.
 pub(crate) fn git_short_option_takes_optional_value(subcommand: Option<&str>, ch: char) -> bool {
-    matches!(subcommand, Some("pull")) && ch == 'r'
+    matches!(subcommand, Some("pull")) && matches!(ch, 'r' | 'S')
 }
 
 pub(crate) fn git_global_option_arity(arg: &str) -> Option<bool> {
@@ -2077,6 +2078,50 @@ mod tests {
             "{script}: {:?}",
             command.network_targets()
         );
+    }
+
+    #[test]
+    fn git_pull_attached_signing_key_keeps_destination_and_port() {
+        let remote = "https://repo.example:8443/project.git";
+        for attached in ["-Skeys", "-S1234567C"] {
+            let raw = args(&["pull", attached, remote]);
+            assert_eq!(git_remote_operands(&raw), vec!["pull", remote]);
+            assert_eq!(git_source_operands(&raw), vec![remote]);
+            let analysis = analyze_network(
+                "git",
+                &[],
+                &[],
+                &raw,
+                &[NetworkOperation::Send, NetworkOperation::Receive],
+                None,
+            );
+            assert_eq!(analysis.domains, vec!["repo.example".to_string()]);
+            assert_eq!(analysis.ports, vec![8443]);
+            assert_eq!(analysis.targets, vec![remote.to_string()]);
+
+            let script = format!("git pull {attached} {remote}");
+            let syntax =
+                abalone_syntax::parse_script(&script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"repo.example".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+            assert!(
+                command.affected_ports().contains(&8443),
+                "{script}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                command.network_targets().contains(&remote.to_string()),
+                "{script}: {:?}",
+                command.network_targets()
+            );
+        }
     }
 
     #[test]

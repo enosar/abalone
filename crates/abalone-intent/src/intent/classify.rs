@@ -2713,6 +2713,57 @@ mod tests {
     }
 
     #[test]
+    fn git_pull_attached_signing_key_keeps_following_override() {
+        for attached in ["-Skeys", "-S1234567C"] {
+            assert!(git_execution_override(&args(&[
+                "pull",
+                attached,
+                "--upload-pack=/tmp/helper",
+                "origin",
+            ])));
+            assert!(!git_execution_override(&args(&[
+                "pull", attached, "origin"
+            ])));
+
+            let script = format!("git pull {attached} --upload-pack=/tmp/helper origin");
+            let syntax = parse_script(&script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            assert!(
+                matches!(
+                    command.primary_intent(),
+                    Some(IntentKind::ArbitraryExec { runner }) if runner == "git execution override"
+                ),
+                "expected git execution override for {script:?}"
+            );
+        }
+
+        let script = "git pull -Skeys https://repo.example:8443/project.git";
+        let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+        let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+        let command = lowered.intents.first().expect("lowered command intent");
+        assert!(
+            command
+                .network_domains()
+                .contains(&"repo.example".to_string()),
+            "{script}: {:?}",
+            command.network_domains()
+        );
+        assert!(
+            command.affected_ports().contains(&8443),
+            "{script}: {:?}",
+            command.affected_ports()
+        );
+        assert!(
+            !command
+                .intents
+                .iter()
+                .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
+            "unexpected arbitrary_exec intent for {script:?}"
+        );
+    }
+
+    #[test]
     fn git_abbreviated_and_clustered_overrides_become_arbitrary_exec() {
         for script in [
             "git fetch --upload-p=/tmp/helper /local/repo",

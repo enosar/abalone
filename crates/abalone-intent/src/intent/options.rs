@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
@@ -400,24 +401,47 @@ impl CurlVariables {
                 return true;
             };
             let expression = &after_open[..close];
-            if self.expression_could_supply_separator(expression, overflowed) {
+            let suffix = &after_open[close + 2..];
+            if self.expression_could_supply_separator(expression, overflowed, !suffix.is_empty()) {
                 return true;
             }
-            rest = &after_open[close + 2..];
+            rest = suffix;
         }
     }
 
-    fn expression_could_supply_separator(&self, expression: &str, overflowed: bool) -> bool {
-        let (name, transformed) = match expression.split_once(':') {
-            Some((name, "trim")) => (name, false),
-            Some((name, _)) => (name, true),
-            None => (expression, false),
+    fn expression_could_supply_separator(
+        &self,
+        expression: &str,
+        overflowed: bool,
+        has_suffix: bool,
+    ) -> bool {
+        let (name, transforms) = match expression.split_once(':') {
+            Some((name, transforms)) => (name, Some(transforms)),
+            None => (expression, None),
         };
         if name.is_empty() {
             return false;
         }
         if let Some(source) = self.values.get(name) {
-            return (transformed || overflowed) && curl_variable_source_may_read_file(source);
+            if let Some(transforms) = transforms {
+                if !curl_variable_transforms_are_trims(transforms) {
+                    // Other transformations can decode or encode the source
+                    // into a separator (`@`/`=`) and hide a file operand.
+                    return !source.is_empty();
+                }
+            }
+            if !self.charge_work(source.len()) {
+                // Recovery scanning is charged to the expansion budget; fail
+                // closed when the budget is exhausted.
+                return true;
+            }
+            let may_read = curl_variable_source_may_read_file(source);
+            return match transforms {
+                Some(_) => {
+                    may_read || (has_suffix && curl_variable_source_may_read_with_suffix(source))
+                }
+                None => overflowed && may_read,
+            };
         }
         self.is_dynamic_name(name)
     }
@@ -574,6 +598,19 @@ fn curl_variable_source_may_read_file(source: &str) -> bool {
     !path.is_empty() && path != "-"
 }
 
+fn curl_variable_source_may_read_with_suffix(source: &str) -> bool {
+    if source.contains('=') {
+        return true;
+    }
+    // Any literal suffix after the placeholder turns an empty or stdin
+    // (`-`) path into a named file.
+    source.strip_prefix('%').unwrap_or(source).contains('@')
+}
+
+fn curl_variable_transforms_are_trims(transforms: &str) -> bool {
+    !transforms.is_empty() && transforms.split(',').all(|transform| transform == "trim")
+}
+
 fn curl_variable_ranged_base(name: &str) -> Option<&str> {
     let open = name.find('[')?;
     let base = &name[..open];
@@ -685,87 +722,213 @@ fn curl_url_query_read_path(value: &str) -> Option<&str> {
     (!path.is_empty() && path != "-").then_some(path)
 }
 
-fn curl_form_split_top_level(text: &str, delimiter: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (index, ch) in text.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            quoted = !quoted;
-            continue;
-        }
-        if !quoted && ch == delimiter {
-            parts.push(&text[start..index]);
-            start = index + ch.len_utf8();
-        }
-    }
-    parts.push(&text[start..]);
-    parts
+struct CurlFormWord<'a> {
+    value: Cow<'a, str>,
+    end: usize,
+    quoted: bool,
 }
 
-/// Strip curl form double quotes and backslash escapes from a filename or
-/// attribute value.
-fn curl_form_unquote(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains(['\\', '"']) {
-        return std::borrow::Cow::Borrowed(text);
+fn curl_form_skip_blanks(text: &str, mut pos: usize) -> usize {
+    while pos < text.len() {
+        let ch = text[pos..].chars().next().unwrap();
+        if ch == ' ' || ch == '\t' {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Match curl's `get_param_word`: a word is only quoted when it starts with a
+/// double quote; inside quotes only `\\` and `\"` are recognised escapes, and
+/// outside quotes a backslash has no special meaning. Text after a closing
+/// quote is consumed up to the next delimiter.
+fn curl_form_word(text: &str, start: usize, endchar: Option<char>) -> CurlFormWord<'_> {
+    let tail = &text[start..];
+    if tail.starts_with('"') {
+        let mut offset = 1usize;
+        while offset < tail.len() {
+            let ch = tail[offset..].chars().next().unwrap();
+            if ch == '\\' {
+                let mut chars = tail[offset..].chars();
+                chars.next();
+                match chars.next() {
+                    Some('\\') | Some('"') => {
+                        offset += 2;
+                        continue;
+                    }
+                    _ => {
+                        offset += ch.len_utf8();
+                        continue;
+                    }
+                }
+            }
+            if ch == '"' {
+                let value = curl_form_unescape_quoted(&tail[1..offset]);
+                let mut end = start + offset + 1;
+                while end < text.len() {
+                    let ch = text[end..].chars().next().unwrap();
+                    if ch == ';' || Some(ch) == endchar {
+                        break;
+                    }
+                    end += ch.len_utf8();
+                }
+                return CurlFormWord {
+                    value,
+                    end,
+                    quoted: true,
+                };
+            }
+            offset += ch.len_utf8();
+        }
+    }
+    let mut end = start;
+    while end < text.len() {
+        let ch = text[end..].chars().next().unwrap();
+        if ch == ';' || Some(ch) == endchar {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    CurlFormWord {
+        value: Cow::Borrowed(&text[start..end]),
+        end,
+        quoted: false,
+    }
+}
+
+/// Unescape a quoted curl form word; only `\\` and `\"` are escapes.
+fn curl_form_unescape_quoted(text: &str) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            } else {
-                out.push('\\');
+            match chars.clone().next() {
+                Some('\\') | Some('"') => {
+                    out.push(chars.next().unwrap());
+                    continue;
+                }
+                _ => {
+                    out.push('\\');
+                    continue;
+                }
             }
-        } else if ch != '"' {
-            out.push(ch);
         }
+        out.push(ch);
     }
-    std::borrow::Cow::Owned(out)
+    Cow::Owned(out)
 }
 
-fn curl_form_attribute_file_path(raw_value: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let raw_value = raw_value.trim();
-    let rest = raw_value
-        .strip_prefix('@')
-        .or_else(|| raw_value.strip_prefix('<'))?;
-    Some(curl_form_unquote(rest.trim_start()))
+fn curl_form_trim_unquoted<'a>(value: Cow<'a, str>, quoted: bool) -> Cow<'a, str> {
+    if quoted {
+        return value;
+    }
+    match value {
+        Cow::Borrowed(text) => Cow::Borrowed(text.trim_end_matches([' ', '\t'])),
+        Cow::Owned(text) => Cow::Owned(text.trim_end_matches([' ', '\t']).to_string()),
+    }
 }
 
-fn push_curl_form_attribute_reads(attribute: &str, reads: &mut Vec<String>) {
-    let Some((name, raw_value)) = attribute.split_once('=') else {
-        return;
-    };
-    if !name.trim().eq_ignore_ascii_case("headers") {
-        return;
+fn curl_form_prefix_ci<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+    let len = keyword.len();
+    if text.len() >= len && text.is_char_boundary(len) && text[..len].eq_ignore_ascii_case(keyword)
+    {
+        Some(&text[len..])
+    } else {
+        None
     }
-    if let Some(path) = curl_form_attribute_file_path(raw_value) {
-        push_curl_read_path(reads, path.as_ref());
+}
+
+fn push_curl_form_attributes(
+    text: &str,
+    mut pos: usize,
+    endchar: Option<char>,
+    reads: &mut Vec<String>,
+) -> (usize, Option<char>) {
+    loop {
+        if pos >= text.len() {
+            return (pos, None);
+        }
+        let ch = text[pos..].chars().next().unwrap();
+        if ch != ';' {
+            return (pos, Some(ch));
+        }
+        pos += 1;
+        pos = curl_form_skip_blanks(text, pos);
+        if pos >= text.len() {
+            return (pos, None);
+        }
+        let rest = &text[pos..];
+        if curl_form_prefix_ci(rest, "headers=").is_some() {
+            pos += "headers=".len();
+            let after = &text[pos..];
+            if after.starts_with('@') || after.starts_with('<') {
+                pos += 1;
+                pos = curl_form_skip_blanks(text, pos);
+                let word = curl_form_word(text, pos, endchar);
+                pos = word.end;
+                let path = curl_form_trim_unquoted(word.value, word.quoted);
+                if !path.is_empty() {
+                    // curl opens the header file path literally, so `-` is a
+                    // file named `-` rather than stdin.
+                    reads.push(path.into_owned());
+                }
+            } else {
+                pos = curl_form_skip_blanks(text, pos);
+                let word = curl_form_word(text, pos, endchar);
+                pos = word.end;
+            }
+            continue;
+        }
+        if curl_form_prefix_ci(rest, "filename=").is_some()
+            || curl_form_prefix_ci(rest, "encoder=").is_some()
+        {
+            let keyword_len = if curl_form_prefix_ci(rest, "filename=").is_some() {
+                "filename=".len()
+            } else {
+                "encoder=".len()
+            };
+            pos += keyword_len;
+            pos = curl_form_skip_blanks(text, pos);
+            let word = curl_form_word(text, pos, endchar);
+            pos = word.end;
+            continue;
+        }
+        if curl_form_prefix_ci(rest, "type=").is_some() {
+            pos += "type=".len();
+            pos = curl_form_skip_blanks(text, pos);
+            while pos < text.len() {
+                let ch = text[pos..].chars().next().unwrap();
+                if ch.is_ascii() && "()<>@,;:\\\"[]?=\r\n ".contains(ch) {
+                    break;
+                }
+                pos += ch.len_utf8();
+            }
+            continue;
+        }
+        let word = curl_form_word(text, pos, endchar);
+        pos = word.end;
     }
 }
 
 /// Parse one comma-separated multipart file together with its per-file
 /// semicolon attributes (for example `@first.txt;type=text/plain`).
-fn push_curl_form_entry_reads(entry: &str, reads: &mut Vec<String>) {
-    let mut parts = curl_form_split_top_level(entry, ';').into_iter();
-    let Some(primary) = parts.next() else {
-        return;
-    };
-    let path = curl_form_unquote(primary.trim());
+fn push_curl_form_entry_reads(
+    text: &str,
+    start: usize,
+    endchar: Option<char>,
+    reads: &mut Vec<String>,
+) -> (usize, Option<char>) {
+    let start = curl_form_skip_blanks(text, start);
+    let word = curl_form_word(text, start, endchar);
+    let pos = word.end;
+    let path = curl_form_trim_unquoted(word.value, word.quoted);
     push_curl_read_path(reads, path.as_ref());
-    for attribute in parts {
-        push_curl_form_attribute_reads(attribute, reads);
-    }
+    push_curl_form_attributes(text, pos, endchar, reads)
 }
 
 fn push_curl_form_reads(value: &str, reads: &mut Vec<String>) {
@@ -773,15 +936,20 @@ fn push_curl_form_reads(value: &str, reads: &mut Vec<String>) {
         return;
     };
     if let Some(rest) = content.strip_prefix('@') {
-        for entry in curl_form_split_top_level(rest, ',') {
-            push_curl_form_entry_reads(entry, reads);
+        let mut pos = 0usize;
+        loop {
+            let (end, delimiter) = push_curl_form_entry_reads(rest, pos, Some(','), reads);
+            if delimiter != Some(',') {
+                break;
+            }
+            pos = end + 1;
         }
     } else if let Some(rest) = content.strip_prefix('<') {
-        push_curl_form_entry_reads(rest, reads);
+        push_curl_form_entry_reads(rest, 0, None, reads);
     } else {
-        for attribute in curl_form_split_top_level(content, ';').into_iter().skip(1) {
-            push_curl_form_attribute_reads(attribute, reads);
-        }
+        let start = curl_form_skip_blanks(content, 0);
+        let primary = curl_form_word(content, start, None);
+        push_curl_form_attributes(content, primary.end, None, reads);
     }
 }
 
@@ -794,25 +962,75 @@ fn curl_form_unresolved_may_read(value: &str) -> bool {
     let Some((_, content)) = value.split_once('=') else {
         return true;
     };
-    let parts = curl_form_split_top_level(content, ';');
-    let Some(first) = parts.first() else {
-        return true;
-    };
+    let start = curl_form_skip_blanks(content, 0);
+    if start >= content.len() {
+        return false;
+    }
+    let first = &content[start..];
     if first.starts_with('@') || first.starts_with('<') || first.starts_with("{{") {
         return true;
     }
-    for attribute in parts.iter().skip(1) {
-        let Some((name, raw_value)) = attribute.split_once('=') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case("headers") {
-            continue;
+    let primary = curl_form_word(content, start, None);
+    let mut pos = primary.end;
+    loop {
+        if !content[pos..].starts_with(';') {
+            return false;
         }
-        if curl_form_header_unresolved_may_read(raw_value) {
+        pos += 1;
+        pos = curl_form_skip_blanks(content, pos);
+        if pos >= content.len() {
+            return false;
+        }
+        let rest = &content[pos..];
+        let name_end = rest.find(['=', ';']).unwrap_or(rest.len());
+        if rest[..name_end].contains("{{") {
+            // An unresolved attribute position may expand into a `headers=@file`
+            // attribute even when the current text has no `=`.
             return true;
         }
+        if curl_form_prefix_ci(rest, "headers=").is_some() {
+            let after = &rest["headers=".len()..];
+            if curl_form_header_unresolved_may_read(after) {
+                return true;
+            }
+            let mut p = pos + "headers=".len();
+            let after_raw = &content[p..];
+            if after_raw.starts_with('@') || after_raw.starts_with('<') {
+                p += 1;
+            }
+            p = curl_form_skip_blanks(content, p);
+            let word = curl_form_word(content, p, None);
+            pos = word.end;
+            continue;
+        }
+        if curl_form_prefix_ci(rest, "filename=").is_some()
+            || curl_form_prefix_ci(rest, "encoder=").is_some()
+        {
+            let keyword_len = if curl_form_prefix_ci(rest, "filename=").is_some() {
+                "filename=".len()
+            } else {
+                "encoder=".len()
+            };
+            let p = curl_form_skip_blanks(content, pos + keyword_len);
+            let word = curl_form_word(content, p, None);
+            pos = word.end;
+            continue;
+        }
+        if curl_form_prefix_ci(rest, "type=").is_some() {
+            let mut p = curl_form_skip_blanks(content, pos + "type=".len());
+            while p < content.len() {
+                let ch = content[p..].chars().next().unwrap();
+                if ch.is_ascii() && "()<>@,;:\\\"[]?=\r\n ".contains(ch) {
+                    break;
+                }
+                p += ch.len_utf8();
+            }
+            pos = p;
+            continue;
+        }
+        let word = curl_form_word(content, pos, None);
+        pos = word.end;
     }
-    false
 }
 
 fn curl_unresolved_could_start_with_at(value: &str) -> bool {
@@ -4798,6 +5016,23 @@ mod tests {
     }
 
     #[test]
+    fn curl_transformed_recovery_scans_of_large_bindings_are_bounded() {
+        let mut variables = CurlVariables::default();
+        let value = "a".repeat(CURL_VARIABLE_MAX_VALUE_BYTES);
+        variables.observe(&format!("big={value}"), false);
+        let mut saw_conservative_read = false;
+        for _ in 0..(CURL_EXPANSION_MAX_WORK_BYTES / CURL_VARIABLE_MAX_VALUE_BYTES + 2) {
+            if let Some(path) = variables.file_source("{{big:trim,trim}}", true) {
+                assert_eq!(path, ".");
+                saw_conservative_read = true;
+                break;
+            }
+        }
+        assert!(saw_conservative_read);
+        assert!(variables.work.get() <= CURL_EXPANSION_MAX_WORK_BYTES);
+    }
+
+    #[test]
     fn curl_output_dir_joined_targets_are_bounded() {
         let dir = "d".repeat(16 * 1024);
         let mut raw = args(&["--output-dir", dir.as_str()]);
@@ -6671,6 +6906,15 @@ mod tests {
                 &["--expand-form", "submit=OK;headers=@{{missing}}"][..],
                 vec![".".to_string()],
             ),
+            (
+                &[
+                    "--variable",
+                    "attr=headers=@headers.txt",
+                    "--expand-form",
+                    "submit=OK;{{attr:trim,trim}}",
+                ][..],
+                vec![".".to_string()],
+            ),
         ] {
             assert_eq!(curl_input_read_paths(&args(items)), expected, "{items:?}");
         }
@@ -6783,6 +7027,26 @@ mod tests {
                 &["headers.txt"][..],
             ),
             (
+                &["--form", "submit=OK;headers=@-"][..],
+                &["-"][..],
+            ),
+            (
+                &["--form", "submit=OK;headers=<-"][..],
+                &["-"][..],
+            ),
+            (
+                &["-F", "field=OK\\;headers=@headers.txt"][..],
+                &["headers.txt"][..],
+            ),
+            (
+                &["--form", "field=\"a;b\";headers=@headers.txt"][..],
+                &["headers.txt"][..],
+            ),
+            (
+                &["--form", "files=@\"a\\;b.txt\""][..],
+                &["a\\;b.txt"][..],
+            ),
+            (
                 &[
                     "-F",
                     "field=@report.txt;filename=other.txt;type=text/plain;headers=@headers.txt;headers=<extra.txt",
@@ -6823,8 +7087,8 @@ mod tests {
         for items in [
             &["--form-string", "submit=OK;headers=@headers.txt"][..],
             &["--expand-form-string", "files=@first.txt,second.txt"][..],
-            &["--form", "submit=OK;headers=@-"][..],
-            &["--form", "submit=OK;headers=<-"][..],
+            &["-F", "field=\"OK;headers=@headers.txt\""][..],
+            &["-F", "field=\"OK\\;headers=@headers.txt\""][..],
             &["--form", "submit=OK;headers=<"][..],
             &["--form", "submit=OK;headers=@"][..],
             &["--form", "submit=OK;headers=\"<headers.txt\""][..],
@@ -6937,6 +7201,24 @@ mod tests {
             ),
             (
                 &["--variable", "%BODY", "--expand-variable", "{{BODY}}"][..],
+                &["."][..],
+            ),
+            (
+                &[
+                    "--variable",
+                    "prefix=body@",
+                    "--expand-variable",
+                    "{{prefix:trim,trim}}report.txt",
+                ][..],
+                &["."][..],
+            ),
+            (
+                &[
+                    "--variable",
+                    "spec=YUBi",
+                    "--expand-variable",
+                    "{{spec:64dec}}",
+                ][..],
                 &["."][..],
             ),
         ] {
