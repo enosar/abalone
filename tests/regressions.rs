@@ -2984,3 +2984,197 @@ fn review12_round5_fix_rows() {
     assert!(ports.contains(&2222));
     assert!(!ports.contains(&22));
 }
+
+#[test]
+fn review13_round6_fix_rows() {
+    // Continued negation, multi-digit FD, and braced hexadecimal ANSI-C escapes.
+    let negation = lower("!\\\n touch marker\n", ShellDialect::Sh);
+    assert!(negation
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+    let multi_fd = lower("12\\\n>log touch marker\n", ShellDialect::Sh);
+    assert!(multi_fd
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let no_exec_engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    let hex_find = r#"find . $'-\x{65}xec' echo {} \;"#;
+    let lowered = lower(hex_find, ShellDialect::Sh);
+    assert!(lowered
+        .intents
+        .iter()
+        .any(|intent| intent.primary_intent_name() == "arbitrary_exec"));
+    assert!(
+        !no_exec_engine
+            .check(hex_find, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    // OpenSSL s_client PSK filtering/network endpoints and passwd `--`.
+    let marker = ["MARK", "ER"].concat();
+    let engine = Abalone::from_cedar_policy("permit(principal, action, resource);").unwrap();
+    let client_script =
+        format!("openssl s_client -connect host.example:443 -psk {marker} -in input.pem");
+    let client = lower(&client_script, ShellDialect::Sh);
+    let cmd = &client.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(!paths.contains(&marker), "{paths:?}");
+    let actions = cmd.describe_actions().join(" ");
+    assert!(!actions.contains(&marker), "{actions}");
+    assert!(cmd
+        .intents
+        .iter()
+        .all(|intent| !format!("{intent:?}").contains(&marker)));
+    assert!(cmd.has_network_effect());
+    assert!(cmd.network_domains().contains(&"host.example".to_string()));
+    assert!(cmd.affected_ports().contains(&443));
+    assert!(cmd.affected_paths().contains(&"input.pem".to_string()));
+    let eval = engine.evaluate(&client_script, ShellDialect::Sh).unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains(&marker), "{all_actions}");
+
+    let passwd_script = format!("openssl passwd -6 -- -in={marker}");
+    let passwd = lower(&passwd_script, ShellDialect::Sh);
+    let cmd = &passwd.intents[0];
+    assert!(!cmd.affected_paths().contains(&marker));
+    assert!(!cmd.describe_actions().join(" ").contains(&marker));
+    let eval = engine.evaluate(&passwd_script, ShellDialect::Sh).unwrap();
+    assert!(!eval.all_actions.join(" ").contains(&marker));
+
+    // SSH -B arity keeps real destination; HTTPie Boolean/method/output semantics.
+    for script in ["ssh -B eth0 blocked.example", "ssh -Beth0 blocked.example"] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let domains = lowered.intents[0].network_domains();
+        assert!(
+            domains.contains(&"blocked.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            !domains.contains(&"eth0".to_string()),
+            "{script}: {domains:?}"
+        );
+    }
+    for option in [
+        "-H", "--header", "-u", "--user", "-b", "--body", "-f", "--form", "-d",
+    ] {
+        let script = format!("http {option} https://blocked.example:8443/report");
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_domains()
+                .contains(&"blocked.example".to_string()),
+            "{script}: {:?}",
+            cmd.network_domains()
+        );
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+    }
+    let http_method = lower("http GET https://files.example/report", ShellDialect::Sh);
+    let cmd = &http_method.intents[0];
+    assert_eq!(cmd.network_domains(), vec!["files.example".to_string()]);
+    assert!(!cmd.affected_ports().contains(&80));
+    assert!(cmd.affected_ports().contains(&443));
+    let http_output = lower("http -o report https://allowed.example/", ShellDialect::Sh);
+    let cmd = &http_output.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"report".to_string()));
+    assert_eq!(cmd.network_domains(), vec!["allowed.example".to_string()]);
+
+    // Curl additional arity, proto-default, and mixed DNS resolver defaults.
+    for script in [
+        "curl -O --trace-config ids https://files.example/report",
+        "curl -O --tls13-ciphers TLS_AES_128_GCM_SHA256 https://files.example/report",
+        "curl -O --proxy-ciphers TLS_AES_128_GCM_SHA256 --proxy http://proxy.example:8080 https://files.example/report",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(paths.contains(&"report".to_string()), "{script}: {paths:?}");
+        let domains = cmd.network_domains();
+        assert!(domains.contains(&"files.example".to_string()), "{script}: {domains:?}");
+        assert!(!domains.contains(&"ids".to_string()), "{script}: {domains:?}");
+        assert!(
+            !domains.contains(&"TLS_AES_128_GCM_SHA256".to_string()),
+            "{script}: {domains:?}"
+        );
+    }
+    let proto_default = lower(
+        "curl --proto-default https files.example/report",
+        ShellDialect::Sh,
+    );
+    let ports = proto_default.intents[0].affected_ports();
+    assert!(ports.contains(&443), "{ports:?}");
+    assert!(!ports.contains(&80), "{ports:?}");
+    let dns_mixed = lower(
+        "curl --dns-servers 192.0.2.53,192.0.2.54:5353 https://allowed.example/",
+        ShellDialect::Sh,
+    );
+    let ports = dns_mixed.intents[0].affected_ports();
+    assert!(ports.contains(&53), "{ports:?}");
+    assert!(ports.contains(&5353), "{ports:?}");
+    assert!(dns_mixed.intents[0]
+        .network_ip_addresses()
+        .contains(&"192.0.2.53".to_string()));
+
+    // Wget abbreviated credential option stays out of endpoints/actions.
+    let wget_secret = "placeholder-secret";
+    let wget_abbrev_script = format!("wget --passw {wget_secret} https://files.example/report");
+    let wget_abbrev = lower(&wget_abbrev_script, ShellDialect::Sh);
+    let cmd = &wget_abbrev.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"files.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        !domains.iter().any(|domain| domain.contains(wget_secret)),
+        "{domains:?}"
+    );
+    assert!(!cmd.affected_paths().contains(&wget_secret.to_string()));
+    assert!(!cmd.describe_actions().join(" ").contains(wget_secret));
+    let wget_output = lower(
+        "wget --output-doc=/tmp/result https://files.example/report",
+        ShellDialect::Sh,
+    );
+    assert!(wget_output.intents[0]
+        .affected_paths()
+        .contains(&"/tmp/result".to_string()));
+
+    // Git userless SCP implicit clone destinations.
+    for (script, expected) in [
+        ("git clone host.example:project.git", "project"),
+        ("git clone --bare host.example:project.git", "project.git"),
+        ("git clone --mirror host.example:project.git", "project.git"),
+        ("git clone --bare host.example:project.git work", "work"),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&expected.to_string()), "{script}: {paths:?}");
+    }
+
+    // Docker TCP daemon default port.
+    let docker_tcp = lower(
+        "docker -H tcp://daemon.example run -p 8080:80 nginx",
+        ShellDialect::Sh,
+    );
+    let cmd = &docker_tcp.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"daemon.example".to_string()));
+    assert!(cmd.affected_ports().contains(&2375));
+    assert!(cmd.affected_ports().contains(&80));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+}

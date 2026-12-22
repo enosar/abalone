@@ -1017,7 +1017,8 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 ));
             }
             b'!' => {
-                if matches!(bytes.get(i + 1), None | Some(b' ' | b'\t' | b'\n' | b';')) {
+                let look = skip_line_continuations(input, i + 1);
+                if matches!(bytes.get(look), None | Some(b' ' | b'\t' | b'\n' | b';')) {
                     tokens.push(Token::Bang);
                     i += 1;
                 } else {
@@ -1044,14 +1045,25 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     i = queue_heredoc(input, i, kind, dialect, &mut tokens, &mut pending_heredocs)?;
                 }
             }
-            b'0'..=b'9' if is_fd_redirect(input, i) => {
-                let fd = (b - b'0') as u32;
-                let operator = skip_line_continuations(input, i + 1);
-                let (kind, next_i) = read_redirect_op(input, operator, dialect)?;
-                tokens.push(Token::Redirect { fd: Some(fd), kind });
-                i = next_i;
-                if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
-                    i = queue_heredoc(input, i, kind, dialect, &mut tokens, &mut pending_heredocs)?;
+            b'0'..=b'9' => {
+                if let Some((fd, operator)) = parse_fd_redirect(input, i)? {
+                    let (kind, next_i) = read_redirect_op(input, operator, dialect)?;
+                    tokens.push(Token::Redirect { fd: Some(fd), kind });
+                    i = next_i;
+                    if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
+                        i = queue_heredoc(
+                            input,
+                            i,
+                            kind,
+                            dialect,
+                            &mut tokens,
+                            &mut pending_heredocs,
+                        )?;
+                    }
+                } else {
+                    let (word, next_i) = read_word(input, i, dialect, false)?;
+                    tokens.push(Token::Word(word));
+                    i = next_i;
                 }
             }
             _ => {
@@ -1554,16 +1566,51 @@ fn read_extended_test(
     Err(ParseError::new("unterminated `[[ ... ]]`", None))
 }
 
-// Return true if `bytes[i]` is a single-digit file descriptor prefix for a redirect.
-fn is_fd_redirect(input: &str, i: usize) -> bool {
+// Parse a numeric file-descriptor prefix at `i` followed by a redirect
+// operator. Digits are contiguous apart from backslash-newline continuations,
+// must fit in a `u32`, and must start at a command or token boundary.
+fn parse_fd_redirect(input: &str, i: usize) -> Result<Option<(u32, usize)>, ParseError> {
     let bytes = input.as_bytes();
-    let operator = skip_line_continuations(input, i + 1);
-    matches!(bytes.get(operator), Some(b'<' | b'>'))
-        && (i == 0
-            || matches!(
-                bytes[i - 1],
-                b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'('
-            ))
+    if !(i == 0
+        || matches!(
+            bytes[i - 1],
+            b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'('
+        ))
+    {
+        return Ok(None);
+    }
+
+    let mut j = i;
+    let mut fd = 0u32;
+    let mut overflow = false;
+    while let Some(byte) = bytes.get(j) {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        charge_parse_work(1)?;
+        if let Some(next) = fd
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(u32::from(byte - b'0')))
+        {
+            fd = next;
+        } else {
+            overflow = true;
+        }
+        j += 1;
+        let continued = skip_line_continuations(input, j);
+        if continued != j {
+            charge_parse_work(continued - j)?;
+            j = continued;
+        }
+    }
+
+    if !matches!(bytes.get(j), Some(b'<' | b'>')) {
+        return Ok(None);
+    }
+    if overflow {
+        return Err(ParseError::new("file descriptor is out of range", Some(i)));
+    }
+    Ok(Some((fd, j)))
 }
 
 // Read a redirection operator (`<`, `>`, `>>`, `<<`, `<<-`, `<<<`, `<&`, `>&`)
@@ -1853,27 +1900,61 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
             '?' => out.push('?'),
             '\n' => {}
             'x' => {
-                let mut value = 0u32;
-                let mut digits = 0;
-                while digits < 2 {
-                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
-                        break;
-                    };
-                    value = value * 16 + digit;
+                if chars.peek() == Some(&'{') {
                     chars.next();
-                    digits += 1;
-                }
-                if digits == 0 {
-                    out.push_str("\\x");
-                } else if value == 0 {
-                    break;
-                } else if value <= 0x7f {
-                    out.push(char::from_u32(value).unwrap());
+                    let mut value = 0u32;
+                    let mut digits = 0usize;
+                    while digits < 6 {
+                        let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                            break;
+                        };
+                        value = value * 16 + digit;
+                        chars.next();
+                        digits += 1;
+                    }
+                    if digits == 0 {
+                        return Err(ParseError::new(
+                            "invalid ANSI-C braced hexadecimal escape",
+                            None,
+                        ));
+                    }
+                    if chars.next() != Some('}') {
+                        return Err(ParseError::new(
+                            "invalid ANSI-C braced hexadecimal escape",
+                            None,
+                        ));
+                    }
+                    if value == 0 {
+                        break;
+                    }
+                    if let Some(ch) = char::from_u32(value) {
+                        out.push(ch);
+                    } else {
+                        return Err(ParseError::new("invalid ANSI-C Unicode escape", None));
+                    }
                 } else {
-                    return Err(ParseError::new(
-                        "non-ASCII ANSI-C byte escape is not supported",
-                        None,
-                    ));
+                    let mut value = 0u32;
+                    let mut digits = 0;
+                    while digits < 2 {
+                        let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                            break;
+                        };
+                        value = value * 16 + digit;
+                        chars.next();
+                        digits += 1;
+                    }
+                    if digits == 0 {
+                        out.push_str("\\x");
+                    } else if value == 0 {
+                        break;
+                    } else if value <= 0x7f {
+                        out.push(char::from_u32(value).unwrap());
+                    } else {
+                        return Err(ParseError::new(
+                            "non-ASCII ANSI-C byte escape is not supported",
+                            None,
+                        ));
+                    }
                 }
             }
             'u' | 'U' => {
@@ -3314,5 +3395,193 @@ mod tests {
         let command = first_command(&program);
         assert_eq!(command.args[0].display_text(), "2");
         assert!(command.redirects.is_empty());
+    }
+
+    #[test]
+    fn continued_pipeline_negation_skips_logical_whitespace() {
+        for script in ["!\\\n touch marker\n", "!\\\n\\\n touch marker\n"] {
+            let program =
+                parse_script(script, ShellDialect::Bash).expect("continued negation should parse");
+            let IrStatement::List(list) = &program.statements[0] else {
+                panic!("expected a command list");
+            };
+            assert!(list.first.negated, "{script:?}");
+            assert_eq!(
+                collect_commands(&program),
+                vec![vec!["touch".to_string(), "marker".to_string()]],
+                "{script:?}"
+            );
+        }
+
+        // Normal spaced negation remains a reserved word.
+        let program =
+            parse_script("! echo hi\n", ShellDialect::Bash).expect("negation should parse");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        assert!(list.first.negated);
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["echo".to_string(), "hi".to_string()]]
+        );
+
+        // Without separating whitespace, `!echo` is an ordinary program word.
+        let program = parse_script("!echo hi\n", ShellDialect::Bash).expect("word should parse");
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        assert!(!list.first.negated);
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["!echo".to_string(), "hi".to_string()]]
+        );
+    }
+
+    #[test]
+    fn multi_digit_numeric_fd_redirects_parse_complete_descriptor() {
+        let program = parse_script("12\\\n>log touch marker\n", ShellDialect::Bash)
+            .expect("continued multi-digit fd redirect should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.fd, Some(12));
+        assert_eq!(redirect.kind, RedirectKind::StdoutTruncate);
+        assert_eq!(redirect.target.display_text(), "log");
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["touch".to_string(), "marker".to_string()]]
+        );
+
+        let cases = [
+            ("12>log touch marker\n", RedirectKind::StdoutTruncate, "log"),
+            ("12>>log touch marker\n", RedirectKind::StdoutAppend, "log"),
+            ("12<in touch marker\n", RedirectKind::Stdin, "in"),
+            (
+                "1\\\n2>log touch marker\n",
+                RedirectKind::StdoutTruncate,
+                "log",
+            ),
+            (
+                "12\\\n>>log touch marker\n",
+                RedirectKind::StdoutAppend,
+                "log",
+            ),
+            ("12\\\n<in touch marker\n", RedirectKind::Stdin, "in"),
+        ];
+        for (script, kind, target) in cases {
+            let program =
+                parse_script(script, ShellDialect::Bash).expect("fd redirect should parse");
+            let redirect = first_redirect_of(&program);
+            assert_eq!(redirect.fd, Some(12), "{script:?}");
+            assert_eq!(redirect.kind, kind, "{script:?}");
+            assert_eq!(redirect.target.display_text(), target, "{script:?}");
+            assert_eq!(
+                collect_commands(&program),
+                vec![vec!["touch".to_string(), "marker".to_string()]],
+                "{script:?}"
+            );
+        }
+
+        let script = "cat 12<<EOF\nhi\nEOF\ntouch marker\n";
+        let program =
+            parse_script(script, ShellDialect::Bash).expect("multi-digit fd heredoc should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.fd, Some(12));
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
+
+        let script = "cat 12\\\n<<-EOF\n\thi\n\tEOF\ntouch marker\n";
+        let program = parse_script(script, ShellDialect::Bash)
+            .expect("continued multi-digit fd strip heredoc should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.fd, Some(12));
+        assert_eq!(redirect.kind, RedirectKind::HereDocStrip);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
+
+        // Bare digit arguments stay ordinary words, and a preceding non-boundary
+        // character keeps digits inside the word rather than forming an fd.
+        let program =
+            parse_script("echo 12\n", ShellDialect::Bash).expect("argument digits should parse");
+        let command = first_command(&program);
+        assert_eq!(command.args[0].display_text(), "12");
+        assert!(command.redirects.is_empty());
+
+        let program = parse_script("echo foo12>log\n", ShellDialect::Bash)
+            .expect("word with trailing digits should parse");
+        let command = first_command(&program);
+        assert_eq!(command.args[0].display_text(), "foo12");
+        assert_eq!(command.redirects.len(), 1);
+        assert_eq!(command.redirects[0].fd, None);
+        assert_eq!(command.redirects[0].target.display_text(), "log");
+
+        // Descriptors that overflow u32 are rejected instead of truncating.
+        for script in ["echo 4294967296>log\n", "echo 99999999999999999999>>log\n"] {
+            assert!(
+                parse_script(script, ShellDialect::Bash).is_err(),
+                "{script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ansi_c_braced_hex_escape_decodes() {
+        for script in ["find . $'-\\x{65}xec'\n", "find . $'-\\x65xec'\n"] {
+            let program =
+                parse_script(script, ShellDialect::Bash).expect("ANSI-C quote should parse");
+            let command = first_command(&program);
+            assert_eq!(command.args[0].display_text(), ".", "{script:?}");
+            assert_eq!(
+                command.args[1].parts,
+                vec![IrWordPart::AnsiCQuoted("-exec".to_string())],
+                "{script:?}"
+            );
+            assert_eq!(command.args[1].display_text(), "-exec", "{script:?}");
+        }
+
+        // Single-digit, Unicode scalar, and NUL-truncation behavior.
+        let program = parse_script("echo $'\\x{9}\\x{263A}\\x{01F600}'\n", ShellDialect::Bash)
+            .expect("braced Unicode hex escapes should parse");
+        let command = first_command(&program);
+        assert_eq!(
+            command.args[0].parts,
+            vec![IrWordPart::AnsiCQuoted("\t☺😀".to_string())]
+        );
+
+        let program = parse_script("echo $'a\\x{0}b'\n", ShellDialect::Bash)
+            .expect("braced NUL escape should parse");
+        let command = first_command(&program);
+        assert_eq!(
+            command.args[0].parts,
+            vec![IrWordPart::AnsiCQuoted("a".to_string())]
+        );
+
+        // Invalid braced escapes and non-scalar values are rejected.
+        for script in [
+            "echo $'\\x{}'\n",
+            "echo $'\\x{zz}'\n",
+            "echo $'\\x{65'\n",
+            "echo $'\\x{1234567}'\n",
+            "echo $'\\x{D800}'\n",
+            "echo $'\\x{110000}'\n",
+        ] {
+            assert!(
+                parse_script(script, ShellDialect::Bash).is_err(),
+                "{script:?}"
+            );
+        }
     }
 }

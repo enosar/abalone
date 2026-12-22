@@ -38,6 +38,7 @@ pub(super) fn looks_remote_target(arg: &str) -> bool {
     crate::network::has_url_scheme(arg)
         || arg.starts_with("git@")
         || (arg.contains('@') && arg.contains(':'))
+        || crate::network::split_scp_remote(arg).is_some()
 }
 
 pub(super) fn git_output_targets(args: &[String]) -> Vec<String> {
@@ -190,14 +191,8 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
         let no_query = remote.split(['?', '#']).next().unwrap_or(remote);
         let path = if let Some((_, rest)) = crate::network::split_url_scheme(no_query) {
             rest.split_once('/').map(|(_, path)| path)
-        } else if let Some((authority, path)) = no_query.split_once(':') {
-            if authority.contains('@') && !path.is_empty() {
-                Some(path)
-            } else {
-                None
-            }
         } else {
-            None
+            crate::network::split_scp_remote(no_query).map(|(_, path)| path)
         }?;
         let file = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
         if file.is_empty() {
@@ -268,5 +263,40 @@ mod tests {
             ])),
             vec!["explicit-work"]
         );
+        assert_eq!(
+            git_clone_targets(&args(&["host.example:project.git"])),
+            vec!["project"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["--bare", "host.example:project.git"])),
+            vec!["project.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["--mirror", "host.example:project.git"])),
+            vec!["project.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["--bare", "host.example:project"])),
+            vec!["project.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["host.example:project.git", "custom.git"])),
+            vec!["custom.git"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&[
+                "--mirror",
+                "host.example:project.git",
+                "explicit-work"
+            ])),
+            vec!["explicit-work"]
+        );
+        assert_eq!(
+            git_clone_targets(&args(&["/tmp/local:path.git", "custom"])),
+            vec!["custom"]
+        );
+        assert!(!looks_remote_target("/tmp/local:path.git"));
+        assert!(!looks_remote_target("./host.example:path.git"));
+        assert!(looks_remote_target("host.example:project.git"));
     }
 }

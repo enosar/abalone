@@ -1,7 +1,8 @@
 //! Port extraction, listener detection, and forwarding/publish parsing.
 
 use super::options::{
-    candidate_target_args, docker_value_flags, short_option_takes_arg, value_flags_for,
+    candidate_target_args, docker_value_flags, long_option_takes_value, short_option_takes_arg,
+    value_flags_for,
 };
 use super::push_unique;
 use super::targets::{has_url_scheme, parse_host_port, parse_url_host_port};
@@ -995,7 +996,7 @@ pub(super) fn extract_ports(
             continue;
         }
         if arg.starts_with("--") {
-            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+            if long_option_takes_value(name, value_flags, arg) {
                 raw_index += 2;
             } else {
                 raw_index += 1;

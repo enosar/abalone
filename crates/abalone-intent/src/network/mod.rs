@@ -49,6 +49,45 @@ pub(crate) fn git_subcommand(raw_args: &[String]) -> Option<String> {
     None
 }
 
+/// Split a userless or user-qualified SCP-style remote (`host:path` or
+/// `user@host:path`) while leaving local filesystem paths untouched.
+pub(crate) fn split_scp_remote(raw: &str) -> Option<(&str, &str)> {
+    if raw.is_empty()
+        || has_url_scheme(raw)
+        || raw.starts_with('/')
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with("~/")
+        || raw == "."
+        || raw == ".."
+    {
+        return None;
+    }
+    let without_user = match raw.find('@') {
+        Some(at) if at > 0 => &raw[at + 1..],
+        _ => raw,
+    };
+    if let Some(rest) = without_user.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let path = rest[close + 1..].strip_prefix(':')?;
+        let host = &without_user[..close + 2];
+        if path.is_empty() || classify_host(host).is_none() {
+            return None;
+        }
+        return Some((host, path));
+    }
+    let (host, path) = without_user.split_once(':')?;
+    if host.is_empty() || path.is_empty() || host.contains('/') {
+        return None;
+    }
+    if host.len() == 1 && host.chars().all(|ch| ch.is_ascii_alphabetic()) && path.starts_with('\\')
+    {
+        return None;
+    }
+    classify_host(host)?;
+    Some((host, path))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GitOptionArity {
     Flag,
@@ -465,11 +504,20 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
 pub(crate) fn download_url_candidates(name: &str, raw_args: &[String]) -> Vec<String> {
     let value_flags = value_flags_for(name);
     let mut candidates = Vec::new();
+    let mut skip_http_method = is_http_tool(name);
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         if arg == "--" {
-            for value in &raw_args[i + 1..] {
+            let mut values = raw_args[i + 1..].iter();
+            if let Some(first) = values.next() {
+                if skip_http_method && is_http_method_token(first) {
+                    // Optional HTTP method token is not a download URL.
+                } else if is_download_operand(first) {
+                    candidates.push(first.clone());
+                }
+            }
+            for value in values {
                 if is_download_operand(value) {
                     candidates.push(value.clone());
                 }
@@ -497,7 +545,7 @@ pub(crate) fn download_url_candidates(name: &str, raw_args: &[String]) -> Vec<St
             continue;
         }
         if arg.starts_with("--") {
-            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+            if long_option_takes_value(name, value_flags, arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -525,6 +573,13 @@ pub(crate) fn download_url_candidates(name: &str, raw_args: &[String]) -> Vec<St
             }
             i += if consumes_next { 2 } else { 1 };
             continue;
+        }
+        if skip_http_method {
+            skip_http_method = false;
+            if is_http_method_token(arg) {
+                i += 1;
+                continue;
+            }
         }
         if is_download_operand(arg) {
             candidates.push(arg.clone());
@@ -627,6 +682,12 @@ pub(crate) fn analyze_network(
     let mut collector = TargetCollector::new();
     collector.ports.extend(ports);
 
+    let curl_proto_default = if name == "curl" {
+        curl_proto_default_port(raw_args)
+    } else {
+        None
+    };
+
     let is_dns = operations.contains(&NetworkOperation::Resolve);
 
     if name == "curl" {
@@ -676,7 +737,11 @@ pub(crate) fn analyze_network(
             }
         }
         for server in curl_dns_servers(raw_args) {
+            let (host, port) = parse_host_port(&server);
             collector.add_argument(&server);
+            if port.is_none() && classify_host(&host).is_some() {
+                push_unique(&mut collector.ports, 53);
+            }
         }
     }
 
@@ -693,7 +758,7 @@ pub(crate) fn analyze_network(
             let authority = &value[..end];
             let (_, port) = parse_host_port(authority);
             if port.is_none() {
-                if let Some(port) = bare_url_port(name, default_port) {
+                if let Some(port) = bare_url_port(name, default_port, curl_proto_default) {
                     push_unique(&mut collector.ports, port);
                 }
             }
@@ -756,7 +821,9 @@ pub(crate) fn analyze_network(
                     if let Some(authority) = userinfo_authority(arg) {
                         let (_, port) = parse_user_host(authority);
                         if port.is_none() {
-                            if let Some(port) = bare_url_port(name, default_port) {
+                            if let Some(port) =
+                                bare_url_port(name, default_port, curl_proto_default)
+                            {
                                 push_unique(&mut collector.ports, port);
                             }
                         }
@@ -768,7 +835,7 @@ pub(crate) fn analyze_network(
                 collector.add_target(arg);
                 collector.add_host(arg);
                 if URL_TOOLS.contains(&name) {
-                    if let Some(port) = bare_url_port(name, default_port) {
+                    if let Some(port) = bare_url_port(name, default_port, curl_proto_default) {
                         push_unique(&mut collector.ports, port);
                     }
                 }
@@ -783,19 +850,10 @@ pub(crate) fn analyze_network(
             if arg.starts_with('-') || has_url_scheme(arg) {
                 continue;
             }
-            let without_user = if has_userinfo_prefix(arg) {
-                arg.find('@')
-                    .map(|at| &arg[at + 1..])
-                    .unwrap_or(arg.as_str())
-            } else {
-                arg.as_str()
-            };
-            if let Some((host, path)) = without_user.split_once(':') {
-                if !host.is_empty() && !path.is_empty() && classify_host(host).is_some() {
-                    collector.add_target(arg);
-                    collector.add_host(host);
-                    push_unique(&mut collector.ports, 22);
-                }
+            if let Some((host, _path)) = split_scp_remote(arg) {
+                collector.add_target(arg);
+                collector.add_host(host);
+                push_unique(&mut collector.ports, 22);
             }
         }
     }
@@ -863,7 +921,7 @@ pub(crate) fn analyze_network(
                     collector.add_target(arg);
                     collector.add_host(&value);
                     if port.is_none() {
-                        if let Some(port) = bare_url_port(name, default_port) {
+                        if let Some(port) = bare_url_port(name, default_port, curl_proto_default) {
                             push_unique(&mut collector.ports, port);
                         }
                     }
@@ -2451,8 +2509,6 @@ mod tests {
                 "user:pass",
                 "-A",
                 "basic",
-                "-H",
-                "X-Test: hidden.example:9999",
                 "-o",
                 "/tmp/out",
                 "https://allowed.example:8443/report",
@@ -3002,6 +3058,434 @@ mod tests {
             .network_domains()
             .contains(&"daemon.example".to_string()));
         assert!(command.affected_ports().contains(&22), "{script}");
+        assert!(command.affected_ports().contains(&8080), "{script}");
+        assert!(command.affected_ports().contains(&80), "{script}");
+    }
+
+    #[test]
+    fn ssh_value_options_keep_destination_and_exclude_option_operands() {
+        for (raw, hidden) in [
+            (vec!["-B", "eth0", "blocked.example"], "eth0"),
+            (vec!["-qB", "eth0", "blocked.example"], "eth0"),
+            (vec!["-Beth0", "blocked.example"], "eth0"),
+            (
+                vec!["-I", "/tmp/provider.so", "blocked.example"],
+                "/tmp/provider.so",
+            ),
+            (
+                vec!["-qI", "/tmp/provider.so", "blocked.example"],
+                "/tmp/provider.so",
+            ),
+            (vec!["-O", "check", "blocked.example"], "check"),
+            (vec!["-qO", "check", "blocked.example"], "check"),
+            (vec!["-P", "tag", "blocked.example"], "tag"),
+            (vec!["-qP", "tag", "blocked.example"], "tag"),
+        ] {
+            let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
+            assert!(
+                analysis.domains.contains(&"blocked.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert_eq!(analysis.ports, vec![22], "{raw:?}");
+            assert!(
+                !analysis.domains.iter().any(|domain| domain == hidden),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                !analysis.targets.iter().any(|target| target == hidden),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+        }
+
+        for script in [
+            "ssh -B eth0 blocked.example",
+            "ssh -qB eth0 blocked.example",
+            "ssh -O check blocked.example",
+            "ssh -P tag blocked.example",
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.network_domains(),
+                vec!["blocked.example".to_string()],
+                "{script}"
+            );
+            assert_eq!(command.affected_ports(), vec![22], "{script}");
+        }
+    }
+
+    #[test]
+    fn httpie_boolean_header_and_unsorted_flags_keep_destination() {
+        let url = "https://files.example/report";
+        for name in ["http", "https", "xh"] {
+            for flag in ["-H", "--header", "-u", "--user"] {
+                let analysis = analyze_network(
+                    name,
+                    &[],
+                    &[],
+                    &args(&[flag, url]),
+                    &[NetworkOperation::Send],
+                    None,
+                );
+                assert_eq!(
+                    analysis.domains,
+                    vec!["files.example".to_string()],
+                    "{name} {flag}"
+                );
+                assert_eq!(analysis.targets, vec![url.to_string()], "{name} {flag}");
+                assert_eq!(analysis.ports, vec![443], "{name} {flag}");
+            }
+
+            let method = analyze_network(
+                name,
+                &[],
+                &[],
+                &args(&["GET", url]),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(
+                method.domains,
+                vec!["files.example".to_string()],
+                "{name} GET"
+            );
+            assert_eq!(method.targets, vec![url.to_string()], "{name} GET");
+            assert_eq!(method.ports, vec![443], "{name} GET");
+            assert!(!method
+                .targets
+                .iter()
+                .any(|target| target.eq_ignore_ascii_case("GET")));
+        }
+
+        let script = "http GET https://files.example/report";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert_eq!(
+            command.network_domains(),
+            vec!["files.example".to_string()],
+            "{script}"
+        );
+        assert_eq!(command.network_targets(), vec![url.to_string()], "{script}");
+        assert_eq!(command.affected_ports(), vec![443], "{script}");
+    }
+
+    #[test]
+    fn curl_trace_and_cipher_options_consume_values() {
+        let url = "https://files.example/report";
+        for flag in ["--trace-config", "--tls13-ciphers", "--proxy-ciphers"] {
+            let separated = args(&[flag, "blocked.example:8443", url]);
+            let inline = format!("{flag}=blocked.example:8443");
+            let inline = args(&[inline.as_str(), url]);
+            for raw in [separated, inline] {
+                let analysis =
+                    analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+                assert_eq!(
+                    analysis.domains,
+                    vec!["files.example".to_string()],
+                    "{flag}: {raw:?}"
+                );
+                assert_eq!(analysis.ports, vec![443], "{flag}: {raw:?}");
+                assert_eq!(analysis.targets, vec![url.to_string()], "{flag}: {raw:?}");
+                assert!(!analysis
+                    .targets
+                    .iter()
+                    .any(|target| target.contains("blocked.example")));
+            }
+        }
+    }
+
+    #[test]
+    fn curl_proto_default_applies_to_scheme_less_destinations() {
+        let destination = "files.example/report";
+        for (raw, expected_port) in [
+            (vec!["--proto-default", "https", destination], 443),
+            (vec!["--proto-default=https", destination], 443),
+            (vec!["-O", "--proto-default", "https", destination], 443),
+            (vec!["--proto-default", "http", destination], 80),
+            (vec!["--proto-default=ftp", destination], 21),
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(
+                analysis.domains,
+                vec!["files.example".to_string()],
+                "{raw:?}"
+            );
+            assert_eq!(analysis.ports, vec![expected_port], "{raw:?}");
+            assert_eq!(analysis.targets, vec![destination.to_string()], "{raw:?}");
+        }
+
+        let explicit = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&["--proto-default", "https", "files.example:8443/report"]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(explicit.ports, vec![8443]);
+        assert_eq!(explicit.domains, vec!["files.example".to_string()]);
+
+        let script = "curl -O --proto-default https files.example/report";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert_eq!(
+            command.network_domains(),
+            vec!["files.example".to_string()],
+            "{script}"
+        );
+        assert_eq!(command.affected_ports(), vec![443], "{script}");
+        assert!(
+            command.affected_paths().contains(&"report".to_string()),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn curl_dns_servers_default_to_port_53_without_overriding_explicit_ports() {
+        for raw in [
+            vec![
+                "--dns-servers",
+                "192.0.2.53,192.0.2.54:5353",
+                "https://files.example/report",
+            ],
+            vec![
+                "--dns-servers=192.0.2.53,192.0.2.54:5353",
+                "https://files.example/report",
+            ],
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert!(
+                analysis.ports.contains(&53),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&5353),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                !analysis.ports.contains(&80),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(analysis.targets.contains(&"192.0.2.53".to_string()));
+            assert!(analysis.targets.contains(&"192.0.2.54:5353".to_string()));
+        }
+
+        let v6 = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--dns-servers",
+                "[2001:db8::53]",
+                "https://files.example/report",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(v6.ip_addresses.contains(&"2001:db8::53".to_string()));
+        assert!(v6.ports.contains(&53), "{:?}", v6.ports);
+        assert!(v6.ports.contains(&443));
+
+        let explicit_only = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--dns-servers",
+                "192.0.2.54:5353",
+                "https://files.example/report",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(explicit_only.ports.contains(&5353));
+        assert!(!explicit_only.ports.contains(&53));
+        assert!(!explicit_only.ports.contains(&80));
+    }
+
+    #[test]
+    fn wget_abbreviated_value_options_consume_operands() {
+        let url = "https://files.example/report";
+        for raw in [
+            vec!["--passw", "secret", url],
+            vec!["--passw=secret", url],
+            vec!["--password", "secret", url],
+        ] {
+            let analysis = analyze_network(
+                "wget",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(
+                analysis.domains,
+                vec!["files.example".to_string()],
+                "{raw:?}"
+            );
+            assert_eq!(analysis.targets, vec![url.to_string()], "{raw:?}");
+            assert_eq!(analysis.ports, vec![443], "{raw:?}");
+            assert!(!analysis
+                .targets
+                .iter()
+                .any(|target| target.contains("secret")));
+            assert!(!analysis
+                .domains
+                .iter()
+                .any(|domain| domain.contains("secret")));
+        }
+
+        let script = "wget --passw secret https://files.example/report";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert_eq!(
+            command.network_domains(),
+            vec!["files.example".to_string()],
+            "{script}"
+        );
+        assert_eq!(command.network_targets(), vec![url.to_string()], "{script}");
+        assert!(command.affected_ports().contains(&443), "{script}");
+        assert!(!command.affected_ports().contains(&80), "{script}");
+        let actions = command.describe_actions().join(" ");
+        assert!(!actions.contains("secret"), "{script}: {actions}");
+        let paths = command.affected_paths();
+        assert!(paths.contains(&"report".to_string()), "{script}: {paths:?}");
+        assert!(
+            !paths.iter().any(|path| path.contains("secret")),
+            "{script}: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn docker_tcp_daemon_defaults_to_2375_with_explicit_override() {
+        for raw in [
+            vec![
+                "-H",
+                "tcp://daemon.example",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+            vec!["-Htcp://daemon.example", "run", "-p", "8080:80", "nginx"],
+            vec![
+                "--host",
+                "tcp://daemon.example",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+            vec![
+                "--host=tcp://daemon.example",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+        ] {
+            let analysis = analyze_network(
+                "docker",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Listen],
+                None,
+            );
+            assert_eq!(analysis.bind_ports, vec![8080], "{raw:?}");
+            assert!(
+                analysis.ports.contains(&80),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&2375),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                !analysis.ports.contains(&8080),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert_eq!(
+                analysis.domains,
+                vec!["daemon.example".to_string()],
+                "{raw:?}"
+            );
+            assert!(analysis
+                .targets
+                .contains(&"tcp://daemon.example".to_string()));
+            assert!(analysis.listen);
+        }
+
+        let explicit = analyze_network(
+            "docker",
+            &[],
+            &[],
+            &args(&[
+                "-H",
+                "tcp://daemon.example:1234",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ]),
+            &[NetworkOperation::Listen],
+            None,
+        );
+        assert_eq!(explicit.bind_ports, vec![8080]);
+        assert!(explicit.ports.contains(&80));
+        assert!(explicit.ports.contains(&1234));
+        assert!(!explicit.ports.contains(&2375));
+        assert!(!explicit.ports.contains(&8080));
+        assert_eq!(explicit.domains, vec!["daemon.example".to_string()]);
+
+        let script = "docker -H tcp://daemon.example run -p 8080:80 nginx";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert_eq!(
+            command.network_domains(),
+            vec!["daemon.example".to_string()],
+            "{script}"
+        );
+        assert!(command.affected_ports().contains(&2375), "{script}");
         assert!(command.affected_ports().contains(&8080), "{script}");
         assert!(command.affected_ports().contains(&80), "{script}");
     }

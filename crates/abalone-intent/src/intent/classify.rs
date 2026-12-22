@@ -395,6 +395,11 @@ pub(super) fn classify_intents(
             push_unique(&mut network_operations, operation);
         }
     }
+    let openssl_s_client = name == "openssl" && openssl_subcommand(raw_args) == Some("s_client");
+    if openssl_s_client {
+        push_unique(&mut network_operations, NetworkOperation::Send);
+        push_unique(&mut network_operations, NetworkOperation::Receive);
+    }
     let analysis = analyze_network(
         name,
         flags,
@@ -502,6 +507,13 @@ pub(super) fn classify_intents(
                 push_unique(&mut intents, IntentKind::ExternalCommand);
             }
         }
+    }
+
+    if openssl_s_client {
+        intents.extend(network_intents_for_catalog(
+            &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive],
+            &analysis,
+        ));
     }
 
     if intents.is_empty() {
@@ -1150,10 +1162,21 @@ fn openssl_macopt_value_is_secret(value: &str) -> bool {
 fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     let subcommand = openssl_subcommand(raw_args);
     let subcommand_index = openssl_subcommand_index(raw_args);
+    let passwd = subcommand == Some("passwd");
+    let mut passwd_passwords_only = false;
     let mut filtered = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
+        if passwd_passwords_only {
+            i += 1;
+            continue;
+        }
+        if passwd && arg == "--" && subcommand_index.is_some_and(|index| i > index) {
+            passwd_passwords_only = true;
+            i += 1;
+            continue;
+        }
         if let Some(kdfopt) = openssl_kdfopt(arg) {
             match kdfopt {
                 OpenSslKdfOpt::Inline(value) => {
@@ -1246,9 +1269,13 @@ fn strip_openssl_sensitive_operands(raw_args: &[String]) -> Vec<String> {
         // positional operands after options, so only the subcommand token and
         // recognized option values (such as `-in file`) are preserved.
         if !arg.starts_with('-') || arg == "-" {
-            let preserve =
-                subcommand != Some("passwd") || subcommand_index.is_some_and(|index| i <= index);
-            if preserve {
+            if passwd {
+                if subcommand_index.is_some_and(|index| i <= index) {
+                    filtered.push(arg.clone());
+                } else {
+                    passwd_passwords_only = true;
+                }
+            } else {
                 filtered.push(arg.clone());
             }
         }
@@ -1295,7 +1322,7 @@ fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
     };
     if matches!(
         flag,
-        "passin" | "passout" | "pass" | "password" | "k" | "K" | "hmac"
+        "passin" | "passout" | "pass" | "password" | "k" | "K" | "hmac" | "psk"
     ) {
         return Some(if has_equals {
             OpenSslSensitiveOperand::Inline
@@ -1306,7 +1333,7 @@ fn openssl_sensitive_operand(arg: &str) -> Option<OpenSslSensitiveOperand> {
     if has_equals {
         return None;
     }
-    if ["passin", "passout", "pass", "password", "hmac"]
+    if ["passin", "passout", "pass", "password", "hmac", "psk"]
         .iter()
         .any(|prefix| flag.starts_with(prefix) && flag.len() > prefix.len())
     {
@@ -2607,6 +2634,280 @@ mod tests {
             "origin",
             "https://blocked.example/repo.git",
         ])));
+    }
+
+    #[test]
+    fn strip_sensitive_operands_filters_openssl_psk_options() {
+        for raw in [
+            &[
+                "s_client",
+                "-connect",
+                "host.example:443",
+                "-psk",
+                "MARKER",
+                "-in",
+                "input.pem",
+            ][..],
+            &[
+                "s_client",
+                "-connect",
+                "host.example:443",
+                "--psk",
+                "MARKER",
+                "-in",
+                "input.pem",
+            ][..],
+            &[
+                "s_client",
+                "-connect",
+                "host.example:443",
+                "-psk=MARKER",
+                "-in",
+                "input.pem",
+            ][..],
+            &[
+                "s_client",
+                "-connect",
+                "host.example:443",
+                "--psk=MARKER",
+                "-in",
+                "input.pem",
+            ][..],
+            &[
+                "s_client",
+                "-connect",
+                "host.example:443",
+                "-pskMARKER",
+                "-in",
+                "input.pem",
+            ][..],
+            &[
+                "s_client",
+                "-connect",
+                "host.example:443",
+                "--pskMARKER",
+                "-in",
+                "input.pem",
+            ][..],
+        ] {
+            let filtered = strip_sensitive_operands("openssl", &args(raw), &args(&[]));
+            assert_eq!(
+                filtered,
+                args(&["s_client", "host.example:443", "input.pem"]),
+                "unexpected filtered operands for {raw:?}"
+            );
+            assert!(filtered.iter().all(|arg| !arg.contains("MARKER")));
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_connect_emits_network_intents_without_psk_leak() {
+        for (script, expected_file) in [
+            ("openssl s_client -connect host.example:443", None),
+            (
+                "openssl s_client -connect host.example:443 -psk MARKER",
+                None,
+            ),
+            (
+                "openssl s_client -connect host.example:443 --psk MARKER",
+                None,
+            ),
+            (
+                "openssl s_client -connect host.example:443 -psk=MARKER",
+                None,
+            ),
+            (
+                "openssl s_client -connect host.example:443 --psk=MARKER",
+                None,
+            ),
+            (
+                "openssl s_client -connect host.example:443 -pskMARKER",
+                None,
+            ),
+            (
+                "openssl s_client -connect host.example:443 --pskMARKER",
+                None,
+            ),
+            (
+                "openssl s_client -connect host.example:443 -psk MARKER -in input.pem",
+                Some("input.pem"),
+            ),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let actions = command.describe_actions();
+            let paths = command.affected_paths();
+
+            let mut saw_send = false;
+            let mut saw_receive = false;
+            for intent in &command.intents {
+                let (seen, domains, ports) = match intent {
+                    IntentKind::NetworkSend { domains, ports, .. } => {
+                        (&mut saw_send, domains, ports)
+                    }
+                    IntentKind::NetworkReceive { domains, ports, .. } => {
+                        (&mut saw_receive, domains, ports)
+                    }
+                    _ => continue,
+                };
+                *seen = true;
+                assert!(
+                    domains.iter().any(|domain| domain == "host.example"),
+                    "network domain missing for {script:?}: {domains:?}"
+                );
+                assert!(
+                    ports.contains(&443),
+                    "network port missing for {script:?}: {ports:?}"
+                );
+            }
+            assert!(
+                saw_send && saw_receive,
+                "expected network_send and network_receive intents for {script:?}: {:?}",
+                command.intents
+            );
+            assert!(
+                command.has_network_effect(),
+                "expected network effect for {script:?}"
+            );
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .any(|target| target == "host.example:443"),
+                "network target missing for {script:?}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command.affected_ports().contains(&443),
+                "network port missing from effects for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                actions.iter().all(|action| !action.contains("MARKER")),
+                "psk leaked in action description for {script:?}: {actions:?}"
+            );
+            assert!(
+                paths.iter().all(|path| !path.contains("MARKER")),
+                "psk leaked in affected paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains("MARKER")),
+                "psk leaked in effects for {script:?}"
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !format!("{intent:?}").contains("MARKER")),
+                "psk leaked in intents for {script:?}"
+            );
+            if let Some(file) = expected_file {
+                assert!(
+                    paths.iter().any(|path| path == file),
+                    "input file missing from paths for {script:?}: {paths:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strip_sensitive_operands_filters_openssl_passwd_after_double_dash_and_password() {
+        for (raw, expected) in [
+            (&["passwd", "-6", "--", "-in=MARKER"][..], &["passwd"][..]),
+            (
+                &["passwd", "-6", "--", "-in=MARKER", "-salt", "SALT"][..],
+                &["passwd"][..],
+            ),
+            (
+                &["openssl", "passwd", "-6", "--", "-in=MARKER"][..],
+                &["openssl", "passwd"][..],
+            ),
+            (
+                &["passwd", "-6", "-in", "passwords.txt", "MARKER"][..],
+                &["passwd", "passwords.txt"][..],
+            ),
+            (
+                &[
+                    "passwd",
+                    "-6",
+                    "-in",
+                    "passwords.txt",
+                    "MARKER",
+                    "-in",
+                    "later.txt",
+                ][..],
+                &["passwd", "passwords.txt"][..],
+            ),
+            (
+                &["passwd", "-6", "MARKER", "-in", "later.txt"][..],
+                &["passwd"][..],
+            ),
+        ] {
+            let filtered = strip_sensitive_operands("openssl", &args(raw), &args(&[]));
+            assert_eq!(
+                filtered,
+                args(expected),
+                "unexpected filtered operands for {raw:?}"
+            );
+            assert!(filtered.iter().all(|arg| !arg.contains("MARKER")));
+        }
+    }
+
+    #[test]
+    fn openssl_passwd_double_dash_and_password_operands_do_not_leak() {
+        for (script, expected_file) in [
+            ("openssl passwd -6 -- -in=MARKER", None),
+            ("openssl passwd -6 -in file MARKER", Some("file")),
+            ("openssl passwd -6 -in=file MARKER", Some("file")),
+            ("openssl passwd -6 MARKER -in=file", None),
+            (
+                "openssl passwd -6 -in file MARKER -in later.txt",
+                Some("file"),
+            ),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let actions = command.describe_actions();
+            let paths = command.affected_paths();
+
+            assert!(
+                actions
+                    .iter()
+                    .all(|action| !action.contains("MARKER") && !action.contains("--")),
+                "password or -- leaked in action description for {script:?}: {actions:?}"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| !path.contains("MARKER") && path != "--"),
+                "password or -- leaked in affected paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains("MARKER")),
+                "password leaked in effects for {script:?}"
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !format!("{intent:?}").contains("MARKER")),
+                "password leaked in intents for {script:?}"
+            );
+            if let Some(file) = expected_file {
+                assert!(
+                    paths.iter().any(|path| path == file),
+                    "input file missing from paths for {script:?}: {paths:?}"
+                );
+            }
+        }
     }
 
     #[test]

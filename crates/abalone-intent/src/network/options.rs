@@ -188,6 +188,8 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--unix-socket",
             "--abstract-unix-socket",
             "--ciphers",
+            "--tls13-ciphers",
+            "--proxy-ciphers",
             "--tls-max",
             "--pinnedpubkey",
             "--pubkey",
@@ -222,6 +224,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--tlsauthtype",
             "--trace",
             "--trace-ascii",
+            "--trace-config",
             "--stderr",
             "--output-dir",
             "--etag-save",
@@ -357,21 +360,10 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--ftp-proxy-user",
             "--ftp-proxy-passwd",
         ],
-        "http" | "https" | "xh" => &[
-            "-o",
-            "--output",
-            "-H",
-            "--header",
-            "-u",
-            "--user",
-            "-a",
-            "--auth",
-            "-A",
-            "--auth-type",
-        ],
+        "http" | "https" | "xh" => &["-o", "--output", "-a", "--auth", "-A", "--auth-type"],
         "ssh" | "mosh" => &[
             "-p", "-i", "-l", "-o", "-F", "-L", "-R", "-D", "-J", "-b", "-c", "-e", "-m", "-E",
-            "-S", "-w", "-Q", "-W",
+            "-S", "-w", "-Q", "-W", "-B", "-I", "-O", "-P",
         ],
         "nc" | "ncat" | "netcat" => &[
             "-p", "-s", "-w", "-x", "-X", "-e", "-c", "-i", "-O", "-T", "-I", "-q",
@@ -490,6 +482,10 @@ pub(crate) fn short_option_takes_arg(name: &str, ch: char) -> bool {
                 | 'w'
                 | 'Q'
                 | 'W'
+                | 'B'
+                | 'I'
+                | 'O'
+                | 'P'
         ),
         "nc" | "ncat" | "netcat" => matches!(
             ch,
@@ -506,10 +502,212 @@ pub(crate) fn short_option_takes_arg(name: &str, ch: char) -> bool {
             'p' | 'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H'
         ),
         "httpd" => matches!(ch, 'p' | 'f' | 'C' | 'e'),
-        "http" | "https" | "xh" => matches!(ch, 'o' | 'H' | 'u' | 'a' | 'A'),
+        "http" | "https" | "xh" => matches!(ch, 'o' | 'a' | 'A'),
         "rsync" | "rclone" => matches!(ch, 'e' | 'f' | 'T' | 'B'),
         _ => false,
     }
+}
+
+pub(super) fn is_http_tool(name: &str) -> bool {
+    matches!(name, "http" | "https" | "xh")
+}
+
+pub(super) fn is_http_method_token(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg.chars().any(|ch| ch.is_ascii_uppercase())
+        && arg.chars().all(|ch| ch.is_ascii_uppercase() || ch == '-')
+}
+
+const WGET_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("accept", true),
+    ("accept-regex", true),
+    ("adjust-extension", false),
+    ("append-output", true),
+    ("ask-password", false),
+    ("auth-no-challenge", false),
+    ("background", false),
+    ("backup-converted", false),
+    ("backups", true),
+    ("base", true),
+    ("bind-address", true),
+    ("body-data", true),
+    ("body-file", true),
+    ("ca-certificate", true),
+    ("ca-directory", true),
+    ("certificate", true),
+    ("certificate-type", true),
+    ("ciphers", true),
+    ("compression", true),
+    ("config", true),
+    ("connect-timeout", true),
+    ("content-disposition", false),
+    ("content-on-error", false),
+    ("continue", false),
+    ("convert-file-only", false),
+    ("convert-links", false),
+    ("crl-file", true),
+    ("cut-dirs", true),
+    ("debug", false),
+    ("default-page", true),
+    ("delete-after", false),
+    ("directory-prefix", true),
+    ("dns-timeout", true),
+    ("domains", true),
+    ("exclude-directories", true),
+    ("exclude-domains", true),
+    ("execute", true),
+    ("follow-ftp", false),
+    ("follow-tags", true),
+    ("force-directories", false),
+    ("force-html", false),
+    ("ftp-password", true),
+    ("ftp-user", true),
+    ("ftps-clear-data-connection", false),
+    ("ftps-fallback-to-ftp", false),
+    ("ftps-implicit", false),
+    ("ftps-resume-ssl", false),
+    ("header", true),
+    ("help", false),
+    ("hsts-file", true),
+    ("http-password", true),
+    ("http-user", true),
+    ("https-only", false),
+    ("ignore-case", false),
+    ("ignore-length", false),
+    ("ignore-tags", true),
+    ("include-directories", true),
+    ("inet4-only", false),
+    ("inet6-only", false),
+    ("input-file", true),
+    ("keep-session-cookies", false),
+    ("level", true),
+    ("limit-rate", true),
+    ("load-cookies", true),
+    ("local-encoding", true),
+    ("max-redirect", true),
+    ("method", true),
+    ("mirror", false),
+    ("no-cache", false),
+    ("no-check-certificate", false),
+    ("no-clobber", false),
+    ("no-config", false),
+    ("no-cookies", false),
+    ("no-directories", false),
+    ("no-dns-cache", false),
+    ("no-glob", false),
+    ("no-host-directories", false),
+    ("no-hsts", false),
+    ("no-http-keep-alive", false),
+    ("no-if-modified-since", false),
+    ("no-iri", false),
+    ("no-netrc", false),
+    ("no-parent", false),
+    ("no-passive-ftp", false),
+    ("no-proxy", false),
+    ("no-remove-listing", false),
+    ("no-use-server-timestamps", false),
+    ("no-verbose", false),
+    ("no-warc-compression", false),
+    ("no-warc-digests", false),
+    ("no-warc-keep-log", false),
+    ("output-document", true),
+    ("output-file", true),
+    ("page-requisites", false),
+    ("passive-ftp", false),
+    ("password", true),
+    ("pinnedpubkey", true),
+    ("post-data", true),
+    ("post-file", true),
+    ("prefer-family", true),
+    ("preserve-permissions", false),
+    ("private-key", true),
+    ("private-key-type", true),
+    ("progress", true),
+    ("protocol-directories", false),
+    ("proxy-password", true),
+    ("proxy-user", true),
+    ("quiet", false),
+    ("quota", true),
+    ("random-file", true),
+    ("random-wait", false),
+    ("read-timeout", true),
+    ("recursive", false),
+    ("referer", true),
+    ("regex-type", true),
+    ("reject", true),
+    ("reject-regex", true),
+    ("rejected-log", true),
+    ("relative", false),
+    ("remote-encoding", true),
+    ("report-speed", true),
+    ("restrict-file-names", true),
+    ("retr-symlinks", false),
+    ("retry-connrefused", false),
+    ("retry-on-host-error", false),
+    ("retry-on-http-error", true),
+    ("save-cookies", true),
+    ("save-headers", false),
+    ("secure-protocol", true),
+    ("server-response", false),
+    ("show-progress", false),
+    ("span-hosts", false),
+    ("spider", false),
+    ("start-pos", true),
+    ("strict-comments", false),
+    ("timeout", true),
+    ("timestamping", false),
+    ("tries", true),
+    ("trust-server-names", false),
+    ("unlink", false),
+    ("use-askpass", true),
+    ("user", true),
+    ("user-agent", true),
+    ("verbose", false),
+    ("version", false),
+    ("wait", true),
+    ("waitretry", true),
+    ("warc-cdx", false),
+    ("warc-dedup", true),
+    ("warc-file", true),
+    ("warc-header", true),
+    ("warc-max-size", true),
+    ("warc-tempdir", true),
+    ("xattr", false),
+];
+
+fn wget_long_option_takes_value(flag: &str) -> Option<bool> {
+    if let Some(&(_, takes_value)) = WGET_LONG_OPTIONS.iter().find(|(name, _)| *name == flag) {
+        return Some(takes_value);
+    }
+    let mut matched = None;
+    for &(name, takes_value) in WGET_LONG_OPTIONS {
+        if name.starts_with(flag) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(takes_value);
+        }
+    }
+    matched
+}
+
+pub(super) fn long_option_takes_value(name: &str, value_flags: &[&str], arg: &str) -> bool {
+    if arg.contains('=') {
+        return false;
+    }
+    let Some(flag) = arg.strip_prefix("--") else {
+        return false;
+    };
+    if flag.is_empty() {
+        return false;
+    }
+    if value_flags.contains(&arg) {
+        return true;
+    }
+    if matches!(name, "wget" | "wget2") {
+        return wget_long_option_takes_value(flag).unwrap_or(false);
+    }
+    false
 }
 
 fn cluster_takes_next(name: &str, arg: &str) -> bool {
@@ -525,9 +723,117 @@ fn cluster_takes_next(name: &str, arg: &str) -> bool {
     false
 }
 
-pub(super) fn bare_url_port(name: &str, default_port: Option<u16>) -> Option<u16> {
+fn protocol_default_port(protocol: &str) -> Option<u16> {
+    let protocol = protocol.trim();
+    if protocol.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else if protocol.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else if protocol.eq_ignore_ascii_case("ftp") {
+        Some(21)
+    } else if protocol.eq_ignore_ascii_case("ftps") {
+        Some(990)
+    } else if protocol.eq_ignore_ascii_case("tftp") {
+        Some(69)
+    } else if protocol.eq_ignore_ascii_case("telnet") {
+        Some(23)
+    } else if protocol.eq_ignore_ascii_case("gopher") || protocol.eq_ignore_ascii_case("gophers") {
+        Some(70)
+    } else if protocol.eq_ignore_ascii_case("dict") {
+        Some(2628)
+    } else if protocol.eq_ignore_ascii_case("ldap") {
+        Some(389)
+    } else if protocol.eq_ignore_ascii_case("ldaps") {
+        Some(636)
+    } else if protocol.eq_ignore_ascii_case("imap") {
+        Some(143)
+    } else if protocol.eq_ignore_ascii_case("imaps") {
+        Some(993)
+    } else if protocol.eq_ignore_ascii_case("pop3") {
+        Some(110)
+    } else if protocol.eq_ignore_ascii_case("pop3s") {
+        Some(995)
+    } else if protocol.eq_ignore_ascii_case("smtp") {
+        Some(25)
+    } else if protocol.eq_ignore_ascii_case("smtps") {
+        Some(465)
+    } else if protocol.eq_ignore_ascii_case("smb") || protocol.eq_ignore_ascii_case("smbs") {
+        Some(445)
+    } else if protocol.eq_ignore_ascii_case("rtsp") {
+        Some(554)
+    } else if protocol.eq_ignore_ascii_case("mqtt") {
+        Some(1883)
+    } else if protocol.eq_ignore_ascii_case("scp") || protocol.eq_ignore_ascii_case("sftp") {
+        Some(22)
+    } else {
+        None
+    }
+}
+
+pub(super) fn curl_proto_default_port(raw_args: &[String]) -> Option<u16> {
+    let value_flags = value_flags_for("curl");
+    let mut protocol: Option<String> = None;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(value) = arg.strip_prefix("--proto-default=") {
+            protocol = Some(value.trim().to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--proto-default" {
+            if let Some(value) = raw_args.get(i + 1) {
+                protocol = Some(value.trim().to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if long_option_takes_value("curl", value_flags, arg) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                i += if short_option_takes_arg("curl", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if short_option_takes_arg("curl", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    protocol.as_deref().and_then(protocol_default_port)
+}
+
+pub(super) fn bare_url_port(
+    name: &str,
+    default_port: Option<u16>,
+    curl_proto_default: Option<u16>,
+) -> Option<u16> {
     match name {
-        "curl" | "wget" | "wget2" | "aria2c" | "http" => Some(80),
+        "curl" => curl_proto_default.or(Some(80)),
+        "wget" | "wget2" | "aria2c" | "http" => Some(80),
         "https" => Some(443),
         _ => default_port,
     }
@@ -540,20 +846,27 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
         value_flags_for(name)
     };
     let mut out = Vec::new();
+    let mut skip_http_method = is_http_tool(name);
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         if arg == "--" {
-            for value in &raw_args[i + 1..] {
+            let mut values = raw_args[i + 1..].iter();
+            if let Some(first) = values.next() {
+                if !(skip_http_method && is_http_method_token(first)) {
+                    out.push(first.as_str());
+                }
+            }
+            for value in values {
                 out.push(value.as_str());
             }
             break;
         }
         if arg.starts_with('-') && arg != "-" {
             let takes_next = if arg.starts_with("--") {
-                !arg.contains('=')
-                    && (value_flags.contains(&arg.as_str())
-                        || matches!(arg.as_str(), "--port" | "--dport" | "--sport"))
+                long_option_takes_value(name, value_flags, arg)
+                    || (!arg.contains('=')
+                        && matches!(arg.as_str(), "--port" | "--dport" | "--sport"))
             } else if arg.len() == 2 {
                 value_flags.contains(&arg.as_str())
             } else {
@@ -561,6 +874,13 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
             };
             i += if takes_next { 2 } else { 1 };
             continue;
+        }
+        if skip_http_method {
+            skip_http_method = false;
+            if is_http_method_token(arg) {
+                i += 1;
+                continue;
+            }
         }
         out.push(arg.as_str());
         i += 1;
@@ -641,7 +961,7 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
             continue;
         }
         if arg.starts_with("--") {
-            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+            if long_option_takes_value(name, value_flags, arg) {
                 i += 2;
             } else {
                 i += 1;
@@ -679,7 +999,16 @@ pub(super) fn scheme_default_port(name: &str, raw_args: &[String]) -> Option<u16
     match name {
         "http" => Some(80),
         "https" => Some(443),
-        _ => raw_args.iter().find_map(|arg| url_scheme_port(arg)),
+        _ => raw_args
+            .iter()
+            .find_map(|arg| url_scheme_port(arg))
+            .or_else(|| {
+                if name == "curl" {
+                    curl_proto_default_port(raw_args)
+                } else {
+                    None
+                }
+            }),
     }
 }
 
@@ -1031,6 +1360,8 @@ pub(super) fn docker_daemon_endpoint_port(raw: &str) -> Option<u16> {
             Some(80)
         } else if scheme.eq_ignore_ascii_case("https") {
             Some(443)
+        } else if scheme.eq_ignore_ascii_case("tcp") {
+            Some(2375)
         } else {
             None
         }
@@ -1160,4 +1491,22 @@ pub(super) fn parse_curl_connect_to(spec: &str) -> Option<(Option<String>, Optio
         return None;
     }
     Some((host2, port2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wget_long_option_prefix_resolution_rejects_ambiguity() {
+        let flags = value_flags_for("wget");
+        assert!(long_option_takes_value("wget", flags, "--passw"));
+        assert!(long_option_takes_value("wget", flags, "--password"));
+        assert!(long_option_takes_value("wget", flags, "--ciphe"));
+        assert!(!long_option_takes_value("wget", flags, "--pass"));
+        assert!(!long_option_takes_value("wget", flags, "--h"));
+        assert!(!long_option_takes_value("wget", flags, "--quiet"));
+        assert!(!long_option_takes_value("wget", flags, "--spid"));
+        assert!(!long_option_takes_value("wget", flags, "--passw=secret"));
+    }
 }
