@@ -195,6 +195,40 @@ impl Effect {
     }
 }
 
+/// Split a network URL into its scheme and the authority/path remainder,
+/// normalizing curl's accepted one- and three-slash separators to the
+/// canonical `scheme://` form. Returns `None` for non-URL inputs.
+fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
+    if let Some((scheme, rest)) = crate::network::split_url_scheme(raw) {
+        if !scheme.eq_ignore_ascii_case("file") && rest.starts_with('/') {
+            let separator = &raw[scheme.len() + 1..];
+            let slashes = separator.bytes().take_while(|&byte| byte == b'/').count();
+            if slashes == 3 && rest.len() > 1 {
+                return Some((scheme, &rest[1..]));
+            }
+        }
+        return Some((scheme, rest));
+    }
+
+    // curl accepts `scheme:/authority/path`, which `split_url_scheme` does not
+    // recognize because it has no `://`.
+    let colon = raw.find(':')?;
+    let scheme = &raw[..colon];
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        || scheme.eq_ignore_ascii_case("file")
+    {
+        return None;
+    }
+    let rest = raw[colon + 1..].strip_prefix('/')?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
+    Some((scheme, rest))
+}
+
 /// Sanitize a raw network target for human-readable action descriptions.
 ///
 /// Raw targets remain available for policy evaluation, but action strings must
@@ -205,7 +239,7 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
         .split('?')
         .next()
         .unwrap_or(without_fragment);
-    if let Some((scheme, rest)) = crate::network::split_url_scheme(without_query) {
+    if let Some((scheme, rest)) = split_sanitized_url(without_query) {
         let authority_end = rest.find('/').unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         let host = authority
@@ -889,5 +923,128 @@ mod tests {
             effect,
             Effect::PortBind { ports } if ports.as_slice() == [8443]
         )));
+    }
+
+    #[test]
+    fn sanitize_network_target_normalizes_slash_variants_and_strips_credentials() {
+        for (raw, expected) in [
+            (
+                "https://alice:password@example.org/report",
+                "https://example.org/report",
+            ),
+            (
+                "https:/alice:password@example.org/report",
+                "https://example.org/report",
+            ),
+            (
+                "https:///alice:password@example.org/report",
+                "https://example.org/report",
+            ),
+            (
+                "https://alice:password@example.org/report?token=secret#fragment",
+                "https://example.org/report",
+            ),
+            (
+                "https:/alice:password@example.org/report?token=secret#fragment",
+                "https://example.org/report",
+            ),
+            (
+                "https:///alice:password@example.org/report?token=secret#fragment",
+                "https://example.org/report",
+            ),
+            ("https://alice:password@example.org", "https://example.org"),
+            ("https:/alice:password@example.org", "https://example.org"),
+            ("https:///alice:password@example.org", "https://example.org"),
+        ] {
+            let sanitized = sanitize_network_target(raw);
+            assert_eq!(sanitized, expected, "{raw}");
+            assert!(!sanitized.contains("alice"), "{raw}: {sanitized}");
+            assert!(!sanitized.contains("password"), "{raw}: {sanitized}");
+        }
+    }
+
+    #[test]
+    fn sanitize_network_target_strips_proxy_credentials_across_slash_variants() {
+        for (raw, expected) in [
+            (
+                "http://alice:password@proxy.example:8080",
+                "http://proxy.example:8080",
+            ),
+            (
+                "http:/alice:password@proxy.example:8080",
+                "http://proxy.example:8080",
+            ),
+            (
+                "http:///alice:password@proxy.example:8080",
+                "http://proxy.example:8080",
+            ),
+        ] {
+            let sanitized = sanitize_network_target(raw);
+            assert_eq!(sanitized, expected, "{raw}");
+            assert!(!sanitized.contains("alice"), "{raw}: {sanitized}");
+            assert!(!sanitized.contains("password"), "{raw}: {sanitized}");
+        }
+    }
+
+    #[test]
+    fn curl_credential_urls_are_sanitized_in_actions_and_raw_targets_are_preserved() {
+        for (script, raw_target) in [
+            (
+                "curl https://alice:password@example.org/report",
+                "https://alice:password@example.org/report",
+            ),
+            (
+                "curl https:/alice:password@example.org/report",
+                "https:/alice:password@example.org/report",
+            ),
+            (
+                "curl https:///alice:password@example.org/report",
+                "https:///alice:password@example.org/report",
+            ),
+        ] {
+            let cmd = lower_command(script);
+            let actions = cmd.describe_actions().join(" ");
+            assert!(!actions.contains("alice"), "{script}: {actions}");
+            assert!(!actions.contains("password"), "{script}: {actions}");
+            assert!(actions.contains("example.org"), "{script}: {actions}");
+            assert!(
+                cmd.network_targets().contains(&raw_target.to_string()),
+                "{script}: {:?}",
+                cmd.network_targets()
+            );
+        }
+    }
+
+    #[test]
+    fn curl_proxy_credentials_are_sanitized_in_actions_and_raw_targets_are_preserved() {
+        for (script, proxy_target, url_target) in [
+            (
+                "curl --proxy https:///s3cr3t:p4ss@proxy.example:8080 https://alice:password@example.org/report",
+                "https:///s3cr3t:p4ss@proxy.example:8080",
+                "https://alice:password@example.org/report",
+            ),
+            (
+                "curl --proxy https:/s3cr3t:p4ss@proxy.example:8080 https:///alice:password@example.org/report",
+                "https:/s3cr3t:p4ss@proxy.example:8080",
+                "https:///alice:password@example.org/report",
+            ),
+        ] {
+            let cmd = lower_command(script);
+            let actions = cmd.describe_actions().join(" ");
+            for token in ["s3cr3t", "p4ss", "alice", "password"] {
+                assert!(!actions.contains(token), "{script}: {actions}");
+            }
+            assert!(actions.contains("proxy.example"), "{script}: {actions}");
+            assert!(actions.contains("example.org"), "{script}: {actions}");
+            let targets = cmd.network_targets();
+            assert!(
+                targets.contains(&proxy_target.to_string()),
+                "{script}: {targets:?}"
+            );
+            assert!(
+                targets.contains(&url_target.to_string()),
+                "{script}: {targets:?}"
+            );
+        }
     }
 }

@@ -86,6 +86,30 @@ fn parser_hardening_and_structural_parameter_modifiers() {
             .unwrap()
             .allowed
     );
+
+    let function_if = lower(
+        "function f if ! touch marker; then echo ok; fi; f",
+        ShellDialect::Bash,
+    );
+    assert!(
+        function_if
+            .intents
+            .iter()
+            .all(|intent| intent.program != "!"),
+        "bang must not lower as a command: {function_if:?}"
+    );
+    let touch = function_if
+        .intents
+        .iter()
+        .find(|intent| intent.program == "touch")
+        .expect("nested touch command should lower");
+    assert_eq!(touch.positional_args, vec!["marker".to_string()]);
+    assert!(touch.has_file_write());
+    assert!(touch.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::FileWrite { paths, .. } if paths.contains(&"marker".to_string())
+    )));
+    assert!(touch.affected_paths().contains(&"marker".to_string()));
 }
 
 #[test]
@@ -5819,4 +5843,161 @@ fn review16_round24_fix_rows() {
             .iter()
             .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
     }
+}
+
+#[test]
+fn review16_round25_fix_rows() {
+    // Credentials in one/triple-slash curl URLs are redacted from actions.
+    let marker = ["S3CR3TMARKER"].concat();
+    for prefix in ["https:///", "https:/", "https://"] {
+        let script = format!("curl {prefix}alice:{marker}@example.org/report");
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.network_domains().contains(&"example.org".to_string()));
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("example.org")));
+        let eval = Abalone::from_cedar_policy("permit(principal, action, resource);")
+            .unwrap()
+            .evaluate(&script, ShellDialect::Sh)
+            .unwrap();
+        let all_actions = format!(
+            "{} {}",
+            eval.commands[0].actions.join(" "),
+            eval.all_actions.join(" ")
+        );
+        assert!(!all_actions.contains("alice"), "{script}: {all_actions}");
+        assert!(!all_actions.contains(&marker), "{script}: {all_actions}");
+    }
+
+    // Partial/overflow curl URL recovery normalizes single/triple slashes first.
+    for script in [
+        "curl --expand-url 'https:///example.org:8443/{{missing}}'",
+        "curl --expand-url 'https:/example.org:8443/{{missing}}'",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"example.org".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+    }
+    let mut overflow_args = vec![
+        "curl".to_string(),
+        "--variable".to_string(),
+        "huge=a".to_string(),
+    ];
+    for _ in 0..20 {
+        overflow_args.push("--expand-variable".to_string());
+        overflow_args.push("huge={{huge}}{{huge}}".to_string());
+    }
+    overflow_args.push("--expand-url".to_string());
+    overflow_args.push("'https:///example.org:8443/{{huge}}'".to_string());
+    let overflow_script = overflow_args
+        .iter()
+        .map(|arg| {
+            if arg.contains('{') && !arg.starts_with('\'') && !arg.starts_with("--expand-") {
+                format!("'{arg}'")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let overflow = lower(&overflow_script, ShellDialect::Sh);
+    let cmd = &overflow.intents[0];
+    assert!(cmd.network_domains().contains(&"example.org".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+
+    // HTTPS proxy defaults resolve after slash normalization.
+    for proxy_url in [
+        "https:/proxy.example",
+        "https:///proxy.example",
+        "https://proxy.example",
+    ] {
+        let script = format!("curl --proxy {proxy_url} http://origin.example");
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"proxy.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            domains.contains(&"origin.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        let ports = cmd.affected_ports();
+        assert!(ports.contains(&443), "{script}: {ports:?}");
+        assert!(!ports.contains(&1080), "{script}: {ports:?}");
+    }
+
+    // Resolve overflow preserves variable-derived address from expanded prefix.
+    let mut resolve_args = vec![
+        "curl".to_string(),
+        "--variable".to_string(),
+        "addr=192.0.2.7".to_string(),
+        "--variable".to_string(),
+        "p=a".to_string(),
+    ];
+    for _ in 0..20 {
+        resolve_args.push("--expand-variable".to_string());
+        resolve_args.push("p={{p}}{{p}}".to_string());
+    }
+    resolve_args.push("--expand-resolve".to_string());
+    resolve_args.push("'front.example:443:{{addr}},{{p}}'".to_string());
+    resolve_args.push("https://front.example".to_string());
+    let resolve_script = resolve_args
+        .iter()
+        .map(|arg| {
+            if arg.contains('{') && !arg.starts_with('\'') && !arg.starts_with("--expand-") {
+                format!("'{arg}'")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let resolve = lower(&resolve_script, ShellDialect::Sh);
+    let cmd = &resolve.intents[0];
+    assert!(
+        cmd.network_ip_addresses()
+            .contains(&"192.0.2.7".to_string()),
+        "{:?}",
+        cmd.network_ip_addresses()
+    );
+    assert!(cmd.affected_ports().contains(&443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+
+    // DNS overflow with oversized literal suffix after variable-derived address.
+    let huge_suffix = "a".repeat(70_000);
+    let dns_script = format!(
+        "curl --variable resolver=192.0.2.53 --expand-dns-servers '{{{{resolver}}}}:5353,{huge_suffix}' https://files.example"
+    );
+    let dns = lower(&dns_script, ShellDialect::Sh);
+    let cmd = &dns.intents[0];
+    assert!(
+        cmd.network_ip_addresses()
+            .contains(&"192.0.2.53".to_string()),
+        "{:?}",
+        cmd.network_ip_addresses()
+    );
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
 }

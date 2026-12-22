@@ -839,7 +839,7 @@ fn push_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
 /// Normalize curl's accepted one-, two-, or three-slash URL separators to the
 /// canonical `scheme://` form used by target parsing. Returns `None` when the
 /// operand is unchanged or is not a curl-style URL.
-fn normalize_curl_url(raw: &str) -> Option<String> {
+pub(super) fn normalize_curl_url(raw: &str) -> Option<String> {
     let colon = raw.find(':')?;
     let scheme = &raw[..colon];
     let mut chars = scheme.chars();

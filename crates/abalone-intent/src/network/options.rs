@@ -781,7 +781,7 @@ const CURL_EXPANSION_MAX_ITERATIONS: usize = 1024;
 const CURL_EXPANSION_MAX_WORK_BYTES: usize = 4 * 1024 * 1024;
 const CURL_EXPANSION_OVERFLOW_MARKER: &str = "{{curl-expansion-overflow}}";
 const CURL_UNRESOLVED_PATH: &str = "/unresolved-curl-expansion";
-const CURL_OVERFLOW_AUTHORITY_PREFIX_BYTES: usize = 4096;
+const CURL_OVERFLOW_PREFIX_BYTES: usize = 4096;
 
 /// Static curl variables assigned with `--variable name=value`.
 ///
@@ -800,7 +800,8 @@ struct CurlExpansion {
     value: String,
     unresolved: bool,
     known_authority: Option<String>,
-    /// Bounded expanded text accumulated before an expansion overflow.
+    /// Bounded expanded text accumulated before an expansion overflow, plus a
+    /// bounded prefix of the rejected chunk for delimiter-aware recovery.
     expanded_prefix: Option<String>,
 }
 
@@ -896,7 +897,7 @@ impl CurlVariables {
                 }
             }
             if iterations >= CURL_EXPANSION_MAX_ITERATIONS {
-                return Self::overflow(out, rest);
+                return Self::overflow(out, &rest[open..]);
             }
             iterations += 1;
             let after_open = &rest[open + 2..];
@@ -955,11 +956,19 @@ impl CurlVariables {
 
     fn overflow(partial: String, rejected: &str) -> CurlExpansion {
         let known_authority = curl_overflow_known_authority(&partial, rejected);
+        let rejected_prefix = curl_bounded_overflow_prefix(rejected);
+        let expanded_prefix = if partial.is_empty() && rejected_prefix.is_empty() {
+            None
+        } else {
+            let mut prefix = partial;
+            prefix.push_str(rejected_prefix);
+            Some(prefix)
+        };
         CurlExpansion {
             value: CURL_EXPANSION_OVERFLOW_MARKER.to_string(),
             unresolved: true,
             known_authority,
-            expanded_prefix: (!partial.is_empty()).then_some(partial),
+            expanded_prefix,
         }
     }
 
@@ -1091,11 +1100,20 @@ fn resolve_curl_value(value: &str, expanded: bool, variables: &CurlVariables) ->
     }
 }
 
+/// Normalize curl's accepted one-, two-, or three-slash URL separators for
+/// curl-specific authority recovery. Canonical two-slash URLs are returned
+/// unchanged.
+fn curl_normalized_url(value: &str) -> Cow<'_, str> {
+    super::normalize_curl_url(value).map_or(Cow::Borrowed(value), Cow::Owned)
+}
+
 /// A syntactically valid placeholder for an unresolved expanded value. Using
 /// `.invalid` keeps the target conservative while still making it visible to
 /// policy and action reporting instead of silently dropping the effect.
 fn curl_fail_closed_target(value: &str) -> String {
-    let scheme = super::targets::split_url_scheme(value).map_or("http", |(scheme, _)| scheme);
+    let normalized = curl_normalized_url(value);
+    let scheme =
+        super::targets::split_url_scheme(normalized.as_ref()).map_or("http", |(scheme, _)| scheme);
     format!("{scheme}://unknown.invalid{CURL_UNRESOLVED_PATH}")
 }
 
@@ -1139,6 +1157,8 @@ fn authority_host_part(authority: &str) -> (&str, Option<&str>) {
 /// a path/query/fragment delimiter, or when unresolved userinfo precedes a
 /// complete static `host:port` authority.
 fn curl_static_partial_target(value: &str) -> Option<String> {
+    let normalized = curl_normalized_url(value);
+    let value = normalized.as_ref();
     if let Some((scheme, rest)) = super::targets::split_url_scheme(value) {
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..end];
@@ -1181,10 +1201,23 @@ fn curl_static_partial_target(value: &str) -> Option<String> {
 /// overflow. The authority must be terminated by a path/query/fragment
 /// delimiter so a partially expanded authority is never mistaken for static.
 fn curl_static_partial_prefix_target(prefix: &str) -> Option<String> {
+    let normalized = curl_normalized_url(prefix);
+    let prefix = normalized.as_ref();
     if let Some((_, rest)) = super::targets::split_url_scheme(prefix) {
         rest.find(['/', '?', '#'])?;
     }
     curl_static_partial_target(prefix)
+}
+
+fn curl_bounded_overflow_prefix(rejected: &str) -> &str {
+    if rejected.is_empty() {
+        return rejected;
+    }
+    let mut end = rejected.len().min(CURL_OVERFLOW_PREFIX_BYTES);
+    while end > 0 && !rejected.is_char_boundary(end) {
+        end -= 1;
+    }
+    &rejected[..end]
 }
 
 /// Recover the authority from an overflowed expansion. The delimiter that
@@ -1197,16 +1230,13 @@ fn curl_overflow_known_authority(partial: &str, rejected: &str) -> Option<String
     if let Some(known) = curl_static_partial_prefix_target(partial) {
         return Some(known);
     }
+    let rejected = curl_bounded_overflow_prefix(rejected);
     if rejected.is_empty() {
         return None;
     }
-    let mut end = rejected.len().min(CURL_OVERFLOW_AUTHORITY_PREFIX_BYTES);
-    while !rejected.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut combined = String::with_capacity(partial.len() + end);
+    let mut combined = String::with_capacity(partial.len() + rejected.len());
     combined.push_str(partial);
-    combined.push_str(&rejected[..end]);
+    combined.push_str(rejected);
     curl_static_partial_prefix_target(&combined)
 }
 
@@ -1982,6 +2012,28 @@ fn curl_expansion_fallback_prefix(source: &str) -> (&str, bool) {
     (&source[..end], true)
 }
 
+fn merge_curl_resolve_recovery(
+    expanded: Option<(Option<String>, Option<u16>, Vec<String>)>,
+    source: Option<(Option<String>, Option<u16>, Vec<String>)>,
+) -> Option<(Option<String>, Option<u16>, Vec<String>)> {
+    match (expanded, source) {
+        (None, source) => source,
+        (expanded, None) => expanded,
+        (Some((host, port, addresses)), Some((source_host, source_port, source_addresses))) => {
+            let host = host.or(source_host);
+            let port = port.or(source_port);
+            let mut merged = Vec::with_capacity(addresses.len() + source_addresses.len());
+            let mut seen = HashSet::with_capacity(addresses.len() + source_addresses.len());
+            for address in addresses.into_iter().chain(source_addresses) {
+                if seen.insert(address.clone()) {
+                    merged.push(address);
+                }
+            }
+            (host.is_some() || port.is_some() || !merged.is_empty()).then_some((host, port, merged))
+        }
+    }
+}
+
 /// Recover independently known fields from an unresolved `--resolve`
 /// expansion (`[+]host:port:address[,address...]`). Validated addresses,
 /// static hosts, and ports are preserved in a normalized spec alongside the
@@ -1995,8 +2047,14 @@ fn curl_resolve_specs(resolved: &CurlExpansion, source: &str) -> Vec<String> {
     let mut specs = Vec::new();
     let mut parsed = parse_curl_resolve_recovery(&resolved.value, false);
     if parsed.is_none() {
+        let expanded = resolved
+            .expanded_prefix
+            .as_deref()
+            .filter(|prefix| !prefix.is_empty())
+            .and_then(|prefix| parse_curl_resolve_recovery(prefix, true));
         let (source, truncated) = curl_expansion_fallback_prefix(source);
-        parsed = parse_curl_resolve_recovery(source, truncated);
+        let source_recovered = parse_curl_resolve_recovery(source, truncated);
+        parsed = merge_curl_resolve_recovery(expanded, source_recovered);
     }
     if let Some((host, port, addresses)) = parsed {
         let spec = format_resolve_spec(host.as_deref(), port, &addresses);
@@ -2086,14 +2144,16 @@ fn is_curl_proxy_option(flag: &str) -> bool {
 }
 
 fn curl_proxy_default_port(value: &str) -> u16 {
-    match super::targets::split_url_scheme(value) {
+    let normalized = curl_normalized_url(value);
+    match super::targets::split_url_scheme(normalized.as_ref()) {
         Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => 443,
         _ => 1080,
     }
 }
 
 fn curl_doh_default_port(value: &str) -> u16 {
-    match super::targets::split_url_scheme(value) {
+    let normalized = curl_normalized_url(value);
+    match super::targets::split_url_scheme(normalized.as_ref()) {
         Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => 80,
         _ => 443,
     }
@@ -2332,12 +2392,12 @@ fn push_curl_dns_server_expansion(
         {
             push_curl_dns_server_prefix_recovery(servers, prefix, true);
         }
-        let expanded_end = servers.len();
+        let mut seen: HashSet<String> = servers[expanded_start..].iter().cloned().collect();
         let (prefix, truncated) = curl_expansion_fallback_prefix(source);
         let mut source_recovered = Vec::new();
         push_curl_dns_server_prefix_recovery(&mut source_recovered, prefix, truncated);
         for entry in source_recovered {
-            if !servers[expanded_start..expanded_end].contains(&entry) {
+            if seen.insert(entry.clone()) {
                 servers.push(entry);
             }
         }
@@ -4694,6 +4754,368 @@ mod tests {
         assert_eq!(
             curl_dns_servers(&trailing),
             vec!["192.0.2.53".to_string(), "unknown.invalid".to_string()]
+        );
+    }
+
+    #[test]
+    fn curl_partial_unresolved_one_and_three_slash_preserves_authority() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for url in [
+            "https:/example.org:8443/{{missing}}",
+            "https:///example.org:8443/{{missing}}",
+        ] {
+            let raw = args(&["--expand-url", url]);
+            let values = destination_option_values(&raw, "curl");
+            assert!(
+                values
+                    .iter()
+                    .any(|value| value == "https://example.org:8443/unresolved-curl-expansion"),
+                "{url}: {values:?}"
+            );
+            assert!(
+                values.iter().any(|value| {
+                    value.contains("unknown.invalid") && value.contains("unresolved")
+                }),
+                "{url}: {values:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"example.org".to_string()),
+                "{url}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{url}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{url}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.iter().any(|target| {
+                    target.contains("example.org")
+                        && target.contains("8443")
+                        && target.contains("unresolved")
+                }),
+                "{url}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                analysis.targets.iter().any(|target| {
+                    target.contains("unknown.invalid") && target.contains("unresolved")
+                }),
+                "{url}: {:?}",
+                analysis.targets
+            );
+        }
+
+        let huge = "a".repeat(CURL_VARIABLE_MAX_VALUE_BYTES - 1024);
+        let huge_assignment = format!("huge={huge}");
+        for url in [
+            "https:/example.org:8443/{{huge}}{{huge}}",
+            "https:///example.org:8443/{{huge}}{{huge}}",
+        ] {
+            let raw = args(&["--variable", huge_assignment.as_str(), "--expand-url", url]);
+            let values = destination_option_values(&raw, "curl");
+            assert!(
+                values
+                    .iter()
+                    .any(|value| value == "https://example.org:8443/unresolved-curl-expansion"),
+                "{url}: {values:?}"
+            );
+            assert!(
+                values.iter().any(|value| {
+                    value.contains("unknown.invalid") && value.contains("unresolved")
+                }),
+                "{url}: {values:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"example.org".to_string()),
+                "{url}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{url}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.iter().any(|target| {
+                    target.contains("example.org")
+                        && target.contains("8443")
+                        && target.contains("unresolved")
+                }),
+                "{url}: {:?}",
+                analysis.targets
+            );
+        }
+    }
+
+    #[test]
+    fn curl_proxy_and_gateway_defaults_normalize_slash_separators() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for (proxy, expected_port) in [
+            ("https:/proxy.example", 443),
+            ("https:///proxy.example", 443),
+            ("https://proxy.example", 443),
+            ("http:/proxy.example", 1080),
+            ("http:///proxy.example", 1080),
+            ("http://proxy.example", 1080),
+        ] {
+            let raw = args(&["--proxy", proxy, "http://origin.example"]);
+            let endpoints = curl_explicit_endpoints(&raw);
+            assert_eq!(endpoints.len(), 1, "{proxy}: {endpoints:?}");
+            assert_eq!(
+                endpoints[0].default_port,
+                Some(expected_port),
+                "{proxy}: {endpoints:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"proxy.example".to_string()),
+                "{proxy}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"origin.example".to_string()),
+                "{proxy}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&expected_port),
+                "{proxy}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.contains(&proxy.to_string()),
+                "{proxy}: {:?}",
+                analysis.targets
+            );
+        }
+
+        for (gateway, expected_port) in [
+            ("https:/doh.example/dns-query", 443),
+            ("https:///doh.example/dns-query", 443),
+            ("http:/doh.example/dns-query", 80),
+            ("http:///doh.example/dns-query", 80),
+        ] {
+            let raw = args(&["--doh-url", gateway, "https://origin.example"]);
+            let endpoints = curl_explicit_endpoints(&raw);
+            assert_eq!(endpoints.len(), 1, "{gateway}: {endpoints:?}");
+            assert_eq!(
+                endpoints[0].default_port,
+                Some(expected_port),
+                "{gateway}: {endpoints:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"doh.example".to_string()),
+                "{gateway}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&expected_port),
+                "{gateway}: {:?}",
+                analysis.ports
+            );
+        }
+
+        for (gateway, expected_port) in [
+            ("https:/gateway.example", 443),
+            ("http:///gateway.example", 80),
+        ] {
+            let raw = args(&["--ipfs-gateway", gateway, "ipfs://bafybeigagd5nmnn2iys2f3"]);
+            let endpoints = curl_explicit_endpoints(&raw);
+            assert_eq!(endpoints.len(), 1, "{gateway}: {endpoints:?}");
+            assert_eq!(
+                endpoints[0].default_port,
+                Some(expected_port),
+                "{gateway}: {endpoints:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"gateway.example".to_string()),
+                "{gateway}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&expected_port),
+                "{gateway}: {:?}",
+                analysis.ports
+            );
+        }
+    }
+
+    #[test]
+    fn curl_expand_resolve_overflow_recovers_expanded_prefix_address() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let mut tail = String::new();
+        for _ in 0..=CURL_EXPANSION_MAX_ITERATIONS {
+            tail.push_str("{{missing}},");
+        }
+        let value = format!("front.example:443:{{{{addr}}}},{tail}");
+        for raw in [
+            args(&[
+                "--variable",
+                "addr=192.0.2.7",
+                "--expand-resolve",
+                value.as_str(),
+                "https://front.example",
+            ]),
+            args(&[
+                "--variable",
+                "addr=192.0.2.7",
+                &format!("--expand-resolve={value}"),
+                "https://front.example",
+            ]),
+        ] {
+            let (resolves, _) = curl_connection_overrides(&raw);
+            assert!(
+                resolves
+                    .iter()
+                    .any(|spec| spec == "front.example:443:192.0.2.7"),
+                "{raw:?}: {resolves:?}"
+            );
+            assert!(
+                resolves.iter().any(|spec| spec.contains("unknown.invalid")),
+                "{raw:?}: {resolves:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.ip_addresses.contains(&"192.0.2.7".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+        }
+    }
+
+    #[test]
+    fn curl_expand_dns_servers_oversized_suffix_recovers_variable_resolver() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let suffix = format!(":5353,{}", "x".repeat(CURL_VARIABLE_MAX_VALUE_BYTES));
+        let value = format!("{{{{resolver}}}}{suffix}");
+        assert!(value.len() > CURL_VARIABLE_MAX_VALUE_BYTES);
+        let inline = format!("--expand-dns-servers={value}");
+        for raw in [
+            args(&[
+                "--variable",
+                "resolver=192.0.2.53",
+                "--expand-dns-servers",
+                value.as_str(),
+                "https://front.example",
+            ]),
+            args(&[
+                "--variable",
+                "resolver=192.0.2.53",
+                inline.as_str(),
+                "https://front.example",
+            ]),
+        ] {
+            let servers = curl_dns_servers(&raw);
+            assert!(
+                servers.iter().any(|server| server == "192.0.2.53:5353"),
+                "{raw:?}: {servers:?}"
+            );
+            assert!(
+                servers.iter().any(|server| server == "unknown.invalid"),
+                "{raw:?}: {servers:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.ip_addresses.contains(&"192.0.2.53".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.ports.contains(&5353),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+        }
+    }
+
+    #[test]
+    fn curl_dns_overflow_source_merge_preserves_order_and_dedup() {
+        fn resolver(index: u32) -> String {
+            format!(
+                "10.{}.{}.{}:5353",
+                (index >> 16) & 0xff,
+                (index >> 8) & 0xff,
+                index & 0xff
+            )
+        }
+
+        let mut expanded = String::new();
+        for index in 0..2500u32 {
+            expanded.push_str(&resolver(index));
+            expanded.push(',');
+        }
+        let mut source = String::new();
+        for index in 0..2500u32 {
+            source.push_str(&resolver(index));
+            source.push(',');
+            if index % 2 == 0 {
+                source.push_str(&resolver(10000 + index));
+                source.push(',');
+            }
+        }
+        assert!(expanded.len() <= CURL_VARIABLE_MAX_VALUE_BYTES);
+        assert!(source.len() <= CURL_VARIABLE_MAX_VALUE_BYTES);
+        let expansion = CurlExpansion {
+            value: CURL_EXPANSION_OVERFLOW_MARKER.to_string(),
+            unresolved: true,
+            known_authority: None,
+            expanded_prefix: Some(expanded),
+        };
+        let mut servers = Vec::new();
+        push_curl_dns_server_expansion(&mut servers, &expansion, &source);
+        assert_eq!(servers.len(), 2500 + 1250 + 1);
+        assert_eq!(servers[0], resolver(0));
+        assert_eq!(servers[2499], resolver(2499));
+        assert_eq!(servers[2500], resolver(10000));
+        assert_eq!(servers[2501], resolver(10002));
+        assert_eq!(servers[3749], resolver(10000 + 2498));
+        assert_eq!(servers[3750], "unknown.invalid");
+        assert_eq!(
+            servers
+                .iter()
+                .filter(|entry| *entry == &resolver(0))
+                .count(),
+            1
+        );
+        assert_eq!(
+            servers
+                .iter()
+                .filter(|entry| *entry == &resolver(10000))
+                .count(),
+            1
         );
     }
 

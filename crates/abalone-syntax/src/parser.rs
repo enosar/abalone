@@ -496,19 +496,33 @@ impl<'a> Parser<'a> {
         Ok(IrStatement::Function(IrFunction { name, body }))
     }
 
-    // Parse the compound body of a shell function (`{ ... }`, `( ... )`, or `if ...`).
+    // Parse the compound body of a shell function (`{ ... }`, `( ... )`, or a
+    // compound command such as `if`, `case`, `for`, `while`, or `until`).
     fn parse_compound_body(&mut self) -> Result<IrStatement, ParseError> {
         if matches!(self.peek(), Some(Token::LParen)) {
-            self.parse_subshell()
-        } else if self.peek_keyword().as_deref() == Some("{") {
-            self.parse_brace_group()
-        } else if self.peek_keyword().as_deref() == Some("if") {
-            self.parse_if()
-        } else {
-            Err(ParseError::new(
-                "expected compound body (`{ ... }` or `( ... )`)",
+            return self.parse_subshell();
+        }
+        match self.peek_keyword().as_deref() {
+            Some("{") => self.parse_brace_group(),
+            Some("if") => self.parse_if(),
+            Some("case") => self.parse_case(),
+            Some("for") => self.parse_for(),
+            Some("while") => self.parse_while_or_until(false),
+            Some("until") => self.parse_while_or_until(true),
+            Some("select") if self.dialect.supports_select() => self.parse_select(),
+            Some("select") if self.is_select_loop_start() => Err(ParseError::new(
+                format!("`select` loops are not supported in {}", self.dialect),
                 None,
-            ))
+            )),
+            Some("repeat") if self.dialect.supports_repeat() => self.parse_repeat(),
+            Some("repeat") if self.is_repeat_loop_start() => Err(ParseError::new(
+                format!("`repeat` loops are not supported in {}", self.dialect),
+                None,
+            )),
+            _ => Err(ParseError::new(
+                "expected compound body (`{ ... }`, `( ... )`, or compound command)",
+                None,
+            )),
         }
     }
 
@@ -891,6 +905,13 @@ fn is_valid_env_key(key: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+// Tokenizer state for pipeline-leading detection across words and separators.
+struct TokenizeState {
+    pipeline_leading: bool,
+    expect_header_word: bool,
+    expect_function_name: bool,
+}
+
 // Lex shell source text into a stream of tokens for `dialect`.
 fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError> {
     let bytes = input.as_bytes();
@@ -902,15 +923,23 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
     let mut pending_heredocs: Vec<(usize, String, bool, bool)> = Vec::new();
     // Track whether the next token begins a pipeline (start of input, after a
     // separator/pipe, or after a control keyword), where `!` is reserved for
-    // pipeline negation instead of being an ordinary argument word.
-    let mut pipeline_leading = true;
-    // Set after a `for`, `select`, or `repeat` keyword at pipeline start so the
-    // following variable/count word keeps the next token at pipeline start.
-    let mut expect_header_word = false;
+    // pipeline negation instead of being an ordinary argument word. Also track
+    // loop headers and `function` names so compound bodies start at pipeline
+    // start.
+    let mut state = TokenizeState {
+        pipeline_leading: true,
+        expect_header_word: false,
+        expect_function_name: false,
+    };
 
     while i < bytes.len() {
         charge_parse_work(1)?;
         let b = bytes[i];
+        if state.expect_function_name
+            && matches!(b, b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>')
+        {
+            state.expect_function_name = false;
+        }
         let start = i;
         let starts_process_sub = matches!(b, b'<' | b'>')
             && dialect.supports_bash_extensions()
@@ -922,7 +951,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             b' ' | b'\t' => i += 1,
             b'\n' => {
                 tokens.push(Token::Semi);
-                pipeline_leading = true;
+                state.pipeline_leading = true;
                 i += 1;
                 if !pending_heredocs.is_empty() {
                     let drained = std::mem::take(&mut pending_heredocs);
@@ -956,7 +985,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     tokens.push(Token::Semi);
                     i += 1;
                 }
-                pipeline_leading = true;
+                state.pipeline_leading = true;
             }
             b'#' => {
                 while i < bytes.len() && bytes[i] != b'\n' {
@@ -975,13 +1004,13 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     tokens.push(Token::Pipe);
                     i += 1;
                 }
-                pipeline_leading = true;
+                state.pipeline_leading = true;
             }
             b'&' => {
                 if bytes.get(i + 1) == Some(&b'&') {
                     tokens.push(Token::AndIf);
                     i += 2;
-                    pipeline_leading = true;
+                    state.pipeline_leading = true;
                 } else if bytes.get(i + 1) == Some(&b'>') && dialect.supports_bash_extensions() {
                     if bytes.get(i + 2) == Some(&b'>') {
                         tokens.push(Token::Redirect {
@@ -996,11 +1025,11 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                         });
                         i += 2;
                     }
-                    pipeline_leading = false;
+                    state.pipeline_leading = false;
                 } else {
                     tokens.push(Token::Amp);
                     i += 1;
-                    pipeline_leading = true;
+                    state.pipeline_leading = true;
                 }
             }
             b'(' => {
@@ -1020,17 +1049,17 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     }
                     tokens.push(Token::ArithCmd(expr));
                     i = next_i;
-                    pipeline_leading = false;
+                    state.pipeline_leading = false;
                 } else {
                     tokens.push(Token::LParen);
                     i += 1;
-                    pipeline_leading = true;
+                    state.pipeline_leading = true;
                 }
             }
             b')' => {
                 tokens.push(Token::RParen);
                 i += 1;
-                pipeline_leading = true;
+                state.pipeline_leading = true;
             }
             b'[' if bytes.get(i + 1) == Some(&b'[')
                 && dialect.supports_bash_extensions()
@@ -1039,7 +1068,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 let (words, next_i) = read_extended_test(input, i + 2, dialect)?;
                 tokens.push(Token::ExtendedTest(words));
                 i = next_i;
-                pipeline_leading = false;
+                state.pipeline_leading = false;
             }
             b'[' if bytes.get(i + 1) == Some(&b'[')
                 && !dialect.supports_bash_extensions()
@@ -1052,7 +1081,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             }
             b'!' => {
                 let look = skip_line_continuations(input, i + 1)?;
-                if pipeline_leading
+                if state.pipeline_leading
                     && matches!(
                         bytes.get(look),
                         None | Some(
@@ -1064,41 +1093,23 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     i += 1;
                 } else {
                     let (word, next_i) = read_word(input, i, dialect, false)?;
-                    push_word_token(
-                        &mut tokens,
-                        &mut pipeline_leading,
-                        &mut expect_header_word,
-                        word,
-                    );
+                    push_word_token(&mut tokens, &mut state, word);
                     i = next_i;
                 }
             }
             b'<' | b'>' if starts_process_sub => {
                 let (word, next_i) = read_word(input, i, dialect, false)?;
-                push_word_token(
-                    &mut tokens,
-                    &mut pipeline_leading,
-                    &mut expect_header_word,
-                    word,
-                );
+                push_word_token(&mut tokens, &mut state, word);
                 i = next_i;
             }
             b'<' | b'>' => {
                 let (kind, next_i) = read_redirect_op(input, i, dialect)?;
                 tokens.push(Token::Redirect { fd: None, kind });
-                i = consume_dup_dash_target(
-                    input,
-                    next_i,
-                    kind,
-                    dialect,
-                    &mut tokens,
-                    &mut pipeline_leading,
-                    &mut expect_header_word,
-                )?;
+                i = consume_dup_dash_target(input, next_i, kind, dialect, &mut tokens, &mut state)?;
                 if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
                     i = queue_heredoc(input, i, kind, dialect, &mut tokens, &mut pending_heredocs)?;
                 }
-                pipeline_leading = false;
+                state.pipeline_leading = false;
             }
             b'0'..=b'9' => {
                 // A duplication redirect (`2>&`, `>&`, `<&`) awaits its target
@@ -1125,8 +1136,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                         kind,
                         dialect,
                         &mut tokens,
-                        &mut pipeline_leading,
-                        &mut expect_header_word,
+                        &mut state,
                     )?;
                     if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
                         i = queue_heredoc(
@@ -1138,26 +1148,16 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                             &mut pending_heredocs,
                         )?;
                     }
-                    pipeline_leading = false;
+                    state.pipeline_leading = false;
                 } else {
                     let (word, next_i) = read_word(input, i, dialect, false)?;
-                    push_word_token(
-                        &mut tokens,
-                        &mut pipeline_leading,
-                        &mut expect_header_word,
-                        word,
-                    );
+                    push_word_token(&mut tokens, &mut state, word);
                     i = next_i;
                 }
             }
             _ => {
                 let (word, next_i) = read_word(input, i, dialect, false)?;
-                push_word_token(
-                    &mut tokens,
-                    &mut pipeline_leading,
-                    &mut expect_header_word,
-                    word,
-                );
+                push_word_token(&mut tokens, &mut state, word);
                 i = next_i;
             }
         }
@@ -1187,8 +1187,7 @@ fn consume_dup_dash_target(
     kind: RedirectKind,
     dialect: ShellDialect,
     tokens: &mut Vec<Token>,
-    pipeline_leading: &mut bool,
-    expect_header_word: &mut bool,
+    state: &mut TokenizeState,
 ) -> Result<usize, ParseError> {
     if dialect != ShellDialect::Bash || !matches!(kind, RedirectKind::DupIn | RedirectKind::DupOut)
     {
@@ -1200,8 +1199,7 @@ fn consume_dup_dash_target(
     }
     push_word_token(
         tokens,
-        pipeline_leading,
-        expect_header_word,
+        state,
         IrWord {
             parts: vec![IrWordPart::Literal("-".to_string())],
         },
@@ -1210,25 +1208,31 @@ fn consume_dup_dash_target(
 }
 
 // Append a word token and update pipeline-leading tracking for the next token.
-fn push_word_token(
-    tokens: &mut Vec<Token>,
-    pipeline_leading: &mut bool,
-    expect_header_word: &mut bool,
-    word: IrWord,
-) {
-    let was_leading = *pipeline_leading;
-    let starts_loop_header =
-        was_leading && matches!(word_literal(&word), Some("for" | "select" | "repeat"));
-    if *expect_header_word {
+fn push_word_token(tokens: &mut Vec<Token>, state: &mut TokenizeState, word: IrWord) {
+    if state.expect_function_name {
+        // The word after `function` is the function name; the compound body
+        // that follows begins at pipeline-leading position.
+        state.expect_function_name = false;
+        state.pipeline_leading = true;
+        tokens.push(Token::Word(word));
+        return;
+    }
+    let was_leading = state.pipeline_leading;
+    let literal = word_literal(&word);
+    let starts_loop_header = was_leading && matches!(literal, Some("for" | "select" | "repeat"));
+    if state.expect_header_word {
         // The variable/count word follows a loop keyword; whatever comes next
         // (`do`, `{`, or a body pipeline) begins at pipeline-leading position.
-        *pipeline_leading = true;
-        *expect_header_word = false;
+        state.pipeline_leading = true;
+        state.expect_header_word = false;
     } else {
-        *pipeline_leading = word_preserves_pipeline_leading(&word, was_leading, tokens);
+        state.pipeline_leading = word_preserves_pipeline_leading(&word, was_leading);
     }
     if starts_loop_header {
-        *expect_header_word = true;
+        state.expect_header_word = true;
+    }
+    if was_leading && literal == Some("function") {
+        state.expect_function_name = true;
     }
     tokens.push(Token::Word(word));
 }
@@ -1244,18 +1248,9 @@ fn word_literal(word: &IrWord) -> Option<&str> {
 // Return true when a word emitted at a pipeline-leading position keeps the
 // next token at pipeline start, such as control keywords that introduce a
 // command list (`if ! cmd`, `do ! cmd`, `{ ! cmd; }`).
-fn word_preserves_pipeline_leading(word: &IrWord, was_leading: bool, tokens: &[Token]) -> bool {
+fn word_preserves_pipeline_leading(word: &IrWord, was_leading: bool) -> bool {
     match word_literal(word) {
-        Some("if" | "then" | "elif" | "else" | "while" | "until" | "do") => was_leading,
-        Some("{") => {
-            was_leading
-                || (tokens.len() >= 2
-                    && matches!(
-                        &tokens[tokens.len() - 2],
-                        Token::Word(w) if word_literal(w) == Some("function")
-                    )
-                    && matches!(&tokens[tokens.len() - 1], Token::Word(_)))
-        }
+        Some("if" | "then" | "elif" | "else" | "while" | "until" | "do" | "{") => was_leading,
         _ => false,
     }
 }
@@ -2821,6 +2816,65 @@ mod tests {
             visit_statement_commands(stmt, &mut out);
         }
         out
+    }
+
+    fn collect_pipeline_commands(stmt: &IrStatement, out: &mut Vec<(bool, Vec<String>)>) {
+        match stmt {
+            IrStatement::List(list) => {
+                for pipeline in std::iter::once(&list.first)
+                    .chain(list.rest.iter().map(|(_, pipeline)| pipeline))
+                {
+                    for element in &pipeline.elements {
+                        match element {
+                            IrPipelineElement::Command(command) => {
+                                let mut words = Vec::new();
+                                if let Some(program) = &command.program {
+                                    words.push(program.display_text());
+                                }
+                                words.extend(command.args.iter().map(|arg| arg.display_text()));
+                                out.push((pipeline.negated, words));
+                            }
+                            IrPipelineElement::Compound { stmt, .. } => {
+                                collect_pipeline_commands(stmt, out);
+                            }
+                        }
+                    }
+                }
+            }
+            IrStatement::If(ir_if) => {
+                for (condition, body) in &ir_if.branches {
+                    collect_program_pipeline_commands(condition, out);
+                    collect_program_pipeline_commands(body, out);
+                }
+                if let Some(else_branch) = &ir_if.else_branch {
+                    collect_program_pipeline_commands(else_branch, out);
+                }
+            }
+            IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
+                collect_program_pipeline_commands(&ir_for.body, out);
+            }
+            IrStatement::While(lp) | IrStatement::Until(lp) => {
+                collect_program_pipeline_commands(&lp.condition, out);
+                collect_program_pipeline_commands(&lp.body, out);
+            }
+            IrStatement::Repeat(rep) => collect_program_pipeline_commands(&rep.body, out),
+            IrStatement::Case(ir_case) => {
+                for arm in &ir_case.arms {
+                    collect_program_pipeline_commands(&arm.body, out);
+                }
+            }
+            IrStatement::Function(func) => collect_pipeline_commands(&func.body, out),
+            IrStatement::Subshell(program) | IrStatement::BraceGroup(program) => {
+                collect_program_pipeline_commands(program, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_program_pipeline_commands(program: &IrProgram, out: &mut Vec<(bool, Vec<String>)>) {
+        for stmt in &program.statements {
+            collect_pipeline_commands(stmt, out);
+        }
     }
 
     fn visit_statement_arithmetic(stmt: &IrStatement, out: &mut Vec<String>) {
@@ -5087,6 +5141,47 @@ mod tests {
             panic!("expected for body list");
         };
         assert!(body.first.negated);
+    }
+
+    #[test]
+    fn function_compound_bodies_reserve_bang_negation() {
+        let script = "function f if ! touch marker; then echo ok; fi; f";
+        let program =
+            parse_script(script, ShellDialect::Bash).expect("function if body should parse");
+        let mut commands = Vec::new();
+        collect_program_pipeline_commands(&program, &mut commands);
+        assert_eq!(
+            commands,
+            vec![
+                (true, vec!["touch".to_string(), "marker".to_string()]),
+                (false, vec!["echo".to_string(), "ok".to_string()]),
+                (false, vec!["f".to_string()]),
+            ],
+            "{script:?}"
+        );
+
+        for body in [
+            "case x in x) ! touch marker;; esac",
+            "for x in a; do ! touch marker; done",
+            "while ! touch marker; do echo ok; done",
+            "until ! touch marker; do echo ok; done",
+        ] {
+            let script = format!("function f {body}; f");
+            let program = parse_script(&script, ShellDialect::Bash)
+                .unwrap_or_else(|e| panic!("{script:?}: {e}"));
+            let mut commands = Vec::new();
+            collect_program_pipeline_commands(&program, &mut commands);
+            assert!(
+                commands.contains(&(true, vec!["touch".to_string(), "marker".to_string()])),
+                "{script:?}: {commands:?}"
+            );
+            assert!(
+                commands
+                    .iter()
+                    .all(|(_, words)| words.first().map(String::as_str) != Some("!")),
+                "{script:?}: {commands:?}"
+            );
+        }
     }
 
     #[test]
