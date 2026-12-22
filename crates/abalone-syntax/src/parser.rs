@@ -1830,7 +1830,13 @@ fn read_extended_test(
             i += 2;
             continue;
         }
-        if matches!(bytes[i], b'(' | b')' | b'<' | b'>') {
+        // Process substitutions (`<(...)`, `>(...)`) take precedence over `<`/`>`
+        // comparison operators and grouping parentheses so nested commands stay
+        // visible. Continued backslash-newline openers are recognized too.
+        let starts_process_sub = matches!(bytes[i], b'<' | b'>')
+            && dialect.supports_process_substitution()
+            && bytes.get(skip_line_continuations(input, i + 1)?) == Some(&b'(');
+        if !starts_process_sub && matches!(bytes[i], b'(' | b')' | b'<' | b'>') {
             words.push(IrWord::literal((bytes[i] as char).to_string()));
             i += 1;
             continue;
@@ -2775,6 +2781,19 @@ mod tests {
             panic!("expected a simple command");
         };
         command.clone()
+    }
+
+    fn extended_test_words(program: &IrProgram) -> &[IrWord] {
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected a command list");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &list.first.elements[0] else {
+            panic!("expected a compound extended test");
+        };
+        let IrStatement::ExtendedTest(words) = stmt.as_ref() else {
+            panic!("expected an extended test statement");
+        };
+        words
     }
 
     fn visit_pipeline_commands(pipeline: &IrPipeline, out: &mut Vec<Vec<String>>) {
@@ -5028,6 +5047,100 @@ mod tests {
                 .map(|word| word.display_text())
                 .collect::<Vec<_>>(),
             vec!["!", "-f", "x"]
+        );
+    }
+
+    #[test]
+    fn extended_test_process_substitutions_preserve_operators() {
+        for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+            for (script, expected_output) in [
+                ("[[ -e <(touch marker) ]]\n", false),
+                ("[[ -e <\\\n(touch marker) ]]\n", false),
+                ("[[ -e >(touch marker) ]]\n", true),
+                ("[[ -e >\\\n(touch marker) ]]\n", true),
+            ] {
+                let program = parse_script(script, dialect)
+                    .unwrap_or_else(|e| panic!("{dialect} should parse {script:?}: {e}"));
+                let words = extended_test_words(&program);
+                assert_eq!(
+                    words
+                        .iter()
+                        .map(|word| word.display_text())
+                        .collect::<Vec<_>>(),
+                    vec![
+                        "-e".to_string(),
+                        if expected_output {
+                            ">(...)".to_string()
+                        } else {
+                            "<(...)".to_string()
+                        }
+                    ],
+                    "{dialect}: {script:?}"
+                );
+                let IrWordPart::ProcessSub {
+                    is_output,
+                    program: inner,
+                } = &words[1].parts[0]
+                else {
+                    panic!(
+                        "expected process substitution in {dialect} {script:?}: {:?}",
+                        words[1].parts
+                    );
+                };
+                assert_eq!(*is_output, expected_output, "{dialect}: {script:?}");
+                assert_eq!(
+                    collect_commands(inner),
+                    vec![vec!["touch".to_string(), "marker".to_string()]],
+                    "{dialect}: {script:?}"
+                );
+                assert!(
+                    program.collect_dynamic_expressions().iter().any(|expr| {
+                        matches!(
+                            &expr.kind,
+                            DynamicKind::ProcessSubstitution { is_output: out }
+                                if *out == expected_output
+                        )
+                    }),
+                    "{dialect}: {script:?}"
+                );
+            }
+        }
+
+        // Extended test operators, grouping parentheses, and command
+        // substitutions keep their structure around process substitutions.
+        let script =
+            "[[ ( -f x ) && a < b && a > b && $x =~ ^a && $(echo nested) == y && -e <(touch marker) ]]\n";
+        let program = parse_script(script, ShellDialect::Bash).expect("extended test should parse");
+        let words = extended_test_words(&program);
+        assert_eq!(
+            words
+                .iter()
+                .map(|word| word.display_text())
+                .collect::<Vec<_>>(),
+            vec![
+                "(", "-f", "x", ")", "&&", "a", "<", "b", "&&", "a", ">", "b", "&&", "$x", "=~",
+                "^a", "&&", "$(...)", "==", "y", "&&", "-e", "<(...)"
+            ],
+            "{script:?}"
+        );
+        let command_sub_word = words
+            .iter()
+            .find(|word| {
+                word.parts
+                    .iter()
+                    .any(|part| matches!(part, IrWordPart::CommandSub(_)))
+            })
+            .expect("expected command substitution word");
+        let IrWordPart::CommandSub(inner) = &command_sub_word.parts[0] else {
+            panic!(
+                "expected command substitution: {:?}",
+                command_sub_word.parts
+            );
+        };
+        assert_eq!(
+            collect_commands(inner),
+            vec![vec!["echo".to_string(), "nested".to_string()]],
+            "{script:?}"
         );
     }
 

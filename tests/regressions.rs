@@ -6001,3 +6001,328 @@ fn review16_round25_fix_rows() {
         .iter()
         .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
 }
+
+#[test]
+fn review16_round34_curl_filename_read_effects_and_overflow_fixes() {
+    // Credentialed one/triple-slash curl URLs derive a hostname-only filename.
+    for prefix in ["https:/", "https:///"] {
+        for suffix in ["", "/"] {
+            let script = format!("curl -O {prefix}alice:password@example.org{suffix}");
+            let lowered = lower(&script, ShellDialect::Sh);
+            let cmd = &lowered.intents[0];
+            let paths = cmd.affected_paths();
+            assert!(
+                paths.contains(&"example.org".to_string()),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| !path.contains("alice") && !path.contains("password")),
+                "{script}: {paths:?}"
+            );
+            let eval = Abalone::from_cedar_policy("permit(principal, action, resource);")
+                .unwrap()
+                .evaluate(&script, ShellDialect::Sh)
+                .unwrap();
+            let actions = format!(
+                "{} {}",
+                eval.commands[0].actions.join(" "),
+                eval.all_actions.join(" ")
+            );
+            assert!(
+                !actions.contains("alice") && !actions.contains("password"),
+                "{script}: {actions}"
+            );
+        }
+    }
+    let explicit = lower(
+        "curl -o report.txt https:/alice:password@example.org/",
+        ShellDialect::Sh,
+    );
+    assert_eq!(
+        explicit.intents[0].affected_paths(),
+        vec!["report.txt".to_string()]
+    );
+    let named = lower(
+        "curl -O https:///alice:password@example.org/report.txt",
+        ShellDialect::Sh,
+    );
+    assert_eq!(
+        named.intents[0].affected_paths(),
+        vec!["report.txt".to_string()]
+    );
+
+    // An unresolved port keeps the independently validated static URL host.
+    let unresolved_port = lower(
+        "curl --variable p=8443 --expand-url 'https://blocked.example:{{p:url}}/report'",
+        ShellDialect::Sh,
+    );
+    let cmd = &unresolved_port.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(!cmd.affected_ports().contains(&8443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|target| target.contains("blocked.example")));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|target| target.contains("unresolved") || target.contains("unknown.invalid")));
+
+    // Curl upload/data file operands become ReadFiles; stdin/literals do not.
+    for (script, expected) in [
+        (
+            "curl --upload-file report.txt https://files.example/",
+            "report.txt",
+        ),
+        (
+            "curl --data-binary @body.txt https://files.example/",
+            "body.txt",
+        ),
+        (
+            "curl --variable f=body.txt --expand-data-binary '@{{f}}' https://files.example/",
+            "body.txt",
+        ),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let reads: Vec<&String> = cmd
+            .intents
+            .iter()
+            .filter_map(|intent| match intent {
+                IntentKind::ReadFiles { targets } => Some(targets.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            reads.iter().any(|target| *target == expected),
+            "{script}: {reads:?}"
+        );
+        assert!(
+            cmd.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileRead { paths } if paths.contains(&expected.to_string())
+            )),
+            "{script}: {:?}",
+            cmd.effects
+        );
+    }
+    for script in [
+        "curl --upload-file - https://files.example/",
+        "curl --data-binary literal https://files.example/",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let reads: Vec<String> = lowered.intents[0]
+            .intents
+            .iter()
+            .filter_map(|intent| match intent {
+                IntentKind::ReadFiles { targets } => Some(targets.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(reads.is_empty(), "{script}: {reads:?}");
+    }
+
+    // Connect-to overflow preserves the resolved backend host and port.
+    let padding = "{{pad:trim}}".repeat(1026);
+    let connect_value = format!("::{{{{backend}}}}:{padding}");
+    let connect_script = format!(
+        "curl --variable backend=backend.example:8443 --variable pad=x --expand-connect-to '{connect_value}' https://front.example"
+    );
+    let connect = lower(&connect_script, ShellDialect::Sh);
+    let cmd = &connect.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"backend.example".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|target| target.contains("backend.example")));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|target| target.contains("unresolved") || target.contains("unknown.invalid")));
+
+    // Repeated overflowed DNS resolver operands remain bounded and deduplicated.
+    let padding = "{{missing}}".repeat(1025);
+    let operand = format!("192.0.2.53:5353,{padding}");
+    let mut dns_script = String::from("curl");
+    for _ in 0..16 {
+        dns_script.push_str(&format!(" --expand-dns-servers '{operand}'"));
+    }
+    dns_script.push_str(" https://front.example");
+    let dns = lower(&dns_script, ShellDialect::Sh);
+    let cmd = &dns.intents[0];
+    assert!(cmd
+        .network_ip_addresses()
+        .contains(&"192.0.2.53".to_string()));
+    assert!(cmd.affected_ports().contains(&5353));
+    assert!(cmd
+        .network_domains()
+        .contains(&"unknown.invalid".to_string()));
+}
+
+#[test]
+fn review16_round26_fix_rows() {
+    // Curl implicit -O filename strips credentials for slash variants.
+    let marker = ["CURLPASSMARKER"].concat();
+    for url in [
+        format!("https:/alice:{marker}@example.org"),
+        format!("https:///alice:{marker}@example.org/"),
+        format!("https://alice:{marker}@example.org/"),
+    ] {
+        let script = format!("curl -O {url}");
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_file_write(), "{script}");
+        let paths = cmd.affected_paths();
+        assert!(
+            paths.contains(&"example.org".to_string()),
+            "{script}: {paths:?}"
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|path| path.contains("alice") || path.contains(&marker)),
+            "{script}: {paths:?}"
+        );
+        let eval = Abalone::from_cedar_policy("permit(principal, action, resource);")
+            .unwrap()
+            .evaluate(&script, ShellDialect::Sh)
+            .unwrap();
+        let all_actions = format!(
+            "{} {}",
+            eval.commands[0].actions.join(" "),
+            eval.all_actions.join(" ")
+        );
+        assert!(!all_actions.contains("alice"), "{script}: {all_actions}");
+        assert!(!all_actions.contains(&marker), "{script}: {all_actions}");
+    }
+
+    // Extended test process substitutions lower nested writes for Bash and Zsh.
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        let lowered = lower("[[ -e <(touch marker) ]]", dialect);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.affected_paths().contains(&"marker".to_string()));
+    }
+
+    // Static host survives unresolved port with slash variants.
+    for script in [
+        "curl --variable p=8443 --expand-url 'https://blocked.example:{{p:url}}/report'",
+        "curl --variable p=8443 --expand-url 'https:///blocked.example:{{p:url}}/report'",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"blocked.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+    }
+
+    // Connect-to overflow recovers resolved backend from expanded prefix.
+    let mut connect_args = vec![
+        "curl".to_string(),
+        "--variable".to_string(),
+        "backend=backend.example".to_string(),
+        "--variable".to_string(),
+        "pad=a".to_string(),
+    ];
+    for _ in 0..20 {
+        connect_args.push("--expand-variable".to_string());
+        connect_args.push("pad={{pad}}{{pad}}".to_string());
+    }
+    connect_args.push("--expand-connect-to".to_string());
+    connect_args.push("'::{{backend}}:{{pad}}'".to_string());
+    connect_args.push("https://front.example".to_string());
+    let connect_script = connect_args
+        .iter()
+        .map(|arg| {
+            if arg.contains('{') && !arg.starts_with('\'') && !arg.starts_with("--expand-") {
+                format!("'{arg}'")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let connect = lower(&connect_script, ShellDialect::Sh);
+    let cmd = &connect.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"backend.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+
+    // Curl upload/data file operands emit ReadFiles, excluding stdin/literals.
+    for (script, expected) in [
+        (
+            "curl --upload-file report.txt https://files.example/",
+            "report.txt",
+        ),
+        ("curl -Treport.txt https://files.example/", "report.txt"),
+        (
+            "curl --data-binary @body.txt https://files.example/",
+            "body.txt",
+        ),
+        ("curl -d@body.txt https://files.example/", "body.txt"),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let reads: Vec<String> = lowered.intents[0]
+            .intents
+            .iter()
+            .filter_map(|intent| match intent {
+                IntentKind::ReadFiles { targets } => Some(targets.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            reads.iter().any(|target| target == expected),
+            "{script}: {reads:?}"
+        );
+    }
+    for script in [
+        "curl --upload-file - https://files.example/",
+        "curl --data-binary @- https://files.example/",
+        "curl --data-binary 'literal-only' https://files.example/",
+        "curl --data-raw '@not-a-file' https://files.example/",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let reads: Vec<String> = lowered.intents[0]
+            .intents
+            .iter()
+            .filter_map(|intent| match intent {
+                IntentKind::ReadFiles { targets } => Some(targets.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            !reads.iter().any(|target| target == "-"),
+            "{script}: {reads:?}"
+        );
+        assert!(
+            !reads.iter().any(|target| target.contains("literal")),
+            "{script}: {reads:?}"
+        );
+        assert!(
+            !reads.iter().any(|target| target.contains("not-a-file")),
+            "{script}: {reads:?}"
+        );
+    }
+}

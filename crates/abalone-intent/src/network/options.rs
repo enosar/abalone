@@ -782,6 +782,7 @@ const CURL_EXPANSION_MAX_WORK_BYTES: usize = 4 * 1024 * 1024;
 const CURL_EXPANSION_OVERFLOW_MARKER: &str = "{{curl-expansion-overflow}}";
 const CURL_UNRESOLVED_PATH: &str = "/unresolved-curl-expansion";
 const CURL_OVERFLOW_PREFIX_BYTES: usize = 4096;
+const CURL_OVERFLOW_RECOVERY_MAX_BYTES: usize = 128 * 1024;
 
 /// Static curl variables assigned with `--variable name=value`.
 ///
@@ -794,6 +795,7 @@ const CURL_OVERFLOW_PREFIX_BYTES: usize = 4096;
 struct CurlVariables {
     values: HashMap<String, String>,
     work: Cell<usize>,
+    recovery: Cell<usize>,
 }
 
 struct CurlExpansion {
@@ -893,21 +895,21 @@ impl CurlVariables {
             if open > 0 {
                 let literal = &rest[..open];
                 if !self.append_expansion(&mut out, literal) {
-                    return Self::overflow(out, literal);
+                    return self.overflow(out, literal);
                 }
             }
             if iterations >= CURL_EXPANSION_MAX_ITERATIONS {
-                return Self::overflow(out, &rest[open..]);
+                return self.overflow(out, &rest[open..]);
             }
             iterations += 1;
             let after_open = &rest[open + 2..];
             let Some(close) = after_open.find("}}") else {
                 let remainder = &rest[open..];
                 if !self.charge_work(after_open.len()) {
-                    return Self::overflow(out, remainder);
+                    return self.overflow(out, remainder);
                 }
                 if !self.append_expansion(&mut out, remainder) {
-                    return Self::overflow(out, remainder);
+                    return self.overflow(out, remainder);
                 }
                 rest = "";
                 break;
@@ -920,28 +922,28 @@ impl CurlVariables {
             };
             if let Some(source) = lookup.and_then(|name| self.values.get(name)) {
                 if !self.charge_work(source.len()) {
-                    return Self::overflow(out, source);
+                    return self.overflow(out, source);
                 }
                 let value = if trim { source.trim() } else { source.as_str() };
                 if !self.append_expansion(&mut out, value) {
-                    return Self::overflow(out, value);
+                    return self.overflow(out, value);
                 }
             } else {
                 unresolved = true;
                 if !self.append_expansion(&mut out, "{{") {
-                    return Self::overflow(out, "{{");
+                    return self.overflow(out, "{{");
                 }
                 if !self.append_expansion(&mut out, expression) {
-                    return Self::overflow(out, expression);
+                    return self.overflow(out, expression);
                 }
                 if !self.append_expansion(&mut out, "}}") {
-                    return Self::overflow(out, "}}");
+                    return self.overflow(out, "}}");
                 }
             }
             rest = &after_open[close + 2..];
         }
         if !self.append_expansion(&mut out, rest) {
-            return Self::overflow(out, rest);
+            return self.overflow(out, rest);
         }
         if out.contains("{{") {
             unresolved = true;
@@ -954,9 +956,17 @@ impl CurlVariables {
         }
     }
 
-    fn overflow(partial: String, rejected: &str) -> CurlExpansion {
-        let known_authority = curl_overflow_known_authority(&partial, rejected);
+    fn overflow(&self, partial: String, rejected: &str) -> CurlExpansion {
         let rejected_prefix = curl_bounded_overflow_prefix(rejected);
+        if !self.charge_recovery(partial.len().saturating_add(rejected_prefix.len())) {
+            return CurlExpansion {
+                value: CURL_EXPANSION_OVERFLOW_MARKER.to_string(),
+                unresolved: true,
+                known_authority: None,
+                expanded_prefix: None,
+            };
+        }
+        let known_authority = curl_overflow_known_authority(&partial, rejected_prefix);
         let expanded_prefix = if partial.is_empty() && rejected_prefix.is_empty() {
             None
         } else {
@@ -970,6 +980,20 @@ impl CurlVariables {
             known_authority,
             expanded_prefix,
         }
+    }
+
+    fn charge_recovery(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Some(next_recovery) = self.recovery.get().checked_add(bytes) else {
+            return false;
+        };
+        if next_recovery > CURL_OVERFLOW_RECOVERY_MAX_BYTES {
+            return false;
+        }
+        self.recovery.set(next_recovery);
+        true
     }
 
     fn charge_work(&self, bytes: usize) -> bool {
@@ -1148,14 +1172,92 @@ fn authority_host_part(authority: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Parse the static host portion of a URL authority independently of an
+/// unresolved port field. Returns the host display text (bracketed for IPv6)
+/// and any statically known port; a port containing placeholder syntax yields
+/// `None` for the port while preserving the validated host.
+fn static_authority_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if super::targets::parse_ip_literal(authority).is_some() {
+        return Some((authority.to_string(), None));
+    }
+    let (host, port_field) = if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &rest[..close];
+        let after = &rest[close + 1..];
+        let port_field = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        (format!("[{host}]"), port_field)
+    } else {
+        let bytes = authority.as_bytes();
+        let mut depth = 0usize;
+        let mut colon = None;
+        let mut index = 0usize;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                    depth += 1;
+                    index += 2;
+                    continue;
+                }
+                b'}' if bytes.get(index + 1) == Some(&b'}') && depth > 0 => {
+                    depth -= 1;
+                    index += 2;
+                    continue;
+                }
+                b':' if depth == 0 => {
+                    colon = Some(index);
+                    break;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        match colon {
+            Some(index) => (
+                authority[..index].to_string(),
+                Some(&authority[index + 1..]),
+            ),
+            None => (authority.to_string(), None),
+        }
+    };
+    let host_clean = host.trim_matches(['[', ']']);
+    if host_clean.is_empty() || host_clean.contains("{{") || host_clean.contains("}}") {
+        return None;
+    }
+    super::targets::classify_host(host_clean)?;
+    let port = match port_field {
+        None => None,
+        Some("") => return None,
+        Some(field) if field.contains("{{") || field.contains("}}") => None,
+        Some(field) => Some(field.parse::<u16>().ok()?),
+    };
+    Some((host, port))
+}
+
+fn format_static_authority_host_port(host: &str, port: Option<u16>) -> String {
+    match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
 /// Preserve a static `scheme://authority` prefix from a partially expanded
 /// value while its path/query contains an unresolved placeholder. The known
-/// host and port stay visible next to an explicit unresolved marker. Userinfo
-/// is split off and omitted so unresolved userinfo placeholders or credentials
-/// are never exposed, while a static `host:port` after the delimiter is kept.
-/// A scheme-less value keeps its validated authority when it is terminated by
-/// a path/query/fragment delimiter, or when unresolved userinfo precedes a
-/// complete static `host:port` authority.
+/// host and any static port stay visible next to an explicit unresolved
+/// marker. Userinfo is split off and omitted so unresolved userinfo
+/// placeholders or credentials are never exposed, while a static `host:port`
+/// after the delimiter is kept. An unresolved port leaves the validated host
+/// visible without copying placeholder text. A scheme-less value keeps its
+/// validated authority when it is terminated by a path/query/fragment
+/// delimiter, or when unresolved userinfo precedes a complete static
+/// `host:port` authority.
 fn curl_static_partial_target(value: &str) -> Option<String> {
     let normalized = curl_normalized_url(value);
     let value = normalized.as_ref();
@@ -1166,10 +1268,9 @@ fn curl_static_partial_target(value: &str) -> Option<String> {
             return None;
         }
         let (host_part, _) = authority_host_part(authority);
-        if host_part.is_empty() || host_part.contains("{{") || host_part.contains("}}") {
-            return None;
-        }
-        let target = format!("{scheme}://{host_part}{CURL_UNRESOLVED_PATH}");
+        let (host, port) = static_authority_host_port(host_part)?;
+        let authority = format_static_authority_host_port(&host, port);
+        let target = format!("{scheme}://{authority}{CURL_UNRESOLVED_PATH}");
         let (host, _) = super::targets::parse_url_host_port(&target)?;
         super::targets::classify_host(&host)?;
         return Some(target);
@@ -1189,12 +1290,9 @@ fn curl_static_partial_target(value: &str) -> Option<String> {
     if delimiter.is_none() && !unresolved_userinfo {
         return None;
     }
-    if host_part.is_empty() || host_part.contains("{{") || host_part.contains("}}") {
-        return None;
-    }
-    let (host, _) = super::targets::parse_host_port(host_part);
-    super::targets::classify_host(&host)?;
-    Some(format!("{host_part}{CURL_UNRESOLVED_PATH}"))
+    let (host, port) = static_authority_host_port(host_part)?;
+    let authority = format_static_authority_host_port(&host, port);
+    Some(format!("{authority}{CURL_UNRESOLVED_PATH}"))
 }
 
 /// Extract a static authority from a prefix emitted before an expansion
@@ -1226,17 +1324,16 @@ fn curl_bounded_overflow_prefix(rejected: &str) -> &str {
 /// start with `host:port/`. Inspect a bounded prefix of the rejected text so
 /// authority recovery stays cheap and never treats an unterminated authority
 /// as static.
-fn curl_overflow_known_authority(partial: &str, rejected: &str) -> Option<String> {
+fn curl_overflow_known_authority(partial: &str, rejected_prefix: &str) -> Option<String> {
     if let Some(known) = curl_static_partial_prefix_target(partial) {
         return Some(known);
     }
-    let rejected = curl_bounded_overflow_prefix(rejected);
-    if rejected.is_empty() {
+    if rejected_prefix.is_empty() {
         return None;
     }
-    let mut combined = String::with_capacity(partial.len() + rejected.len());
+    let mut combined = String::with_capacity(partial.len() + rejected_prefix.len());
     combined.push_str(partial);
-    combined.push_str(rejected);
+    combined.push_str(rejected_prefix);
     curl_static_partial_prefix_target(&combined)
 }
 
@@ -1839,7 +1936,7 @@ pub(super) fn scheme_default_port(name: &str, raw_args: &[String]) -> Option<u16
     }
 }
 
-fn split_curl_connect_to_fields(spec: &str) -> Vec<&str> {
+fn split_curl_connect_to_fields(spec: &str) -> Vec<(&str, bool)> {
     let bytes = spec.as_bytes();
     let mut fields = Vec::new();
     let mut brace_depth = 0usize;
@@ -1861,14 +1958,14 @@ fn split_curl_connect_to_fields(spec: &str) -> Vec<&str> {
             b'[' if brace_depth == 0 => bracket_depth += 1,
             b']' if brace_depth == 0 => bracket_depth = bracket_depth.saturating_sub(1),
             b':' if brace_depth == 0 && bracket_depth == 0 => {
-                fields.push(&spec[start..index]);
+                fields.push((&spec[start..index], true));
                 start = index + 1;
             }
             _ => {}
         }
         index += 1;
     }
-    fields.push(&spec[start..]);
+    fields.push((&spec[start..], false));
     fields
 }
 
@@ -1901,6 +1998,64 @@ fn format_connect_to_host(host: Option<&str>) -> String {
     }
 }
 
+type CurlConnectToRecovery = (Option<String>, Option<u16>, Option<String>, Option<u16>);
+
+fn curl_connect_to_recovery(value: &str) -> Option<CurlConnectToRecovery> {
+    let fields = split_curl_connect_to_fields(value);
+    if fields.len() != 4 {
+        return None;
+    }
+    let parsed = (
+        static_connect_to_host(fields[0].0),
+        static_connect_to_port(fields[1].0),
+        static_connect_to_host(fields[2].0),
+        static_connect_to_port(fields[3].0),
+    );
+    (parsed.0.is_some() || parsed.1.is_some() || parsed.2.is_some() || parsed.3.is_some())
+        .then_some(parsed)
+}
+
+/// Recover fields from a bounded overflow prefix. Only fields terminated by a
+/// colon inside the prefix are trusted, since the trailing field may have been
+/// cut at the recovery budget boundary.
+fn curl_connect_to_prefix_recovery(prefix: &str) -> Option<CurlConnectToRecovery> {
+    let fields = split_curl_connect_to_fields(prefix);
+    let terminated = |index: usize| {
+        fields
+            .get(index)
+            .filter(|(_, terminated)| *terminated)
+            .map(|(field, _)| *field)
+    };
+    let parsed = (
+        terminated(0).and_then(static_connect_to_host),
+        terminated(1).and_then(static_connect_to_port),
+        terminated(2).and_then(static_connect_to_host),
+        terminated(3).and_then(static_connect_to_port),
+    );
+    (parsed.0.is_some() || parsed.1.is_some() || parsed.2.is_some() || parsed.3.is_some())
+        .then_some(parsed)
+}
+
+fn merge_curl_connect_to_recovery(
+    primary: Option<CurlConnectToRecovery>,
+    fallback: Option<CurlConnectToRecovery>,
+) -> Option<CurlConnectToRecovery> {
+    match (primary, fallback) {
+        (None, fallback) => fallback,
+        (primary, None) => primary,
+        (Some((host1, port1, host2, port2)), Some((s_host1, s_port1, s_host2, s_port2))) => {
+            let merged = (
+                host1.or(s_host1),
+                port1.or(s_port1),
+                host2.or(s_host2),
+                port2.or(s_port2),
+            );
+            (merged.0.is_some() || merged.1.is_some() || merged.2.is_some() || merged.3.is_some())
+                .then_some(merged)
+        }
+    }
+}
+
 /// Recover independently known fields from an unresolved `--connect-to`
 /// expansion (`host:port:connect-to-host:connect-to-port`). Statically known
 /// backend host/port fields are preserved in a normalized spec alongside the
@@ -1912,29 +2067,25 @@ fn curl_connect_to_specs(resolved: &CurlExpansion, source: &str) -> Vec<String> 
         return vec![resolved.value.clone()];
     }
     let mut specs = Vec::new();
-    let parsed = [resolved.value.as_str(), source]
-        .into_iter()
-        .find_map(|value| {
-            let fields = split_curl_connect_to_fields(value);
-            (fields.len() == 4).then(|| {
-                (
-                    static_connect_to_host(fields[0]),
-                    static_connect_to_port(fields[1]),
-                    static_connect_to_host(fields[2]),
-                    static_connect_to_port(fields[3]),
-                )
-            })
-        });
+    let value_recovered = curl_connect_to_recovery(&resolved.value);
+    let prefix_recovered = resolved
+        .expanded_prefix
+        .as_deref()
+        .filter(|prefix| !prefix.is_empty())
+        .and_then(curl_connect_to_prefix_recovery);
+    let source_recovered = curl_connect_to_recovery(source);
+    let parsed = merge_curl_connect_to_recovery(
+        merge_curl_connect_to_recovery(value_recovered, prefix_recovered),
+        source_recovered,
+    );
     if let Some((host1, port1, host2, port2)) = parsed {
-        if host1.is_some() || port1.is_some() || host2.is_some() || port2.is_some() {
-            specs.push(format!(
-                "{}:{}:{}:{}",
-                format_connect_to_host(host1.as_deref()),
-                port1.map(|port| port.to_string()).unwrap_or_default(),
-                format_connect_to_host(host2.as_deref()),
-                port2.map(|port| port.to_string()).unwrap_or_default(),
-            ));
-        }
+        specs.push(format!(
+            "{}:{}:{}:{}",
+            format_connect_to_host(host1.as_deref()),
+            port1.map(|port| port.to_string()).unwrap_or_default(),
+            format_connect_to_host(host2.as_deref()),
+            port2.map(|port| port.to_string()).unwrap_or_default(),
+        ));
     }
     specs.push("unknown.invalid:443:unknown.invalid:443".to_string());
     specs
@@ -2301,7 +2452,21 @@ fn split_dns_server_host_port(entry: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
-fn push_curl_dns_server_entry(servers: &mut Vec<String>, entry: &str, recover_unresolved: bool) {
+#[derive(Default)]
+struct CurlDnsServers {
+    entries: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl CurlDnsServers {
+    fn push(&mut self, entry: String) {
+        if !entry.is_empty() && self.seen.insert(entry.clone()) {
+            self.entries.push(entry);
+        }
+    }
+}
+
+fn push_curl_dns_server_entry(servers: &mut CurlDnsServers, entry: &str, recover_unresolved: bool) {
     let entry = entry.trim();
     if entry.is_empty() {
         return;
@@ -2331,7 +2496,11 @@ fn push_curl_dns_server_entry(servers: &mut Vec<String>, entry: &str, recover_un
     }
 }
 
-fn push_curl_dns_server_entries(servers: &mut Vec<String>, value: &str, recover_unresolved: bool) {
+fn push_curl_dns_server_entries(
+    servers: &mut CurlDnsServers,
+    value: &str,
+    recover_unresolved: bool,
+) {
     for entry in split_resolve_addresses(value) {
         push_curl_dns_server_entry(servers, entry, recover_unresolved);
     }
@@ -2340,7 +2509,7 @@ fn push_curl_dns_server_entries(servers: &mut Vec<String>, value: &str, recover_
 /// Recover a complete host field from the final comma-delimited entry of a
 /// size-capped fallback prefix. The trailing field was potentially cut, so only
 /// host fields terminated by a delimiter within the prefix are trusted.
-fn push_curl_dns_server_truncated_entry(servers: &mut Vec<String>, entry: &str) {
+fn push_curl_dns_server_truncated_entry(servers: &mut CurlDnsServers, entry: &str) {
     let entry = entry.trim();
     if entry.is_empty() {
         return;
@@ -2361,7 +2530,11 @@ fn push_curl_dns_server_truncated_entry(servers: &mut Vec<String>, entry: &str) 
 /// Recover static DNS-server entries from a bounded prefix. When `truncated`
 /// is set, the final comma-delimited entry may have been cut mid-field, so
 /// only its independently terminated host field is recovered.
-fn push_curl_dns_server_prefix_recovery(servers: &mut Vec<String>, prefix: &str, truncated: bool) {
+fn push_curl_dns_server_prefix_recovery(
+    servers: &mut CurlDnsServers,
+    prefix: &str,
+    truncated: bool,
+) {
     let mut entries = split_resolve_addresses(prefix);
     let truncated_entry = if truncated { entries.pop() } else { None };
     for entry in entries {
@@ -2378,13 +2551,13 @@ fn push_curl_dns_server_prefix_recovery(servers: &mut Vec<String>, prefix: &str,
 /// fallback preserves static entries beyond the overflow point. A trailing
 /// entry that may have been cut mid-field is only trusted for independently
 /// terminated host fields (including closed bracketed IPv6 literals).
+/// Entries are deduplicated in order against the accumulated server list.
 fn push_curl_dns_server_expansion(
-    servers: &mut Vec<String>,
+    servers: &mut CurlDnsServers,
     resolved: &CurlExpansion,
     source: &str,
 ) {
     if resolved.value == CURL_EXPANSION_OVERFLOW_MARKER {
-        let expanded_start = servers.len();
         if let Some(prefix) = resolved
             .expanded_prefix
             .as_deref()
@@ -2392,15 +2565,8 @@ fn push_curl_dns_server_expansion(
         {
             push_curl_dns_server_prefix_recovery(servers, prefix, true);
         }
-        let mut seen: HashSet<String> = servers[expanded_start..].iter().cloned().collect();
         let (prefix, truncated) = curl_expansion_fallback_prefix(source);
-        let mut source_recovered = Vec::new();
-        push_curl_dns_server_prefix_recovery(&mut source_recovered, prefix, truncated);
-        for entry in source_recovered {
-            if seen.insert(entry.clone()) {
-                servers.push(entry);
-            }
-        }
+        push_curl_dns_server_prefix_recovery(servers, prefix, truncated);
     } else {
         push_curl_dns_server_entries(servers, &resolved.value, resolved.unresolved);
     }
@@ -2411,7 +2577,7 @@ fn push_curl_dns_server_expansion(
 
 pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
     let value_flags = value_flags_for("curl");
-    let mut servers = Vec::new();
+    let mut servers = CurlDnsServers::default();
     let mut variables = CurlVariables::default();
     let mut i = 0;
     while i < raw_args.len() {
@@ -2453,7 +2619,7 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
         }
         i += 1;
     }
-    servers
+    servers.entries
 }
 
 pub(super) fn aria2c_proxy_endpoints(raw_args: &[String]) -> Vec<String> {
@@ -5094,8 +5260,9 @@ mod tests {
             known_authority: None,
             expanded_prefix: Some(expanded),
         };
-        let mut servers = Vec::new();
+        let mut servers = CurlDnsServers::default();
         push_curl_dns_server_expansion(&mut servers, &expansion, &source);
+        let servers = servers.entries;
         assert_eq!(servers.len(), 2500 + 1250 + 1);
         assert_eq!(servers[0], resolver(0));
         assert_eq!(servers[2499], resolver(2499));
@@ -5229,5 +5396,213 @@ mod tests {
                 .iter()
                 .all(|target| !target.eq_ignore_ascii_case("POST")));
         }
+    }
+
+    #[test]
+    fn curl_unresolved_port_preserves_static_url_host() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let mut raws = vec![
+            args(&[
+                "--variable",
+                "p=8443",
+                "--expand-url",
+                "https://blocked.example:{{p:url}}/report",
+            ]),
+            args(&[
+                "--variable",
+                "p=8443",
+                "--expand-url=https://blocked.example:{{p:url}}/report",
+            ]),
+        ];
+        for value in [
+            "https:/blocked.example:{{p:url}}/report",
+            "https:///blocked.example:{{p:url}}/report",
+        ] {
+            raws.push(args(&["--variable", "p=8443", "--expand-url", value]));
+            raws.push(args(&[
+                "--variable",
+                "p=8443",
+                &format!("--expand-url={value}"),
+            ]));
+        }
+
+        for raw in raws {
+            let values = destination_option_values(&raw, "curl");
+            assert!(
+                values
+                    .iter()
+                    .any(|value| value == "https://blocked.example/unresolved-curl-expansion"),
+                "{raw:?}: {values:?}"
+            );
+            assert!(
+                values
+                    .iter()
+                    .any(|value| value.contains("unknown.invalid") && value.contains("unresolved")),
+                "{raw:?}: {values:?}"
+            );
+            assert!(
+                values
+                    .iter()
+                    .all(|value| !value.contains("p:url") && !value.contains("8443")),
+                "{raw:?}: {values:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"blocked.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                !analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis
+                    .targets
+                    .iter()
+                    .any(|target| target.contains("blocked.example")),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                analysis
+                    .targets
+                    .iter()
+                    .any(|target| target.contains("unknown.invalid")),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+        }
+    }
+
+    #[test]
+    fn curl_expand_connect_to_overflow_recovers_backend_from_expanded_prefix() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let padding = "{{pad:trim}}".repeat(CURL_EXPANSION_MAX_ITERATIONS + 2);
+        let value = format!("::{{{{backend}}}}:{padding}");
+        let mut raws = vec![args(&[
+            "--variable",
+            "backend=backend.example:8443",
+            "--variable",
+            "pad=x",
+            "--expand-connect-to",
+            value.as_str(),
+            "https://front.example",
+        ])];
+        raws.push(args(&[
+            "--variable",
+            "backend=backend.example:8443",
+            "--variable",
+            "pad=x",
+            &format!("--expand-connect-to={value}"),
+            "https://front.example",
+        ]));
+
+        for raw in raws {
+            let (_, connect_tos) = curl_connection_overrides(&raw);
+            assert!(
+                connect_tos
+                    .iter()
+                    .any(|spec| spec == "::backend.example:8443"),
+                "{raw:?}: {connect_tos:?}"
+            );
+            assert!(
+                connect_tos
+                    .iter()
+                    .any(|spec| spec.contains("unknown.invalid")),
+                "{raw:?}: {connect_tos:?}"
+            );
+            assert!(
+                connect_tos
+                    .iter()
+                    .all(|spec| !spec.contains("pad") && !spec.contains("{{")),
+                "{raw:?}: {connect_tos:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"backend.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.contains(&"backend.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+        }
+    }
+
+    #[test]
+    fn curl_repeated_overflow_recovery_is_bounded_and_dns_deduplicated() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let huge = "a".repeat(CURL_VARIABLE_MAX_VALUE_BYTES);
+        let mut variables = CurlVariables::default();
+        variables.observe(&format!("huge={huge}"), false);
+        let mut recovered_prefixes = 0usize;
+        for _ in 0..128 {
+            let resolved = variables.resolve("https://blocked.example:{{huge}}{{huge}}");
+            assert_eq!(resolved.value, CURL_EXPANSION_OVERFLOW_MARKER);
+            assert!(resolved.unresolved);
+            if resolved.expanded_prefix.is_some() {
+                recovered_prefixes += 1;
+            }
+        }
+        assert!(recovered_prefixes > 0, "first overflow recovery was lost");
+        assert!(
+            recovered_prefixes < 128,
+            "overflow recovery prefixes were not bounded: {recovered_prefixes}"
+        );
+        assert!(
+            variables.recovery.get() <= CURL_OVERFLOW_RECOVERY_MAX_BYTES,
+            "recovery budget exceeded: {}",
+            variables.recovery.get()
+        );
+
+        let padding = "{{missing}}".repeat(CURL_EXPANSION_MAX_ITERATIONS + 1);
+        let operand = format!("192.0.2.53:5353,{padding}");
+        let mut raw = vec!["curl".to_string()];
+        for _ in 0..24 {
+            raw.push("--expand-dns-servers".to_string());
+            raw.push(operand.clone());
+        }
+        raw.push("https://front.example".to_string());
+        assert_eq!(
+            curl_dns_servers(&raw),
+            vec!["192.0.2.53:5353".to_string(), "unknown.invalid".to_string()]
+        );
+        let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+        assert!(
+            analysis.ip_addresses.contains(&"192.0.2.53".to_string()),
+            "{:?}",
+            analysis.ip_addresses
+        );
+        assert!(analysis.ports.contains(&5353), "{:?}", analysis.ports);
+        assert!(
+            analysis.domains.contains(&"unknown.invalid".to_string()),
+            "{:?}",
+            analysis.domains
+        );
     }
 }

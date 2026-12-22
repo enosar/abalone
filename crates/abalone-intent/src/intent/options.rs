@@ -87,15 +87,36 @@ pub(super) fn rewrite_output_targets(
 }
 
 fn derive_download_target_name(candidate: &str) -> String {
+    let normalized = crate::network::normalize_curl_url(candidate);
+    let candidate = normalized.as_deref().unwrap_or(candidate);
     let no_query = candidate.split(['?', '#']).next().unwrap_or(candidate);
     let rest = crate::network::split_url_scheme(no_query)
         .map(|(_, rest)| rest)
         .unwrap_or(no_query);
     // The authority ends at the first `/`; `@` after it is part of the path.
-    let path = rest.split_once('/').map(|(_, path)| path).unwrap_or("");
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').map_or(host, |(host, _)| host)
+    } else if host.matches(':').count() == 1 {
+        host.rsplit_once(':')
+            .filter(|(host, port)| {
+                !host.is_empty() && !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit())
+            })
+            .map_or(host, |(host, _)| host)
+    } else {
+        host
+    };
     let file = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     if !file.is_empty() && !path.is_empty() {
         file.to_string()
+    } else if !host.is_empty() {
+        host.to_string()
     } else {
         ".".to_string()
     }
@@ -521,6 +542,17 @@ fn is_curl_url_list_operand(value: &str) -> bool {
     value.starts_with('@') && value.len() > 1
 }
 
+fn curl_data_read_path(value: &str) -> Option<&str> {
+    let path = value.strip_prefix('@')?;
+    (!path.is_empty() && path != "-").then_some(path)
+}
+
+fn push_curl_file_read(reads: &mut Vec<String>, value: &str) {
+    if !value.is_empty() && value != "-" {
+        reads.push(value.to_string());
+    }
+}
+
 /// Split a curl short-option cluster at `:` transfer separators, stopping at
 /// value-taking options because the rest of the argument is their value.
 /// A `:` separator ends the cluster immediately; any remaining characters are
@@ -576,6 +608,7 @@ struct CurlUrl {
 #[derive(Default)]
 struct CurlSegment {
     urls: Vec<CurlUrl>,
+    reads: Vec<String>,
     outputs: Vec<CurlOutput>,
     output_dir: Option<String>,
     remote_all: bool,
@@ -708,6 +741,29 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     i += consumed;
                     continue;
                 }
+                "upload-file" | "data" | "data-binary" | "data-ascii" | "data-urlencode"
+                | "data-raw" | "json" => {
+                    let (value, consumed) = long_option_operand(raw_args, i, inline_value);
+                    if let Some(value) = value {
+                        let resolved = resolve_curl_value(value, expanded, &variables);
+                        if !resolved.unresolved {
+                            match option {
+                                "upload-file" => {
+                                    push_curl_file_read(&mut current.reads, &resolved.value)
+                                }
+                                "data" | "data-binary" | "data-ascii" | "data-urlencode"
+                                | "json" => {
+                                    if let Some(path) = curl_data_read_path(&resolved.value) {
+                                        current.reads.push(path.to_string());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    i += consumed;
+                    continue;
+                }
                 _ if CURL_AUX_LONG
                     .iter()
                     .any(|aux| aux.strip_prefix("--") == Some(option)) =>
@@ -770,6 +826,23 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                         current.outputs.push(CurlOutput::RemoteName);
                         continue;
                     }
+                    if ch == 'T' || ch == 'd' {
+                        let rest: String = chars.collect();
+                        let value = if rest.is_empty() {
+                            consumes_next = true;
+                            raw_args.get(i + 1).cloned()
+                        } else {
+                            Some(rest)
+                        };
+                        if let Some(value) = value {
+                            if ch == 'T' {
+                                push_curl_file_read(&mut current.reads, &value);
+                            } else if let Some(path) = curl_data_read_path(&value) {
+                                current.reads.push(path.to_string());
+                            }
+                        }
+                        break;
+                    }
                     if ch == 'w' {
                         let rest: String = chars.collect();
                         let value = if rest.is_empty() {
@@ -820,6 +893,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
         i += 1;
     }
     if !current.urls.is_empty()
+        || !current.reads.is_empty()
         || !current.outputs.is_empty()
         || current.remote_all
         || current.url_list_write
@@ -860,6 +934,23 @@ pub(super) fn curl_url_list_read_paths(raw_args: &[String]) -> Vec<String> {
             }
             if seen.insert(path.to_string()) {
                 paths.push(path.to_string());
+            }
+        }
+    }
+    paths
+}
+
+/// Return file-bearing curl operands (`--upload-file`/`-T` and data options
+/// using `@file`) after variable expansion, excluding stdin (`-`/`@-`) and
+/// literal data without file indirection.
+pub(super) fn curl_input_read_paths(raw_args: &[String]) -> Vec<String> {
+    let (segments, _) = scan_curl_segments(raw_args);
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for segment in &segments {
+        for path in &segment.reads {
+            if seen.insert(path.clone()) {
+                paths.push(path.clone());
             }
         }
     }
@@ -5321,5 +5412,192 @@ mod tests {
         let stdout = lower("aria2c -l - https://files.example/report");
         let paths = stdout.intents[0].affected_paths();
         assert!(!paths.contains(&"-".to_string()), "{paths:?}");
+    }
+
+    #[test]
+    fn curl_remote_filename_strips_credentials_and_normalizes_slashes() {
+        for items in [
+            &["-O", "https:/alice:password@example.org"][..],
+            &["-O", "https:/alice:password@example.org/"][..],
+            &["-O", "https:///alice:password@example.org"][..],
+            &["-O", "https:///alice:password@example.org/"][..],
+            &["-O", "https://alice:password@example.org/"][..],
+        ] {
+            let raw = args(items);
+            assert_eq!(
+                download_output_target_details("curl", &raw),
+                vec![DownloadOutputTarget {
+                    path: "example.org".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        for script in [
+            "curl -O https:/alice:password@example.org",
+            "curl -O https:/alice:password@example.org/",
+            "curl -O https:///alice:password@example.org",
+            "curl -O https:///alice:password@example.org/",
+        ] {
+            let lowered = lower(script);
+            let cmd = &lowered.intents[0];
+            let paths = cmd.affected_paths();
+            assert!(
+                paths.contains(&"example.org".to_string()),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| !path.contains("alice") && !path.contains("password")),
+                "{script}: {paths:?}"
+            );
+            let actions = cmd.describe_actions().join(" ");
+            assert!(
+                !actions.contains("alice") && !actions.contains("password"),
+                "{script}: {actions}"
+            );
+        }
+
+        let explicit = lower("curl -o report.txt https:/alice:password@example.org/");
+        assert_eq!(
+            explicit.intents[0].affected_paths(),
+            vec!["report.txt".to_string()]
+        );
+        let remote = lower("curl -O https:/alice:password@example.org/report.txt");
+        assert_eq!(
+            remote.intents[0].affected_paths(),
+            vec!["report.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn curl_input_read_paths_collect_upload_and_data_operands() {
+        for (items, expected) in [
+            (&["--upload-file", "report.txt"][..], "report.txt"),
+            (&["--upload-file=report.txt"][..], "report.txt"),
+            (&["-T", "report.txt"][..], "report.txt"),
+            (&["-Treport.txt"][..], "report.txt"),
+            (&["-sTreport.txt"][..], "report.txt"),
+            (&["-sT", "report.txt"][..], "report.txt"),
+            (&["-d", "@body.txt"][..], "body.txt"),
+            (&["-d@body.txt"][..], "body.txt"),
+            (&["-sd@body.txt"][..], "body.txt"),
+            (&["--data", "@body.txt"][..], "body.txt"),
+            (&["--data=@body.txt"][..], "body.txt"),
+            (&["--data-binary", "@body.txt"][..], "body.txt"),
+            (&["--data-binary=@body.txt"][..], "body.txt"),
+            (&["--data-ascii", "@body.txt"][..], "body.txt"),
+            (&["--data-urlencode", "@body.txt"][..], "body.txt"),
+            (&["--json", "@payload.json"][..], "payload.json"),
+            (&["--expand-upload-file", "report.txt"][..], "report.txt"),
+            (&["--expand-upload-file=report.txt"][..], "report.txt"),
+            (
+                &[
+                    "--variable",
+                    "f=report.txt",
+                    "--expand-upload-file",
+                    "{{f}}",
+                ][..],
+                "report.txt",
+            ),
+            (
+                &["--variable", "f=body.txt", "--expand-data-binary", "@{{f}}"][..],
+                "body.txt",
+            ),
+            (
+                &["--variable", "f=body.txt", "--expand-data-binary=@{{f}}"][..],
+                "body.txt",
+            ),
+        ] {
+            assert_eq!(
+                curl_input_read_paths(&args(items)),
+                vec![expected.to_string()],
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &["--upload-file", "-"][..],
+            &["--upload-file=-"][..],
+            &["-T", "-"][..],
+            &["-T-"][..],
+            &["-d", "literal"][..],
+            &["-d", "key=value"][..],
+            &["-d", "@"][..],
+            &["-d", "@-"][..],
+            &["--data", "@-"][..],
+            &["--data-binary", "@-"][..],
+            &["--data-binary=@-"][..],
+            &["--data-raw", "@body.txt"][..],
+            &["--data-raw=@body.txt"][..],
+            &["--expand-upload-file", "-"][..],
+        ] {
+            assert!(curl_input_read_paths(&args(items)).is_empty(), "{items:?}");
+        }
+        assert!(curl_input_read_paths(&args(&[
+            "--variable",
+            "f=body.txt",
+            "--expand-data-binary",
+            "@{{missing}}"
+        ]))
+        .is_empty());
+
+        for (script, expected) in [
+            (
+                "curl --upload-file report.txt https://files.example/",
+                "report.txt",
+            ),
+            (
+                "curl --data-binary @body.txt https://files.example/",
+                "body.txt",
+            ),
+            (
+                "curl --variable f=body.txt --expand-data-binary '@{{f}}' https://files.example/",
+                "body.txt",
+            ),
+        ] {
+            let lowered = lower(script);
+            let cmd = &lowered.intents[0];
+            let read_targets: Vec<&String> = cmd
+                .intents
+                .iter()
+                .filter_map(|intent| match intent {
+                    IntentKind::ReadFiles { targets } => Some(targets.iter()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert!(
+                read_targets.iter().any(|target| *target == expected),
+                "{script}: {read_targets:?}"
+            );
+            assert!(
+                cmd.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileRead { paths } if paths.contains(&expected.to_string())
+                )),
+                "{script}: {:?}",
+                cmd.effects
+            );
+        }
+
+        for script in [
+            "curl --upload-file - https://files.example/",
+            "curl -d literal https://files.example/",
+        ] {
+            let lowered = lower(script);
+            let read_targets: Vec<String> = lowered.intents[0]
+                .intents
+                .iter()
+                .filter_map(|intent| match intent {
+                    IntentKind::ReadFiles { targets } => Some(targets.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert!(read_targets.is_empty(), "{script}: {read_targets:?}");
+        }
     }
 }

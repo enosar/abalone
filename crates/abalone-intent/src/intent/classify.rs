@@ -529,6 +529,15 @@ pub(super) fn classify_intents(
                 },
             );
         }
+        let input_read_targets = curl_input_read_paths(raw_args);
+        if !input_read_targets.is_empty() {
+            push_unique(
+                &mut intents,
+                IntentKind::ReadFiles {
+                    targets: input_read_targets,
+                },
+            );
+        }
     }
 
     if openssl_s_client {

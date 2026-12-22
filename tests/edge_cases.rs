@@ -197,6 +197,36 @@ fn parser_handles_edge_syntax_and_reports_errors() {
         let ir = parse_script("repeat() { echo ok; }; repeat", dialect).unwrap();
         assert!(!ir.statements.is_empty());
     }
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        for script in ["[[ -e <(touch marker) ]]", "[[ -e <\\\n(touch marker) ]]"] {
+            let ir = parse_script(script, dialect)
+                .unwrap_or_else(|err| panic!("{dialect} should parse {script:?}: {err}"));
+            let lowered = lower_to_intent(&ir, dialect);
+            let touch = lowered
+                .intents
+                .iter()
+                .find(|intent| intent.program == "touch")
+                .unwrap_or_else(|| panic!("nested touch intent missing for {script:?}"));
+            assert!(
+                touch.intents.iter().any(|kind| matches!(
+                    kind,
+                    IntentKind::WriteFiles { targets, .. }
+                        if targets.iter().any(|target| target == "marker")
+                )),
+                "nested write intent missing for {script:?}: {:?}",
+                touch.intents
+            );
+            assert!(
+                touch.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileWrite { paths, .. }
+                        if paths.iter().any(|path| path == "marker")
+                )),
+                "nested write effect missing for {script:?}: {:?}",
+                touch.effects
+            );
+        }
+    }
     for dialect in [ShellDialect::Sh, ShellDialect::Ash] {
         let ir = parse_script("select() { echo ok; }; select", dialect).unwrap();
         assert!(!ir.statements.is_empty());
