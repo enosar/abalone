@@ -542,14 +542,30 @@ fn is_curl_url_list_operand(value: &str) -> bool {
     value.starts_with('@') && value.len() > 1
 }
 
-fn curl_data_read_path(value: &str) -> Option<&str> {
-    let path = value.strip_prefix('@')?;
+fn curl_data_read_path<'a>(option: &str, value: &'a str) -> Option<&'a str> {
+    let path = if option == "data-urlencode" {
+        // curl checks `=` before `@` for --data-urlencode, so `name=value`
+        // and `@field=value` are literal data while `name@file` reads a file.
+        if value.contains('=') {
+            return None;
+        }
+        value.split_once('@')?.1
+    } else {
+        value.strip_prefix('@')?
+    };
     (!path.is_empty() && path != "-").then_some(path)
 }
 
+fn push_curl_read_path(reads: &mut Vec<String>, path: &str) {
+    if !path.is_empty() && path != "-" {
+        reads.push(path.to_string());
+    }
+}
+
 fn push_curl_file_read(reads: &mut Vec<String>, value: &str) {
-    if !value.is_empty() && value != "-" {
-        reads.push(value.to_string());
+    // `-T -` and `-T .` (nonblocking stdin) do not read a named file.
+    if value != "." {
+        push_curl_read_path(reads, value);
     }
 }
 
@@ -615,6 +631,21 @@ struct CurlSegment {
     url_list_write: bool,
     write_out: Option<String>,
     write_out_unresolved: bool,
+}
+
+impl CurlSegment {
+    fn set_write_out(&mut self, value: String, unresolved: bool) {
+        if let Some(path) = value.strip_prefix('@') {
+            if unresolved {
+                // The expansion may hide the external format file path.
+                push_curl_read_path(&mut self.reads, ".");
+            } else {
+                push_curl_read_path(&mut self.reads, path);
+            }
+        }
+        self.write_out = Some(value);
+        self.write_out_unresolved = unresolved;
+    }
 }
 
 fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOutputTarget>) {
@@ -735,8 +766,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
                     if let Some(value) = value {
                         let resolved = resolve_curl_value(value, expanded, &variables);
-                        current.write_out = Some(resolved.value);
-                        current.write_out_unresolved = resolved.unresolved;
+                        current.set_write_out(resolved.value, resolved.unresolved);
                     }
                     i += consumed;
                     continue;
@@ -746,19 +776,26 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     let (value, consumed) = long_option_operand(raw_args, i, inline_value);
                     if let Some(value) = value {
                         let resolved = resolve_curl_value(value, expanded, &variables);
-                        if !resolved.unresolved {
-                            match option {
-                                "upload-file" => {
-                                    push_curl_file_read(&mut current.reads, &resolved.value)
+                        match option {
+                            "upload-file" => {
+                                if resolved.unresolved {
+                                    // The expansion may hide a file operand.
+                                    push_curl_read_path(&mut current.reads, ".");
+                                } else {
+                                    push_curl_file_read(&mut current.reads, &resolved.value);
                                 }
-                                "data" | "data-binary" | "data-ascii" | "data-urlencode"
-                                | "json" => {
-                                    if let Some(path) = curl_data_read_path(&resolved.value) {
-                                        current.reads.push(path.to_string());
-                                    }
-                                }
-                                _ => {}
                             }
+                            "data" | "data-binary" | "data-ascii" | "data-urlencode" | "json" => {
+                                if resolved.unresolved {
+                                    // The expansion may hide `@file` or `name@file`.
+                                    push_curl_read_path(&mut current.reads, ".");
+                                } else if let Some(path) =
+                                    curl_data_read_path(option, &resolved.value)
+                                {
+                                    current.reads.push(path.to_string());
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     i += consumed;
@@ -789,8 +826,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
         }
         if arg == "-w" {
             if let Some(value) = raw_args.get(i + 1) {
-                current.write_out = Some(value.clone());
-                current.write_out_unresolved = false;
+                current.set_write_out(value.clone(), false);
             }
             i += 2;
             continue;
@@ -837,7 +873,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                         if let Some(value) = value {
                             if ch == 'T' {
                                 push_curl_file_read(&mut current.reads, &value);
-                            } else if let Some(path) = curl_data_read_path(&value) {
+                            } else if let Some(path) = curl_data_read_path("data", &value) {
                                 current.reads.push(path.to_string());
                             }
                         }
@@ -852,8 +888,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                             Some(rest)
                         };
                         if let Some(value) = value {
-                            current.write_out = Some(value);
-                            current.write_out_unresolved = false;
+                            current.set_write_out(value, false);
                         }
                         break;
                     }
@@ -2588,7 +2623,10 @@ mod tests {
 
         let unresolved = lower("curl --expand-write-out @format.txt https://example.com/source");
         let command = &unresolved.intents[0];
-        assert_eq!(command.affected_paths(), vec![".".to_string()]);
+        assert_eq!(
+            command.affected_paths(),
+            vec!["format.txt".to_string(), ".".to_string()]
+        );
         assert!(command.has_file_write());
         assert!(
             command
@@ -5536,13 +5574,15 @@ mod tests {
         ] {
             assert!(curl_input_read_paths(&args(items)).is_empty(), "{items:?}");
         }
-        assert!(curl_input_read_paths(&args(&[
-            "--variable",
-            "f=body.txt",
-            "--expand-data-binary",
-            "@{{missing}}"
-        ]))
-        .is_empty());
+        assert_eq!(
+            curl_input_read_paths(&args(&[
+                "--variable",
+                "f=body.txt",
+                "--expand-data-binary",
+                "@{{missing}}"
+            ])),
+            vec![".".to_string()]
+        );
 
         for (script, expected) in [
             (
@@ -5598,6 +5638,254 @@ mod tests {
                 .flatten()
                 .collect();
             assert!(read_targets.is_empty(), "{script}: {read_targets:?}");
+        }
+    }
+
+    #[test]
+    fn curl_data_urlencode_named_file_operands() {
+        for (items, expected) in [
+            (&["--data-urlencode", "field@report.txt"][..], "report.txt"),
+            (&["--data-urlencode=field@report.txt"][..], "report.txt"),
+            (
+                &["--expand-data-urlencode", "field@report.txt"][..],
+                "report.txt",
+            ),
+            (
+                &["--expand-data-urlencode=field@report.txt"][..],
+                "report.txt",
+            ),
+            (
+                &[
+                    "--variable",
+                    "f=report.txt",
+                    "--expand-data-urlencode",
+                    "field@{{f}}",
+                ][..],
+                "report.txt",
+            ),
+        ] {
+            assert_eq!(
+                curl_input_read_paths(&args(items)),
+                vec![expected.to_string()],
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &["--data-urlencode", "field@-"][..],
+            &["--data-urlencode=field@-"][..],
+            &["--data-urlencode", "field=report.txt"][..],
+            &["--data-urlencode", "@field=value"][..],
+            &["--data-urlencode", "=@report.txt"][..],
+            &["--data-urlencode", "@"][..],
+            &["--data-urlencode", "field@"][..],
+        ] {
+            assert!(curl_input_read_paths(&args(items)).is_empty(), "{items:?}");
+        }
+    }
+
+    #[test]
+    fn curl_unresolved_expanded_file_operands_emit_conservative_reads() {
+        for items in [
+            &[
+                "--variable",
+                "f=report.txt",
+                "--expand-upload-file",
+                "{{f:unknown}}",
+            ][..],
+            &[
+                "--variable",
+                "f=report.txt",
+                "--expand-data-binary",
+                "@{{f:unknown}}",
+            ][..],
+            &[
+                "--variable",
+                "f=report.txt",
+                "--expand-data-urlencode",
+                "field@{{f:unknown}}",
+            ][..],
+            &["--variable", "f=report.txt", "--expand-data", "{{f:json}}"][..],
+        ] {
+            assert_eq!(
+                curl_input_read_paths(&args(items)),
+                vec![".".to_string()],
+                "{items:?}"
+            );
+        }
+        assert!(curl_input_read_paths(&args(&[
+            "--variable",
+            "f=report.txt",
+            "--expand-data-raw",
+            "{{f:unknown}}"
+        ]))
+        .is_empty());
+
+        let overflow = "{".repeat(CURL_EXPANSION_MAX_WORK_BYTES + 16);
+        assert_eq!(
+            curl_input_read_paths(&args(&["--expand-upload-file", &overflow])),
+            vec![".".to_string()]
+        );
+        assert_eq!(
+            curl_input_read_paths(&args(&["--expand-data-binary", &overflow])),
+            vec![".".to_string()]
+        );
+
+        assert_eq!(
+            curl_input_read_paths(&args(&[
+                "--variable",
+                "f=report.txt",
+                "--expand-upload-file",
+                "{{f}}"
+            ])),
+            vec!["report.txt".to_string()]
+        );
+        assert_eq!(
+            curl_input_read_paths(&args(&[
+                "--upload-file",
+                "real.txt",
+                "--variable",
+                "f=report.txt",
+                "--expand-upload-file",
+                "{{f:unknown}}"
+            ])),
+            vec!["real.txt".to_string(), ".".to_string()]
+        );
+
+        let lowered = lower(
+            "curl --variable f=report.txt --expand-upload-file '{{f:unknown}}' https://files.example/",
+        );
+        let command = &lowered.intents[0];
+        assert!(command.intents.iter().any(|intent| matches!(
+            intent,
+            IntentKind::ReadFiles { targets } if targets == &vec![".".to_string()]
+        )));
+        assert!(command.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileRead { paths } if paths.contains(&".".to_string())
+        )));
+
+        let resolved = lower(
+            "curl --variable f=report.txt --expand-upload-file '{{f}}' https://files.example/",
+        );
+        let paths = resolved.intents[0].affected_paths();
+        assert!(paths.contains(&"report.txt".to_string()), "{paths:?}");
+        assert!(!paths.contains(&".".to_string()), "{paths:?}");
+    }
+
+    #[test]
+    fn curl_external_write_out_formats_are_read_and_unresolved_writes() {
+        for items in [
+            &["-w", "@format.txt", "https://example.com"][..],
+            &["--write-out=@format.txt", "https://example.com"][..],
+            &["-sw", "@format.txt", "https://example.com"][..],
+            &["-w@format.txt", "https://example.com"][..],
+            &["--expand-write-out", "@format.txt", "https://example.com"][..],
+            &[
+                "--variable",
+                "fmt=@format.txt",
+                "--expand-write-out",
+                "{{fmt}}",
+                "https://example.com",
+            ][..],
+        ] {
+            assert_eq!(
+                curl_input_read_paths(&args(items)),
+                vec!["format.txt".to_string()],
+                "{items:?}"
+            );
+            assert_eq!(
+                download_output_target_details("curl", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: ".".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &["-w", "@-", "https://example.com"][..],
+            &["--write-out=@-", "https://example.com"][..],
+            &["-w", "@", "https://example.com"][..],
+        ] {
+            assert!(curl_input_read_paths(&args(items)).is_empty(), "{items:?}");
+            assert_eq!(
+                download_output_target_details("curl", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: ".".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        let overridden = args(&[
+            "-w",
+            "@format.txt",
+            "-w",
+            "%{http_code}",
+            "https://example.com",
+        ]);
+        assert_eq!(
+            curl_input_read_paths(&overridden),
+            vec!["format.txt".to_string()]
+        );
+        assert!(download_output_target_details("curl", &overridden).is_empty());
+
+        let lowered = lower("curl --write-out @format.txt https://example.com");
+        let command = &lowered.intents[0];
+        let paths = command.affected_paths();
+        assert!(paths.contains(&"format.txt".to_string()), "{paths:?}");
+        assert!(paths.contains(&".".to_string()), "{paths:?}");
+        assert!(command.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileRead { paths } if paths.contains(&"format.txt".to_string())
+        )));
+        assert!(command.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileWrite { paths, .. } if paths.contains(&".".to_string())
+        )));
+
+        let stdin = lower("curl -w @- https://example.com");
+        let paths = stdin.intents[0].affected_paths();
+        assert!(!paths.contains(&"-".to_string()), "{paths:?}");
+        assert!(paths.contains(&".".to_string()), "{paths:?}");
+    }
+
+    #[test]
+    fn curl_upload_dot_and_dash_are_stdin_not_file_reads() {
+        for items in [
+            &["-T", "."][..],
+            &["-T."][..],
+            &["-sT", "."][..],
+            &["-sT."][..],
+            &["--upload-file", "."][..],
+            &["--upload-file=."][..],
+            &["--expand-upload-file", "."][..],
+            &["--expand-upload-file=."][..],
+            &["-T", "-"][..],
+            &["-T-"][..],
+            &["--upload-file", "-"][..],
+            &["--upload-file=-"][..],
+        ] {
+            assert!(curl_input_read_paths(&args(items)).is_empty(), "{items:?}");
+        }
+
+        // Only upload-file treats `.` as stdin; data options still name a file.
+        assert_eq!(
+            curl_input_read_paths(&args(&["--data", "@."])),
+            vec![".".to_string()]
+        );
+        for (items, expected) in [
+            (&["-T", "./report.txt"][..], "./report.txt"),
+            (&["--upload-file", "report.txt"][..], "report.txt"),
+        ] {
+            assert_eq!(
+                curl_input_read_paths(&args(items)),
+                vec![expected.to_string()],
+                "{items:?}"
+            );
         }
     }
 }

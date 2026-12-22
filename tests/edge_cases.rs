@@ -198,7 +198,11 @@ fn parser_handles_edge_syntax_and_reports_errors() {
         assert!(!ir.statements.is_empty());
     }
     for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
-        for script in ["[[ -e <(touch marker) ]]", "[[ -e <\\\n(touch marker) ]]"] {
+        for script in [
+            "[[ -e <(touch marker) ]]",
+            "[[ -e <\\\n(touch marker) ]]",
+            "[[ -e <(true; # )\ntouch marker\n) ]]",
+        ] {
             let ir = parse_script(script, dialect)
                 .unwrap_or_else(|err| panic!("{dialect} should parse {script:?}: {err}"));
             let lowered = lower_to_intent(&ir, dialect);

@@ -1980,7 +1980,7 @@ fn read_word(
                 };
                 flush_lit(&mut lit, &mut parts);
                 let is_output = b == b'>';
-                let (inner, next_i) = read_paren_sub(input, paren + 1)?;
+                let (inner, next_i) = read_paren_sub(input, paren + 1, dialect)?;
                 let sub_prog = parse_script(inner, dialect)
                     .map_err(|e| rebase_parse_error(input, e, paren + 1))?;
                 parts.push(IrWordPart::ProcessSub {
@@ -2075,16 +2075,66 @@ fn flush_lit(lit: &mut String, parts: &mut Vec<IrWordPart>) {
 }
 
 // Read balanced `(...)` content for command or process substitution.
-fn read_paren_sub(input: &str, start: usize) -> Result<(&str, usize), ParseError> {
+// Unquoted `#` at the start of a word begins a comment in POSIX-compatible
+// shells, so parentheses inside comments must not affect nesting or terminate
+// the substitution. Quotes, escapes, line continuations, and nested
+// parentheses keep their lexical meaning.
+fn read_paren_sub(
+    input: &str,
+    start: usize,
+    dialect: ShellDialect,
+) -> Result<(&str, usize), ParseError> {
     let bytes = input.as_bytes();
+    let comments_allowed = dialect.is_posix_compatible();
     let mut depth = 1usize;
     let mut j = start;
+    let mut at_word_start = true;
+    // For each open `(`, whether it is part of a word (`$(`, `$((`, `<(`,
+    // `>(`) rather than a grouping/subshell delimiter. Closing a word-part
+    // paren leaves the scanner inside that word, so an adjacent `#` is literal.
+    let mut word_part_parens: Vec<bool> = Vec::new();
     while j < bytes.len() && depth > 0 {
         charge_parse_work(1)?;
         match bytes[j] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
+            b'(' => {
+                let mut prev_index = j;
+                while prev_index >= 2
+                    && bytes[prev_index - 2] == b'\\'
+                    && bytes[prev_index - 1] == b'\n'
+                {
+                    prev_index -= 2;
+                }
+                let word_part = if prev_index == 0 {
+                    false
+                } else {
+                    match bytes[prev_index - 1] {
+                        b'$' | b'<' | b'>' => true,
+                        b'(' => word_part_parens.last().copied().unwrap_or(false),
+                        _ => false,
+                    }
+                };
+                word_part_parens.push(word_part);
+                depth += 1;
+                at_word_start = true;
+            }
+            b')' => {
+                depth -= 1;
+                at_word_start = !word_part_parens.pop().unwrap_or(false);
+            }
+            b'#' if comments_allowed && at_word_start => {
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    charge_parse_work(1)?;
+                    j += 1;
+                }
+                if j < bytes.len() {
+                    charge_parse_work(1)?;
+                    j += 1;
+                }
+                at_word_start = true;
+                continue;
+            }
             b'\'' => {
+                at_word_start = false;
                 j += 1;
                 while j < bytes.len() && bytes[j] != b'\'' {
                     charge_parse_work(1)?;
@@ -2092,6 +2142,7 @@ fn read_paren_sub(input: &str, start: usize) -> Result<(&str, usize), ParseError
                 }
             }
             b'"' => {
+                at_word_start = false;
                 j += 1;
                 while j < bytes.len() && bytes[j] != b'"' {
                     charge_parse_work(1)?;
@@ -2101,8 +2152,20 @@ fn read_paren_sub(input: &str, start: usize) -> Result<(&str, usize), ParseError
                     j += 1;
                 }
             }
-            b'\\' => j += 1,
-            _ => {}
+            b'\\' => {
+                if bytes.get(j + 1) == Some(&b'\n') {
+                    // A line continuation is removed before tokenization and
+                    // leaves the current word-boundary state unchanged.
+                    j += 1;
+                } else {
+                    at_word_start = false;
+                    j += 1;
+                }
+            }
+            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' => {
+                at_word_start = true;
+            }
+            _ => at_word_start = false,
         }
         j += 1;
     }
@@ -2428,7 +2491,7 @@ fn read_dollar(
                 }
                 return Ok((IrWordPart::Arithmetic(expr), next_i));
             }
-            let (inner, next_i) = read_paren_sub(input, look + 1)?;
+            let (inner, next_i) = read_paren_sub(input, look + 1, dialect)?;
             let sub_prog =
                 parse_script(inner, dialect).map_err(|e| rebase_parse_error(input, e, look + 1))?;
             Ok((IrWordPart::CommandSub(Box::new(sub_prog)), next_i))
@@ -5141,6 +5204,128 @@ mod tests {
             collect_commands(inner),
             vec![vec!["echo".to_string(), "nested".to_string()]],
             "{script:?}"
+        );
+    }
+
+    #[test]
+    fn paren_substitutions_ignore_comment_delimiters() {
+        // A `)` inside a comment must not end the substitution, and commands
+        // after the comment newline must remain inside the nested program.
+        for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+            let script = "[[ -e <(true; # ) (\ntouch marker\n) ]]\n";
+            let program = parse_script(script, dialect)
+                .unwrap_or_else(|e| panic!("{dialect} should parse {script:?}: {e}"));
+            let words = extended_test_words(&program);
+            assert_eq!(
+                words
+                    .iter()
+                    .map(|word| word.display_text())
+                    .collect::<Vec<_>>(),
+                vec!["-e".to_string(), "<(...)".to_string()],
+                "{dialect}: {script:?}"
+            );
+            let IrWordPart::ProcessSub {
+                is_output: false,
+                program: inner,
+            } = &words[1].parts[0]
+            else {
+                panic!(
+                    "expected process substitution in {dialect}: {:?}",
+                    words[1].parts
+                );
+            };
+            assert_eq!(
+                collect_commands(inner),
+                vec![
+                    vec!["true".to_string()],
+                    vec!["touch".to_string(), "marker".to_string()],
+                ],
+                "{dialect}: {script:?}"
+            );
+        }
+
+        // The same comment rule applies to command substitutions in every
+        // dialect that allows shell comments, including parens in the comment.
+        for dialect in [
+            ShellDialect::Sh,
+            ShellDialect::Bash,
+            ShellDialect::Zsh,
+            ShellDialect::Dash,
+            ShellDialect::Ash,
+        ] {
+            let script = "echo $(true; # ( )\ntouch marker\n)\n";
+            let program = parse_script(script, dialect)
+                .unwrap_or_else(|e| panic!("{dialect} should parse {script:?}: {e}"));
+            let command = first_command(&program);
+            assert_eq!(command.args.len(), 1, "{dialect}: {script:?}");
+            let IrWordPart::CommandSub(inner) = &command.args[0].parts[0] else {
+                panic!(
+                    "expected command substitution in {dialect}: {:?}",
+                    command.args[0].parts
+                );
+            };
+            assert_eq!(
+                collect_commands(inner),
+                vec![
+                    vec!["true".to_string()],
+                    vec!["touch".to_string(), "marker".to_string()],
+                ],
+                "{dialect}: {script:?}"
+            );
+        }
+
+        // Word-internal `#`, escaped hashes, and quoted hashes do not start
+        // comments, so a following `)` still closes the substitution.
+        for (script, expected_inner) in [
+            (
+                "echo $(echo foo#)\n",
+                vec![vec!["echo".to_string(), "foo#".to_string()]],
+            ),
+            (
+                "echo $(echo \\#)\n",
+                vec![vec!["echo".to_string(), "#".to_string()]],
+            ),
+            (
+                "echo $(echo \"#)\")\n",
+                vec![vec!["echo".to_string(), "#)".to_string()]],
+            ),
+            (
+                "echo $(echo '#)')\n",
+                vec![vec!["echo".to_string(), "#)".to_string()]],
+            ),
+            (
+                "echo $(echo a$(echo b)#)\n",
+                vec![vec!["echo".to_string(), "a$(...)#".to_string()]],
+            ),
+            (
+                "echo $(echo a<(echo b)#)\n",
+                vec![vec!["echo".to_string(), "a<(...)#".to_string()]],
+            ),
+            (
+                "echo $(echo a$((1))#)\n",
+                vec![vec!["echo".to_string(), "a$((1))#".to_string()]],
+            ),
+        ] {
+            let program = parse_script(script, ShellDialect::Bash)
+                .unwrap_or_else(|e| panic!("Bash should parse {script:?}: {e}"));
+            let command = first_command(&program);
+            let IrWordPart::CommandSub(inner) = &command.args[0].parts[0] else {
+                panic!("expected command substitution in {script:?}");
+            };
+            assert_eq!(collect_commands(inner), expected_inner, "{script:?}");
+        }
+
+        // A line continuation before `#` leaves the word-boundary state intact.
+        let script = "echo $(\\\n# )\ntouch marker\n)\n";
+        let program =
+            parse_script(script, ShellDialect::Bash).expect("continued comment should parse");
+        let command = first_command(&program);
+        let IrWordPart::CommandSub(inner) = &command.args[0].parts[0] else {
+            panic!("expected command substitution");
+        };
+        assert_eq!(
+            collect_commands(inner),
+            vec![vec!["touch".to_string(), "marker".to_string()]]
         );
     }
 

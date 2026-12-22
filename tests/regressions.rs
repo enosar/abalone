@@ -6326,3 +6326,107 @@ fn review16_round26_fix_rows() {
         );
     }
 }
+
+#[test]
+fn review16_round27_fix_rows() {
+    // Comments inside process substitutions do not close the delimiter early.
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        let lowered = lower("[[ -e <(true; # )\ntouch marker\n) ]]", dialect);
+        let cmd = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "touch")
+            .expect("nested touch intent missing");
+        assert!(cmd.affected_paths().contains(&"marker".to_string()));
+    }
+
+    // Named --data-urlencode file operand, stdin, and literal precedence.
+    let named = lower(
+        "curl --data-urlencode 'field@report.txt' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&named.intents[0]).contains(&"report.txt".to_string()));
+    let named_stdin = lower(
+        "curl --data-urlencode 'field@-' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(!intent_reads(&named_stdin.intents[0]).contains(&"-".to_string()));
+    for script in [
+        "curl --data-urlencode 'field=value' https://example.org",
+        "curl --data-urlencode '@field=value' https://example.org",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let reads = intent_reads(&lowered.intents[0]);
+        assert!(
+            !reads
+                .iter()
+                .any(|target| target.contains("field") || target.contains("value")),
+            "{script}: {reads:?}"
+        );
+    }
+
+    // Unresolved expanded upload produces conservative unresolved ReadFiles.
+    let unresolved_upload = lower(
+        "curl --variable f=report.txt --expand-upload-file '{{f:url}}' https://example.org/",
+        ShellDialect::Sh,
+    );
+    let unresolved_reads = intent_reads(&unresolved_upload.intents[0]);
+    assert!(
+        unresolved_reads.contains(&".".to_string()),
+        "{unresolved_reads:?}"
+    );
+
+    // External write-out format records read and unresolved write; stdin excluded.
+    let format = lower("curl -w @format.txt https://example.org", ShellDialect::Sh);
+    let cmd = &format.intents[0];
+    let reads = intent_reads(cmd);
+    assert!(reads.contains(&"format.txt".to_string()), "{reads:?}");
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&".".to_string()));
+    let format_stdin = lower("curl -w @- https://example.org", ShellDialect::Sh);
+    assert!(!intent_reads(&format_stdin.intents[0]).contains(&"-".to_string()));
+
+    // Upload '-' and '.' both mean stdin, not file reads.
+    for script in [
+        "curl -T . https://example.org/",
+        "curl -T. https://example.org/",
+        "curl --upload-file . https://example.org/",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let reads = intent_reads(&lowered.intents[0]);
+        assert!(
+            !reads.iter().any(|target| target == "." || target == "-"),
+            "{script}: {reads:?}"
+        );
+    }
+
+    // Scheme-less expanded URL/proxy host survives unresolved port.
+    for script in [
+        "curl --variable p=8443 --expand-url 'blocked.example:{{p:url}}'",
+        "curl --variable p=8443 --expand-proxy 'blocked.example:{{p:url}}' https://origin.example",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"blocked.example".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+    }
+}
+
+fn intent_reads(command: &abalone::CommandIntent) -> Vec<String> {
+    command
+        .intents
+        .iter()
+        .filter_map(|intent| match intent {
+            IntentKind::ReadFiles { targets } => Some(targets.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
