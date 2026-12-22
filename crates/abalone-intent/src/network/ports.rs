@@ -1699,4 +1699,132 @@ mod tests {
             assert_eq!(ssh_transport_port(&raw), 22, "{spec}");
         }
     }
+
+    #[test]
+    fn docker_attach_value_options_preserve_publication_scanning() {
+        for raw in [
+            vec!["run", "-a", "stdout", "-p", "8080:80", "nginx"],
+            vec!["run", "-astdout", "-p", "8080:80", "nginx"],
+            vec!["run", "-a=stdout", "-p", "8080:80", "nginx"],
+            vec!["run", "--attach", "stdout", "-p", "8080:80", "nginx"],
+            vec!["run", "--attach=stdout", "-p", "8080:80", "nginx"],
+        ] {
+            let raw = args(&raw);
+            let publication = docker_run_publication(&raw);
+            assert!(publication.listen, "{raw:?}");
+            assert_eq!(publication.bind, vec![8080], "{raw:?}");
+            assert_eq!(publication.remote, vec![80], "{raw:?}");
+            assert!(detect_listen("docker", &[], &[], &raw), "{raw:?}");
+
+            let analysis = crate::network::analyze_network("docker", &[], &[], &raw, &[], None);
+            assert!(analysis.listen, "{raw:?}");
+            assert_eq!(analysis.bind_ports, vec![8080], "{raw:?}");
+            assert_eq!(analysis.ports, vec![80], "{raw:?}");
+            assert!(
+                analysis
+                    .targets
+                    .iter()
+                    .chain(analysis.domains.iter())
+                    .all(|candidate| !candidate.contains("stdout")),
+                "{raw:?}: {:?} / {:?}",
+                analysis.targets,
+                analysis.domains
+            );
+        }
+
+        for script in [
+            "docker run -a stdout -p 8080:80 nginx",
+            "docker run -astdout -p 8080:80 nginx",
+            "docker run -a=stdout -p 8080:80 nginx",
+            "docker run --attach stdout -p 8080:80 nginx",
+            "docker run --attach=stdout -p 8080:80 nginx",
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            let ports = command.affected_ports();
+            assert!(ports.contains(&8080), "{script}: {ports:?}");
+            assert!(ports.contains(&80), "{script}: {ports:?}");
+            assert!(
+                command.intents.iter().any(|intent| matches!(
+                    intent,
+                    crate::intent::IntentKind::NetworkListen { ports } if ports.contains(&8080)
+                )),
+                "{script}: {:?}",
+                command.intents
+            );
+            assert!(
+                !command
+                    .network_domains()
+                    .iter()
+                    .any(|domain| domain.contains("stdout")),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+        }
+    }
+
+    #[test]
+    fn docker_run_short_value_options_do_not_become_image_boundary() {
+        for (flag, value) in [
+            ("-a", "stdout"),
+            ("-c", "512"),
+            ("-e", "FOO=bar"),
+            ("-h", "host.example"),
+            ("-l", "label=value"),
+            ("-m", "512m"),
+            ("-u", "user"),
+            ("-v", "/data:/data"),
+            ("-w", "/work"),
+            ("-p", "8080:80"),
+        ] {
+            for raw in [
+                args(&["run", flag, value, "-p", "8080:80", "nginx"]),
+                args(&["run", &format!("{flag}{value}"), "-p", "8080:80", "nginx"]),
+                args(&["run", &format!("{flag}={value}"), "-p", "8080:80", "nginx"]),
+            ] {
+                let publication = docker_run_publication(&raw);
+                assert!(publication.listen, "{raw:?}");
+                assert_eq!(publication.bind, vec![8080], "{raw:?}");
+                assert_eq!(publication.remote, vec![80], "{raw:?}");
+                let analysis = crate::network::analyze_network("docker", &[], &[], &raw, &[], None);
+                assert!(analysis.listen, "{raw:?}");
+                assert_eq!(analysis.bind_ports, vec![8080], "{raw:?}");
+                assert_eq!(analysis.ports, vec![80], "{raw:?}");
+            }
+        }
+
+        for raw in [
+            vec!["run", "-P", "-p", "8080:80", "nginx"],
+            vec!["run", "-dP", "-p", "8080:80", "nginx"],
+            vec!["run", "-da", "stdout", "-p", "8080:80", "nginx"],
+        ] {
+            let raw = args(&raw);
+            let publication = docker_run_publication(&raw);
+            assert!(publication.listen, "{raw:?}");
+            assert_eq!(publication.bind, vec![8080], "{raw:?}");
+            assert_eq!(publication.remote, vec![80], "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn docker_attach_missing_operands_do_not_panic() {
+        for raw in [
+            vec!["run", "-a"],
+            vec!["run", "--attach"],
+            vec!["run", "-a", "-p"],
+            vec!["run", "-a", "stdout", "-p"],
+            vec!["run", "--attach", "stdout", "--publish"],
+        ] {
+            let raw = args(&raw);
+            let publication = docker_run_publication(&raw);
+            assert!(publication.bind.is_empty(), "{raw:?}");
+            assert!(publication.remote.is_empty(), "{raw:?}");
+            let _ = detect_listen("docker", &[], &[], &raw);
+            let analysis = crate::network::analyze_network("docker", &[], &[], &raw, &[], None);
+            assert!(analysis.bind_ports.is_empty(), "{raw:?}");
+            assert!(analysis.ports.is_empty(), "{raw:?}");
+        }
+    }
 }

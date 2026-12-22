@@ -240,15 +240,19 @@ impl TargetCollector {
 
     pub(super) fn add_host(&mut self, host: &str) {
         if let Some((kind, value)) = classify_host(host) {
-            match kind {
-                NetworkTargetKind::IpAddress => {
-                    push_unique_host(&mut self.ip_addresses, &mut self.ip_addresses_seen, value);
-                }
-                NetworkTargetKind::Domain => {
-                    push_unique_host(&mut self.domains, &mut self.domains_seen, value);
-                }
-                _ => {}
+            self.add_normalized_host(kind, value);
+        }
+    }
+
+    pub(super) fn add_normalized_host(&mut self, kind: NetworkTargetKind, value: String) {
+        match kind {
+            NetworkTargetKind::IpAddress => {
+                push_unique_host(&mut self.ip_addresses, &mut self.ip_addresses_seen, value);
             }
+            NetworkTargetKind::Domain => {
+                push_unique_host(&mut self.domains, &mut self.domains_seen, value);
+            }
+            _ => {}
         }
     }
 
@@ -323,11 +327,6 @@ impl TargetCollector {
 }
 
 fn push_unique_host(values: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
-    // `network/mod.rs` still appends normalized hosts directly in its DNS path,
-    // so reconcile the membership set whenever the vector grew externally.
-    if values.len() != seen.len() {
-        seen.extend(values.iter().cloned());
-    }
     if !seen.contains(&value) {
         seen.insert(value.clone());
         values.push(value);
@@ -363,12 +362,61 @@ mod tests {
             expected_ips.push(ip);
         }
 
-        // Simulate the direct normalized-host append in `network/mod.rs`.
-        collector.domains.push("external.example".to_string());
-        collector.add_host("EXTERNAL.example");
+        collector.add_normalized_host(NetworkTargetKind::Domain, "external.example".to_string());
         expected_domains.push("external.example".to_string());
 
         assert_eq!(collector.targets, expected_targets);
+        assert_eq!(collector.domains, expected_domains);
+        assert_eq!(collector.ip_addresses, expected_ips);
+        assert_eq!(collector.targets.len(), collector.targets_seen.len());
+        assert_eq!(collector.domains.len(), collector.domains_seen.len());
+        assert_eq!(
+            collector.ip_addresses.len(),
+            collector.ip_addresses_seen.len()
+        );
+    }
+
+    #[test]
+    fn normalized_host_collector_deduplicates_many_dns_operands_without_reconciliation() {
+        let mut collector = TargetCollector::new();
+        let mut expected_domains = Vec::new();
+        let mut expected_ips = Vec::new();
+
+        for index in 0..128 {
+            let domain = format!("query{index}.example");
+            let raw_domain = format!("Query{index}.Example.");
+            let server = format!("ns{index}.example");
+            let ip = format!("192.0.2.{}", index + 1);
+
+            collector.add_target(&raw_domain);
+            if let Some((kind, value)) = classify_host(&raw_domain) {
+                collector.add_normalized_host(kind, value);
+            }
+            expected_domains.push(domain.clone());
+
+            // Repeated query in another spelling and an @server destination.
+            collector.add_host(&domain.to_ascii_uppercase());
+            collector.add_host(&server);
+            expected_domains.push(server);
+
+            collector.add_target(&ip);
+            if let Some((kind, value)) = classify_host(&ip) {
+                collector.add_normalized_host(kind, value);
+            }
+            expected_ips.push(ip.clone());
+
+            // Repeat both normalized forms; neither vector nor membership may grow.
+            collector.add_normalized_host(NetworkTargetKind::Domain, domain.clone());
+            collector.add_host(&ip);
+
+            assert_eq!(collector.targets.len(), collector.targets_seen.len());
+            assert_eq!(collector.domains.len(), collector.domains_seen.len());
+            assert_eq!(
+                collector.ip_addresses.len(),
+                collector.ip_addresses_seen.len()
+            );
+        }
+
         assert_eq!(collector.domains, expected_domains);
         assert_eq!(collector.ip_addresses, expected_ips);
     }

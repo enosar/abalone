@@ -1279,6 +1279,35 @@ fn cluster_takes_next(name: &str, arg: &str) -> bool {
     false
 }
 
+enum CurlShortClusterEnd<'a> {
+    /// The cluster ended without a separator or value-taking option.
+    End,
+    /// A `:` transfer separator ended the cluster; trailing characters are ignored.
+    Separator,
+    /// A value-taking short option stopped the cluster at `flag`; `rest` is its inline value.
+    Value { flag: char, rest: &'a str },
+}
+
+/// Split a curl short-option cluster at the first `:` transfer separator or
+/// value-taking option. A `:` ends the cluster immediately, ignoring any
+/// remaining characters, while an option seen first consumes the remaining
+/// characters as its inline value.
+fn curl_short_cluster_end(arg: &str) -> CurlShortClusterEnd<'_> {
+    let rest = arg.strip_prefix('-').unwrap_or(arg);
+    for (index, ch) in rest.char_indices() {
+        if ch == ':' {
+            return CurlShortClusterEnd::Separator;
+        }
+        if short_option_takes_arg("curl", ch) {
+            return CurlShortClusterEnd::Value {
+                flag: ch,
+                rest: &rest[index + ch.len_utf8()..],
+            };
+        }
+    }
+    CurlShortClusterEnd::End
+}
+
 /// Walk a curl short-option cluster, calling `on_separator` when a `:`
 /// transfer separator is encountered before any value-taking option consumes
 /// the remainder of the argument. Curl stops parsing the cluster at that
@@ -1286,17 +1315,14 @@ fn cluster_takes_next(name: &str, arg: &str) -> bool {
 /// argument. Returns whether the cluster consumes the following argument as
 /// its option value.
 fn walk_curl_short_cluster(arg: &str, on_separator: &mut dyn FnMut()) -> bool {
-    let rest = arg.strip_prefix('-').unwrap_or(arg);
-    for (index, ch) in rest.char_indices() {
-        if ch == ':' {
+    match curl_short_cluster_end(arg) {
+        CurlShortClusterEnd::Separator => {
             on_separator();
-            return false;
+            false
         }
-        if short_option_takes_arg("curl", ch) {
-            return rest[index + ch.len_utf8()..].is_empty();
-        }
+        CurlShortClusterEnd::Value { rest, .. } => rest.is_empty(),
+        CurlShortClusterEnd::End => false,
     }
-    false
 }
 
 fn protocol_default_port(protocol: &str) -> Option<u16> {
@@ -1611,6 +1637,8 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
             let takes_next = if arg.starts_with("--") {
                 long_option_takes_value(name, value_flags, raw_arg)
                     || (!raw_arg.contains('=') && matches!(arg, "--port" | "--dport" | "--sport"))
+            } else if name == "curl" {
+                walk_curl_short_cluster(arg, &mut || {})
             } else if arg.len() == 2 {
                 value_flags.contains(&arg)
             } else {
@@ -1733,24 +1761,23 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
-            if arg.len() == 2 {
+            let consumes_next = if name == "curl" {
+                walk_curl_short_cluster(arg, &mut || {})
+            } else if arg.len() == 2 {
                 let ch = arg[1..].chars().next().unwrap();
-                i += if short_option_takes_arg(name, ch) {
-                    2
-                } else {
-                    1
-                };
-                continue;
-            }
-            let mut chars = arg[1..].chars().peekable();
-            let mut consumes_next = false;
-            while let Some(ch) = chars.next() {
-                if short_option_takes_arg(name, ch) {
-                    let rest: String = chars.collect();
-                    consumes_next = rest.is_empty();
-                    break;
+                short_option_takes_arg(name, ch)
+            } else {
+                let mut chars = arg[1..].chars().peekable();
+                let mut consumes_next = false;
+                while let Some(ch) = chars.next() {
+                    if short_option_takes_arg(name, ch) {
+                        let rest: String = chars.collect();
+                        consumes_next = rest.is_empty();
+                        break;
+                    }
                 }
-            }
+                consumes_next
+            };
             i += if consumes_next { 2 } else { 1 };
             continue;
         }
@@ -1877,6 +1904,74 @@ fn curl_connect_to_specs(resolved: &CurlExpansion, source: &str) -> Vec<String> 
     specs
 }
 
+fn static_resolve_host(field: &str) -> Option<String> {
+    let field = field.trim();
+    static_connect_to_host(field.strip_prefix('+').unwrap_or(field))
+}
+
+fn static_resolve_address(field: &str) -> Option<String> {
+    let field = field.trim();
+    if field.is_empty() || field.contains("{{") || field.contains("}}") {
+        return None;
+    }
+    let address = strip_host_brackets(field)?;
+    super::targets::classify_host(address).map(|_| address.to_string())
+}
+
+fn format_resolve_spec(host: Option<&str>, port: Option<u16>, addresses: &[String]) -> String {
+    let host = format_connect_to_host(Some(host.unwrap_or("unknown.invalid")));
+    let port = port.map_or_else(|| 443.to_string(), |port| port.to_string());
+    let addresses = if addresses.is_empty() {
+        "unknown.invalid".to_string()
+    } else {
+        addresses
+            .iter()
+            .map(|address| format_connect_to_host(Some(address)))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!("{host}:{port}:{addresses}")
+}
+
+/// Recover independently known fields from an unresolved `--resolve`
+/// expansion (`[+]host:port:address[,address...]`). Validated addresses,
+/// static hosts, and ports are preserved in a normalized spec alongside the
+/// generic unresolved marker endpoint so neither evidence is lost. Placeholder
+/// text (including unresolved userinfo or credentials) and transient `+`
+/// markers are never copied into the recovered specs.
+fn curl_resolve_specs(resolved: &CurlExpansion, source: &str) -> Vec<String> {
+    if !resolved.unresolved {
+        return vec![resolved.value.clone()];
+    }
+    let mut specs = Vec::new();
+    let parsed = [resolved.value.as_str(), source]
+        .into_iter()
+        .find_map(|value| {
+            let value = value.trim();
+            let (host, port, raw_addresses) = split_resolve_fields(value)?;
+            let host = static_resolve_host(host);
+            let port = static_connect_to_port(port);
+            let mut addresses = Vec::new();
+            for raw in split_resolve_addresses(raw_addresses) {
+                if let Some(address) = static_resolve_address(raw) {
+                    if !addresses.contains(&address) {
+                        addresses.push(address);
+                    }
+                }
+            }
+            (host.is_some() || port.is_some() || !addresses.is_empty())
+                .then_some((host, port, addresses))
+        });
+    if let Some((host, port, addresses)) = parsed {
+        let spec = format_resolve_spec(host.as_deref(), port, &addresses);
+        if spec != "unknown.invalid:443:unknown.invalid" {
+            specs.push(spec);
+        }
+    }
+    specs.push("unknown.invalid:443:unknown.invalid".to_string());
+    specs
+}
+
 pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Vec<String>) {
     let value_flags = value_flags_for("curl");
     let mut resolves = Vec::new();
@@ -1895,11 +1990,7 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
         }
         if let Some(value) = arg.strip_prefix("--resolve=") {
             let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-            if resolved.unresolved {
-                resolves.push("unknown.invalid:443:unknown.invalid".to_string());
-            } else {
-                resolves.push(resolved.value);
-            }
+            resolves.extend(curl_resolve_specs(&resolved, value));
             i += 1;
             continue;
         }
@@ -1913,11 +2004,7 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
             if let Some(value) = raw_args.get(i + 1) {
                 let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
                 if arg == "--resolve" {
-                    if resolved.unresolved {
-                        resolves.push("unknown.invalid:443:unknown.invalid".to_string());
-                    } else {
-                        resolves.push(resolved.value);
-                    }
+                    resolves.extend(curl_resolve_specs(&resolved, value));
                 } else {
                     connect_tos.extend(curl_connect_to_specs(&resolved, value));
                 }
@@ -1934,24 +2021,7 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
-            if arg.len() == 2 {
-                let ch = arg[1..].chars().next().unwrap();
-                i += if short_option_takes_arg("curl", ch) {
-                    2
-                } else {
-                    1
-                };
-                continue;
-            }
-            let mut chars = arg[1..].chars().peekable();
-            let mut consumes_next = false;
-            while let Some(ch) = chars.next() {
-                if short_option_takes_arg("curl", ch) {
-                    let rest: String = chars.collect();
-                    consumes_next = rest.is_empty();
-                    break;
-                }
-            }
+            let consumes_next = walk_curl_short_cluster(arg, &mut || {});
             i += if consumes_next { 2 } else { 1 };
             continue;
         }
@@ -2071,29 +2141,10 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
-            if arg.len() == 2 {
-                let ch = arg[1..].chars().next().unwrap();
-                if ch == 'x' {
-                    if let Some(value) = raw_args.get(i + 1) {
-                        push_curl_endpoint(&mut endpoints, value, curl_proxy_default_port(value));
-                    }
-                    i += 2;
-                    continue;
-                }
-                i += if short_option_takes_arg("curl", ch) {
-                    2
-                } else {
-                    1
-                };
-                continue;
-            }
-            let mut chars = arg[1..].chars().peekable();
-            let mut consumes_next = false;
-            while let Some(ch) = chars.next() {
-                if ch == 'x' {
-                    let rest: String = chars.collect();
+            let consumes_next = match curl_short_cluster_end(arg) {
+                CurlShortClusterEnd::Separator | CurlShortClusterEnd::End => false,
+                CurlShortClusterEnd::Value { flag: 'x', rest } => {
                     if rest.is_empty() {
-                        consumes_next = true;
                         if let Some(value) = raw_args.get(i + 1) {
                             push_curl_endpoint(
                                 &mut endpoints,
@@ -2101,18 +2152,15 @@ pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOp
                                 curl_proxy_default_port(value),
                             );
                         }
+                        true
                     } else {
-                        let value = rest.strip_prefix('=').unwrap_or(&rest);
+                        let value = rest.strip_prefix('=').unwrap_or(rest);
                         push_curl_endpoint(&mut endpoints, value, curl_proxy_default_port(value));
+                        false
                     }
-                    break;
                 }
-                if short_option_takes_arg("curl", ch) {
-                    let rest: String = chars.collect();
-                    consumes_next = rest.is_empty();
-                    break;
-                }
-            }
+                CurlShortClusterEnd::Value { rest, .. } => rest.is_empty(),
+            };
             i += if consumes_next { 2 } else { 1 };
             continue;
         }
@@ -2179,24 +2227,7 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
             continue;
         }
         if arg.starts_with('-') && arg != "-" {
-            if arg.len() == 2 {
-                let ch = arg[1..].chars().next().unwrap();
-                i += if short_option_takes_arg("curl", ch) {
-                    2
-                } else {
-                    1
-                };
-                continue;
-            }
-            let mut chars = arg[1..].chars().peekable();
-            let mut consumes_next = false;
-            while let Some(ch) = chars.next() {
-                if short_option_takes_arg("curl", ch) {
-                    let rest: String = chars.collect();
-                    consumes_next = rest.is_empty();
-                    break;
-                }
-            }
+            let consumes_next = walk_curl_short_cluster(arg, &mut || {});
             i += if consumes_next { 2 } else { 1 };
             continue;
         }
@@ -2338,24 +2369,44 @@ fn split_resolve_addresses(raw: &str) -> Vec<&str> {
 }
 
 fn split_resolve_fields(spec: &str) -> Option<(&str, &str, &str)> {
-    let mut depth = 0usize;
-    let mut first_colon = None;
-    for (idx, ch) in spec.char_indices() {
-        match ch {
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            ':' if depth == 0 => {
-                first_colon = Some(idx);
-                break;
+    let bytes = spec.as_bytes();
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut colons = [0usize; 2];
+    let mut found = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                brace_depth += 1;
+                index += 2;
+                continue;
+            }
+            b'}' if bytes.get(index + 1) == Some(&b'}') && brace_depth > 0 => {
+                brace_depth -= 1;
+                index += 2;
+                continue;
+            }
+            b'[' if brace_depth == 0 => bracket_depth += 1,
+            b']' if brace_depth == 0 => bracket_depth = bracket_depth.saturating_sub(1),
+            b':' if brace_depth == 0 && bracket_depth == 0 => {
+                if found < colons.len() {
+                    colons[found] = index;
+                }
+                found += 1;
+                if found == colons.len() {
+                    return Some((
+                        &spec[..colons[0]],
+                        &spec[colons[0] + 1..colons[1]],
+                        &spec[colons[1] + 1..],
+                    ));
+                }
             }
             _ => {}
         }
+        index += 1;
     }
-    let first = first_colon?;
-    let host = &spec[..first];
-    let rest = &spec[first + 1..];
-    let (port, addresses) = rest.split_once(':')?;
-    Some((host, port, addresses))
+    None
 }
 
 pub(super) fn parse_curl_resolve(spec: &str) -> Option<(u16, Vec<String>)> {
@@ -3746,6 +3797,467 @@ mod tests {
             .targets
             .iter()
             .all(|target| !target.contains("u:url")));
+    }
+
+    #[test]
+    fn curl_colon_cluster_preserves_following_override_and_endpoint_options() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for raw in [
+            args(&[
+                "-s:o",
+                "--connect-to",
+                "second.example:443:backend.example:8443",
+                "https://second.example",
+            ]),
+            args(&[
+                "-s:o-",
+                "--connect-to",
+                "second.example:443:backend.example:8443",
+                "https://second.example",
+            ]),
+            args(&[
+                "-s:o",
+                "--connect-to=second.example:443:backend.example:8443",
+                "https://second.example",
+            ]),
+        ] {
+            let (_, connect_tos) = curl_connection_overrides(&raw);
+            assert!(
+                connect_tos
+                    .iter()
+                    .any(|spec| spec.contains("backend.example") && spec.ends_with(":8443")),
+                "{raw:?}: {connect_tos:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"second.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"backend.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+        }
+
+        for raw in [
+            args(&[
+                "-s:o",
+                "--resolve",
+                "allowed.example:443:blocked.example",
+                "https://allowed.example",
+            ]),
+            args(&[
+                "-s:o",
+                "--resolve=allowed.example:443:blocked.example",
+                "https://allowed.example",
+            ]),
+        ] {
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"blocked.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+        }
+
+        for raw in [
+            args(&[
+                "-s:o",
+                "--proxy",
+                "http://proxy.example",
+                "https://allowed.example",
+            ]),
+            args(&[
+                "-s:o",
+                "--proxy=http://proxy.example",
+                "https://allowed.example",
+            ]),
+        ] {
+            let endpoints = curl_explicit_endpoints(&raw);
+            assert!(
+                endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.value == "http://proxy.example"
+                        && endpoint.default_port == Some(1080)),
+                "{raw:?}: {endpoints:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"proxy.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&1080),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                !analysis.ports.contains(&80),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+        }
+
+        let explicit_proxy = args(&[
+            "-s:o",
+            "--proxy",
+            "http://proxy.example:8080",
+            "https://allowed.example",
+        ]);
+        let endpoints = curl_explicit_endpoints(&explicit_proxy);
+        assert!(
+            endpoints
+                .iter()
+                .any(|endpoint| endpoint.value == "http://proxy.example:8080"),
+            "{endpoints:?}"
+        );
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &explicit_proxy,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.ports.contains(&8080), "{:?}", analysis.ports);
+        assert!(analysis.ports.contains(&443), "{:?}", analysis.ports);
+        assert!(!analysis.ports.contains(&1080), "{:?}", analysis.ports);
+        assert!(!analysis.ports.contains(&80), "{:?}", analysis.ports);
+
+        for raw in [
+            args(&[
+                "-s:o",
+                "--doh-url",
+                "https://doh.example:8443/dns-query",
+                "https://allowed.example",
+            ]),
+            args(&[
+                "-s:o",
+                "--doh-url=https://doh.example:8443/dns-query",
+                "https://allowed.example",
+            ]),
+        ] {
+            let endpoints = curl_explicit_endpoints(&raw);
+            assert!(
+                endpoints.iter().any(|endpoint| {
+                    endpoint.value == "https://doh.example:8443/dns-query"
+                        && endpoint.default_port == Some(443)
+                }),
+                "{raw:?}: {endpoints:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"doh.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+        }
+
+        for raw in [
+            args(&[
+                "-s:o",
+                "--dns-servers",
+                "192.0.2.53:5353",
+                "https://allowed.example",
+            ]),
+            args(&[
+                "-s:o",
+                "--dns-servers=192.0.2.53:5353",
+                "https://allowed.example",
+            ]),
+        ] {
+            assert_eq!(
+                curl_dns_servers(&raw),
+                vec!["192.0.2.53:5353".to_string()],
+                "{raw:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.ip_addresses.contains(&"192.0.2.53".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.ports.contains(&5353),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+        }
+
+        let mut separators = 0usize;
+        assert!(!walk_curl_short_cluster("-o:file", &mut || {
+            separators += 1;
+        }));
+        assert_eq!(separators, 0);
+        assert!(!walk_curl_short_cluster(
+            "-xhttp://proxy.example:8080",
+            &mut || {
+                separators += 1;
+            }
+        ));
+        assert_eq!(separators, 0);
+        for raw in [
+            args(&["-xhttp://proxy.example:8080", "https://allowed.example"]),
+            args(&["-sxhttp://proxy.example:8080", "https://allowed.example"]),
+        ] {
+            let endpoints = curl_explicit_endpoints(&raw);
+            assert_eq!(endpoints.len(), 1, "{raw:?}: {endpoints:?}");
+            assert_eq!(endpoints[0].value, "http://proxy.example:8080", "{raw:?}");
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.domains.contains(&"proxy.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8080),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                !analysis.ports.contains(&80),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+        }
+
+        let trailing = args(&["-s:o-", "-O", "https://files.example/report"]);
+        assert_eq!(
+            candidate_target_args("curl", &trailing),
+            vec!["https://files.example/report"]
+        );
+        assert!(destination_option_values(&trailing, "curl").is_empty());
+        let destination = args(&["-s:o", "--url", "https://files.example/report"]);
+        assert_eq!(
+            destination_option_values(&destination, "curl"),
+            vec!["https://files.example/report".to_string()]
+        );
+        assert_eq!(
+            curl_positional_destination_values(&trailing),
+            vec![("https://files.example/report".to_string(), None)]
+        );
+        let (resolves, connect_tos) = curl_connection_overrides(&trailing);
+        assert!(resolves.is_empty(), "{resolves:?}");
+        assert!(connect_tos.is_empty(), "{connect_tos:?}");
+        assert!(curl_explicit_endpoints(&trailing).is_empty());
+        assert!(curl_dns_servers(&trailing).is_empty());
+    }
+
+    #[test]
+    fn curl_expand_resolve_unresolved_preserves_known_addresses_and_ports() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        for raw in [
+            args(&[
+                "--expand-resolve",
+                "{{h:url}}:443:192.0.2.7",
+                "https://front.example",
+            ]),
+            args(&[
+                "--expand-resolve={{h:url}}:443:192.0.2.7",
+                "https://front.example",
+            ]),
+            args(&[
+                "--expand-resolve",
+                "+{{h:url}}:443:192.0.2.7",
+                "https://front.example",
+            ]),
+        ] {
+            let (resolves, _) = curl_connection_overrides(&raw);
+            assert!(
+                resolves
+                    .iter()
+                    .any(|spec| spec.contains("192.0.2.7") && spec.contains(":443:")),
+                "{raw:?}: {resolves:?}"
+            );
+            assert!(
+                resolves.iter().any(|spec| spec.contains("unknown.invalid")),
+                "{raw:?}: {resolves:?}"
+            );
+            assert!(
+                resolves.iter().all(|spec| !spec.contains("h:url")),
+                "{raw:?}: {resolves:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.ip_addresses.contains(&"192.0.2.7".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.ports.contains(&443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.contains(&"192.0.2.7".to_string()),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis
+                    .targets
+                    .iter()
+                    .all(|target| !target.contains("h:url")),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+        }
+
+        for raw in [
+            args(&[
+                "--expand-resolve",
+                "front.example:8443:[2001:db8::1],192.0.2.7,{{missing}}",
+                "https://allowed.example",
+            ]),
+            args(&[
+                "--expand-resolve=+front.example:8443:[2001:db8::1],192.0.2.7,{{missing}}",
+                "https://allowed.example",
+            ]),
+        ] {
+            let (resolves, _) = curl_connection_overrides(&raw);
+            assert!(
+                resolves.iter().any(|spec| {
+                    spec.contains("front.example:8443")
+                        && spec.contains("[2001:db8::1]")
+                        && spec.contains("192.0.2.7")
+                }),
+                "{raw:?}: {resolves:?}"
+            );
+            assert!(
+                resolves.iter().all(|spec| !spec.contains("missing")),
+                "{raw:?}: {resolves:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.ip_addresses.contains(&"2001:db8::1".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.ip_addresses.contains(&"192.0.2.7".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+        }
+
+        let port_only = args(&[
+            "--expand-resolve",
+            "front.example:{{p:url}}:192.0.2.7",
+            "https://allowed.example",
+        ]);
+        let (resolves, _) = curl_connection_overrides(&port_only);
+        assert!(
+            resolves.iter().any(|spec| spec.contains("192.0.2.7")),
+            "{resolves:?}"
+        );
+        assert!(
+            resolves.iter().all(|spec| !spec.contains("p:url")),
+            "{resolves:?}"
+        );
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &port_only,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.ip_addresses.contains(&"192.0.2.7".to_string()));
+        assert!(analysis.domains.contains(&"unknown.invalid".to_string()));
+
+        let credentialed = args(&[
+            "--variable",
+            "u=alice",
+            "--expand-resolve",
+            "{{u:url}}@front.example:8443:192.0.2.7",
+            "https://allowed.example",
+        ]);
+        let (resolves, _) = curl_connection_overrides(&credentialed);
+        assert!(
+            resolves
+                .iter()
+                .any(|spec| spec.contains("front.example:8443:192.0.2.7")),
+            "{resolves:?}"
+        );
+        assert!(
+            resolves.iter().any(|spec| spec.contains("unknown.invalid")),
+            "{resolves:?}"
+        );
+        assert!(
+            resolves
+                .iter()
+                .all(|spec| !spec.contains("u:url") && !spec.contains("alice")),
+            "{resolves:?}"
+        );
+        let analysis = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &credentialed,
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(analysis.ports.contains(&8443), "{:?}", analysis.ports);
+        assert!(analysis.ip_addresses.contains(&"192.0.2.7".to_string()));
+        assert!(analysis.domains.contains(&"unknown.invalid".to_string()));
+        assert!(
+            analysis
+                .targets
+                .iter()
+                .all(|target| !target.contains("u:url") && !target.contains("alice")),
+            "{:?}",
+            analysis.targets
+        );
+        assert!(
+            analysis
+                .domains
+                .iter()
+                .all(|domain| !domain.contains("u:url") && !domain.contains("alice")),
+            "{:?}",
+            analysis.domains
+        );
     }
 
     #[test]

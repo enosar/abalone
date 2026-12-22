@@ -1,4 +1,4 @@
-use crate::vocab::{NetworkOperation, NetworkTargetKind};
+use crate::vocab::NetworkOperation;
 
 mod options;
 mod ports;
@@ -1115,11 +1115,7 @@ pub(crate) fn analyze_network(
             }
             if let Some((kind, value)) = classify_host(arg) {
                 collector.add_target(arg);
-                match kind {
-                    NetworkTargetKind::IpAddress => push_unique(&mut collector.ip_addresses, value),
-                    NetworkTargetKind::Domain => push_unique(&mut collector.domains, value),
-                    _ => {}
-                }
+                collector.add_normalized_host(kind, value);
             }
         }
     } else {
@@ -5865,5 +5861,59 @@ mod tests {
             ])),
             vec!["second.log".to_string()]
         );
+    }
+
+    #[test]
+    fn dig_dns_operands_preserve_order_and_deduplicate_many_hosts() {
+        let mut raw_args = Vec::new();
+        let mut expected_targets = Vec::new();
+        let mut dns_targets = Vec::new();
+        let mut expected_domains = Vec::new();
+        let mut expected_ips = Vec::new();
+
+        for index in 0..160 {
+            let domain = format!("query{index}.example");
+            let raw_variant = format!("QUERY{index}.Example.");
+            let server = format!("ns{index}.example");
+            let ip = format!("192.0.2.{}", index + 1);
+
+            raw_args.push(domain.clone());
+            dns_targets.push(domain.clone());
+            expected_domains.push(domain.clone());
+
+            raw_args.push(raw_variant.clone());
+            dns_targets.push(raw_variant);
+
+            raw_args.push(format!("@{server}"));
+            dns_targets.push(server.clone());
+            expected_domains.push(server.clone());
+
+            raw_args.push(format!("@{server}"));
+
+            raw_args.push(ip.clone());
+            expected_targets.push(ip.clone());
+            expected_ips.push(ip.clone());
+
+            raw_args.push(format!("@{ip}"));
+
+            // Repeat the earliest query name to exercise non-adjacent dedup.
+            raw_args.push(domain);
+        }
+        // Bare IP literals are collected before the DNS operand pass.
+        expected_targets.extend(dns_targets);
+
+        let analysis = analyze_network(
+            "dig",
+            &[],
+            &[],
+            &raw_args,
+            &[NetworkOperation::Resolve],
+            Some(53),
+        );
+
+        assert_eq!(analysis.targets, expected_targets);
+        assert_eq!(analysis.domains, expected_domains);
+        assert_eq!(analysis.ip_addresses, expected_ips);
+        assert_eq!(analysis.ports, vec![53]);
     }
 }

@@ -5214,3 +5214,74 @@ fn review16_round19_fix_rows() {
     );
     assert!(!domains.contains(&"post".to_string()), "{domains:?}");
 }
+
+#[test]
+fn review16_round20_fix_rows() {
+    // Docker run short -a consumes its attach operand before -p publication.
+    for script in [
+        "docker run -a stdout -p 8080:80 nginx",
+        "docker run -astdout -p 8080:80 nginx",
+        "docker run --attach stdout -p 8080:80 nginx",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_network_listen(), "{script}");
+        let ports = cmd.affected_ports();
+        assert!(ports.contains(&8080), "{script}: {ports:?}");
+        assert!(ports.contains(&80), "{script}: {ports:?}");
+        assert!(!cmd.network_domains().contains(&"stdout".to_string()));
+    }
+
+    // Descriptor close followed by command word runs the following command.
+    let close_then_touch = lower(">&-touch true", ShellDialect::Bash);
+    let cmd = &close_then_touch.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(paths.contains(&"true".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"-touch".to_string()), "{paths:?}");
+
+    // Curl colon cluster termination applies across endpoint scanners.
+    let colon_connect = lower(
+        "curl https://first.example -s:o --connect-to second.example:443:backend.example:8443 https://second.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &colon_connect.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"first.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"second.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"backend.example".to_string()),
+        "{domains:?}"
+    );
+    let ports = cmd.affected_ports();
+    assert!(ports.contains(&443), "{ports:?}");
+    assert!(ports.contains(&8443), "{ports:?}");
+
+    // Unresolved --expand-resolve keeps static IP and port visible.
+    for script in [
+        "curl --variable h=front.example --expand-resolve '{{h:url}}:443:192.0.2.7' https://front.example",
+        "curl --variable h=front.example --expand-resolve='{{h:url}}:443:192.0.2.7' https://front.example",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_ip_addresses().contains(&"192.0.2.7".to_string()),
+            "{script}: {:?}",
+            cmd.network_ip_addresses()
+        );
+        assert!(cmd.affected_ports().contains(&443), "{script}");
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("192.0.2.7")));
+        assert!(cmd
+            .network_targets()
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+    }
+}
