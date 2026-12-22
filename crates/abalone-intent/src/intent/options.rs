@@ -143,6 +143,8 @@ pub(super) fn rewrite_output_targets(
                             | "--skip-list"
                             | "--tags"
                             | "--warn-list"
+                            | "-t"
+                            | "-w"
                     ) {
                         i += if arg.contains('=') { 1 } else { 2 };
                         continue;
