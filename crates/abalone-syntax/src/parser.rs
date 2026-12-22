@@ -1277,7 +1277,7 @@ fn queue_heredoc(
         ));
     }
     validate_heredoc_delimiter_word(&delim_word)?;
-    let quoted = heredoc_delimiter_is_quoted(delimiter_raw, &delim_word)?;
+    let quoted = heredoc_delimiter_is_quoted(delimiter_raw, &delim_word, dialect)?;
     let expand = !quoted;
     let delim = heredoc_delimiter_literal(delimiter_raw, dialect, quoted)?;
     tokens.push(Token::Word(IrWord::literal(delim.clone())));
@@ -1336,7 +1336,11 @@ fn validate_heredoc_delimiter_part(part: &IrWordPart) -> Result<(), ParseError> 
 // quoted. Top-level quote parts come from the structured word; escapes are
 // folded into literal parts during lexing, so scan the raw word for active
 // backslashes while skipping continuations and braced expansions.
-fn heredoc_delimiter_is_quoted(raw: &str, word: &IrWord) -> Result<bool, ParseError> {
+fn heredoc_delimiter_is_quoted(
+    raw: &str,
+    word: &IrWord,
+    dialect: ShellDialect,
+) -> Result<bool, ParseError> {
     if word.parts.iter().any(|part| {
         matches!(
             part,
@@ -1352,7 +1356,7 @@ fn heredoc_delimiter_is_quoted(raw: &str, word: &IrWord) -> Result<bool, ParseEr
             b'$' => {
                 let look = skip_line_continuations(raw, i + 1)?;
                 if bytes.get(look) == Some(&b'{') {
-                    i = skip_braced_param(raw, look + 1, false)?;
+                    i = skip_braced_param(raw, look + 1, false, dialect)?;
                 } else {
                     i = look;
                 }
@@ -1375,12 +1379,17 @@ fn heredoc_delimiter_is_quoted(raw: &str, word: &IrWord) -> Result<bool, ParseEr
 // unbalanced) and whether the brace closed. Inside an enclosing double-quoted
 // expansion, single quotes are literal characters rather than quote delimiters;
 // double-quoted spans still protect braces while backslashes escape the next
-// byte in both contexts.
+// byte in both contexts. Nested command substitutions, backticks, and braced
+// expansions are scanned in their own quote/escape contexts before resuming
+// the enclosing context, so a single-quoted `}` or `)` inside a nested
+// substitution does not close the outer expansion.
 fn scan_braced_param(
     input: &str,
     start: usize,
     in_double_quotes: bool,
+    dialect: ShellDialect,
 ) -> Result<(usize, bool), ParseError> {
+    let _scope = enter_parse_scope()?;
     let bytes = input.as_bytes();
     let mut i = start;
     let mut depth = 1usize;
@@ -1388,23 +1397,78 @@ fn scan_braced_param(
     while i < bytes.len() && depth > 0 {
         charge_parse_work(1)?;
         let b = bytes[i];
+        let nested_in_double_quotes = in_double_quotes || quote == Some(b'"');
         match quote {
             Some(b'\'') => {
                 if b == b'\'' {
                     quote = None;
                 }
             }
-            Some(b'"') => {
-                if b == b'\\' {
-                    i += 1;
-                } else if b == b'"' {
-                    quote = None;
+            Some(b'"') => match b {
+                b'\\' => i += 1,
+                b'"' => quote = None,
+                b'$' => {
+                    let look = skip_line_continuations(input, i + 1)?;
+                    match bytes.get(look).copied() {
+                        Some(b'(') => {
+                            let (_, next_i) = read_paren_sub(input, look + 1, dialect)?;
+                            i = next_i;
+                            continue;
+                        }
+                        Some(b'{') => {
+                            let (next_i, closed) = scan_braced_param(
+                                input,
+                                look + 1,
+                                nested_in_double_quotes,
+                                dialect,
+                            )?;
+                            if !closed {
+                                return Ok((next_i, false));
+                            }
+                            i = next_i;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
-            }
+                b'`' => {
+                    i = skip_backtick(input, i + 1)?;
+                    continue;
+                }
+                _ => {}
+            },
             _ => match b {
                 b'\'' if !in_double_quotes => quote = Some(b'\''),
                 b'"' => quote = Some(b'"'),
                 b'\\' => i += 1,
+                b'$' => {
+                    let look = skip_line_continuations(input, i + 1)?;
+                    match bytes.get(look).copied() {
+                        Some(b'(') => {
+                            let (_, next_i) = read_paren_sub(input, look + 1, dialect)?;
+                            i = next_i;
+                            continue;
+                        }
+                        Some(b'{') => {
+                            let (next_i, closed) = scan_braced_param(
+                                input,
+                                look + 1,
+                                nested_in_double_quotes,
+                                dialect,
+                            )?;
+                            if !closed {
+                                return Ok((next_i, false));
+                            }
+                            i = next_i;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                b'`' => {
+                    i = skip_backtick(input, i + 1)?;
+                    continue;
+                }
                 b'{' => depth += 1,
                 b'}' => depth -= 1,
                 _ => {}
@@ -1417,8 +1481,13 @@ fn scan_braced_param(
 
 // Return the offset just past a balanced `${...}` expansion, mirroring
 // `read_dollar` brace scanning.
-fn skip_braced_param(raw: &str, start: usize, in_double_quotes: bool) -> Result<usize, ParseError> {
-    scan_braced_param(raw, start, in_double_quotes).map(|(end, _)| end)
+fn skip_braced_param(
+    raw: &str,
+    start: usize,
+    in_double_quotes: bool,
+    dialect: ShellDialect,
+) -> Result<usize, ParseError> {
+    scan_braced_param(raw, start, in_double_quotes, dialect).map(|(end, _)| end)
 }
 
 // Perform shell quote removal on a here-document delimiter word. Delimiter
@@ -2574,7 +2643,7 @@ fn read_dollar(
         }
         Some(b'{') => {
             let start = look + 1;
-            let (j, closed) = scan_braced_param(input, start, in_double_quotes)?;
+            let (j, closed) = scan_braced_param(input, start, in_double_quotes, dialect)?;
             if !closed {
                 return Err(ParseError::new("unterminated `${...}`", Some(i)));
             }
@@ -2778,12 +2847,9 @@ fn parse_modifier_parts(
     Ok(parts)
 }
 
-// Read a backtick command substitution `` `...` `` and parse its inner program.
-fn read_backtick(
-    input: &str,
-    start: usize,
-    dialect: ShellDialect,
-) -> Result<(IrWordPart, usize), ParseError> {
+// Find the offset just past a backtick command substitution starting at
+// `start`, honoring backslash escapes inside the substitution.
+fn skip_backtick(input: &str, start: usize) -> Result<usize, ParseError> {
     let bytes = input.as_bytes();
     let mut j = start;
     while j < bytes.len() && bytes[j] != b'`' {
@@ -2799,9 +2865,19 @@ fn read_backtick(
             Some(start),
         ));
     }
-    let inner = &input[start..j];
+    Ok(j + 1)
+}
+
+// Read a backtick command substitution `` `...` `` and parse its inner program.
+fn read_backtick(
+    input: &str,
+    start: usize,
+    dialect: ShellDialect,
+) -> Result<(IrWordPart, usize), ParseError> {
+    let end = skip_backtick(input, start)?;
+    let inner = &input[start..end - 1];
     let sub_prog = parse_script(inner, dialect).map_err(|e| rebase_parse_error(input, e, start))?;
-    Ok((IrWordPart::CommandSub(Box::new(sub_prog)), j + 1))
+    Ok((IrWordPart::CommandSub(Box::new(sub_prog)), end))
 }
 
 /// Frontend parser for the Fish shell dialect (`ShellDialect::Fish`).
@@ -3915,6 +3991,104 @@ mod tests {
         ] {
             parse_script(script, dialect)
                 .unwrap_or_else(|err| panic!("{dialect} should parse {script:?}: {err}"));
+        }
+    }
+
+    #[test]
+    fn double_quoted_braced_modifier_nested_substitution_quotes_are_independent() {
+        for dialect in [ShellDialect::Bash, ShellDialect::Zsh, ShellDialect::Sh] {
+            for (script, expected_command) in [
+                (
+                    "echo \"${v:-$(printf '%s' '}')}\"\n",
+                    vec!["printf".to_string(), "%s".to_string(), "}".to_string()],
+                ),
+                (
+                    "echo \"${v:-$(printf '%s' ') }')}\"\n",
+                    vec!["printf".to_string(), "%s".to_string(), ") }".to_string()],
+                ),
+                (
+                    "echo \"${v:-$(printf '%s' ')')}\"\n",
+                    vec!["printf".to_string(), "%s".to_string(), ")".to_string()],
+                ),
+                (
+                    "echo \"${v:-`printf '%s' '}'`}\"\n",
+                    vec!["printf".to_string(), "%s".to_string(), "}".to_string()],
+                ),
+            ] {
+                let program = parse_script(script, dialect)
+                    .unwrap_or_else(|err| panic!("{dialect} should parse {script:?}: {err}"));
+                let command = first_command(&program);
+                assert_eq!(command.args.len(), 1, "{dialect}: {script:?}");
+                assert_eq!(
+                    collect_commands(&program),
+                    vec![vec!["echo".to_string(), "$v".to_string()]],
+                    "{dialect}: {script:?}"
+                );
+                let IrWordPart::DoubleQuoted(quoted_parts) = &command.args[0].parts[0] else {
+                    panic!(
+                        "expected double-quoted arg in {dialect}: {:?}",
+                        command.args[0].parts
+                    );
+                };
+                let IrWordPart::Variable(variable) = &quoted_parts[0] else {
+                    panic!("expected variable expansion in {dialect}: {quoted_parts:?}");
+                };
+                assert_eq!(variable.name, "v", "{dialect}: {script:?}");
+                let Some(VarModifier::Default(parts)) = &variable.modifier else {
+                    panic!("expected default modifier in {dialect}: {variable:?}");
+                };
+                let IrWordPart::CommandSub(inner) = &parts[0] else {
+                    panic!("expected nested command substitution in {dialect}: {parts:?}");
+                };
+                assert_eq!(
+                    collect_commands(inner),
+                    vec![expected_command],
+                    "{dialect}: {script:?}"
+                );
+            }
+
+            // A nested braced modifier keeps its own command substitution intact.
+            let script = "echo \"${v:-${w:-$(printf '%s' '}')}}\"\n";
+            let program = parse_script(script, dialect)
+                .unwrap_or_else(|err| panic!("{dialect} should parse {script:?}: {err}"));
+            let command = first_command(&program);
+            assert_eq!(command.args.len(), 1, "{dialect}: {script:?}");
+            assert_eq!(
+                collect_commands(&program),
+                vec![vec!["echo".to_string(), "$v".to_string()]],
+                "{dialect}: {script:?}"
+            );
+            let IrWordPart::DoubleQuoted(quoted_parts) = &command.args[0].parts[0] else {
+                panic!(
+                    "expected double-quoted arg in {dialect}: {:?}",
+                    command.args[0].parts
+                );
+            };
+            let IrWordPart::Variable(variable) = &quoted_parts[0] else {
+                panic!("expected variable expansion in {dialect}: {quoted_parts:?}");
+            };
+            let Some(VarModifier::Default(parts)) = &variable.modifier else {
+                panic!("expected default modifier in {dialect}: {variable:?}");
+            };
+            let IrWordPart::Variable(nested) = &parts[0] else {
+                panic!("expected nested braced variable in {dialect}: {parts:?}");
+            };
+            assert_eq!(nested.name, "w", "{dialect}: {script:?}");
+            let Some(VarModifier::Default(nested_parts)) = &nested.modifier else {
+                panic!("expected nested default modifier in {dialect}: {nested:?}");
+            };
+            let IrWordPart::CommandSub(inner) = &nested_parts[0] else {
+                panic!("expected nested command substitution in {dialect}: {nested_parts:?}");
+            };
+            assert_eq!(
+                collect_commands(inner),
+                vec![vec![
+                    "printf".to_string(),
+                    "%s".to_string(),
+                    "}".to_string()
+                ]],
+                "{dialect}: {script:?}"
+            );
         }
     }
 

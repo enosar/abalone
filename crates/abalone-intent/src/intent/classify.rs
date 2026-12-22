@@ -790,6 +790,9 @@ fn git_subcommand_short_cluster_override(subcommand: &str, arg: &str) -> Option<
         if subcommand == "clone" && matches!(ch, 'c' | 'u') {
             return Some((true, false));
         }
+        if crate::network::git_short_option_takes_optional_value(Some(subcommand), ch) {
+            return Some((false, false));
+        }
         if git_subcommand_short_option_takes_value(subcommand, ch) {
             return Some((false, chars.peek().is_none()));
         }
@@ -2670,6 +2673,43 @@ mod tests {
             command.primary_intent(),
             Some(IntentKind::ArbitraryExec { runner }) if runner == "git execution override"
         ));
+    }
+
+    #[test]
+    fn git_pull_attached_rebase_mode_keeps_following_override() {
+        assert!(git_execution_override(&args(&[
+            "pull",
+            "-rmerges",
+            "--upload-pack=/tmp/helper",
+            "origin",
+        ])));
+        assert!(!git_execution_override(&args(&[
+            "pull", "-rmerges", "origin",
+        ])));
+
+        let script = "git pull -rmerges --upload-pack=/tmp/helper origin";
+        let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+        let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+        let command = lowered.intents.first().expect("lowered command intent");
+        assert!(
+            matches!(
+                command.primary_intent(),
+                Some(IntentKind::ArbitraryExec { runner }) if runner == "git execution override"
+            ),
+            "expected git execution override for {script:?}"
+        );
+
+        let script = "git pull -rmerges origin";
+        let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+        let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+        let command = lowered.intents.first().expect("lowered command intent");
+        assert!(
+            !command
+                .intents
+                .iter()
+                .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
+            "unexpected arbitrary_exec intent for {script:?}"
+        );
     }
 
     #[test]

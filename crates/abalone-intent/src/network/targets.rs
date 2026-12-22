@@ -4,7 +4,6 @@ use std::net::IpAddr;
 use std::str::FromStr;
 
 use super::options::url_scheme_port;
-use super::push_unique;
 use crate::vocab::NetworkTargetKind;
 
 pub(super) const DNS_RECORD_TYPES: &[&str] = &[
@@ -151,6 +150,21 @@ pub(super) fn parse_url_host_port(raw: &str) -> Option<(String, Option<u16>)> {
         .rsplit_once('@')
         .map(|(_, host)| host)
         .unwrap_or(authority);
+    // Curl accepts an empty explicit port field (for example
+    // `https://dns.example:/dns-query`) and uses the scheme default. Strip
+    // only that trailing empty-port marker so malformed nonempty ports stay
+    // unparsed.
+    let host_part = match host_part.strip_suffix(':') {
+        Some(without_port) if without_port.starts_with('[') => {
+            if without_port.ends_with(']') {
+                without_port
+            } else {
+                host_part
+            }
+        }
+        Some(without_port) if !without_port.contains(':') => without_port,
+        _ => host_part,
+    };
     Some(parse_host_port(host_part))
 }
 
@@ -223,6 +237,7 @@ pub(super) struct TargetCollector {
     targets_seen: HashSet<String>,
     domains_seen: HashSet<String>,
     ip_addresses_seen: HashSet<String>,
+    ports_seen: HashSet<u16>,
 }
 
 impl TargetCollector {
@@ -235,6 +250,19 @@ impl TargetCollector {
             targets_seen: HashSet::new(),
             domains_seen: HashSet::new(),
             ip_addresses_seen: HashSet::new(),
+            ports_seen: HashSet::new(),
+        }
+    }
+
+    pub(super) fn add_port(&mut self, port: u16) {
+        if self.ports_seen.insert(port) {
+            self.ports.push(port);
+        }
+    }
+
+    pub(super) fn extend_ports<I: IntoIterator<Item = u16>>(&mut self, ports: I) {
+        for port in ports {
+            self.add_port(port);
         }
     }
 
@@ -273,9 +301,9 @@ impl TargetCollector {
             self.add_target(raw);
             self.add_host(&host);
             if let Some(port) = port {
-                push_unique(&mut self.ports, port);
+                self.add_port(port);
             } else if let Some(port) = url_scheme_port(parsed) {
-                push_unique(&mut self.ports, port);
+                self.add_port(port);
             }
         }
     }
@@ -287,7 +315,7 @@ impl TargetCollector {
                 self.add_target(raw);
                 self.add_host(&host);
                 if let Some(port) = port {
-                    push_unique(&mut self.ports, port);
+                    self.add_port(port);
                 }
             }
         }
@@ -299,7 +327,7 @@ impl TargetCollector {
             if classify_host(&host).is_some() {
                 self.add_target(raw);
                 self.add_host(&host);
-                push_unique(&mut self.ports, port);
+                self.add_port(port);
             }
         }
     }
@@ -320,7 +348,7 @@ impl TargetCollector {
                 if classify_host(&host).is_some() {
                     self.add_target(raw);
                     self.add_host(&host);
-                    push_unique(&mut self.ports, port);
+                    self.add_port(port);
                 }
             } else if classify_host(authority).is_some() {
                 self.add_target(raw);
@@ -340,6 +368,46 @@ fn push_unique_host(values: &mut Vec<String>, seen: &mut HashSet<String>, value:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_host_port_strips_only_empty_explicit_ports() {
+        assert_eq!(
+            parse_url_host_port("https://dns.example:/dns-query"),
+            Some(("dns.example".to_string(), None))
+        );
+        assert_eq!(
+            parse_url_host_port("https://[2001:db8::53]:/dns-query"),
+            Some(("2001:db8::53".to_string(), None))
+        );
+        assert_eq!(
+            parse_url_host_port("https://dns.example:8443/dns-query"),
+            Some(("dns.example".to_string(), Some(8443)))
+        );
+        assert_eq!(
+            parse_url_host_port("https://dns.example:not-a-port/dns-query"),
+            Some(("dns.example:not-a-port".to_string(), None))
+        );
+        assert_eq!(
+            parse_url_host_port("https://dns.example:8443:/dns-query"),
+            Some(("dns.example:8443:".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn target_collector_deduplicates_ports_in_insertion_order() {
+        let mut collector = TargetCollector::new();
+        let expected: Vec<u16> = (2000..2064).collect();
+        for port in expected
+            .iter()
+            .copied()
+            .chain(expected.iter().copied().rev())
+        {
+            collector.add_port(port);
+        }
+
+        assert_eq!(collector.ports, expected);
+        assert_eq!(collector.ports.len(), collector.ports_seen.len());
+    }
 
     #[test]
     fn target_collector_preserves_order_and_deduplicates_many_hosts() {

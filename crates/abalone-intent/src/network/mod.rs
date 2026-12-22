@@ -499,6 +499,13 @@ pub(crate) fn git_short_option_takes_value(subcommand: Option<&str>, ch: char) -
     }
 }
 
+/// Git pull's `-r` accepts an attached optional rebase mode, such as
+/// `-rmerges` or `--rebase=merges`. The remainder of the cluster is that mode
+/// rather than further short flags.
+pub(crate) fn git_short_option_takes_optional_value(subcommand: Option<&str>, ch: char) -> bool {
+    matches!(subcommand, Some("pull")) && ch == 'r'
+}
+
 pub(crate) fn git_global_option_arity(arg: &str) -> Option<bool> {
     if arg.len() <= 1 || !arg.starts_with('-') || arg == "-" {
         return None;
@@ -570,6 +577,9 @@ pub(crate) fn git_remote_operands(raw_args: &[String]) -> Vec<String> {
             while let Some(ch) = chars.next() {
                 if git_short_option_takes_value(subcommand.as_deref(), ch) {
                     consumes_next = chars.peek().is_none();
+                    break;
+                }
+                if git_short_option_takes_optional_value(subcommand.as_deref(), ch) {
                     break;
                 }
             }
@@ -683,6 +693,9 @@ fn git_source_operands(raw_args: &[String]) -> Vec<String> {
                 }
                 if git_short_option_takes_value(Some(&subcommand), ch) {
                     consumes_next = chars.peek().is_none();
+                    break;
+                }
+                if git_short_option_takes_optional_value(Some(&subcommand), ch) {
                     break;
                 }
             }
@@ -955,7 +968,7 @@ pub(crate) fn analyze_network(
     }
 
     let mut collector = TargetCollector::new();
-    collector.ports.extend(ports);
+    collector.extend_ports(ports);
 
     let is_dns = operations.contains(&NetworkOperation::Resolve);
 
@@ -963,7 +976,7 @@ pub(crate) fn analyze_network(
         let (resolve_specs, connect_to_specs) = curl_connection_overrides(raw_args);
         for spec in resolve_specs {
             if let Some((port, addresses)) = parse_curl_resolve(&spec) {
-                push_unique(&mut collector.ports, port);
+                collector.add_port(port);
                 for address in addresses {
                     collector.add_target(&address);
                     collector.add_host(&address);
@@ -977,7 +990,7 @@ pub(crate) fn analyze_network(
                     collector.add_host(&host);
                 }
                 if let Some(port) = port {
-                    push_unique(&mut collector.ports, port);
+                    collector.add_port(port);
                 }
             }
         }
@@ -999,7 +1012,7 @@ pub(crate) fn analyze_network(
                 collector.add_target(&endpoint.value);
                 collector.add_host(host);
                 if let Some(port) = explicit_port.or(endpoint.default_port) {
-                    push_unique(&mut collector.ports, port);
+                    collector.add_port(port);
                 }
             }
         }
@@ -1007,7 +1020,7 @@ pub(crate) fn analyze_network(
             let (host, port) = parse_host_port(&server);
             collector.add_argument(&server);
             if port.is_none() && classify_host(&host).is_some() {
-                push_unique(&mut collector.ports, 53);
+                collector.add_port(53);
             }
         }
     }
@@ -1043,13 +1056,13 @@ pub(crate) fn analyze_network(
             let (_, port) = parse_host_port(authority);
             if port.is_none() {
                 if let Some(port) = bare_url_port(name, default_port, proto_default) {
-                    push_unique(&mut collector.ports, port);
+                    collector.add_port(port);
                 }
             }
         }
         if name == "docker" {
             if let Some(port) = docker_daemon_endpoint_port(&value) {
-                push_unique(&mut collector.ports, port);
+                collector.add_port(port);
             }
         }
     }
@@ -1064,7 +1077,7 @@ pub(crate) fn analyze_network(
         collector.add_target(host);
         collector.add_host(&host_part);
         if let Some(port) = port {
-            push_unique(&mut collector.ports, port);
+            collector.add_port(port);
         }
     }
 
@@ -1081,7 +1094,7 @@ pub(crate) fn analyze_network(
             parse_host_port(&jump[..end]).1.is_some()
         };
         if !has_explicit_port {
-            push_unique(&mut collector.ports, 22);
+            collector.add_port(22);
         }
     }
 
@@ -1129,7 +1142,7 @@ pub(crate) fn analyze_network(
                         let (_, port) = parse_user_host(authority);
                         if port.is_none() {
                             if let Some(port) = bare_url_port(name, default_port, proto_default) {
-                                push_unique(&mut collector.ports, port);
+                                collector.add_port(port);
                             }
                         }
                     }
@@ -1141,7 +1154,7 @@ pub(crate) fn analyze_network(
                 collector.add_host(arg);
                 if URL_TOOLS.contains(&name) {
                     if let Some(port) = bare_url_port(name, default_port, proto_default) {
-                        push_unique(&mut collector.ports, port);
+                        collector.add_port(port);
                     }
                 }
                 continue;
@@ -1158,7 +1171,7 @@ pub(crate) fn analyze_network(
             if let Some((host, _path)) = split_scp_remote(arg) {
                 collector.add_target(arg);
                 collector.add_host(host);
-                push_unique(&mut collector.ports, 22);
+                collector.add_port(22);
             }
         }
     }
@@ -1221,14 +1234,14 @@ pub(crate) fn analyze_network(
                 let authority = &arg[..end];
                 let (host, port) = parse_host_port(authority);
                 if let Some(port) = port {
-                    push_unique(&mut collector.ports, port);
+                    collector.add_port(port);
                 }
                 if let Some((_, value)) = classify_host(&host) {
                     collector.add_target(arg);
                     collector.add_host(&value);
                     if port.is_none() {
                         if let Some(port) = bare_url_port(name, default_port, proto_default) {
-                            push_unique(&mut collector.ports, port);
+                            collector.add_port(port);
                         }
                     }
                 }
@@ -1248,7 +1261,7 @@ pub(crate) fn analyze_network(
                         collector.add_target(arg);
                         collector.add_host(&value);
                         if let Ok(port) = port.parse::<u16>() {
-                            push_unique(&mut collector.ports, port);
+                            collector.add_port(port);
                         }
                     }
                 }
@@ -1266,7 +1279,7 @@ pub(crate) fn analyze_network(
                     if let Some(rest) = lower.strip_prefix(prefix) {
                         let (host, port) = parse_host_port(rest);
                         if let Some(port) = port {
-                            push_unique(&mut collector.ports, port);
+                            collector.add_port(port);
                         }
                         if classify_host(&host).is_some() {
                             collector.add_target(part);
@@ -1297,7 +1310,7 @@ pub(crate) fn analyze_network(
             if listen {
                 bind_ports.push(port);
             } else {
-                collector.ports.push(port);
+                collector.add_port(port);
             }
         }
     }
@@ -2023,6 +2036,84 @@ mod tests {
                 analysis.domains
             );
         }
+    }
+
+    #[test]
+    fn git_pull_attached_rebase_mode_keeps_destination_and_port() {
+        let remote = "https://repo.example:8443/project.git";
+        let raw = args(&["pull", "-rmerges", remote]);
+        assert_eq!(git_remote_operands(&raw), vec!["pull", remote]);
+        let analysis = analyze_network(
+            "git",
+            &[],
+            &[],
+            &raw,
+            &[NetworkOperation::Send, NetworkOperation::Receive],
+            None,
+        );
+        assert_eq!(analysis.domains, vec!["repo.example".to_string()]);
+        assert_eq!(analysis.ports, vec![8443]);
+        assert_eq!(analysis.targets, vec![remote.to_string()]);
+
+        let script = "git pull -rmerges https://repo.example:8443/project.git";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(
+            command
+                .network_domains()
+                .contains(&"repo.example".to_string()),
+            "{script}: {:?}",
+            command.network_domains()
+        );
+        assert!(
+            command.affected_ports().contains(&8443),
+            "{script}: {:?}",
+            command.affected_ports()
+        );
+        assert!(
+            command.network_targets().contains(&remote.to_string()),
+            "{script}: {:?}",
+            command.network_targets()
+        );
+    }
+
+    #[test]
+    fn curl_resolver_ports_preserve_order_and_deduplicate_many_entries() {
+        let mut raw_args = Vec::new();
+        let mut expected_domains = Vec::new();
+        let mut expected_ports = Vec::new();
+        let mut distinct = Vec::new();
+
+        for index in 0..256u16 {
+            let host = format!("resolver{index}.example");
+            let port = 2000 + index;
+            raw_args.push("--dns-servers".to_string());
+            raw_args.push(format!("{host}:{port}"));
+            expected_domains.push(host.clone());
+            expected_ports.push(port);
+            distinct.push((host, port));
+        }
+        for (index, (_, port)) in distinct.iter().enumerate().rev() {
+            let host = format!("repeat{index}.example");
+            raw_args.push("--dns-servers".to_string());
+            raw_args.push(format!("{host}:{port}"));
+            expected_domains.push(host);
+        }
+        for index in 0..64u16 {
+            let host = format!("default{index}.example");
+            raw_args.push("--dns-servers".to_string());
+            raw_args.push(host.clone());
+            expected_domains.push(host);
+        }
+        expected_ports.push(53);
+
+        let analysis =
+            analyze_network("curl", &[], &[], &raw_args, &[NetworkOperation::Send], None);
+        assert_eq!(analysis.domains, expected_domains);
+        assert_eq!(analysis.ports, expected_ports);
+        assert_eq!(analysis.ports.len(), expected_ports.len());
     }
 
     #[test]
@@ -2987,6 +3078,120 @@ mod tests {
         assert!(!actions.contains("s3cr3t"), "{actions}");
         assert!(!actions.contains("p4ss"), "{actions}");
         assert!(actions.contains("proxy.example"), "{actions}");
+    }
+
+    #[test]
+    fn curl_empty_explicit_ports_use_scheme_defaults() {
+        for raw in [
+            vec![
+                "--doh-url",
+                "https://dns.example:/dns-query",
+                "https://origin.example",
+            ],
+            vec![
+                "--doh-url=https://dns.example:/dns-query",
+                "https://origin.example",
+            ],
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(
+                analysis.domains,
+                vec!["dns.example".to_string(), "origin.example".to_string()],
+                "{raw:?}"
+            );
+            assert_eq!(analysis.ports, vec![443], "{raw:?}: {:?}", analysis.ports);
+            assert!(analysis
+                .targets
+                .contains(&"https://dns.example:/dns-query".to_string()));
+        }
+
+        let script = "curl --doh-url https://dns.example:/dns-query https://origin.example";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(command
+            .network_domains()
+            .contains(&"dns.example".to_string()));
+        assert!(command
+            .network_domains()
+            .contains(&"origin.example".to_string()));
+        assert!(command.affected_ports().contains(&443), "{script}");
+
+        let url = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&["https://origin.example:/report"]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(url.domains, vec!["origin.example".to_string()]);
+        assert_eq!(url.ports, vec![443]);
+
+        let http_url = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&["http://origin.example:/report"]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(http_url.domains, vec!["origin.example".to_string()]);
+        assert_eq!(http_url.ports, vec![80]);
+
+        let proxy = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--proxy",
+                "http://proxy.example:/report",
+                "https://origin.example",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(
+            proxy.domains,
+            vec!["proxy.example".to_string(), "origin.example".to_string()]
+        );
+        assert_eq!(proxy.ports, vec![1080, 443]);
+
+        let https_proxy = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&["--proxy=https://proxy.example:/", "https://origin.example"]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(
+            https_proxy.domains,
+            vec!["proxy.example".to_string(), "origin.example".to_string()]
+        );
+        assert_eq!(https_proxy.ports, vec![443]);
+
+        let malformed = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--doh-url",
+                "https://dns.example:not-a-port/dns-query",
+                "https://origin.example",
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert_eq!(malformed.domains, vec!["origin.example".to_string()]);
     }
 
     #[test]

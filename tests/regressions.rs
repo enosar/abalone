@@ -6611,3 +6611,76 @@ fn review16_round29_fix_rows() {
         );
     }
 }
+
+#[test]
+fn review16_round30_fix_rows() {
+    // Git pull -r attached optional mode preserves destination and upload-pack override.
+    let attached_pull = lower(
+        "git pull -rmerges https://repo.example:8443/project.git",
+        ShellDialect::Sh,
+    );
+    let cmd = &attached_pull.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"repo.example".to_string()), "{domains:?}");
+    assert!(cmd.affected_ports().contains(&8443));
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("project.git")));
+    let upload_pull = lower(
+        "git pull -rmerges --upload-pack=/tmp/helper origin",
+        ShellDialect::Sh,
+    );
+    assert!(upload_pull.intents[0]
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })));
+
+    // Multipart per-file attributes and '<' headers still read all files.
+    let mixed_form = lower(
+        "curl -F 'files=@first.txt;type=text/plain,second.txt' https://example.org",
+        ShellDialect::Sh,
+    );
+    let reads = intent_reads(&mixed_form.intents[0]);
+    assert!(reads.contains(&"first.txt".to_string()), "{reads:?}");
+    assert!(reads.contains(&"second.txt".to_string()), "{reads:?}");
+    assert!(!reads.iter().any(|target| target.contains("text/plain")));
+    let angle_headers = lower(
+        "curl -F 'submit=OK;headers=<headers.txt' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&angle_headers.intents[0]).contains(&"headers.txt".to_string()));
+
+    // Unresolved transformed variable assignment preserves conservative read.
+    let transformed_var = lower(
+        "curl --variable spec=body@report.txt --expand-variable '{{spec:trim,trim}}' --expand-data-raw '{{body}}' https://example.org",
+        ShellDialect::Sh,
+    );
+    assert!(intent_reads(&transformed_var.intents[0]).contains(&".".to_string()));
+
+    // Nested command substitution in double-quoted modifier keeps independent quotes.
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh, ShellDialect::Sh] {
+        let script = "echo \"${v:-$(printf '%s' '}')}\"";
+        let ir = parse_script(script, dialect)
+            .unwrap_or_else(|err| panic!("{dialect} should parse {script:?}: {err}"));
+        let lowered = lower_to_intent(&ir, dialect);
+        assert!(lowered
+            .intents
+            .iter()
+            .any(|intent| intent.program == "printf"));
+    }
+
+    // Curl scheme URL with empty explicit port retains host and default port.
+    let empty_port = lower(
+        "curl --doh-url https://dns.example:/dns-query https://origin.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &empty_port.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"dns.example".to_string()), "{domains:?}");
+    assert!(
+        domains.contains(&"origin.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&443));
+}
