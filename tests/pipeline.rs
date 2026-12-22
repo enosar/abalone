@@ -1053,6 +1053,14 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
         .contains(&".".to_string()));
 
     let env_installer = lower("env busybox --install -s /tmp/install", ShellDialect::Sh);
+    assert_eq!(
+        env_installer.intents[0].delegated_program.as_deref(),
+        Some("busybox")
+    );
+    assert!(!env_installer.intents[0]
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })));
     assert!(env_installer.intents[0].has_file_write());
     assert!(env_installer.intents[0]
         .affected_paths()

@@ -307,9 +307,11 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     if !resolved {
         return None;
     }
+    let delegated_program = (unknown_applet.is_none()
+        && (installer_targets.is_none() || programs.len() > 1))
+        .then_some(current_name);
     Some(WrapperResolution {
-        delegated_program: (unknown_applet.is_none() && installer_targets.is_none())
-            .then_some(current_name),
+        delegated_program,
         unknown_applet,
         installer_targets,
         programs,
