@@ -8201,3 +8201,67 @@ fn review58_top250_catalog_intent_classifications() {
             .allowed
     );
 }
+
+#[test]
+fn review59_top250_sensitive_operands_and_linter_execution_controls() {
+    for (script, marker) in [
+        (
+            "ansible-vault encrypt_string --vault-password-file key.txt SECRET --name password",
+            "SECRET",
+        ),
+        ("poetry config pypi-token.pypi TOKENMARKER", "TOKENMARKER"),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.affected_paths()
+                .iter()
+                .all(|path| !path.contains(marker)),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+        for effect in &cmd.effects {
+            let description = effect.describe();
+            assert!(!description.contains(marker), "{script}: {description}");
+        }
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains(marker), "{script}: {actions}");
+    }
+
+    // Pylint initialization hooks execute Python code.
+    let hook = lower("pylint --init-hook 'import os' src.py", ShellDialect::Sh);
+    let cmd = &hook.intents[0];
+    assert!(
+        cmd.intents
+            .iter()
+            .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
+        "{:?}",
+        cmd.intents
+    );
+
+    // mypy explicit XML report destination emits WriteFiles.
+    let mypy = lower("mypy --junit-xml report.xml src.py", ShellDialect::Sh);
+    let cmd = &mypy.intents[0];
+    assert!(
+        cmd.intents.iter().any(|intent| matches!(
+            intent,
+            IntentKind::WriteFiles { targets, .. } if targets.contains(&"report.xml".to_string())
+        )),
+        "{:?}",
+        cmd.intents
+    );
+    assert!(cmd.has_file_write());
+
+    // Checkov -o selects an output format, not a file destination.
+    let checkov = lower("checkov -d src -o json", ShellDialect::Sh);
+    let cmd = &checkov.intents[0];
+    assert!(!cmd.has_file_write(), "{:?}", cmd.effects);
+    assert!(
+        cmd.intents.iter().all(|intent| !matches!(
+            intent,
+            IntentKind::WriteFiles { targets, .. } if targets.contains(&"json".to_string())
+        )),
+        "{:?}",
+        cmd.intents
+    );
+}

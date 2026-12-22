@@ -390,7 +390,10 @@ pub(super) fn classify_intents(
         return result;
     }
 
-    let filtered_positional = if matches!(name, "gpg" | "gpg2" | "openssl" | "ssh-keygen") {
+    let filtered_positional = if matches!(
+        name,
+        "gpg" | "gpg2" | "openssl" | "ssh-keygen" | "ansible-vault" | "poetry"
+    ) {
         strip_sensitive_operands(name, raw_args, positional)
     } else {
         positional.to_vec()
@@ -636,6 +639,7 @@ pub(super) fn classify_intents(
         "nice" | "nohup" | "setsid" if launcher_command_present(name, raw_args) => {
             Some(format!("{name} delegated command"))
         }
+        "pylint" if pylint_init_hook(raw_args) => Some("pylint --init-hook".to_string()),
         _ => None,
     };
     let mut intents = apply_redirect_intents(intents, redirects);
@@ -1011,6 +1015,50 @@ fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
     false
 }
 
+fn non_option_operands(raw_args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut after_double_dash = false;
+    for arg in raw_args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') && arg != "-" {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+fn strip_ansible_vault_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let positional = non_option_operands(raw_args);
+    if positional
+        .first()
+        .is_some_and(|subcommand| subcommand == "encrypt_string")
+    {
+        return Vec::new();
+    }
+    positional
+}
+
+fn strip_poetry_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let positional = non_option_operands(raw_args);
+    if positional
+        .first()
+        .is_some_and(|subcommand| subcommand == "config")
+    {
+        return Vec::new();
+    }
+    positional
+}
+
+fn pylint_init_hook(raw_args: &[String]) -> bool {
+    raw_args
+        .iter()
+        .any(|arg| arg == "--init-hook" || arg.starts_with("--init-hook="))
+}
+
 const SSH_KEYGEN_VALUE_OPTIONS: &[char] = &[
     'a', 'b', 'C', 'E', 'f', 'F', 'G', 'I', 'J', 'M', 'm', 'n', 'N', 'O', 'P', 'r', 's', 'S', 't',
     'V', 'w', 'W', 'Z',
@@ -1086,6 +1134,12 @@ fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[Strin
     }
     if name == "ssh-keygen" {
         return strip_ssh_keygen_sensitive_operands(raw_args);
+    }
+    if name == "ansible-vault" {
+        return strip_ansible_vault_sensitive_operands(raw_args);
+    }
+    if name == "poetry" {
+        return strip_poetry_sensitive_operands(raw_args);
     }
     let sensitive: &[&str] = match name {
         "gpg" | "gpg2" => &[

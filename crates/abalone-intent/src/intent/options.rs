@@ -84,22 +84,32 @@ pub(super) fn rewrite_output_targets(
             }
         }
         "flake8" | "pylint" | "mypy" | "bandit" | "checkov" | "tfsec" | "tflint" => {
+            let options: &[&str] = match name {
+                "flake8" | "tflint" => &["--output-file"],
+                "pylint" => &["--output"],
+                "mypy" => &[
+                    "--cache-dir",
+                    "--junit-xml",
+                    "--html-report",
+                    "--xml-report",
+                    "--txt-report",
+                    "--any-exprs-report",
+                    "--line-count-report",
+                    "--linecoverage-report",
+                ],
+                "bandit" => &["--output"],
+                "checkov" => &["--output-file-path"],
+                "tfsec" => &["--out"],
+                _ => &[],
+            };
+            let short_output = name == "bandit";
             let mut i = 0usize;
             while i < raw_args.len() {
                 let arg = &raw_args[i];
                 if arg == "--" {
                     break;
                 }
-                let takes_next = matches!(
-                    arg.as_str(),
-                    "--output-file"
-                        | "--output-file-path"
-                        | "--output"
-                        | "--cache-dir"
-                        | "--out"
-                        | "-o"
-                );
-                if takes_next {
+                if options.contains(&arg.as_str()) {
                     if let Some(value) = raw_args.get(i + 1) {
                         if value != "-" {
                             push_unique_string(&mut targets, &mut targets_seen, value);
@@ -108,18 +118,24 @@ pub(super) fn rewrite_output_targets(
                     i += 2;
                     continue;
                 }
-                if let Some(value) = arg
-                    .strip_prefix("--output-file=")
-                    .or_else(|| arg.strip_prefix("--output-file-path="))
-                    .or_else(|| arg.strip_prefix("--output="))
-                    .or_else(|| arg.strip_prefix("--cache-dir="))
-                    .or_else(|| arg.strip_prefix("--out="))
-                {
+                if let Some(value) = options.iter().find_map(|option| {
+                    arg.strip_prefix(option)
+                        .and_then(|rest| rest.strip_prefix('='))
+                }) {
                     if !value.is_empty() && value != "-" {
                         push_unique_string(&mut targets, &mut targets_seen, value);
                     }
-                } else if let Some(value) = arg.strip_prefix("-o") {
-                    if !value.is_empty() && value != "-" {
+                } else if short_output && arg == "-o" {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        if value != "-" {
+                            push_unique_string(&mut targets, &mut targets_seen, value);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                } else if short_output && arg.starts_with("-o") && arg.len() > 2 {
+                    let value = &arg[2..];
+                    if value != "-" {
                         push_unique_string(&mut targets, &mut targets_seen, value);
                     }
                 }
