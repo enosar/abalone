@@ -1838,12 +1838,23 @@ fn strip_cargo_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     non_option_operands(&filtered)
 }
 
+fn npm_sensitive_key_name(name: &str) -> bool {
+    matches!(name, "_auth" | "_password" | "_authtoken")
+}
+
 fn npm_is_token_key(arg: &str) -> bool {
     let key = arg.split_once('=').map_or(arg, |(key, _)| key);
     let lower = key.to_ascii_lowercase();
-    lower.starts_with("//") && lower.contains(":_authtoken")
-        || lower.starts_with("_authtoken")
-        || lower.starts_with("npm_config__authtoken")
+    let key = lower.strip_prefix("--").unwrap_or(lower.as_str());
+    if let Some(rest) = key.strip_prefix("//") {
+        return rest
+            .rsplit_once(':')
+            .is_some_and(|(_, suffix)| npm_sensitive_key_name(suffix));
+    }
+    if let Some(rest) = key.strip_prefix("npm_config_") {
+        return npm_sensitive_key_name(rest);
+    }
+    npm_sensitive_key_name(key)
 }
 
 fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
