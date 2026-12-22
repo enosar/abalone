@@ -5379,3 +5379,118 @@ fn review16_round21_fix_rows() {
         assert!(intent.has_network_listen());
     }
 }
+
+#[test]
+fn review16_round22_fix_rows() {
+    // Zsh treats >& dash/move targets as filenames, not Bash descriptor closes.
+    let zsh_dash = lower("echo ok >& -report", ShellDialect::Zsh);
+    let cmd = &zsh_dash.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"-report".to_string()));
+    let zsh_move = lower("echo ok >&2-", ShellDialect::Zsh);
+    let cmd = &zsh_move.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&"2-".to_string()));
+    let bash_move = lower("echo ok >&2-", ShellDialect::Bash);
+    assert!(!bash_move.intents[0].has_file_write());
+
+    // Git fetch submodule options consume required operands.
+    for script in [
+        "git fetch --submodule-prefix sub/ https://example.org/repo.git",
+        "git fetch --submodule-prefix=sub/ https://example.org/repo.git",
+        "git fetch --recurse-submodules-default on https://example.org/repo.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"example.org".to_string()),
+            "{script}: {domains:?}"
+        );
+        assert!(
+            cmd.network_targets().iter().any(|t| t.contains("repo.git")),
+            "{script}: {:?}",
+            cmd.network_targets()
+        );
+    }
+
+    // Docker explicit ports survive exhausted range-expansion budget.
+    let mut docker_script = String::new();
+    docker_script.push_str("docker run -p 10000-50000:10000-50000 nginx; ");
+    docker_script.push_str("docker run -p 10000-50000:10000-50000 nginx; ");
+    docker_script.push_str("docker run -p 8079:90 -p 8080:91 -p 8081:92 nginx");
+    let docker = lower(&docker_script, ShellDialect::Sh);
+    let last = docker.intents.last().unwrap();
+    let ports = last.affected_ports();
+    for expected in [8079, 8080, 8081, 90, 91, 92] {
+        assert!(ports.contains(&expected), "missing {expected}: {ports:?}");
+    }
+
+    // OpenSSL zero-padded numeric ports canonicalize.
+    let padded = "0".repeat(40);
+    let openssl_script = format!("openssl s_client -connect example.org:{padded}443");
+    let openssl = lower(&openssl_script, ShellDialect::Sh);
+    let cmd = &openssl.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"example.org".to_string()), "{domains:?}");
+    assert!(cmd.affected_ports().contains(&443));
+    let targets = cmd.network_targets();
+    assert!(
+        targets.iter().any(|t| t.contains("example.org:443")),
+        "{targets:?}"
+    );
+    assert!(!targets.iter().any(|t| t.contains(&padded)), "{targets:?}");
+
+    // Curl URL-list preserves transfer positions for output pairing.
+    for script in [
+        "curl --url @urls.txt -o - -O https://example.org/report",
+        "curl --url=@urls.txt -o - -O https://example.org/report",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(paths.contains(&"report".to_string()), "{script}: {paths:?}");
+        assert!(
+            cmd.network_domains().contains(&"example.org".to_string()),
+            "{script}: {:?}",
+            cmd.network_domains()
+        );
+    }
+
+    // DNS resolver static IP survives expansion overflow with unresolved marker.
+    let mut dns_script = vec![
+        "curl".to_string(),
+        "--variable".to_string(),
+        "p=a".to_string(),
+    ];
+    for _ in 0..20 {
+        dns_script.push("--expand-variable".to_string());
+        dns_script.push("p={{p}}{{p}}".to_string());
+    }
+    dns_script.push("--expand-dns-servers".to_string());
+    dns_script.push("'192.0.2.53:{{p:url}}'".to_string());
+    dns_script.push("https://files.example".to_string());
+    let dns_joined = dns_script
+        .iter()
+        .map(|arg| {
+            if arg.contains('{') && !arg.starts_with('\'') {
+                format!("'{arg}'")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let dns = lower(&dns_joined, ShellDialect::Sh);
+    let cmd = &dns.intents[0];
+    assert!(
+        cmd.network_ip_addresses()
+            .contains(&"192.0.2.53".to_string()),
+        "{:?}",
+        cmd.network_ip_addresses()
+    );
+    assert!(cmd
+        .network_targets()
+        .iter()
+        .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")));
+}

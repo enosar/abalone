@@ -306,27 +306,33 @@ fn has_unquoted_leading_dash(word: &IrWord) -> bool {
     )
 }
 
-/// Return `true` when a `>&` target is a Bash descriptor operand rather than a
-/// combined-output filename. Bash recognizes a lexically unquoted leading `-`
-/// as closing the descriptor, treats an exact `-` as a close after expansion,
-/// and treats digits with an optional trailing `-` as a descriptor duplication
-/// or move/close.
-fn is_descriptor_dup_target(word: &IrWord) -> bool {
+/// Return `true` when a `>&` target is a descriptor operand rather than a
+/// combined-output filename. Every dialect recognizes an exact `-` close and
+/// all-digit duplication operands (including `2>&1`). Only Bash treats an
+/// unquoted leading `-` as a close and digits with an optional trailing `-` as
+/// a descriptor move/close (`>&-report`, `>&2-`, `>&02-`); Zsh and POSIX
+/// shells keep those targets as file paths.
+fn is_descriptor_dup_target(word: &IrWord, dialect: ShellDialect) -> bool {
     let target = word.display_text();
-    if target == "-" || has_unquoted_leading_dash(word) {
+    if target == "-" {
         return true;
     }
-    let digits = target.strip_suffix('-').unwrap_or(&target);
-    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    if dialect == ShellDialect::Bash {
+        if has_unquoted_leading_dash(word) {
+            return true;
+        }
+        let digits = target.strip_suffix('-').unwrap_or(&target);
+        return !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    }
+    !target.is_empty() && target.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 pub(super) fn lower_redirect(r: &IrRedirect, dialect: ShellDialect) -> RedirectIntent {
     let target = r.target.display_text();
     let mut kind = r.kind;
     if kind == RedirectKind::DupOut
-        && dialect.supports_bash_extensions()
         && (r.fd.is_none() || r.fd == Some(1))
-        && !is_descriptor_dup_target(&r.target)
+        && !is_descriptor_dup_target(&r.target, dialect)
     {
         kind = RedirectKind::StdoutStderrTruncate;
     }
@@ -658,13 +664,20 @@ mod tests {
 
     use super::*;
 
-    fn lower_command(script: &str) -> crate::intent::CommandIntent {
-        let syntax = parse_script(script, ShellDialect::Bash).expect("script should parse");
-        crate::intent::lower_to_intent(&syntax, ShellDialect::Bash)
+    fn lower_command_with_dialect(
+        script: &str,
+        dialect: ShellDialect,
+    ) -> crate::intent::CommandIntent {
+        let syntax = parse_script(script, dialect).expect("script should parse");
+        crate::intent::lower_to_intent(&syntax, dialect)
             .intents
             .into_iter()
             .next()
             .expect("script should lower to a command")
+    }
+
+    fn lower_command(script: &str) -> crate::intent::CommandIntent {
+        lower_command_with_dialect(script, ShellDialect::Bash)
     }
 
     #[test]
@@ -753,6 +766,48 @@ mod tests {
             );
             assert!(cmd.affected_paths().is_empty(), "{script}");
             assert_eq!(cmd.redirects[0].kind, RedirectKind::DupOut, "{script}");
+        }
+    }
+
+    #[test]
+    fn non_bash_redirect_dash_and_move_targets_are_file_writes() {
+        for dialect in [ShellDialect::Sh, ShellDialect::Zsh] {
+            for (script, target) in [
+                ("echo ok >& -report", "-report"),
+                ("echo ok >&2-", "2-"),
+                ("echo ok >&-report", "-report"),
+            ] {
+                let cmd = lower_command_with_dialect(script, dialect);
+                assert!(cmd.has_file_write(), "{dialect}: {script}: {cmd:?}");
+                assert_eq!(cmd.redirects.len(), 1, "{dialect}: {script}");
+                assert_eq!(
+                    cmd.redirects[0].kind,
+                    RedirectKind::StdoutStderrTruncate,
+                    "{dialect}: {script}"
+                );
+                assert!(cmd.redirects[0].is_write, "{dialect}: {script}");
+                assert_eq!(
+                    cmd.affected_paths(),
+                    vec![target.to_string()],
+                    "{dialect}: {script}"
+                );
+                assert_eq!(
+                    cmd.positional_args,
+                    vec!["ok".to_string()],
+                    "{dialect}: {script}"
+                );
+            }
+
+            for script in ["echo ok >&-", "echo ok >&2", "echo ok 2>&1"] {
+                let cmd = lower_command_with_dialect(script, dialect);
+                assert!(!cmd.has_file_write(), "{dialect}: {script}: {cmd:?}");
+                assert!(cmd.affected_paths().is_empty(), "{dialect}: {script}");
+                assert_eq!(
+                    cmd.redirects[0].kind,
+                    RedirectKind::DupOut,
+                    "{dialect}: {script}"
+                );
+            }
         }
     }
 

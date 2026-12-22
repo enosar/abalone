@@ -416,9 +416,7 @@ pub(super) fn classify_intents(
         default_port,
     );
     if let Some(endpoints) = openssl_s_client_endpoint_args.as_deref() {
-        for endpoint in endpoints {
-            register_openssl_s_client_service_endpoint(&mut analysis, endpoint);
-        }
+        register_openssl_s_client_service_endpoints(&mut analysis, endpoints);
     }
 
     let transfer_like = matches!(
@@ -1368,35 +1366,28 @@ fn openssl_sensitive_option_consumed(
     }
 }
 
-fn openssl_s_client_endpoint_has_port(value: &str) -> bool {
-    if value.contains("://") {
-        return true;
-    }
-    if let Some(rest) = value.strip_prefix('[') {
-        return rest.split_once(']').is_some_and(|(_, after)| {
-            after.strip_prefix(':').is_some_and(|port| !port.is_empty())
-        });
-    }
-    let mut parts = value.rsplitn(2, ':');
-    let Some(port) = parts.next() else {
-        return false;
-    };
-    let Some(host) = parts.next() else {
-        return false;
-    };
-    !host.is_empty() && !host.contains(':') && !port.is_empty()
-}
-
-fn openssl_s_client_normalize_endpoint(value: &str, port: Option<&str>) -> String {
+fn openssl_s_client_normalize_endpoint(value: &str, port: Option<u16>) -> String {
     let value = value.trim();
-    if value.is_empty() || openssl_s_client_endpoint_has_port(value) {
+    if value.is_empty() || value.contains("://") {
         return value.to_string();
     }
-    let port = port
-        .map(str::trim)
-        .filter(|port| !port.is_empty() && port.parse::<u16>().is_ok())
-        .map(|port| port.to_string())
-        .unwrap_or_else(|| OPENSSL_S_CLIENT_DEFAULT_PORT.to_string());
+    if let Some(rest) = value.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            if let Some(explicit) = after.strip_prefix(':').filter(|port| !port.is_empty()) {
+                return explicit
+                    .parse::<u16>()
+                    .map_or_else(|_| value.to_string(), |port| format!("[{host}]:{port}"));
+            }
+        }
+    } else if let Some((host, explicit)) = value.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') && !explicit.is_empty() {
+            if let Ok(port) = explicit.parse::<u16>() {
+                return format!("{host}:{port}");
+            }
+            return value.to_string();
+        }
+    }
+    let port = port.unwrap_or(OPENSSL_S_CLIENT_DEFAULT_PORT);
     if !value.starts_with('[') && value.parse::<std::net::Ipv6Addr>().is_ok() {
         return format!("[{value}]:{port}");
     }
@@ -1404,7 +1395,7 @@ fn openssl_s_client_normalize_endpoint(value: &str, port: Option<&str>) -> Strin
     format!("{host}:{port}")
 }
 
-fn push_openssl_s_client_endpoint(endpoints: &mut Vec<String>, value: &str, port: Option<&str>) {
+fn push_openssl_s_client_endpoint(endpoints: &mut Vec<String>, value: &str, port: Option<u16>) {
     let endpoint = openssl_s_client_normalize_endpoint(value, port);
     if !endpoint.is_empty() {
         endpoints.push(endpoint);
@@ -1432,24 +1423,42 @@ fn openssl_s_client_service_endpoint_host(endpoint: &str) -> Option<&str> {
     Some(host)
 }
 
-fn register_openssl_s_client_service_endpoint(analysis: &mut NetworkAnalysis, endpoint: &str) {
-    let Some(host) = openssl_s_client_service_endpoint_host(endpoint) else {
-        return;
-    };
-    match crate::network::classify_network_target(host) {
-        crate::vocab::NetworkTargetKind::Domain => {
-            let domain = host.trim_end_matches('.').to_ascii_lowercase();
-            push_unique(&mut analysis.targets, endpoint.to_string());
-            push_unique(&mut analysis.domains, domain);
+fn register_openssl_s_client_service_endpoints(
+    analysis: &mut NetworkAnalysis,
+    endpoints: &[String],
+) {
+    let mut targets_seen: HashSet<String> = analysis.targets.iter().cloned().collect();
+    let mut domains_seen: HashSet<String> = analysis.domains.iter().cloned().collect();
+    let mut ip_addresses_seen: HashSet<String> = analysis.ip_addresses.iter().cloned().collect();
+    for endpoint in endpoints {
+        let Some(host) = openssl_s_client_service_endpoint_host(endpoint) else {
+            continue;
+        };
+        match crate::network::classify_network_target(host) {
+            crate::vocab::NetworkTargetKind::Domain => {
+                let domain = host.trim_end_matches('.').to_ascii_lowercase();
+                let target = endpoint.to_string();
+                if targets_seen.insert(target.clone()) {
+                    analysis.targets.push(target);
+                }
+                if domains_seen.insert(domain.clone()) {
+                    analysis.domains.push(domain);
+                }
+            }
+            crate::vocab::NetworkTargetKind::IpAddress => {
+                let address = host
+                    .parse::<std::net::IpAddr>()
+                    .map_or_else(|_| host.to_string(), |address| address.to_string());
+                let target = endpoint.to_string();
+                if targets_seen.insert(target.clone()) {
+                    analysis.targets.push(target);
+                }
+                if ip_addresses_seen.insert(address.clone()) {
+                    analysis.ip_addresses.push(address);
+                }
+            }
+            _ => {}
         }
-        crate::vocab::NetworkTargetKind::IpAddress => {
-            let address = host
-                .parse::<std::net::IpAddr>()
-                .map_or_else(|_| host.to_string(), |address| address.to_string());
-            push_unique(&mut analysis.targets, endpoint.to_string());
-            push_unique(&mut analysis.ip_addresses, address);
-        }
-        _ => {}
     }
 }
 
@@ -1460,7 +1469,7 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
     let mut endpoints = Vec::new();
     let mut host_endpoint: Option<String> = None;
     let mut host_insert_index: Option<usize> = None;
-    let mut port: Option<String> = None;
+    let mut port: Option<u16> = None;
     let mut unix_socket_mode = false;
     let mut i = subcommand_index + 1;
     while i < raw_args.len() {
@@ -1505,8 +1514,8 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
                 OpenSslSClientEndpointOption::Port(value) => {
                     let (value, consumed) = openssl_endpoint_value(raw_args, i, value);
                     if let Some(value) = value {
-                        if value.parse::<u16>().is_ok() {
-                            port = Some(value);
+                        if let Ok(port_value) = value.parse::<u16>() {
+                            port = Some(port_value);
                         }
                     }
                     i += consumed;
@@ -1546,7 +1555,7 @@ fn openssl_s_client_endpoints(raw_args: &[String]) -> Vec<String> {
     }
     let mut normalized = Vec::new();
     for endpoint in &endpoints {
-        push_openssl_s_client_endpoint(&mut normalized, endpoint, port.as_deref());
+        push_openssl_s_client_endpoint(&mut normalized, endpoint, port);
     }
     normalized
 }
@@ -3773,6 +3782,103 @@ mod tests {
                 "expected network effect for {script:?}"
             );
         }
+    }
+
+    #[test]
+    fn openssl_s_client_zero_padded_numeric_ports_are_canonicalized() {
+        let padded = format!("{}80", "0".repeat(4096));
+        let padded_endpoint = format!("example.org:{padded}");
+        assert_eq!(
+            openssl_s_client_endpoints(&args(&[
+                "openssl",
+                "s_client",
+                "-connect",
+                &padded_endpoint,
+                "-connect",
+                "other.example",
+            ])),
+            args(&["example.org:80", "other.example:4433"])
+        );
+
+        for (script, expected_targets) in [
+            (
+                format!(
+                    "openssl s_client -connect example.org:{padded} -connect other.example:{padded}"
+                ),
+                args(&["example.org:80", "other.example:80"]),
+            ),
+            (
+                format!("openssl s_client -port {padded} example.org other.example"),
+                args(&["example.org:80", "other.example:80"]),
+            ),
+            (
+                format!("openssl s_client -connect [2001:db8::1]:{padded}"),
+                args(&["[2001:db8::1]:80"]),
+            ),
+        ] {
+            let syntax = parse_script(&script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+
+            assert_eq!(command.network_targets(), expected_targets);
+            assert_eq!(command.affected_ports(), vec![80]);
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .all(|target| target.len() < padded.len() && !target.contains(&padded)),
+                "padded port leaked into targets for {script:?}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains(&padded)),
+                "padded port leaked into effects for {script:?}: {:?}",
+                command.effects
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !format!("{intent:?}").contains(&padded)),
+                "padded port leaked into intents for {script:?}: {:?}",
+                command.intents
+            );
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_service_endpoints_preserve_order_and_deduplicate_many_hosts() {
+        let count = 256usize;
+        let mut script = String::from("openssl s_client");
+        let mut expected_targets = Vec::new();
+        let mut expected_domains = Vec::new();
+        for index in 0..count {
+            let endpoint = format!("host{index}.example:https");
+            script.push_str(" -connect ");
+            script.push_str(&endpoint);
+            expected_targets.push(endpoint);
+            expected_domains.push(format!("host{index}.example"));
+        }
+        for index in (0..count).rev() {
+            script.push_str(" -connect host");
+            script.push_str(&index.to_string());
+            script.push_str(".example:https");
+        }
+        script.push_str(" -connect 192.0.2.1:https -connect 192.0.2.1:https");
+        expected_targets.push("192.0.2.1:https".to_string());
+
+        let syntax = parse_script(&script, ShellDialect::Sh).expect("parse should succeed");
+        let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+        let command = lowered.intents.first().expect("lowered command intent");
+
+        assert_eq!(command.network_targets(), expected_targets);
+        assert_eq!(command.network_domains(), expected_domains);
+        assert_eq!(command.network_ip_addresses(), vec!["192.0.2.1"]);
+        assert!(command.affected_ports().is_empty());
+        assert!(command.has_network_effect());
     }
 
     #[test]

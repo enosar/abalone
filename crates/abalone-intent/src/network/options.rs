@@ -1965,7 +1965,7 @@ fn parse_curl_resolve_recovery(
 /// Bound the original-source fallback scan to the same size cap used for
 /// expanded values. Oversized sources fail closed to the unresolved marker and
 /// at most this bounded prefix of static fields.
-fn curl_resolve_fallback_prefix(source: &str) -> (&str, bool) {
+fn curl_expansion_fallback_prefix(source: &str) -> (&str, bool) {
     if source.len() <= CURL_VARIABLE_MAX_VALUE_BYTES {
         return (source, false);
     }
@@ -1989,7 +1989,7 @@ fn curl_resolve_specs(resolved: &CurlExpansion, source: &str) -> Vec<String> {
     let mut specs = Vec::new();
     let mut parsed = parse_curl_resolve_recovery(&resolved.value, false);
     if parsed.is_none() {
-        let (source, truncated) = curl_resolve_fallback_prefix(source);
+        let (source, truncated) = curl_expansion_fallback_prefix(source);
         parsed = parse_curl_resolve_recovery(source, truncated);
     }
     if let Some((host, port, addresses)) = parsed {
@@ -2235,35 +2235,65 @@ fn split_dns_server_host_port(entry: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
+fn push_curl_dns_server_entry(servers: &mut Vec<String>, entry: &str, recover_unresolved: bool) {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return;
+    }
+    if recover_unresolved && (entry.contains("{{") || entry.contains("}}")) {
+        let Some((host_field, port_field)) = split_dns_server_host_port(entry) else {
+            return;
+        };
+        let host = static_resolve_address(host_field);
+        let port = port_field.and_then(static_connect_to_port);
+        if let Some(host) = host {
+            let mut recovered = format_connect_to_host(Some(&host));
+            if let Some(port) = port {
+                recovered.push(':');
+                recovered.push_str(&port.to_string());
+            }
+            servers.push(recovered);
+        } else if let Some(port) = port {
+            servers.push(format!("unknown.invalid:{port}"));
+        }
+        return;
+    }
+    let (host, _) = super::targets::parse_host_port(entry);
+    let host = host.trim_matches(['[', ']']);
+    if super::targets::classify_host(host).is_some() {
+        servers.push(entry.to_string());
+    }
+}
+
 fn push_curl_dns_server_entries(servers: &mut Vec<String>, value: &str, recover_unresolved: bool) {
     for entry in split_resolve_addresses(value) {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
+        push_curl_dns_server_entry(servers, entry, recover_unresolved);
+    }
+}
+
+/// Recover static DNS-server fields from a bounded original-source prefix when
+/// expansion overflows, mirroring resolve recovery. The final comma-delimited
+/// entry is dropped when the prefix was cut so a truncated address is never
+/// mistaken for complete static evidence.
+fn push_curl_dns_server_expansion(
+    servers: &mut Vec<String>,
+    resolved: &CurlExpansion,
+    source: &str,
+) {
+    if resolved.value == CURL_EXPANSION_OVERFLOW_MARKER {
+        let (prefix, truncated) = curl_expansion_fallback_prefix(source);
+        let mut entries = split_resolve_addresses(prefix);
+        if truncated {
+            entries.pop();
         }
-        if recover_unresolved && (entry.contains("{{") || entry.contains("}}")) {
-            let Some((host_field, port_field)) = split_dns_server_host_port(entry) else {
-                continue;
-            };
-            let host = static_resolve_address(host_field);
-            let port = port_field.and_then(static_connect_to_port);
-            if let Some(host) = host {
-                let mut recovered = format_connect_to_host(Some(&host));
-                if let Some(port) = port {
-                    recovered.push(':');
-                    recovered.push_str(&port.to_string());
-                }
-                servers.push(recovered);
-            } else if let Some(port) = port {
-                servers.push(format!("unknown.invalid:{port}"));
-            }
-            continue;
+        for entry in entries {
+            push_curl_dns_server_entry(servers, entry, true);
         }
-        let (host, _) = super::targets::parse_host_port(entry);
-        let host = host.trim_matches(['[', ']']);
-        if super::targets::classify_host(host).is_some() {
-            servers.push(entry.to_string());
-        }
+    } else {
+        push_curl_dns_server_entries(servers, &resolved.value, resolved.unresolved);
+    }
+    if resolved.unresolved {
+        push_curl_dns_server_entry(servers, "unknown.invalid", false);
     }
 }
 
@@ -2284,20 +2314,14 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
         }
         if let Some(value) = arg.strip_prefix("--dns-servers=") {
             let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-            push_curl_dns_server_entries(&mut servers, &resolved.value, resolved.unresolved);
-            if resolved.unresolved {
-                push_curl_dns_server_entries(&mut servers, "unknown.invalid", false);
-            }
+            push_curl_dns_server_expansion(&mut servers, &resolved, value);
             i += 1;
             continue;
         }
         if arg == "--dns-servers" {
             if let Some(value) = raw_args.get(i + 1) {
                 let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-                push_curl_dns_server_entries(&mut servers, &resolved.value, resolved.unresolved);
-                if resolved.unresolved {
-                    push_curl_dns_server_entries(&mut servers, "unknown.invalid", false);
-                }
+                push_curl_dns_server_expansion(&mut servers, &resolved, value);
             }
             i += 2;
             continue;
@@ -4457,6 +4481,45 @@ mod tests {
                 !analysis.ports.contains(&5353),
                 "{raw:?}: {:?}",
                 analysis.ports
+            );
+        }
+    }
+
+    #[test]
+    fn curl_expand_dns_servers_overflow_recovers_static_host() {
+        use super::super::analyze_network;
+        use crate::vocab::NetworkOperation;
+
+        let placeholders = "{{missing}}".repeat(CURL_EXPANSION_MAX_ITERATIONS + 1);
+        let value = format!("192.0.2.53:{placeholders}");
+        let inline = format!("--expand-dns-servers={value}");
+        for raw in [
+            args(&[
+                "--expand-dns-servers",
+                value.as_str(),
+                "https://front.example",
+            ]),
+            args(&[inline.as_str(), "https://front.example"]),
+        ] {
+            let servers = curl_dns_servers(&raw);
+            assert!(
+                servers.iter().any(|server| server == "192.0.2.53"),
+                "{raw:?}: {servers:?}"
+            );
+            assert!(
+                servers.iter().any(|server| server == "unknown.invalid"),
+                "{raw:?}: {servers:?}"
+            );
+            let analysis = analyze_network("curl", &[], &[], &raw, &[NetworkOperation::Send], None);
+            assert!(
+                analysis.ip_addresses.contains(&"192.0.2.53".to_string()),
+                "{raw:?}: {:?}",
+                analysis.ip_addresses
+            );
+            assert!(
+                analysis.domains.contains(&"unknown.invalid".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
             );
         }
     }

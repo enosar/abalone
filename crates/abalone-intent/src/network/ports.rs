@@ -160,9 +160,6 @@ fn parse_port_value(value: &str) -> Option<u16> {
 }
 
 fn parse_port_ranges(value: &str) -> Vec<(u16, u16)> {
-    if let Ok(port) = value.parse::<u16>() {
-        return vec![(port, port)];
-    }
     let Some((start, end)) = value.split_once('-') else {
         return Vec::new();
     };
@@ -173,6 +170,14 @@ fn parse_port_ranges(value: &str) -> Vec<(u16, u16)> {
         return Vec::new();
     }
     vec![(start, end)]
+}
+
+fn collect_port_field(value: &str, explicit: &mut Vec<u16>, ranges: &mut Vec<(u16, u16)>) {
+    if let Ok(port) = value.parse::<u16>() {
+        explicit.push(port);
+    } else {
+        ranges.extend(parse_port_ranges(value));
+    }
 }
 
 fn merge_port_ranges(mut ranges: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
@@ -192,14 +197,16 @@ fn merge_port_ranges(mut ranges: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
     merged
 }
 
-/// Aggregate expanded-port budget per lowered/analyzed program.
+/// Aggregate expanded-range budget per lowered/analyzed program.
 ///
 /// One docker command can publish both a bind range and a remote range, each
 /// covering all 65535 nonzero ports, so this allows one maximal command to
 /// expand exactly (preserving single-command behavior, including repeated
-/// merged `-p` specs). Once a program's budget is exhausted, later independent
-/// range-bearing commands fail closed to bounded range endpoints while keeping
-/// `listen` true rather than silently dropping the publication.
+/// merged `-p` specs). Explicitly specified single ports are never charged
+/// against this budget and are always retained. Once a program's budget is
+/// exhausted, later independent range-bearing commands fail closed to bounded
+/// range endpoints plus any explicit ports while keeping `listen` true rather
+/// than silently dropping the publication.
 const DOCKER_PROGRAM_EXPANDED_PORT_BUDGET: usize = 2 * (u16::MAX as usize);
 
 /// Maximum number of compact range endpoints retained after budget exhaustion.
@@ -482,32 +489,46 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
         break;
     }
 
+    let mut bind_explicit = Vec::new();
+    let mut remote_explicit = Vec::new();
     let mut bind_ranges = Vec::new();
     let mut remote_ranges = Vec::new();
     for spec in specs {
         let spec = spec.split('/').next().unwrap_or(&spec);
         let fields = split_colon_fields(spec);
         if let Some(container) = fields.last() {
-            remote_ranges.extend(parse_port_ranges(container));
+            collect_port_field(container, &mut remote_explicit, &mut remote_ranges);
         }
         if fields.len() >= 2 {
             if let Some(host) = fields.get(fields.len() - 2) {
-                bind_ranges.extend(parse_port_ranges(host));
+                collect_port_field(host, &mut bind_explicit, &mut bind_ranges);
             }
         }
     }
     let bind_ranges = merge_port_ranges(bind_ranges);
     let remote_ranges = merge_port_ranges(remote_ranges);
-    let expanded_ports =
+    let range_ports =
         port_range_count(&bind_ranges).saturating_add(port_range_count(&remote_ranges));
-    if consume_docker_port_budget(expanded_ports) {
-        publication.bind = expand_port_ranges(&bind_ranges);
-        publication.remote = expand_port_ranges(&remote_ranges);
+    let finalize = |explicit: Vec<u16>, ranges: &[(u16, u16)], expanded: bool| {
+        let mut ports = if expanded {
+            expand_port_ranges(ranges)
+        } else {
+            compact_port_range_endpoints(ranges)
+        };
+        ports.extend(explicit);
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    };
+    if consume_docker_port_budget(range_ports) {
+        publication.bind = finalize(bind_explicit, &bind_ranges, true);
+        publication.remote = finalize(remote_explicit, &remote_ranges, true);
     } else {
-        // Budget exhausted: retain bounded range endpoints and listener evidence
-        // instead of expanding or silently dropping the publication.
-        publication.bind = compact_port_range_endpoints(&bind_ranges);
-        publication.remote = compact_port_range_endpoints(&remote_ranges);
+        // Budget exhausted: explicitly specified individual ports are still
+        // retained; only range expansion degrades to bounded range endpoints
+        // while keeping listener evidence instead of silently dropping it.
+        publication.bind = finalize(bind_explicit, &bind_ranges, false);
+        publication.remote = finalize(remote_explicit, &remote_ranges, false);
     }
     publication.listen = publish_all
         || saw_publish
@@ -2052,5 +2073,33 @@ mod tests {
         let publication = docker_run_publication(&full);
         assert_eq!(publication.bind.len(), 65535);
         assert_eq!(publication.remote.len(), 65535);
+    }
+
+    #[test]
+    fn docker_explicit_ports_survive_exhausted_range_budget() {
+        let script = concat!(
+            "docker run -p 1-65535:1-65535 nginx; ",
+            "docker run -p 8079:90 -p 8080:91 -p 8081:92 nginx; ",
+            "docker run -p 1000-5000:1000-5000 -p 8080:80 nginx"
+        );
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        assert_eq!(lowered.intents.len(), 3);
+
+        let explicit = lowered.intents[1].affected_ports();
+        for port in [8079, 8080, 8081, 90, 91, 92] {
+            assert!(explicit.contains(&port), "{port}: {explicit:?}");
+        }
+
+        let mixed = lowered.intents[2].affected_ports();
+        for port in [1000, 5000, 8080, 80] {
+            assert!(mixed.contains(&port), "{port}: {mixed:?}");
+        }
+        assert!(
+            mixed.len() <= 2 * DOCKER_COMPACT_RANGE_ENDPOINT_LIMIT + 2,
+            "mixed affected ports retain {} entries",
+            mixed.len()
+        );
     }
 }

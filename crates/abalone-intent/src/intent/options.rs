@@ -568,6 +568,9 @@ enum CurlOutput {
 struct CurlUrl {
     value: String,
     remote_all: bool,
+    /// True for a `--url @file`/`--url @-` operand, which inserts an unknown
+    /// number of transfers at this position in the URL list.
+    unknown_list: bool,
 }
 
 #[derive(Default)]
@@ -597,6 +600,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                     current.urls.push(CurlUrl {
                         value: value.clone(),
                         remote_all: current.remote_all,
+                        unknown_list: false,
                     });
                 }
             }
@@ -628,10 +632,16 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                         let resolved = resolve_curl_value(value, expanded, &variables);
                         if is_curl_url_list_operand(&resolved.value) {
                             current.url_list_write = true;
+                            current.urls.push(CurlUrl {
+                                value: resolved.value,
+                                remote_all: current.remote_all,
+                                unknown_list: true,
+                            });
                         } else if !resolved.value.is_empty() {
                             current.urls.push(CurlUrl {
                                 value: resolved.value,
                                 remote_all: current.remote_all,
+                                unknown_list: false,
                             });
                         }
                     }
@@ -804,6 +814,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             current.urls.push(CurlUrl {
                 value: arg.clone(),
                 remote_all: current.remote_all,
+                unknown_list: false,
             });
         }
         i += 1;
@@ -1706,12 +1717,33 @@ pub(super) fn download_output_target_details(
                         push_joined_output(path, output_dir, false, &mut path_budget, &mut targets);
                     }
                 }
+                let mut unknown_lists_before = 0usize;
                 for (index, url) in segment.urls.iter().enumerate() {
-                    let derived_from_url = match segment.outputs.get(index) {
-                        Some(CurlOutput::File(_)) => false,
-                        Some(CurlOutput::RemoteName) => true,
-                        Some(CurlOutput::Null) => false,
-                        None => url.remote_all,
+                    if url.unknown_list {
+                        unknown_lists_before += 1;
+                        continue;
+                    }
+                    let derived_from_url = if unknown_lists_before == 0 {
+                        match segment.outputs.get(index) {
+                            Some(CurlOutput::File(_)) => false,
+                            Some(CurlOutput::RemoteName) => true,
+                            Some(CurlOutput::Null) => false,
+                            None => url.remote_all,
+                        }
+                    } else {
+                        // A URL list may expand to zero or many transfers, so a
+                        // following URL can pair with any output option at or
+                        // after its earliest unshifted slot (or with no output
+                        // option at all). Record the derived write when any
+                        // possible pairing writes.
+                        let earliest = index.saturating_sub(unknown_lists_before);
+                        url.remote_all
+                            || segment
+                                .outputs
+                                .get(earliest..)
+                                .unwrap_or(&[])
+                                .iter()
+                                .any(|output| matches!(output, CurlOutput::RemoteName))
                     };
                     if derived_from_url {
                         let file = derive_download_target_name(&url.value);
@@ -4819,6 +4851,65 @@ mod tests {
         assert!(position("0000") < position("0002"));
         assert!(position("0002") < position("zzzz"));
         assert!(position("zzzz") < position("0001"));
+    }
+
+    #[test]
+    fn curl_url_list_preserves_transfer_positions() {
+        for script in [
+            "curl --url @urls.txt -o - -O https://example.org/report",
+            "curl --url=@urls.txt -o - -O https://example.org/report",
+            "curl -o - -O --url @urls.txt https://example.org/report",
+            "curl -o - -O --url=@urls.txt https://example.org/report",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.affected_paths(),
+                vec![".".to_string(), "report".to_string()],
+                "{script}"
+            );
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .any(|target| target == "https://example.org/report"),
+                "{script}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"example.org".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+        }
+
+        // A URL list after the known URL keeps the known URL paired with the
+        // earlier output slot while the list still records its unresolved write.
+        for script in [
+            "curl -o - -O https://example.org/report --url @urls.txt",
+            "curl -o - -O https://example.org/report --url=@urls.txt",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(command.affected_paths(), vec![".".to_string()], "{script}");
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .any(|target| target == "https://example.org/report"),
+                "{script}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"example.org".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+        }
     }
 
     #[test]

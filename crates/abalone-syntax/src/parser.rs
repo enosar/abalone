@@ -1083,6 +1083,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     input,
                     next_i,
                     kind,
+                    dialect,
                     &mut tokens,
                     &mut pipeline_leading,
                     &mut expect_header_word,
@@ -1115,6 +1116,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                         input,
                         next_i,
                         kind,
+                        dialect,
                         &mut tokens,
                         &mut pipeline_leading,
                         &mut expect_header_word,
@@ -1165,20 +1167,24 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
 }
 
 // Consume a lexically unquoted leading `-` after a descriptor duplication
-// operator (`>&`, `<&`, with or without a numeric fd), skipping logical
+// operator (`>&`, `<&`, with or without a numeric fd) in Bash, skipping logical
 // horizontal whitespace and line continuations first, as the complete redirect
 // target word. Bash lexes `>&-touch true` and `>& -touch true` as closing
 // stdout and then running `touch true`, while quoted or escaped leading dashes
-// stay part of a filename word (`>&"-report"`, `>&\-report`).
+// stay part of a filename word (`>&"-report"`, `>&\-report`). Zsh and POSIX
+// shells keep the dash attached to the target as a filename (`>& -report`
+// writes `-report`).
 fn consume_dup_dash_target(
     input: &str,
     i: usize,
     kind: RedirectKind,
+    dialect: ShellDialect,
     tokens: &mut Vec<Token>,
     pipeline_leading: &mut bool,
     expect_header_word: &mut bool,
 ) -> Result<usize, ParseError> {
-    if !matches!(kind, RedirectKind::DupIn | RedirectKind::DupOut) {
+    if dialect != ShellDialect::Bash || !matches!(kind, RedirectKind::DupIn | RedirectKind::DupOut)
+    {
         return Ok(i);
     }
     let dash = skip_horizontal_whitespace(input, i)?;
@@ -4574,6 +4580,55 @@ mod tests {
             redirect.target.parts.first(),
             Some(IrWordPart::SingleQuoted(text)) if text == "-"
         ));
+    }
+
+    #[test]
+    fn dup_redirect_dash_splitting_is_bash_specific() {
+        for dialect in [
+            ShellDialect::Sh,
+            ShellDialect::Zsh,
+            ShellDialect::Dash,
+            ShellDialect::Ash,
+        ] {
+            for (script, target) in [
+                ("echo ok >& -report\n", "-report"),
+                ("echo ok >&\t-report\n", "-report"),
+                ("echo ok >&2-\n", "2-"),
+                ("echo ok >&-report\n", "-report"),
+            ] {
+                let program = parse_script(script, dialect)
+                    .unwrap_or_else(|err| panic!("{dialect} {script:?}: {err:?}"));
+                let command = first_command(&program);
+                assert_eq!(
+                    collect_commands(&program),
+                    vec![vec!["echo".to_string(), "ok".to_string()]],
+                    "{dialect} {script:?}"
+                );
+                assert_eq!(command.redirects.len(), 1, "{dialect} {script:?}");
+                assert_eq!(command.redirects[0].fd, None, "{dialect} {script:?}");
+                assert_eq!(
+                    command.redirects[0].kind,
+                    RedirectKind::DupOut,
+                    "{dialect} {script:?}"
+                );
+                assert_eq!(
+                    command.redirects[0].target.display_text(),
+                    target,
+                    "{dialect} {script:?}"
+                );
+            }
+
+            let program = parse_script("cat <& -file\n", dialect)
+                .expect("non-Bash input descriptor operand should parse");
+            let command = first_command(&program);
+            assert_eq!(command.redirects.len(), 1, "{dialect}");
+            assert_eq!(command.redirects[0].kind, RedirectKind::DupIn, "{dialect}");
+            assert_eq!(
+                command.redirects[0].target.display_text(),
+                "-file",
+                "{dialect}"
+            );
+        }
     }
 
     #[test]
