@@ -72,6 +72,10 @@ pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
     "--isolation",
     "--cgroupns",
     "--cgroup-parent",
+    "--cpu-count",
+    "--cpu-percent",
+    "--io-maxbandwidth",
+    "--io-maxiops",
     "--oom-score-adj",
     "--cpu-period",
     "--cpu-quota",
@@ -96,6 +100,7 @@ pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
     "--domainname",
     "--label-file",
     "--network-alias",
+    "--net-alias",
     "--device-cgroup-rule",
     "--device-read-bps",
     "--device-read-iops",
@@ -113,6 +118,7 @@ pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
     "--cpu-rt-runtime",
     "--memory-swappiness",
     "--detach-keys",
+    "--umask",
     "-a",
     "--attach",
     "-c",
@@ -495,13 +501,14 @@ pub(super) fn ssh_pre_command_args(raw_args: &[String]) -> &[String] {
     raw_args
 }
 
-/// Extract client-side SSH logging destinations (`-E`), including attached
-/// forms such as `-Esession.log`. Arguments after the destination and remote
-/// command boundary are ignored, so remote `-E` switches are not reported.
+/// Extract the effective client-side SSH logging destination (`-E`), i.e. the
+/// last one specified before the destination and remote command boundary.
+/// Attached forms such as `-Esession.log` are recognized, while `-o` operands
+/// and switches in the remote command are ignored.
 pub(crate) fn ssh_log_targets(raw_args: &[String]) -> Vec<String> {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
-    let mut targets = Vec::new();
+    let mut target: Option<String> = None;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -522,7 +529,7 @@ pub(crate) fn ssh_log_targets(raw_args: &[String]) -> Vec<String> {
                 if ch == 'E' {
                     if let Some(value) = raw_args.get(i + 1) {
                         if !value.is_empty() {
-                            push_unique(&mut targets, value.clone());
+                            target = Some(value.clone());
                         }
                     }
                     i += 2;
@@ -544,11 +551,11 @@ pub(crate) fn ssh_log_targets(raw_args: &[String]) -> Vec<String> {
                         consumes_next = true;
                         if let Some(value) = raw_args.get(i + 1) {
                             if !value.is_empty() {
-                                push_unique(&mut targets, value.clone());
+                                target = Some(value.clone());
                             }
                         }
                     } else {
-                        push_unique(&mut targets, rest);
+                        target = Some(rest);
                     }
                     break;
                 }
@@ -563,7 +570,7 @@ pub(crate) fn ssh_log_targets(raw_args: &[String]) -> Vec<String> {
         }
         i += 1;
     }
-    targets
+    target.into_iter().collect()
 }
 
 fn set_first_port(slot: &mut Option<u16>, port: u16) {
@@ -572,22 +579,24 @@ fn set_first_port(slot: &mut Option<u16>, port: u16) {
     }
 }
 
-/// Resolve the SSH transport port. Explicit `-p` flags win over `-o Port=...`,
-/// then over an `ssh://host:port` URI, then the default 22. Within each class
-/// the first obtained valid value wins, matching OpenSSH's first-value
-/// configuration semantics rather than overwriting with later duplicates.
+fn ssh_flag_port(value: &str) -> Option<u16> {
+    value.parse::<u16>().ok().filter(|port| *port > 0)
+}
+
+/// Resolve the SSH transport port from the single initially unset port used
+/// across `-p`, `-o Port=...`, and an `ssh://host:port` URI. The first valid
+/// value obtained in encounter order wins, matching OpenSSH's first-value
+/// semantics rather than per-class precedence or later overwrites; default 22.
 pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
-    let mut flag_port = None;
-    let mut config_port = None;
-    let mut uri_port = None;
+    let mut port = None;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         if arg == "--" {
-            if let Some(port) = raw_args.get(i + 1).and_then(|dest| ssh_uri_port(dest)) {
-                set_first_port(&mut uri_port, port);
+            if let Some(uri_port) = raw_args.get(i + 1).and_then(|dest| ssh_uri_port(dest)) {
+                set_first_port(&mut port, uri_port);
             }
             break;
         }
@@ -603,18 +612,17 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
             if arg.len() == 2 {
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'p' {
-                    if let Some(value) = raw_args.get(i + 1) {
-                        if let Ok(port) = value.parse::<u16>() {
-                            set_first_port(&mut flag_port, port);
-                        }
+                    if let Some(found) = raw_args.get(i + 1).and_then(|value| ssh_flag_port(value))
+                    {
+                        set_first_port(&mut port, found);
                     }
                     i += 2;
                     continue;
                 }
                 if ch == 'o' {
                     if let Some(spec) = raw_args.get(i + 1) {
-                        if let Some(port) = ssh_option_port(spec) {
-                            set_first_port(&mut config_port, port);
+                        if let Some(found) = ssh_option_port(spec) {
+                            set_first_port(&mut port, found);
                         }
                     }
                     i += 2;
@@ -634,13 +642,13 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                     let rest: String = chars.collect();
                     if rest.is_empty() {
                         consumes_next = true;
-                        if let Some(value) = raw_args.get(i + 1) {
-                            if let Ok(port) = value.parse::<u16>() {
-                                set_first_port(&mut flag_port, port);
-                            }
+                        if let Some(found) =
+                            raw_args.get(i + 1).and_then(|value| ssh_flag_port(value))
+                        {
+                            set_first_port(&mut port, found);
                         }
-                    } else if let Ok(port) = rest.parse::<u16>() {
-                        set_first_port(&mut flag_port, port);
+                    } else if let Some(found) = ssh_flag_port(&rest) {
+                        set_first_port(&mut port, found);
                     }
                     break;
                 }
@@ -649,12 +657,12 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                     if rest.is_empty() {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
-                            if let Some(port) = ssh_option_port(spec) {
-                                set_first_port(&mut config_port, port);
+                            if let Some(found) = ssh_option_port(spec) {
+                                set_first_port(&mut port, found);
                             }
                         }
-                    } else if let Some(port) = ssh_option_port(&rest) {
-                        set_first_port(&mut config_port, port);
+                    } else if let Some(found) = ssh_option_port(&rest) {
+                        set_first_port(&mut port, found);
                     }
                     break;
                 }
@@ -667,12 +675,12 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
             i += if consumes_next { 2 } else { 1 };
             continue;
         }
-        if let Some(port) = ssh_uri_port(arg) {
-            set_first_port(&mut uri_port, port);
+        if let Some(found) = ssh_uri_port(arg) {
+            set_first_port(&mut port, found);
         }
         i += 1;
     }
-    flag_port.or(config_port).or(uri_port).unwrap_or(22)
+    port.unwrap_or(22)
 }
 
 fn ssh_uri_port(arg: &str) -> Option<u16> {

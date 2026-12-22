@@ -898,6 +898,9 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
         charge_parse_work(1)?;
         let b = bytes[i];
         let start = i;
+        let starts_process_sub = matches!(b, b'<' | b'>')
+            && dialect.supports_bash_extensions()
+            && bytes.get(skip_line_continuations(input, i + 1)?) == Some(&b'(');
         match b {
             b'\\' if bytes.get(i + 1) == Some(&b'\n') => {
                 i += 2;
@@ -1056,17 +1059,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     i = next_i;
                 }
             }
-            b'<' if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() => {
-                let (word, next_i) = read_word(input, i, dialect, false)?;
-                push_word_token(
-                    &mut tokens,
-                    &mut pipeline_leading,
-                    &mut expect_header_word,
-                    word,
-                );
-                i = next_i;
-            }
-            b'>' if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() => {
+            b'<' | b'>' if starts_process_sub => {
                 let (word, next_i) = read_word(input, i, dialect, false)?;
                 push_word_token(
                     &mut tokens,
@@ -1892,23 +1885,30 @@ fn read_word(
     while i < bytes.len() {
         charge_parse_work(1)?;
         let b = bytes[i];
+        let process_sub_paren = if matches!(b, b'<' | b'>') && dialect.supports_bash_extensions() {
+            let paren = skip_line_continuations(input, i + 1)?;
+            (bytes.get(paren) == Some(&b'(')).then_some(paren)
+        } else {
+            None
+        };
         match b {
             b'\0' => return Err(ParseError::new("NUL byte is not allowed", Some(i))),
-            b'<' | b'>'
-                if bytes.get(i + 1) == Some(&b'(') && dialect.supports_bash_extensions() =>
-            {
+            b'<' | b'>' => {
+                let Some(paren) = process_sub_paren else {
+                    break;
+                };
                 flush_lit(&mut lit, &mut parts);
                 let is_output = b == b'>';
-                let (inner, next_i) = read_paren_sub(input, i + 2)?;
+                let (inner, next_i) = read_paren_sub(input, paren + 1)?;
                 let sub_prog = parse_script(inner, dialect)
-                    .map_err(|e| rebase_parse_error(input, e, i + 2))?;
+                    .map_err(|e| rebase_parse_error(input, e, paren + 1))?;
                 parts.push(IrWordPart::ProcessSub {
                     is_output,
                     program: Box::new(sub_prog),
                 });
                 i = next_i;
             }
-            b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' => break,
+            b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' => break,
             b'\'' if in_double_quotes => {
                 lit.push('\'');
                 i += 1;
@@ -2124,6 +2124,30 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
             '"' => out.push('"'),
             '?' => out.push('?'),
             '\n' => {}
+            'c' => {
+                let Some(control) = chars.next() else {
+                    out.push('\\');
+                    out.push('c');
+                    break;
+                };
+                if !control.is_ascii() {
+                    return Err(ParseError::new(
+                        "non-ASCII ANSI-C byte escape is not supported",
+                        None,
+                    ));
+                }
+                // Bash maps `\cX` to the low five bits of `X` (so `\c@` is NUL
+                // and `\cA` is 0x01), with `\c?` mapping to DEL.
+                let value = if control == '?' {
+                    0x7f
+                } else {
+                    (control as u8) & 0x1f
+                };
+                if value == 0 {
+                    break;
+                }
+                out.push(char::from(value));
+            }
             'x' => {
                 if chars.peek() == Some(&'{') {
                     chars.next();
@@ -3387,6 +3411,87 @@ mod tests {
     }
 
     #[test]
+    fn continued_process_substitutions_in_modifiers_and_words() {
+        // Plain and backslash-newline-continued `<(`/`>(` in a parameter
+        // modifier stay structured process substitutions instead of literal
+        // punctuation.
+        for (script, expected_output) in [
+            ("echo ${v:-<(touch marker)}\n", false),
+            ("echo ${v:-<\\\n(touch marker)}\n", false),
+            ("echo ${v:->(touch marker)}\n", true),
+            ("echo ${v:->\\\n(touch marker)}\n", true),
+        ] {
+            let program = parse_script(script, ShellDialect::Bash)
+                .expect("modifier process substitution should parse");
+            let command = first_command(&program);
+            let IrWordPart::Variable(variable) = &command.args[0].parts[0] else {
+                panic!("expected variable expansion: {script:?}");
+            };
+            let Some(VarModifier::Default(parts)) = &variable.modifier else {
+                panic!("expected default modifier: {script:?}");
+            };
+            assert_eq!(parts.len(), 1, "{script:?}");
+            let IrWordPart::ProcessSub { is_output, program } = &parts[0] else {
+                panic!("expected process substitution: {script:?}: {parts:?}");
+            };
+            assert_eq!(*is_output, expected_output, "{script:?}");
+            assert_eq!(
+                collect_commands(program),
+                vec![vec!["touch".to_string(), "marker".to_string()]],
+                "{script:?}"
+            );
+        }
+
+        // The same logical lookahead applies to top-level words.
+        for (script, expected_output) in [
+            ("echo <(touch marker)\n", false),
+            ("echo <\\\n(touch marker)\n", false),
+            ("echo >(touch marker)\n", true),
+            ("echo >\\\n(touch marker)\n", true),
+        ] {
+            let program = parse_script(script, ShellDialect::Bash)
+                .expect("continued process substitution should parse");
+            let command = first_command(&program);
+            assert_eq!(command.args.len(), 1, "{script:?}");
+            let IrWordPart::ProcessSub { is_output, program } = &command.args[0].parts[0] else {
+                panic!("expected process substitution: {script:?}");
+            };
+            assert_eq!(*is_output, expected_output, "{script:?}");
+            assert_eq!(
+                collect_commands(program),
+                vec![vec!["touch".to_string(), "marker".to_string()]],
+                "{script:?}"
+            );
+        }
+
+        // Recursive here-document delimiter validation sees the nested process
+        // substitution in modifiers, including across a line continuation.
+        for script in [
+            "cat <<${v:-<(touch marker)}\nbody\n${v:-END}\n",
+            "cat <<${v:-<\\\n(touch marker)}\nbody\n${v:-END}\n",
+            "cat <<${v:->(touch marker)}\nbody\n${v:-END}\n",
+            "cat <<${v:->\\\n(touch marker)}\nbody\n${v:-END}\n",
+        ] {
+            let err = parse_script(script, ShellDialect::Bash)
+                .expect_err("process substitution in here-document delimiter must be rejected");
+            assert!(
+                err.message.contains("here-document delimiter"),
+                "{script:?}: {err}"
+            );
+        }
+
+        // Benign literal modifier operands remain literal delimiters.
+        for delimiter in ["${v:-END}", "${v:-a<b}"] {
+            let script = format!("cat <<{delimiter}\nbody\n{delimiter}\n");
+            let program = parse_script(&script, ShellDialect::Bash)
+                .expect("literal modifier delimiter should parse");
+            let redirect = first_redirect_of(&program);
+            assert_eq!(redirect.target.display_text(), delimiter, "{script:?}");
+            assert_eq!(redirect.here_doc_body.as_deref(), Some("body\n"));
+        }
+    }
+
+    #[test]
     fn escaped_leading_dash_preserves_quoted_part() {
         let redirect = first_redirect("echo ok >&\\-report");
         assert_eq!(redirect.kind, RedirectKind::DupOut);
@@ -4039,6 +4144,55 @@ mod tests {
                 "{script:?}"
             );
         }
+    }
+
+    #[test]
+    fn ansi_c_control_escapes_decode_and_truncate_at_nul() {
+        // `\c@` produces NUL, which truncates the rest of the ANSI-C word so
+        // `find` receives the `-exec` predicate verbatim.
+        for script in [
+            "find . $'-exec\\c@ignored' echo '{}' \\;\n",
+            "find . $'-exec\\x00ignored' echo '{}' \\;\n",
+        ] {
+            let program = parse_script(script, ShellDialect::Bash)
+                .expect("ANSI-C control escape should parse");
+            let command = first_command(&program);
+            assert_eq!(
+                command.args[1].parts,
+                vec![IrWordPart::AnsiCQuoted("-exec".to_string())],
+                "{script:?}"
+            );
+            assert_eq!(command.args[1].display_text(), "-exec", "{script:?}");
+        }
+
+        // Other control escapes decode to their control character instead of
+        // staying literal.
+        for (script, expected) in [
+            ("echo $'\\cA'\n", "\u{1}"),
+            ("echo $'\\ca'\n", "\u{1}"),
+            ("echo $'-exec\\cA'\n", "-exec\u{1}"),
+            ("echo $'\\cZ'\n", "\u{1a}"),
+            ("echo $'\\c['\n", "\u{1b}"),
+            ("echo $'\\c?'\n", "\u{7f}"),
+        ] {
+            let program = parse_script(script, ShellDialect::Bash)
+                .expect("ANSI-C control escape should parse");
+            let command = first_command(&program);
+            assert_eq!(
+                command.args[0].parts,
+                vec![IrWordPart::AnsiCQuoted(expected.to_string())],
+                "{script:?}"
+            );
+        }
+
+        // A trailing `\c` without a following character remains literal.
+        let program = parse_script("echo $'\\c'\n", ShellDialect::Bash)
+            .expect("trailing control escape prefix should parse");
+        let command = first_command(&program);
+        assert_eq!(
+            command.args[0].parts,
+            vec![IrWordPart::AnsiCQuoted("\\c".to_string())]
+        );
     }
 
     #[test]

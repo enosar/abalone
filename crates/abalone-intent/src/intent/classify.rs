@@ -1058,11 +1058,19 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "verifyCAfile",
     "verifyCApath",
     "verifyCAstore",
+    "requestCAfile",
+    "requestCAPath",
+    "requestCAstore",
     "cert",
     "untrusted",
     "trusted",
     "CRLfile",
+    "CRL",
+    "CRLform",
     "provider",
+    "provider-path",
+    "provider-prop",
+    "provparam",
     "propquery",
     "rand",
     "writerand",
@@ -1101,6 +1109,36 @@ const OPENSSL_VALUE_OPTIONS: &[&str] = &[
     "keylogfile",
     "ctlogfile",
     "psk_session",
+    "ssl_config",
+    "early_data",
+    "expected-rpks",
+    "xcert",
+    "xchain",
+    "xchain_build",
+    "xkey",
+    "xcertform",
+    "xkeyform",
+    "dane_tlsa_rrdata",
+    "use_srtp",
+    "srp_strength",
+    "nextprotoneg",
+    "named_curve",
+    "record_padding",
+    "maxfraglen",
+    "max_send_frag",
+    "split_send_frag",
+    "max_pipelines",
+    "read_buf",
+    "mtu",
+    "auth_level",
+    "client_cert_type",
+    "server_cert_type",
+    "ech_config_list",
+    "ech_outer_alpn",
+    "ech_grease_suite",
+    "ech_grease_type",
+    "ech_outer_sni",
+    "ech_select",
     "unix",
 ];
 
@@ -1118,6 +1156,7 @@ const OPENSSL_S_CLIENT_DISCARD_OPTIONS: &[&str] = &[
     "dane_tlsa_domain",
     "dane_tlsa_rrset",
     "dane_tlsa_data",
+    "dane_tlsa_rrdata",
     "verify",
     "verify_depth",
     "verify_hostname",
@@ -1125,26 +1164,61 @@ const OPENSSL_S_CLIENT_DISCARD_OPTIONS: &[&str] = &[
     "verify_ip",
     "verify_name",
     "name",
+    "nameopt",
+    "certopt",
+    "inform",
+    "outform",
+    "keyform",
+    "certform",
+    "CRLform",
+    "xcertform",
+    "xkeyform",
+    "policy",
+    "purpose",
+    "attime",
+    "auth_level",
     "starttls",
     "xmpphost",
     "xmppdomain",
     "xmppuser",
     "alpn",
+    "nextprotoneg",
     "serverinfo",
     "num_tickets",
     "min_protocol",
     "max_protocol",
     "record_size_limit",
+    "record_padding",
+    "named_curve",
+    "maxfraglen",
+    "max_send_frag",
+    "split_send_frag",
+    "max_pipelines",
+    "read_buf",
+    "mtu",
     "keymatexport",
     "keymatexportlen",
     "srpuser",
     "srppass",
+    "srp_strength",
     "psk_identity",
     "psk_identity_hint",
     "id_prefix",
     "engine",
     "provider",
+    "provider-prop",
+    "provparam",
     "propquery",
+    "ssl_config",
+    "use_srtp",
+    "client_cert_type",
+    "server_cert_type",
+    "ech_config_list",
+    "ech_outer_alpn",
+    "ech_grease_suite",
+    "ech_grease_type",
+    "ech_outer_sni",
+    "ech_select",
     "bind",
 ];
 
@@ -4777,6 +4851,270 @@ mod tests {
                     .iter()
                     .all(|intent| !format!("{intent:?}").contains(&marker)),
                 "PSK marker leaked into intents for {script:?}: {:?}",
+                command.intents
+            );
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_request_cafile_leading_dash_operand_does_not_leak_marker() {
+        let marker = ["MARK", "ER"].concat();
+        for (option, psk, connect, operand) in [
+            ("-requestCAfile", "-psk", "-connect", "-psk"),
+            ("--requestCAfile", "--psk", "--connect", "--psk"),
+            ("-requestCAPath", "-psk", "-connect", "-psk"),
+        ] {
+            let raw = args(&[
+                "openssl",
+                "s_client",
+                option,
+                psk,
+                psk,
+                marker.as_str(),
+                connect,
+                "host.example:443",
+            ]);
+            let filtered = strip_sensitive_operands("openssl", &raw, &args(&[]));
+            assert_eq!(
+                filtered,
+                args(&["openssl", "s_client", operand]),
+                "unexpected filtered operands for {option:?}"
+            );
+            assert_eq!(
+                openssl_s_client_endpoints(&raw),
+                args(&["host.example:443"]),
+                "unexpected endpoints for {option:?}"
+            );
+
+            let script = raw.join(" ");
+            let syntax = parse_script(&script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let paths = command.affected_paths();
+            let targets = command.network_targets();
+            let domains = command.network_domains();
+            let actions = command.describe_actions();
+
+            assert!(
+                paths.iter().any(|path| path == operand),
+                "request CA operand {operand} missing from paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                command.intents.iter().any(|intent| matches!(
+                    intent,
+                    IntentKind::ReadFiles { targets }
+                        if targets.iter().any(|target| target == operand)
+                )),
+                "request CA read target {operand} missing for {script:?}: {:?}",
+                command.intents
+            );
+            assert!(
+                targets.iter().any(|target| target == "host.example:443"),
+                "connect endpoint missing for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().any(|domain| domain == "host.example"),
+                "connect domain missing for {script:?}: {domains:?}"
+            );
+            assert!(
+                command.affected_ports().contains(&443),
+                "connect port missing for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                !command.affected_ports().contains(&4433),
+                "PSK marker became a default-port endpoint for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                paths.iter().all(|path| !path.contains(&marker)),
+                "PSK marker leaked into paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                targets.iter().all(|target| !target.contains(&marker)),
+                "PSK marker leaked into network targets for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().all(|domain| !domain.contains(&marker)),
+                "PSK marker leaked into network domains for {script:?}: {domains:?}"
+            );
+            assert!(
+                actions.iter().all(|action| !action.contains(&marker)),
+                "PSK marker leaked into actions for {script:?}: {actions:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains(&marker)),
+                "PSK marker leaked into effects for {script:?}: {:?}",
+                command.effects
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !format!("{intent:?}").contains(&marker)),
+                "PSK marker leaked into intents for {script:?}: {:?}",
+                command.intents
+            );
+        }
+    }
+
+    #[test]
+    fn openssl_s_client_request_cafile_and_provider_paths_are_paths_not_endpoints() {
+        for (script, expected_path) in [
+            (
+                "openssl s_client -requestCAfile trust.pem -connect host.example:443",
+                "trust.pem",
+            ),
+            (
+                "openssl s_client --requestCAfile=trust.pem --connect=host.example:443",
+                "trust.pem",
+            ),
+            (
+                "openssl s_client -requestCAPath trustdir -connect host.example:443",
+                "trustdir",
+            ),
+            (
+                "openssl s_client --requestCAPath=trustdir --connect=host.example:443",
+                "trustdir",
+            ),
+            (
+                "openssl s_client -provider-path /opt/prov -connect host.example:443",
+                "/opt/prov",
+            ),
+            (
+                "openssl s_client --provider-path=/opt/prov --connect=host.example:443",
+                "/opt/prov",
+            ),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let paths = command.affected_paths();
+            let targets = command.network_targets();
+            let domains = command.network_domains();
+
+            assert!(
+                paths.iter().any(|path| path == expected_path),
+                "path {expected_path} missing for {script:?}: {paths:?}"
+            );
+            assert!(
+                command.intents.iter().any(|intent| matches!(
+                    intent,
+                    IntentKind::ReadFiles { targets }
+                        if targets.iter().any(|target| target == expected_path)
+                )),
+                "read target {expected_path} missing for {script:?}: {:?}",
+                command.intents
+            );
+            assert!(
+                targets.iter().any(|target| target == "host.example:443"),
+                "connect endpoint missing for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().any(|domain| domain == "host.example"),
+                "connect domain missing for {script:?}: {domains:?}"
+            );
+            assert!(
+                command.affected_ports().contains(&443),
+                "connect port missing for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                !command.affected_ports().contains(&4433),
+                "path {expected_path} became a default-port endpoint for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                targets.iter().all(|target| !target.contains(expected_path)),
+                "path {expected_path} leaked into network targets for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().all(|domain| !domain.contains(expected_path)),
+                "path {expected_path} leaked into network domains for {script:?}: {domains:?}"
+            );
+        }
+
+        for (script, discarded) in [
+            (
+                "openssl s_client -provider provider1 -connect host.example:443",
+                "provider1",
+            ),
+            (
+                "openssl s_client --provider=provider1 --connect=host.example:443",
+                "provider1",
+            ),
+            (
+                "openssl s_client -provider-prop prop=value -connect host.example:443",
+                "prop=value",
+            ),
+            (
+                "openssl s_client --provider-prop=prop=value --connect=host.example:443",
+                "prop=value",
+            ),
+            (
+                "openssl s_client -provparam provider1 -connect host.example:443",
+                "provider1",
+            ),
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("parse should succeed");
+            let lowered = crate::lower_to_intent(&syntax, ShellDialect::Sh);
+            let command = lowered.intents.first().expect("lowered command intent");
+            let paths = command.affected_paths();
+            let targets = command.network_targets();
+            let domains = command.network_domains();
+            let actions = command.describe_actions();
+
+            assert!(
+                targets.iter().any(|target| target == "host.example:443"),
+                "connect endpoint missing for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().any(|domain| domain == "host.example"),
+                "connect domain missing for {script:?}: {domains:?}"
+            );
+            assert!(
+                command.affected_ports().contains(&443),
+                "connect port missing for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                !command.affected_ports().contains(&4433),
+                "provider operand became a default-port endpoint for {script:?}: {:?}",
+                command.affected_ports()
+            );
+            assert!(
+                paths.iter().all(|path| !path.contains(discarded)),
+                "provider operand {discarded} leaked into paths for {script:?}: {paths:?}"
+            );
+            assert!(
+                targets.iter().all(|target| !target.contains(discarded)),
+                "provider operand {discarded} leaked into network targets for {script:?}: {targets:?}"
+            );
+            assert!(
+                domains.iter().all(|domain| !domain.contains(discarded)),
+                "provider operand {discarded} leaked into network domains for {script:?}: {domains:?}"
+            );
+            assert!(
+                actions.iter().all(|action| !action.contains(discarded)),
+                "provider operand {discarded} leaked into actions for {script:?}: {actions:?}"
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .all(|effect| !format!("{effect:?}").contains(discarded)),
+                "provider operand {discarded} leaked into effects for {script:?}: {:?}",
+                command.effects
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
+                    .all(|intent| !format!("{intent:?}").contains(discarded)),
+                "provider operand {discarded} leaked into intents for {script:?}: {:?}",
                 command.intents
             );
         }

@@ -295,7 +295,7 @@ const GIT_PUSH_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
     ("receive-pack", RequiredValue),
     ("exec", RequiredValue),
     ("force-with-lease", OptionalInline),
-    ("recurse-submodules", OptionalInline),
+    ("recurse-submodules", RequiredValue),
     ("all", Flag),
     ("branches", Flag),
     ("mirror", Flag),
@@ -957,14 +957,7 @@ pub(crate) fn analyze_network(
     }
 
     let destination_values: Vec<(String, Option<u16>)> = if name == "curl" {
-        let mut values = Vec::new();
-        for segment in curl_segments(effective_raw_args) {
-            let proto_default = curl_proto_default_port(segment);
-            for value in destination_option_values(segment, name) {
-                values.push((value, proto_default));
-            }
-        }
-        values
+        curl_destination_values(effective_raw_args)
     } else {
         destination_option_values(raw_args, name)
             .into_iter()
@@ -1631,6 +1624,64 @@ mod tests {
             .targets
             .iter()
             .any(|target| target.contains("example:8443")));
+    }
+
+    #[test]
+    fn git_push_recurse_submodules_requires_and_consumes_its_value() {
+        let remote = "https://blocked.example:8443/repo.git";
+        for (raw, expected_operands) in [
+            (
+                vec!["push", "--recurse-submodules", "check", remote],
+                vec!["push", remote],
+            ),
+            (
+                vec!["push", "--recurse-submodules=check", remote],
+                vec!["push", remote],
+            ),
+            (
+                vec!["push", "--recurse-submodules", "on-demand", remote, "main"],
+                vec!["push", remote, "main"],
+            ),
+        ] {
+            assert_eq!(
+                git_remote_operands(&args(&raw)),
+                expected_operands,
+                "{raw:?}"
+            );
+            let analysis = analyze_network(
+                "git",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send, NetworkOperation::Receive],
+                None,
+            );
+            assert_eq!(
+                analysis.domains,
+                vec!["blocked.example".to_string()],
+                "{raw:?}"
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.contains(&remote.to_string()),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+            assert!(
+                !analysis
+                    .targets
+                    .iter()
+                    .chain(analysis.domains.iter())
+                    .any(|value| value == "check" || value == "on-demand"),
+                "{raw:?}: {:?} / {:?}",
+                analysis.targets,
+                analysis.domains
+            );
+        }
     }
 
     #[test]
@@ -4445,6 +4496,18 @@ mod tests {
         );
         assert_eq!(
             ssh_transport_port(&args(&["ssh://host.example:2222", "-p", "2200"])),
+            2222
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["ssh://host.example:2222", "-o", "Port=2200"])),
+            2222
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["-o", "Port=2222", "-p", "2200", "host.example"])),
+            2222
+        );
+        assert_eq!(
+            ssh_transport_port(&args(&["-p", "2200", "-o", "Port=2222", "host.example"])),
             2200
         );
 
@@ -4740,6 +4803,120 @@ mod tests {
         );
         let actions = command.describe_actions().join(" ");
         assert!(!actions.contains("ndots"), "{script}: {actions}");
+    }
+
+    #[test]
+    fn docker_run_remaining_value_options_do_not_become_image_boundary() {
+        for (option, value) in [
+            ("--umask", "077"),
+            ("--cpu-count", "2"),
+            ("--cpu-percent", "50"),
+            ("--io-maxbandwidth", "10mb"),
+            ("--io-maxiops", "1000"),
+            ("--net-alias", "alias.example"),
+        ] {
+            for raw in [
+                vec![
+                    "run".to_string(),
+                    option.to_string(),
+                    value.to_string(),
+                    "-p".to_string(),
+                    "8080:80".to_string(),
+                    "nginx".to_string(),
+                ],
+                vec![
+                    "run".to_string(),
+                    format!("{option}={value}"),
+                    "-p".to_string(),
+                    "8080:80".to_string(),
+                    "nginx".to_string(),
+                ],
+            ] {
+                let refs: Vec<&str> = raw.iter().map(String::as_str).collect();
+                let analysis = analyze_network(
+                    "docker",
+                    &[],
+                    &[],
+                    &args(&refs),
+                    &[NetworkOperation::Listen],
+                    None,
+                );
+                assert_eq!(analysis.bind_ports, vec![8080], "{raw:?}");
+                assert_eq!(analysis.ports, vec![80], "{raw:?}: {:?}", analysis.ports);
+                assert!(analysis.listen, "{raw:?}");
+                assert!(
+                    !analysis
+                        .targets
+                        .iter()
+                        .chain(analysis.domains.iter())
+                        .any(|candidate| {
+                            candidate.as_str() == value || candidate.contains(value)
+                        }),
+                    "{raw:?}: {:?} / {:?}",
+                    analysis.targets,
+                    analysis.domains
+                );
+            }
+
+            for raw in [
+                vec![
+                    "run".to_string(),
+                    option.to_string(),
+                    value.to_string(),
+                    "nginx".to_string(),
+                    "-p".to_string(),
+                    "9090:90".to_string(),
+                ],
+                vec![
+                    "run".to_string(),
+                    format!("{option}={value}"),
+                    "nginx".to_string(),
+                    "-p".to_string(),
+                    "9090:90".to_string(),
+                ],
+            ] {
+                let refs: Vec<&str> = raw.iter().map(String::as_str).collect();
+                let analysis = analyze_network(
+                    "docker",
+                    &[],
+                    &[],
+                    &args(&refs),
+                    &[NetworkOperation::Listen],
+                    None,
+                );
+                assert!(
+                    analysis.bind_ports.is_empty(),
+                    "{raw:?}: {:?}",
+                    analysis.bind_ports
+                );
+                assert!(analysis.ports.is_empty(), "{raw:?}: {:?}", analysis.ports);
+            }
+        }
+
+        for script in [
+            "docker run --umask 077 -p 8080:80 nginx",
+            "docker run --cpu-count 2 -p 8080:80 nginx",
+            "docker run --cpu-percent 50 -p 8080:80 nginx",
+            "docker run --io-maxbandwidth 10mb -p 8080:80 nginx",
+            "docker run --io-maxiops 1000 -p 8080:80 nginx",
+            "docker run --net-alias alias.example -p 8080:80 nginx",
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            let ports = command.affected_ports();
+            assert!(ports.contains(&8080), "{script}: {ports:?}");
+            assert!(ports.contains(&80), "{script}: {ports:?}");
+            assert!(
+                !command
+                    .network_domains()
+                    .iter()
+                    .any(|domain| domain == "alias.example"),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+        }
     }
 
     #[test]
@@ -5197,9 +5374,18 @@ mod tests {
             ),
             (
                 vec!["-o", "Port=2222", "-p", "2200", "bastion.example"],
+                2222,
+            ),
+            (
+                vec!["-p", "2200", "-o", "Port=2222", "bastion.example"],
                 2200,
             ),
+            (
+                vec!["-o", "Port=\"2222\"", "-p", "2200", "bastion.example"],
+                2222,
+            ),
             (vec!["-o", "Port=2200", "ssh://host.example:2222"], 2200),
+            (vec!["ssh://host.example:2222", "-o", "Port=2200"], 2222),
             (
                 vec![
                     "-o",
@@ -5211,6 +5397,7 @@ mod tests {
                 2222,
             ),
             (vec!["-p", "2200", "ssh://host.example:2222"], 2200),
+            (vec!["ssh://host.example:2222", "-p", "2200"], 2222),
         ] {
             assert_eq!(ssh_transport_port(&args(&raw)), expected, "{raw:?}");
             let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
@@ -5256,6 +5443,30 @@ mod tests {
         );
         assert_eq!(
             ssh_log_targets(&args(&[
+                "-E",
+                "first.log",
+                "-E",
+                "second.log",
+                "host.example"
+            ])),
+            vec!["second.log".to_string()]
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&["-E", "first.log", "-Esecond.log", "host.example"])),
+            vec!["second.log".to_string()]
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&[
+                "-NEfirst.log",
+                "-o",
+                "LogLevel=DEBUG",
+                "-Esession.log",
+                "host.example"
+            ])),
+            vec!["session.log".to_string()]
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&[
                 "-o",
                 "LogLevel=DEBUG",
                 "-E",
@@ -5267,6 +5478,19 @@ mod tests {
         assert_eq!(
             ssh_log_targets(&args(&["-o", "-E", "host.example"])),
             Vec::<String>::new()
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&[
+                "-E",
+                "first.log",
+                "-E",
+                "second.log",
+                "host.example",
+                "echo",
+                "-E",
+                "remote.log"
+            ])),
+            vec!["second.log".to_string()]
         );
         assert_eq!(
             ssh_log_targets(&args(&[
@@ -5287,6 +5511,19 @@ mod tests {
         assert_eq!(
             ssh_log_targets(&args(&["-E", "session.log", "--", "host.example"])),
             vec!["session.log".to_string()]
+        );
+        assert_eq!(
+            ssh_log_targets(&args(&[
+                "-E",
+                "first.log",
+                "-E",
+                "second.log",
+                "--",
+                "host.example",
+                "-E",
+                "remote.log"
+            ])),
+            vec!["second.log".to_string()]
         );
     }
 }

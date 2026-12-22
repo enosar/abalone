@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use super::*;
@@ -176,12 +177,18 @@ fn canonical_curl_option(arg: &str) -> Option<(&str, Option<&str>, bool)> {
     Some((name, inline_value, expanded))
 }
 
+const CURL_VARIABLE_MAX_VALUE_BYTES: usize = 64 * 1024;
+const CURL_EXPANSION_MAX_ITERATIONS: usize = 1024;
+const CURL_EXPANSION_MAX_WORK_BYTES: usize = 4 * 1024 * 1024;
+const CURL_EXPANSION_OVERFLOW_MARKER: &str = "{{curl-expansion-overflow}}";
+
 /// Static curl variables used by expanded options. This mirrors the minimal
 /// parser in `network::options`; both scanners must resolve the same subset
 /// so network and file effects cannot disagree about an expansion.
 #[derive(Default)]
 struct CurlVariables {
     values: HashMap<String, String>,
+    work: Cell<usize>,
 }
 
 struct CurlExpansion {
@@ -213,39 +220,50 @@ impl CurlVariables {
     }
 
     fn resolve(&self, input: &str) -> CurlExpansion {
-        let mut out = String::with_capacity(input.len());
+        let mut out = String::with_capacity(input.len().min(CURL_VARIABLE_MAX_VALUE_BYTES));
         let mut unresolved = false;
         let mut rest = input;
+        let mut iterations = 0usize;
         while let Some(open) = rest.find("{{") {
-            out.push_str(&rest[..open]);
+            if open > 0 && !self.append_expansion(&mut out, &rest[..open]) {
+                return Self::overflow();
+            }
+            if iterations >= CURL_EXPANSION_MAX_ITERATIONS {
+                return Self::overflow();
+            }
+            iterations += 1;
             let after_open = &rest[open + 2..];
             let Some(close) = after_open.find("}}") else {
-                out.push_str("{{");
+                if !self.append_expansion(&mut out, "{{") {
+                    return Self::overflow();
+                }
                 rest = after_open;
                 continue;
             };
             let expression = &after_open[..close];
-            let substitution = expression.split_once(':').map_or_else(
-                || self.values.get(expression).cloned(),
-                |(name, func)| {
-                    if func == "trim" {
-                        self.values.get(name).map(|value| value.trim().to_string())
-                    } else {
-                        None
-                    }
-                },
-            );
+            let substitution = match expression.split_once(':') {
+                Some((name, "trim")) => self.values.get(name).map(|value| value.trim()),
+                Some(_) => None,
+                None => self.values.get(expression).map(String::as_str),
+            };
             if let Some(value) = substitution {
-                out.push_str(&value);
+                if !self.append_expansion(&mut out, value) {
+                    return Self::overflow();
+                }
             } else {
                 unresolved = true;
-                out.push_str("{{");
-                out.push_str(expression);
-                out.push_str("}}");
+                if !self.append_expansion(&mut out, "{{")
+                    || !self.append_expansion(&mut out, expression)
+                    || !self.append_expansion(&mut out, "}}")
+                {
+                    return Self::overflow();
+                }
             }
             rest = &after_open[close + 2..];
         }
-        out.push_str(rest);
+        if !self.append_expansion(&mut out, rest) {
+            return Self::overflow();
+        }
         if out.contains("{{") {
             unresolved = true;
         }
@@ -254,11 +272,44 @@ impl CurlVariables {
             unresolved,
         }
     }
+
+    fn overflow() -> CurlExpansion {
+        CurlExpansion {
+            value: CURL_EXPANSION_OVERFLOW_MARKER.to_string(),
+            unresolved: true,
+        }
+    }
+
+    fn append_expansion(&self, out: &mut String, text: &str) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let Some(new_len) = out.len().checked_add(text.len()) else {
+            return false;
+        };
+        if new_len > CURL_VARIABLE_MAX_VALUE_BYTES {
+            return false;
+        }
+        let Some(next_work) = self.work.get().checked_add(text.len()) else {
+            return false;
+        };
+        if next_work > CURL_EXPANSION_MAX_WORK_BYTES {
+            return false;
+        }
+        self.work.set(next_work);
+        out.push_str(text);
+        true
+    }
 }
 
 fn static_curl_variable(assignment: &str) -> Option<(&str, &str)> {
     let (name, value) = assignment.split_once('=')?;
-    if name.is_empty() || name.starts_with('%') || name.contains(['@', '<']) {
+    if name.is_empty()
+        || name.starts_with('%')
+        || name.contains(['@', '<'])
+        || value.len() > CURL_VARIABLE_MAX_VALUE_BYTES
+        || value.contains(['$', '`'])
+    {
         return None;
     }
     Some((name, value))
@@ -266,14 +317,17 @@ fn static_curl_variable(assignment: &str) -> Option<(&str, &str)> {
 
 fn curl_variable_assignment_name(assignment: &str) -> Option<&str> {
     let assignment = assignment.strip_prefix('%').unwrap_or(assignment);
-    let name = if let Some((name, _)) = assignment.split_once("<<") {
-        name
-    } else if let Some((name, _)) = assignment.split_once('@') {
-        name
-    } else if let Some((name, _)) = assignment.split_once('=') {
-        name
-    } else {
-        assignment
+    let delimiter = [
+        assignment.find('='),
+        assignment.find('@'),
+        assignment.find("<<"),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let name = match delimiter {
+        Some(end) => &assignment[..end],
+        None => assignment,
     };
     (!name.is_empty()).then_some(name)
 }
@@ -3453,5 +3507,80 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn curl_bounded_variable_expansion_fails_closed() {
+        let mut script = String::from("curl --variable x=ab");
+        for _ in 0..20 {
+            script.push_str(" --expand-variable 'x={{x}}{{x}}'");
+        }
+        script.push_str(" --expand-write-out '{{x}}' https://files.example/");
+        let lowered = lower(&script);
+        let command = &lowered.intents[0];
+        assert_eq!(command.affected_paths(), vec![".".to_string()]);
+        assert!(command.has_file_write());
+        assert!(command
+            .network_domains()
+            .contains(&"files.example".to_string()));
+
+        let static_write = lower(
+            "curl --variable out='%output{kept.txt}' --expand-write-out '{{out}}' https://files.example/",
+        );
+        assert_eq!(
+            static_write.intents[0].affected_paths(),
+            vec!["kept.txt".to_string()]
+        );
+
+        let mut variables = CurlVariables::default();
+        variables.observe("x=ab", false);
+        for _ in 0..20 {
+            variables.observe("x={{x}}{{x}}", true);
+        }
+        let resolved = variables.resolve("{{x}}");
+        assert!(resolved.unresolved);
+        assert!(resolved.value.len() <= CURL_VARIABLE_MAX_VALUE_BYTES);
+    }
+
+    #[test]
+    fn curl_dynamic_and_reassigned_variables_fail_closed() {
+        for script in [
+            "curl --variable fmt='$FORMAT' --expand-write-out '{{fmt}}' https://files.example/",
+            "curl --variable fmt='`cat format`' --expand-write-out '{{fmt}}' https://files.example/",
+            "curl --variable out='%output{kept.txt}' --variable fmt='$FORMAT' --expand-write-out '{{fmt}}' https://files.example/",
+            "curl --variable out='%output{kept.txt}' --variable 'out=https://user@$HOST' --expand-write-out '{{out}}' https://files.example/",
+            "curl --variable out='%output{kept.txt}' --variable out@format.txt --expand-write-out '{{out}}' https://files.example/",
+        ] {
+            let lowered = lower(script);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.affected_paths(),
+                vec![".".to_string()],
+                "{script}"
+            );
+            assert!(command.has_file_write(), "{script}");
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"files.example".to_string()),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn curl_variables_carry_across_segments() {
+        for separator in ["--next", "-:"] {
+            let script = format!(
+                "curl --variable out='%output{{kept.txt}}' https://first.example/ {separator} --expand-write-out '{{{{out}}}}' https://second.example/"
+            );
+            let lowered = lower(&script);
+            let command = &lowered.intents[0];
+            assert!(
+                command.affected_paths().contains(&"kept.txt".to_string()),
+                "{separator}: {:?}",
+                command.affected_paths()
+            );
+        }
     }
 }

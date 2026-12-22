@@ -4176,3 +4176,210 @@ fn review16_round11_fix_rows() {
             Effect::FileWrite { paths, .. } if paths.contains(&"remote.log".to_string())
         )));
 }
+
+#[test]
+fn review16_round12_fix_rows() {
+    // Continued process substitution inside modifiers is rejected in heredocs.
+    assert!(parse_script(
+        "cat <<${v:-<\\\n(touch marker)}\nbody\n${v:-END}\n",
+        ShellDialect::Bash
+    )
+    .is_err());
+
+    // ANSI-C control escapes decode and NUL truncates like Bash.
+    let find_script = "find . $'-exec\\c@ignored' echo '{}' \\;";
+    let lowered = lower(find_script, ShellDialect::Bash);
+    assert!(lowered.intents[0].intents.iter().any(|intent| matches!(
+        intent,
+        IntentKind::ArbitraryExec { runner } if runner == "find -exec"
+    )));
+
+    // Curl bounded chained expansion remains fast and visible fail-closed.
+    let mut chain = vec![
+        "curl".to_string(),
+        "--variable".to_string(),
+        "x=a".to_string(),
+    ];
+    for _ in 0..20 {
+        chain.push("--expand-variable".to_string());
+        chain.push("x={{x}}{{x}}".to_string());
+    }
+    chain.push("--expand-url".to_string());
+    chain.push("https://files.example/{{x}}".to_string());
+    let quoted_chain: Vec<String> = chain
+        .iter()
+        .map(|arg| {
+            if arg.contains('{') || arg.contains('*') {
+                format!("'{arg}'")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    let chain_script = quoted_chain.join(" ");
+    let bounded = lower(&chain_script, ShellDialect::Sh);
+    assert!(!bounded.intents[0].network_targets().is_empty());
+
+    // Curl variables are global across --next and -: segments.
+    for separator in ["--next", "-:"] {
+        let script = format!(
+            "curl --variable url=https://blocked.example:8443 https://allowed.example {separator} --expand-url '{{{{url}}}}'"
+        );
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let domains = cmd.network_domains();
+        assert!(
+            domains.contains(&"blocked.example".to_string()),
+            "{separator}: {domains:?}"
+        );
+        assert!(
+            domains.contains(&"allowed.example".to_string()),
+            "{separator}: {domains:?}"
+        );
+        let ports = cmd.affected_ports();
+        assert!(ports.contains(&8443), "{separator}: {ports:?}");
+        assert!(ports.contains(&443), "{separator}: {ports:?}");
+    }
+
+    // Unresolved expanded URL preserves known authority and unresolved marker.
+    let partial = lower(
+        "curl --expand-url 'https://blocked.example:8443/{{missing}}'",
+        ShellDialect::Sh,
+    );
+    let cmd = &partial.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+    let targets = cmd.network_targets();
+    assert!(
+        targets.iter().any(|t| t.contains("blocked.example")),
+        "{targets:?}"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.contains("unresolved") || t.contains("unknown.invalid")),
+        "{targets:?}"
+    );
+
+    // Dynamic and invalidated curl assignments fail closed.
+    let dynamic = lower(
+        "curl --variable fmt=\"$FORMAT\" --expand-write-out '{{fmt}}' https://files.example/",
+        ShellDialect::Sh,
+    );
+    let cmd = &dynamic.intents[0];
+    assert!(cmd.has_file_write());
+    assert!(cmd.affected_paths().contains(&".".to_string()));
+
+    let invalidated = lower(
+        "curl --variable url=https://blocked.example:8443 --variable 'url@missing' --expand-url '{{url}}' https://allowed.example",
+        ShellDialect::Sh,
+    );
+    let domains = invalidated.intents[0].network_domains();
+    assert!(
+        !domains.contains(&"blocked.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"allowed.example".to_string()),
+        "{domains:?}"
+    );
+
+    // OpenSSL requestCAfile/provider-path consume required operands and stay paths.
+    let marker = ["0011aabbccdd"].concat();
+    let request_ca_script =
+        format!("openssl s_client -requestCAfile -psk -psk {marker} -connect host.example:443");
+    let request_ca = lower(&request_ca_script, ShellDialect::Sh);
+    let cmd = &request_ca.intents[0];
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"host.example".to_string()), "{domains:?}");
+    assert!(!domains.iter().any(|d| d.contains(&marker)), "{domains:?}");
+    assert!(!cmd.affected_paths().iter().any(|p| p.contains(&marker)));
+    let eval = Abalone::from_cedar_policy("permit(principal, action, resource);")
+        .unwrap()
+        .evaluate(&request_ca_script, ShellDialect::Sh)
+        .unwrap();
+    let all_actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!all_actions.contains(&marker), "{all_actions}");
+
+    let request_ca_path = lower(
+        "openssl s_client -requestCAfile trust.pem -connect host.example:443",
+        ShellDialect::Sh,
+    );
+    let cmd = &request_ca_path.intents[0];
+    assert!(cmd.affected_paths().contains(&"trust.pem".to_string()));
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"host.example".to_string()), "{domains:?}");
+    assert!(!domains.contains(&"trust.pem".to_string()), "{domains:?}");
+
+    let provider_path = lower(
+        "openssl s_client -provider-path /opt/prov -connect host.example:443",
+        ShellDialect::Sh,
+    );
+    let cmd = &provider_path.intents[0];
+    assert!(cmd.affected_paths().contains(&"/opt/prov".to_string()));
+    let domains = cmd.network_domains();
+    assert!(domains.contains(&"host.example".to_string()), "{domains:?}");
+    assert!(!domains.contains(&"/opt/prov".to_string()), "{domains:?}");
+
+    // Git push recurse-submodules consumes required value.
+    for script in [
+        "git push --recurse-submodules check https://blocked.example:8443/repo.git",
+        "git push --recurse-submodules=check https://blocked.example:8443/repo.git",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(
+            cmd.network_domains()
+                .contains(&"blocked.example".to_string()),
+            "{script}: {:?}",
+            cmd.network_domains()
+        );
+        assert!(cmd.affected_ports().contains(&8443), "{script}");
+    }
+
+    // SSH port uses single initially-unset encounter order across forms.
+    let config_first = lower("ssh -o Port=2222 -p 2200 host.example", ShellDialect::Sh);
+    assert_eq!(config_first.intents[0].affected_ports(), vec![2222]);
+    let flag_first = lower("ssh -p 2200 -o Port=2222 host.example", ShellDialect::Sh);
+    assert_eq!(flag_first.intents[0].affected_ports(), vec![2200]);
+    let attached_config_first = lower("ssh -oPort=2222 -p2200 host.example", ShellDialect::Sh);
+    assert_eq!(
+        attached_config_first.intents[0].affected_ports(),
+        vec![2222]
+    );
+
+    // SSH -E last destination wins.
+    let ssh_log = lower(
+        "ssh -E first.log -E second.log host.example",
+        ShellDialect::Sh,
+    );
+    let cmd = &ssh_log.intents[0];
+    assert!(cmd.affected_paths().contains(&"second.log".to_string()));
+    assert!(!cmd.affected_paths().contains(&"first.log".to_string()));
+    assert!(!cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::FileWrite { paths, .. } if paths.contains(&"first.log".to_string())
+    )));
+
+    // Docker run remaining value-taking options preserve publications/listener.
+    for script in [
+        "docker run --umask 077 -p 8080:80 nginx",
+        "docker run --cpu-count 2 -p 8080:80 nginx",
+        "docker run --cpu-percent 50 -p 8080:80 nginx",
+        "docker run --io-maxbandwidth 1g -p 8080:80 nginx",
+        "docker run --io-maxiops 100 -p 8080:80 nginx",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        assert!(cmd.has_network_listen(), "{script}");
+        let ports = cmd.affected_ports();
+        assert!(ports.contains(&8080), "{script}: {ports:?}");
+        assert!(ports.contains(&80), "{script}: {ports:?}");
+    }
+}
