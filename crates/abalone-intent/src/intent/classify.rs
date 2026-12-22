@@ -425,11 +425,16 @@ pub(super) fn classify_intents(
     }
     let openssl_s_client_endpoint_args =
         openssl_s_client.then(|| openssl_s_client_endpoints(raw_args));
-    let sensitive_network_args = ((name == "ansible-vault"
+    let sensitive_network_args = if (name == "ansible-vault"
         && ansible_vault_encrypt_string(raw_args))
         || (name == "poetry" && poetry_sensitive_network_mode(raw_args))
-        || (name == "uv" && uv_publish_mode(raw_args)))
-    .then(Vec::new);
+    {
+        Some(Vec::new())
+    } else if name == "uv" && uv_publish_mode(raw_args) {
+        Some(uv_publish_network_args(raw_args))
+    } else {
+        None
+    };
     let network_raw_args = openssl_s_client_endpoint_args
         .as_deref()
         .or(sensitive_network_args.as_deref())
@@ -1161,15 +1166,70 @@ fn strip_poetry_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     filtered
 }
 
+fn uv_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            return raw_args
+                .get(index + 1)
+                .map(|name| (index + 1, name.as_str()));
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+            if matches!(
+                flag,
+                "-C" | "--directory" | "--project" | "--cache-dir" | "--config-file"
+            ) && !arg.contains('=')
+            {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        return Some((index, arg.as_str()));
+    }
+    None
+}
+
 fn uv_subcommand(raw_args: &[String]) -> Option<String> {
-    non_option_operands(raw_args).into_iter().next()
+    uv_subcommand_index(raw_args).map(|(_, name)| name.to_string())
 }
 
 fn uv_publish_mode(raw_args: &[String]) -> bool {
     uv_subcommand(raw_args).as_deref() == Some("publish")
 }
 
+fn uv_publish_network_args(raw_args: &[String]) -> Vec<String> {
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "--publish-url" | "--index" | "--check-url") {
+            filtered.push(arg.clone());
+            if let Some(value) = raw_args.get(index + 1) {
+                filtered.push(value.clone());
+            }
+            index += 2;
+            continue;
+        }
+        if ["--publish-url=", "--index=", "--check-url="]
+            .iter()
+            .any(|prefix| arg.starts_with(prefix))
+        {
+            filtered.push(arg.clone());
+        }
+        index += 1;
+    }
+    filtered
+}
+
 fn strip_uv_sensitive_operands(raw_args: &[String]) -> Vec<String> {
+    let publish = uv_publish_mode(raw_args);
     let mut filtered = Vec::new();
     let mut index = 0usize;
     while index < raw_args.len() {
@@ -1182,15 +1242,26 @@ fn strip_uv_sensitive_operands(raw_args: &[String]) -> Vec<String> {
             let (flag, inline) = arg
                 .split_once('=')
                 .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
-            if matches!(
-                flag,
-                "--token" | "-t" | "--password" | "-p" | "--username" | "-u"
-            ) && !inline
-            {
+            if publish && matches!(flag, "--token" | "--password" | "--username") && !inline {
                 index += 2;
-            } else {
-                index += 1;
+                continue;
             }
+            if publish && !arg.starts_with("--") && arg.len() > 1 {
+                let short = &arg[1..];
+                let mut consumes_next = false;
+                for (offset, ch) in short.char_indices() {
+                    if matches!(ch, 't' | 'p' | 'u') {
+                        let rest = &short[offset + ch.len_utf8()..];
+                        consumes_next = rest.is_empty();
+                        break;
+                    }
+                }
+                if consumes_next {
+                    index += 2;
+                    continue;
+                }
+            }
+            index += 1;
             continue;
         }
         filtered.push(arg.clone());

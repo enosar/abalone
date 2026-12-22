@@ -8415,4 +8415,74 @@ fn review60_ansible_vault_network_poetry_global_and_mypy_reports() {
         "{:?}",
         vault_dash.intents[0].affected_paths()
     );
+
+    // uv global options/clusters and retain explicit publishing endpoints.
+    for script in [
+        "uv --directory project publish --token https://example.org/TOKENMARKER",
+        "uv publish -vt TOKENMARKER",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains("TOKENMARKER"), "{script}: {actions}");
+        assert!(
+            !cmd.affected_paths()
+                .iter()
+                .any(|p| p.contains("TOKENMARKER")),
+            "{script}: {:?}",
+            cmd.affected_paths()
+        );
+        assert!(
+            !cmd.network_targets()
+                .iter()
+                .any(|t| t.contains("TOKENMARKER")),
+            "{script}: {:?}",
+            cmd.network_targets()
+        );
+    }
+    let uv_publish = lower(
+        "uv publish --publish-url https://blocked.example/upload --token https://example.org/TOKENMARKER",
+        ShellDialect::Sh,
+    );
+    let cmd = &uv_publish.intents[0];
+    assert!(
+        cmd.network_domains()
+            .contains(&"blocked.example".to_string()),
+        "{:?}",
+        cmd.network_domains()
+    );
+    assert!(
+        !cmd.network_targets()
+            .iter()
+            .any(|t| t.contains("TOKENMARKER")),
+        "{:?}",
+        cmd.network_targets()
+    );
+    assert!(!cmd.describe_actions().join(" ").contains("TOKENMARKER"));
+
+    let uv_pip = lower("uv pip install -t /opt/packages example", ShellDialect::Sh);
+    assert!(
+        uv_pip.intents[0]
+            .affected_paths()
+            .iter()
+            .any(|p| p == "/opt/packages"),
+        "{:?}",
+        uv_pip.intents[0].affected_paths()
+    );
+
+    // Pylint reporter literal dash and short -f alias.
+    for (script, target) in [
+        ("pylint --output-format=json:- src.py", "-"),
+        ("pylint -f json:report2.json src.py", "report2.json"),
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert!(
+            lowered.intents[0].intents.iter().any(|intent| matches!(
+                intent,
+                IntentKind::WriteFiles { targets, .. } if targets.contains(&target.to_string())
+            )),
+            "{script}: {:?}",
+            lowered.intents[0].intents
+        );
+    }
 }

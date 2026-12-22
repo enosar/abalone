@@ -115,18 +115,25 @@ pub(super) fn rewrite_output_targets(
                     break;
                 }
                 if name == "pylint" {
-                    let (value, consumed): (Option<&str>, usize) = if arg == "--output-format" {
-                        (raw_args.get(i + 1).map(String::as_str), 2)
-                    } else if let Some(value) = arg.strip_prefix("--output-format=") {
-                        (Some(value), 1)
-                    } else {
-                        (None, 0)
-                    };
+                    let (value, consumed): (Option<&str>, usize) =
+                        if arg == "--output-format" || arg == "-f" {
+                            (raw_args.get(i + 1).map(String::as_str), 2)
+                        } else if let Some(value) = arg.strip_prefix("--output-format=") {
+                            (Some(value), 1)
+                        } else if let Some(value) = arg.strip_prefix("-f") {
+                            if !value.is_empty() {
+                                (Some(value), 1)
+                            } else {
+                                (None, 0)
+                            }
+                        } else {
+                            (None, 0)
+                        };
                     if consumed > 0 {
                         if let Some(value) = value {
                             for part in value.split(',') {
                                 if let Some((_, target)) = part.split_once(':') {
-                                    if !target.is_empty() && target != "-" {
+                                    if !target.is_empty() && (literal_dash || target != "-") {
                                         push_unique_string(&mut targets, &mut targets_seen, target);
                                     }
                                 }
