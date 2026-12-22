@@ -7473,3 +7473,58 @@ fn review50_placeholder_sanitization_openssl_proxy_and_nested_heredoc() {
             .any(|intent| intent.program == "true"));
     }
 }
+
+#[test]
+fn review51_parser_heredoc_budget_placeholder_boundary_and_trailing_slash_name() {
+    // Nested contexts with pending heredocs must stay within parser work budget.
+    let mut nested = String::from("echo \"$(cat <<EOF ");
+    for _ in 0..200 {
+        nested.push_str("$(true ");
+    }
+    for _ in 0..200 {
+        nested.push(')');
+    }
+    nested.push_str(" <<IN\n)");
+    let result = parse_script(&nested, ShellDialect::Bash);
+    if let Ok(parsed) = result {
+        let _ = lower_to_intent(&parsed, ShellDialect::Bash);
+    }
+
+    // Placeholder skipping cannot cross URL boundaries to hide credentials/query.
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::from_cedar_policy(policy).unwrap();
+    let script = "curl --output-dir 'draft{{' -o 'https://user:MARKER@example.org/report?token=TAG}}' https://example.org";
+    let lowered = lower(script, ShellDialect::Sh);
+    let cmd = &lowered.intents[0];
+    assert!(!cmd.affected_paths().is_empty());
+    for effect in &cmd.effects {
+        let description = effect.describe();
+        for token in ["MARKER", "user", "TAG", "token="] {
+            assert!(!description.contains(token), "{description}");
+        }
+    }
+    let eval = engine.evaluate(script, ShellDialect::Sh).unwrap();
+    for action in &eval.all_actions {
+        for token in ["MARKER", "user", "TAG", "token="] {
+            assert!(!action.contains(token), "{action}");
+        }
+    }
+
+    // Trailing-slash remote URL uses hostname fallback, not final path segment.
+    let trailing = lower("curl -O https://files.example/releases/", ShellDialect::Sh);
+    let paths = trailing.intents[0].affected_paths();
+    assert!(paths.contains(&"files.example".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"releases".to_string()), "{paths:?}");
+    let path_policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.affected_paths.contains("files.example") };
+    "#;
+    let path_engine = Abalone::from_cedar_policy(path_policy).unwrap();
+    let checked = path_engine
+        .check("curl -O https://files.example/releases/", ShellDialect::Sh)
+        .unwrap();
+    assert!(!checked.allowed);
+}

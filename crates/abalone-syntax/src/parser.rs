@@ -2477,8 +2477,11 @@ fn read_paren_sub(
                 if depth > 0 {
                     if let Some(popped) = heredoc_frames.pop() {
                         if !popped.is_empty() {
-                            if let Some(parent) = heredoc_frames.last_mut() {
-                                parent.extend(popped);
+                            for entry in popped {
+                                charge_parse_work(1)?;
+                                if let Some(parent) = heredoc_frames.last_mut() {
+                                    parent.push(entry);
+                                }
                             }
                         }
                     }

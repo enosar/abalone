@@ -315,6 +315,9 @@ fn skip_placeholder(raw: &str, start: usize, limit: usize) -> Option<usize> {
     let mut index = start;
     let mut depth = 0usize;
     while index < bytes.len() && index < limit {
+        if matches!(bytes[index], b'/' | b'?' | b'#') {
+            return None;
+        }
         if bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{') {
             depth += 1;
             index += 2;

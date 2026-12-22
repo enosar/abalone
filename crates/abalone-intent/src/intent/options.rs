@@ -141,7 +141,7 @@ fn derive_download_target_name(candidate: &str) -> String {
     } else {
         host
     };
-    let file = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let file = path.rsplit('/').next().unwrap_or("");
     if !file.is_empty() && !path.is_empty() {
         file.to_string()
     } else if !host.is_empty() {
