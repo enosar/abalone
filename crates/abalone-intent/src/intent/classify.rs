@@ -1421,14 +1421,59 @@ fn strip_vault_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
-    let mut filtered = Vec::new();
+fn cargo_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
     let mut index = 0usize;
-    let mut after_login = false;
-    let mut login_token_skipped = false;
     while index < raw_args.len() {
         let arg = &raw_args[index];
         if arg == "--" {
+            return raw_args
+                .get(index + 1)
+                .map(|name| (index + 1, name.as_str()));
+        }
+        if arg.starts_with('+') {
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+            if matches!(
+                flag,
+                "-C" | "-Z" | "--manifest-path" | "--config" | "--color"
+            ) && !arg.contains('=')
+            {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        return Some((index, arg.as_str()));
+    }
+    None
+}
+
+fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+    let login_index = cargo_subcommand_index(raw_args)
+        .filter(|(_, name)| *name == "login")
+        .map(|(index, _)| index);
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    let mut in_login = false;
+    let mut login_token_pending = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if login_index == Some(index) {
+            in_login = true;
+            login_token_pending = true;
+            filtered.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            if in_login && login_token_pending && index + 1 < raw_args.len() {
+                index += 2;
+                continue;
+            }
             filtered.extend(raw_args[index + 1..].iter().cloned());
             break;
         }
@@ -1440,14 +1485,28 @@ fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
             index += 1;
             continue;
         }
-        if !arg.starts_with('-') && arg == "login" {
-            after_login = true;
-            filtered.push(arg.clone());
-            index += 1;
-            continue;
-        }
-        if after_login && !login_token_skipped && !arg.starts_with('-') && arg != "-" {
-            login_token_skipped = true;
+        if in_login && login_token_pending {
+            if arg.starts_with('-') && arg != "-" {
+                let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+                if matches!(
+                    flag,
+                    "--registry" | "--config" | "--manifest-path" | "--color" | "-Z" | "-C"
+                ) && !arg.contains('=')
+                {
+                    filtered.push(arg.clone());
+                    if let Some(value) = raw_args.get(index + 1) {
+                        filtered.push(value.clone());
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    continue;
+                }
+                filtered.push(arg.clone());
+                index += 1;
+                continue;
+            }
+            login_token_pending = false;
             index += 1;
             continue;
         }

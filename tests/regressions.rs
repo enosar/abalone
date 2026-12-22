@@ -8567,6 +8567,7 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
     for script in [
         "vault kv put secret/creds 'password=pa$$@TOKENMARKER'",
         "cargo login TOKENMARKER",
+        "cargo login --registry private TOKENMARKER",
         "cargo publish --token TOKENMARKER",
         "pnpm config set //registry.npmjs.org/:_authToken TOKENMARKER",
     ] {
@@ -8596,6 +8597,19 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
             cmd.network_domains()
         );
     }
+
+    let cargo_test_login = lower(
+        "cargo test login --manifest-path /restricted/Cargo.toml",
+        ShellDialect::Sh,
+    );
+    assert!(
+        cargo_test_login.intents[0]
+            .affected_paths()
+            .iter()
+            .any(|path| path.contains("/restricted/Cargo.toml")),
+        "{:?}",
+        cargo_test_login.intents[0].affected_paths()
+    );
 
     // Vault command operands containing $ must not enter network actions.
     let vault_value = lower(
