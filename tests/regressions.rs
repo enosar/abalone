@@ -592,7 +592,11 @@ fn final_review_download_options_network_and_catalog_fixes() {
     )));
     assert!(cmd.effects.iter().any(|effect| matches!(
         effect,
-        Effect::Network { ports, .. } if ports == &vec![80]
+        Effect::Network { ports, .. } if ports.contains(&80)
+    )));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Network { ports, .. } if ports.contains(&2375)
     )));
 
     // Git pathspecs containing @ after -- are local delete targets.
@@ -2501,4 +2505,248 @@ fn review10_round3_fix_rows() {
     assert!(external_last.intents[0]
         .affected_paths()
         .contains(&".".to_string()));
+}
+
+#[test]
+fn review11_round4_fix_rows() {
+    // Continued heredoc operators resolve logically; nested subshells fall back from arithmetic.
+    let continued_op = lower(
+        "cat <<\\\n-EOF\nEOF\ntouch marker\n: <<'-EOF'\n-EOF\n",
+        ShellDialect::Sh,
+    );
+    assert!(continued_op
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+    let numeric_op = lower("cat 0<<\\\n-EOF\n\tEOF\ntouch marker\n", ShellDialect::Sh);
+    assert!(numeric_op
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+    let nested_shell = lower("(\\\n(true); touch marker); # ))", ShellDialect::Sh);
+    assert!(
+        nested_shell
+            .intents
+            .iter()
+            .any(|intent| intent.program == "touch"),
+        "{:?}",
+        nested_shell
+            .intents
+            .iter()
+            .map(|intent| &intent.program)
+            .collect::<Vec<_>>()
+    );
+
+    // Expanding heredocs reject executable braced forms but keep ordinary parameter forms.
+    assert!(parse_script("cat 0<<EOF\n${ touch marker\n}\nEOF\n", ShellDialect::Bash).is_err());
+    assert!(parse_script("cat <<EOF\n${VAR:-fallback}\nEOF\n", ShellDialect::Bash).is_ok());
+
+    // Quoted empty delimiters require an actual blank terminator line.
+    assert!(parse_script("cat <<''\nhello\n", ShellDialect::Sh).is_err());
+    let empty_ok = lower("cat <<''\nhello\n\ntouch marker\n", ShellDialect::Sh);
+    assert!(empty_ok
+        .intents
+        .iter()
+        .any(|intent| intent.program == "touch"));
+
+    // OpenSSL x509 boolean arity and HMAC/MAC secrets stay out of files/actions.
+    let marker = ["MARK", "ER"].concat();
+    for script in [
+        format!("openssl x509 -serial -passin pass:{marker} -in cert.pem"),
+        format!("openssl x509 -startdate -passin pass:{marker} -in cert.pem"),
+        format!("openssl dgst -sha256 -hmac {marker} file.txt"),
+        format!("openssl dgst -sha256 --hmac={marker} file.txt"),
+        format!("openssl dgst -sha256 -macopt key:{marker} file.txt"),
+    ] {
+        let lowered = lower(&script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let paths = cmd.affected_paths();
+        assert!(!paths.contains(&marker), "{script}: {paths:?}");
+        let actions = cmd.describe_actions().join(" ");
+        assert!(!actions.contains(&marker), "{script}: {actions}");
+    }
+
+    // Shared Git resolver: --serv -- operand consumption, optional-inline arity, two-char abbrev.
+    let no_exec = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.intents.contains("arbitrary_exec")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
+    let hidden_override = "git clone --serv -- --upload-pack=/tmp/helper /local/repo";
+    let lowered = lower(hidden_override, ShellDialect::Sh);
+    assert_eq!(lowered.intents[0].primary_intent_name(), "arbitrary_exec");
+    assert!(
+        !engine
+            .check(hidden_override, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+
+    let optional_clone = lower(
+        "git clone --recurse-submodules https://blocked.example:8443/repo.git /restricted/work",
+        ShellDialect::Sh,
+    );
+    let cmd = &optional_clone.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+    assert!(cmd
+        .affected_paths()
+        .contains(&"/restricted/work".to_string()));
+    for script in [
+        "git push --force-with-lease origin main",
+        "git pull --rebase origin main",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        assert_ne!(
+            lowered.intents[0].primary_intent_name(),
+            "arbitrary_exec",
+            "{script}"
+        );
+    }
+    let short_abbrev = lower(
+        "git clone --bu=https://blocked.example:8443/base.bundle https://allowed.example/repo.git",
+        ShellDialect::Sh,
+    );
+    let cmd = &short_abbrev.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"blocked.example".to_string()));
+    assert!(cmd.affected_ports().contains(&8443));
+
+    // Explicit curl proxy/DoH endpoints and request-target arity.
+    let proxy_script = "curl --proxy http://user:pass@proxy.example:8080 https://allowed.example/";
+    let proxy = lower(proxy_script, ShellDialect::Sh);
+    let cmd = &proxy.intents[0];
+    let domains = cmd.network_domains();
+    assert!(
+        domains.contains(&"proxy.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"allowed.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(cmd.affected_ports().contains(&8080));
+    let eval = engine.evaluate(proxy_script, ShellDialect::Sh).unwrap();
+    let actions = format!(
+        "{} {}",
+        eval.commands[0].actions.join(" "),
+        eval.all_actions.join(" ")
+    );
+    assert!(!actions.contains("user:pass"), "{actions}");
+    let attached_proxy = lower(
+        "curl -xhttp://proxy.example:8081 https://allowed.example/",
+        ShellDialect::Sh,
+    );
+    assert!(attached_proxy.intents[0]
+        .network_domains()
+        .contains(&"proxy.example".to_string()));
+    let doh = lower(
+        "curl --doh-url https://doh.example/dns-query https://allowed.example/",
+        ShellDialect::Sh,
+    );
+    assert!(doh.intents[0]
+        .network_domains()
+        .contains(&"doh.example".to_string()));
+    let request_target = lower(
+        "curl -O --request-target /alternate https://files.example/report",
+        ShellDialect::Sh,
+    );
+    let cmd = &request_target.intents[0];
+    let paths = cmd.affected_paths();
+    assert!(paths.contains(&"report".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"alternate".to_string()), "{paths:?}");
+    assert!(cmd.network_domains().contains(&"files.example".to_string()));
+    assert!(!cmd.network_domains().contains(&"alternate".to_string()));
+
+    // SSH HostName config endpoint, -W stdio forwarding, and transport port.
+    let hostname = lower(
+        "ssh -o HostName=actual.example bastion.example",
+        ShellDialect::Sh,
+    );
+    let domains = hostname.intents[0].network_domains();
+    assert!(
+        domains.contains(&"actual.example".to_string()),
+        "{domains:?}"
+    );
+    assert!(
+        domains.contains(&"bastion.example".to_string()),
+        "{domains:?}"
+    );
+    let hostname_attached = lower(
+        "ssh -oHostName=actual.example -p 2222 bastion.example",
+        ShellDialect::Sh,
+    );
+    assert!(hostname_attached.intents[0]
+        .network_domains()
+        .contains(&"actual.example".to_string()));
+    assert!(hostname_attached.intents[0]
+        .affected_ports()
+        .contains(&2222));
+    for script in [
+        "ssh -W internal.example:8443 bastion.example",
+        "ssh -Winternal.example:8443 bastion.example",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let cmd = &lowered.intents[0];
+        let ports = cmd.affected_ports();
+        assert!(ports.contains(&8443), "{script}: {ports:?}");
+        assert!(ports.contains(&22), "{script}: {ports:?}");
+        assert!(cmd
+            .network_domains()
+            .contains(&"internal.example".to_string()));
+    }
+
+    // Docker daemon port + attached -H destination; publication bind stays separate.
+    let docker_daemon = lower(
+        "docker -Htcp://daemon.example:2375 run -p 127.0.0.1:8080:80 nginx",
+        ShellDialect::Sh,
+    );
+    let cmd = &docker_daemon.intents[0];
+    assert!(cmd
+        .network_domains()
+        .contains(&"daemon.example".to_string()));
+    assert!(cmd.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    assert!(cmd.affected_ports().contains(&80));
+    assert!(cmd.affected_ports().contains(&2375));
+
+    // Aria2 input-file unresolved write survives explicit --out; directory prefixes apply.
+    let aria_mixed = lower(
+        "aria2c -i urls.txt -o out.bin https://files.example/known.txt",
+        ShellDialect::Sh,
+    );
+    let paths = aria_mixed.intents[0].affected_paths();
+    assert!(paths.contains(&"out.bin".to_string()), "{paths:?}");
+    assert!(paths.contains(&".".to_string()), "{paths:?}");
+    for script in [
+        "wget -P /tmp/restricted https://example.com/report",
+        "wget -P/tmp/restricted https://example.com/report",
+        "wget --directory-prefix=/tmp/restricted https://example.com/report",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(
+            paths.contains(&"/tmp/restricted/report".to_string()),
+            "{script}: {paths:?}"
+        );
+    }
+    for script in [
+        "aria2c -d /tmp/restricted https://example.com/report",
+        "aria2c -d/tmp/restricted https://example.com/report",
+        "aria2c --dir=/tmp/restricted https://example.com/report",
+        "aria2c -d /tmp/restricted -o report https://example.com/source",
+    ] {
+        let lowered = lower(script, ShellDialect::Sh);
+        let paths = lowered.intents[0].affected_paths();
+        assert!(
+            paths.contains(&"/tmp/restricted/report".to_string()),
+            "{script}: {paths:?}"
+        );
+    }
 }

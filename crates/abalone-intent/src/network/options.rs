@@ -117,6 +117,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--alt-svc",
             "-X",
             "--request",
+            "--request-target",
             "-A",
             "--user-agent",
             "-e",
@@ -372,7 +373,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
         ],
         "ssh" | "mosh" => &[
             "-p", "-i", "-l", "-o", "-F", "-L", "-R", "-D", "-J", "-b", "-c", "-e", "-m", "-E",
-            "-S", "-w", "-Q",
+            "-S", "-w", "-Q", "-W",
         ],
         "nc" | "ncat" | "netcat" => &[
             "-p", "-s", "-w", "-x", "-X", "-e", "-c", "-i", "-O", "-T", "-I", "-q",
@@ -490,6 +491,7 @@ pub(crate) fn short_option_takes_arg(name: &str, ch: char) -> bool {
                 | 'S'
                 | 'w'
                 | 'Q'
+                | 'W'
         ),
         "nc" | "ncat" | "netcat" => matches!(
             ch,
@@ -594,11 +596,19 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
             i += 2;
             continue;
         }
-        if arg == "--host" && name == "docker" {
+        if name == "docker" && (arg == "-H" || arg == "--host") {
             if let Some(value) = raw_args.get(i + 1) {
                 values.push(value.clone());
             }
             i += 2;
+            continue;
+        }
+        if name == "docker" && arg.starts_with("-H") && arg.len() > 2 {
+            let value = arg[2..].strip_prefix('=').unwrap_or(&arg[2..]);
+            if !value.is_empty() {
+                values.push(value.to_string());
+            }
+            i += 1;
             continue;
         }
         if matches!(name, "dig" | "host" | "nslookup") && (arg == "-q" || arg == "-x") {
@@ -738,6 +748,119 @@ pub(super) fn curl_connection_overrides(raw_args: &[String]) -> (Vec<String>, Ve
         i += 1;
     }
     (resolves, connect_tos)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CurlEndpointOption {
+    pub(super) value: String,
+    pub(super) default_port: Option<u16>,
+}
+
+fn is_curl_proxy_option(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--proxy" | "--preproxy" | "--socks4" | "--socks4a" | "--socks5" | "--socks5-hostname"
+    )
+}
+
+fn push_curl_endpoint(endpoints: &mut Vec<CurlEndpointOption>, value: &str, default_port: u16) {
+    if value.is_empty() {
+        return;
+    }
+    endpoints.push(CurlEndpointOption {
+        value: value.to_string(),
+        default_port: Some(default_port),
+    });
+}
+
+pub(super) fn curl_explicit_endpoints(raw_args: &[String]) -> Vec<CurlEndpointOption> {
+    let value_flags = value_flags_for("curl");
+    let mut endpoints = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some((flag, value)) = arg.split_once('=') {
+            if is_curl_proxy_option(flag) {
+                push_curl_endpoint(&mut endpoints, value, 1080);
+                i += 1;
+                continue;
+            }
+            if flag == "--doh-url" {
+                push_curl_endpoint(&mut endpoints, value, 443);
+                i += 1;
+                continue;
+            }
+        }
+        if is_curl_proxy_option(arg) {
+            if let Some(value) = raw_args.get(i + 1) {
+                push_curl_endpoint(&mut endpoints, value, 1080);
+            }
+            i += 2;
+            continue;
+        }
+        if arg == "--doh-url" {
+            if let Some(value) = raw_args.get(i + 1) {
+                push_curl_endpoint(&mut endpoints, value, 443);
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                if ch == 'x' {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        push_curl_endpoint(&mut endpoints, value, 1080);
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += if short_option_takes_arg("curl", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == 'x' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        if let Some(value) = raw_args.get(i + 1) {
+                            push_curl_endpoint(&mut endpoints, value, 1080);
+                        }
+                    } else {
+                        let value = rest.strip_prefix('=').unwrap_or(&rest);
+                        push_curl_endpoint(&mut endpoints, value, 1080);
+                    }
+                    break;
+                }
+                if short_option_takes_arg("curl", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    endpoints
 }
 
 fn strip_host_brackets(raw: &str) -> Option<&str> {

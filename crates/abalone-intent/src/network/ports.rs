@@ -14,6 +14,8 @@ pub(super) struct DockerPublication {
 }
 
 pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
+    "-H",
+    "--host",
     "-p",
     "--publish",
     "-e",
@@ -199,40 +201,6 @@ fn short_port_flag(name: &str, ch: char) -> bool {
     }
 }
 
-pub(super) fn docker_daemon_ports(raw_args: &[String]) -> Vec<u16> {
-    let mut ports = Vec::new();
-    let mut i = 0;
-    while i < raw_args.len() {
-        let arg = &raw_args[i];
-        let value = if matches!(arg.as_str(), "-H" | "--host") {
-            let value = raw_args.get(i + 1).map(String::as_str);
-            i += 2;
-            value
-        } else if let Some(value) = arg.strip_prefix("--host=") {
-            i += 1;
-            Some(value)
-        } else if let Some(value) = arg.strip_prefix("-H") {
-            i += 1;
-            if value.is_empty() {
-                None
-            } else {
-                Some(value)
-            }
-        } else {
-            i += 1;
-            None
-        };
-        if let Some(value) = value {
-            if has_url_scheme(value) {
-                if let Some((_, Some(port))) = parse_url_host_port(value) {
-                    push_unique(&mut ports, port);
-                }
-            }
-        }
-    }
-    ports
-}
-
 pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
     let mut publication = DockerPublication::default();
     let mut i = 0;
@@ -356,7 +324,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
                         break;
                     }
                     'P' => publish_all = true,
-                    'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' => {
+                    'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H' => {
                         let rest: String = chars.collect();
                         if rest.is_empty() {
                             consumes_next = true;
@@ -510,6 +478,75 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
     flag_port.or(config_port).unwrap_or(22)
 }
 
+pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
+    let value_flags = value_flags_for("ssh");
+    let mut hostnames = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                if ch == 'o' {
+                    let hostname = raw_args
+                        .get(i + 1)
+                        .and_then(|spec| ssh_option_value(spec, "hostname"));
+                    if let Some(hostname) = hostname {
+                        push_unique(&mut hostnames, hostname);
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += if short_option_takes_arg("ssh", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == 'o' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        let hostname = raw_args
+                            .get(i + 1)
+                            .and_then(|spec| ssh_option_value(spec, "hostname"));
+                        if let Some(hostname) = hostname {
+                            push_unique(&mut hostnames, hostname);
+                        }
+                    } else if let Some(hostname) = ssh_option_value(&rest, "hostname") {
+                        push_unique(&mut hostnames, hostname);
+                    }
+                    break;
+                }
+                if short_option_takes_arg("ssh", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    hostnames
+}
+
 fn push_ssh_jump_spec(jumps: &mut Vec<String>, spec: &str) {
     for entry in spec.split(',') {
         let entry = entry.trim();
@@ -660,7 +697,7 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
                     i += 2;
                     continue;
                 }
-                if matches!(ch, 'L' | 'R' | 'D') {
+                if matches!(ch, 'L' | 'R' | 'D' | 'W') {
                     if let Some(spec) = raw_args.get(i + 1) {
                         apply_ssh_forward(ch, spec, &mut bind, &mut remote, &mut hosts);
                     }
@@ -689,7 +726,7 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
                     }
                     break;
                 }
-                if matches!(ch, 'L' | 'R' | 'D') {
+                if matches!(ch, 'L' | 'R' | 'D' | 'W') {
                     let rest: String = chars.collect();
                     if rest.is_empty() {
                         consumes_next = true;
@@ -790,6 +827,18 @@ fn apply_ssh_forward(
     hosts: &mut Vec<String>,
 ) {
     let fields = split_colon_fields(spec);
+    if option == 'W' {
+        if fields.len() >= 2 {
+            let host = fields[fields.len() - 2].trim_matches(['[', ']']);
+            if !host.is_empty() {
+                push_unique(hosts, host.to_string());
+            }
+            if let Ok(port) = fields[fields.len() - 1].parse::<u16>() {
+                push_unique(remote, port);
+            }
+        }
+        return;
+    }
     if option == 'D' {
         if let Some(port) = fields.last().and_then(|p| p.parse::<u16>().ok()) {
             push_unique(bind, port);

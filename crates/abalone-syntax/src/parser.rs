@@ -975,8 +975,13 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             }
             b'(' => {
                 let second = skip_line_continuations(input, i + 1);
-                if bytes.get(second) == Some(&b'(') && dialect.supports_bash_extensions() {
-                    let (expr, next_i) = read_arith_cmd(input, second + 1)?;
+                let arithmetic =
+                    if bytes.get(second) == Some(&b'(') && dialect.supports_bash_extensions() {
+                        read_arith_cmd(input, second + 1).ok()
+                    } else {
+                        None
+                    };
+                if let Some((expr, next_i)) = arithmetic {
                     if expr.contains("$(") || expr.contains("${") || expr.contains('`') {
                         return Err(ParseError::new(
                             "dynamic arithmetic command is not supported",
@@ -1032,7 +1037,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 i = next_i;
             }
             b'<' | b'>' => {
-                let (kind, next_i) = read_redirect_op(bytes, i, dialect)?;
+                let (kind, next_i) = read_redirect_op(input, i, dialect)?;
                 tokens.push(Token::Redirect { fd: None, kind });
                 i = next_i;
                 if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
@@ -1041,7 +1046,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             }
             b'0'..=b'9' if is_fd_redirect(bytes, i) => {
                 let fd = (b - b'0') as u32;
-                let (kind, next_i) = read_redirect_op(bytes, i + 1, dialect)?;
+                let (kind, next_i) = read_redirect_op(input, i + 1, dialect)?;
                 tokens.push(Token::Redirect { fd: Some(fd), kind });
                 i = next_i;
                 if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
@@ -1301,6 +1306,56 @@ fn read_continued_line(input: &str, start: usize) -> Result<(String, usize, bool
     }
 }
 
+// Return true when an expanding here-document body contains dynamic or
+// executable content that the IR does not model. Command substitutions are
+// rejected anywhere, and each `${...}` segment must be a simple parameter
+// expansion rather than an executable braced form or an unclosed expansion.
+fn heredoc_body_has_dynamic_content(body: &str) -> bool {
+    if body.contains("$(") || body.contains('`') {
+        return true;
+    }
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            let start = i + 2;
+            let mut j = start;
+            let mut depth = 1usize;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'\\' => j += 2,
+                    b'{' => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        j += 1;
+                    }
+                    _ => j += 1,
+                }
+            }
+            if depth != 0 {
+                return true;
+            }
+            let inner = &body[start..j - 1];
+            if inner.is_empty()
+                || inner.chars().any(|ch| {
+                    ch.is_whitespace()
+                        || ch.is_control()
+                        || matches!(ch, '`' | ';' | '|' | '&' | '(' | ')' | '<' | '>')
+                })
+            {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 // Read a here-document body up to the matching delimiter line.
 fn read_heredoc_body(
     input: &str,
@@ -1312,6 +1367,9 @@ fn read_heredoc_body(
     let mut body = String::new();
     let body_start = i;
     loop {
+        if i >= input.len() {
+            break;
+        }
         let (line, next_i, had_newline) = if expand {
             read_continued_line(input, i)?
         } else {
@@ -1329,12 +1387,7 @@ fn read_heredoc_body(
             line.as_str()
         };
         if trimmed == delim {
-            if expand
-                && (body.contains("$(")
-                    || body.contains('`')
-                    || (body.contains("${")
-                        && (body.contains(';') || body.contains('|') || body.contains('&'))))
-            {
+            if expand && heredoc_body_has_dynamic_content(&body) {
                 return Err(ParseError::new(
                     "dynamic here-document content is not supported",
                     Some(body_start),
@@ -1398,9 +1451,10 @@ fn read_arith_cmd(input: &str, start: usize) -> Result<(String, usize), ParseErr
             if bytes.get(next) == Some(&b')') {
                 return Ok((expr.trim().to_string(), next + 1));
             }
-            expr.push(')');
-            i += 1;
-            continue;
+            return Err(ParseError::new(
+                "unexpected `)` in arithmetic expression",
+                Some(i),
+            ));
         }
         let ch = input[i..].chars().next().unwrap();
         expr.push(ch);
@@ -1464,37 +1518,44 @@ fn is_fd_redirect(bytes: &[u8], i: usize) -> bool {
             ))
 }
 
-// Read a redirection operator (`<`, `>`, `>>`, `<<`, `<<-`, `<<<`, `<&`, `>&`).
+// Read a redirection operator (`<`, `>`, `>>`, `<<`, `<<-`, `<<<`, `<&`, `>&`)
+// with backslash-newline continuations removed between operator characters.
 fn read_redirect_op(
-    bytes: &[u8],
+    input: &str,
     i: usize,
     dialect: ShellDialect,
 ) -> Result<(RedirectKind, usize), ParseError> {
+    let bytes = input.as_bytes();
     match bytes[i] {
         b'<' => {
-            if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'<') {
-                if !dialect.supports_bash_extensions() {
-                    return Err(ParseError::new(
-                        format!("here-strings are not supported in {dialect}"),
-                        Some(i),
-                    ));
+            let after_lt = skip_line_continuations(input, i + 1);
+            if bytes.get(after_lt) == Some(&b'<') {
+                let after_second = skip_line_continuations(input, after_lt + 1);
+                if bytes.get(after_second) == Some(&b'<') {
+                    if !dialect.supports_bash_extensions() {
+                        return Err(ParseError::new(
+                            format!("here-strings are not supported in {dialect}"),
+                            Some(i),
+                        ));
+                    }
+                    Ok((RedirectKind::HereString, after_second + 1))
+                } else if bytes.get(after_second) == Some(&b'-') {
+                    Ok((RedirectKind::HereDocStrip, after_second + 1))
+                } else {
+                    Ok((RedirectKind::HereDoc, after_lt + 1))
                 }
-                Ok((RedirectKind::HereString, i + 3))
-            } else if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'-') {
-                Ok((RedirectKind::HereDocStrip, i + 3))
-            } else if bytes.get(i + 1) == Some(&b'<') {
-                Ok((RedirectKind::HereDoc, i + 2))
-            } else if bytes.get(i + 1) == Some(&b'&') {
-                Ok((RedirectKind::DupIn, i + 2))
+            } else if bytes.get(after_lt) == Some(&b'&') {
+                Ok((RedirectKind::DupIn, after_lt + 1))
             } else {
                 Ok((RedirectKind::Stdin, i + 1))
             }
         }
         b'>' => {
-            if bytes.get(i + 1) == Some(&b'>') {
-                Ok((RedirectKind::StdoutAppend, i + 2))
-            } else if bytes.get(i + 1) == Some(&b'&') {
-                Ok((RedirectKind::DupOut, i + 2))
+            let after_gt = skip_line_continuations(input, i + 1);
+            if bytes.get(after_gt) == Some(&b'>') {
+                Ok((RedirectKind::StdoutAppend, after_gt + 1))
+            } else if bytes.get(after_gt) == Some(&b'&') {
+                Ok((RedirectKind::DupOut, after_gt + 1))
             } else {
                 Ok((RedirectKind::StdoutTruncate, i + 1))
             }
@@ -2462,6 +2523,190 @@ mod tests {
         );
 
         assert!(parse_script("cat <<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    }
+
+    #[test]
+    fn heredoc_operators_resolve_line_continuations_logically() {
+        // `<<\` newline `-EOF` is a tab-stripping here-document, so `touch marker`
+        // runs after the body and the later quoted `-EOF` terminator stays local.
+        let script = "cat <<\\\n-EOF\nEOF\ntouch marker\n: <<'-EOF'\n-EOF\n";
+        let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.kind, RedirectKind::HereDocStrip);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+                vec![":".to_string()],
+            ]
+        );
+
+        let redirect = first_redirect(": <<'-EOF'\n-EOF\n");
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "-EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+
+        // Numeric-FD redirections resolve the same continued operators.
+        let script = "cat 0<<\\\n-EOF\n\tEOF\ntouch marker\n";
+        let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+        let redirect = first_redirect_of(&program);
+        assert_eq!(redirect.fd, Some(0));
+        assert_eq!(redirect.kind, RedirectKind::HereDocStrip);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+        assert_eq!(
+            collect_commands(&program),
+            vec![
+                vec!["cat".to_string()],
+                vec!["touch".to_string(), "marker".to_string()],
+            ]
+        );
+
+        // Continued `<<`, `<<<`, `>&`, and `<&` keep their existing meanings.
+        let redirect = first_redirect("cat <\\\n<EOF\nhi\nEOF\n");
+        assert_eq!(redirect.kind, RedirectKind::HereDoc);
+        assert_eq!(redirect.target.display_text(), "EOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+
+        let redirect = first_redirect("cat <\\\n<\\\n< EOF\n");
+        assert_eq!(redirect.kind, RedirectKind::HereString);
+
+        let redirect = first_redirect("cat 2>\\\n&1\n");
+        assert_eq!(redirect.fd, Some(2));
+        assert_eq!(redirect.kind, RedirectKind::DupOut);
+
+        let redirect = first_redirect("cat <\\\n&0\n");
+        assert_eq!(redirect.kind, RedirectKind::DupIn);
+    }
+
+    #[test]
+    fn heredoc_braced_expansions_reject_executable_forms() {
+        let scripts = [
+            "cat 0<<EOF\n${ touch marker\n}\nEOF\n",
+            "cat <<EOF\n${\ntouch marker\n}\nEOF\n",
+            "cat <<EOF\n${ touch marker }\nEOF\n",
+            "cat <<EOF\n${touch;}\nEOF\n",
+            "cat <<EOF\n${|touch marker}\nEOF\n",
+            "cat <<EOF\n${ touch marker\nEOF\n",
+        ];
+        for script in scripts {
+            assert!(
+                parse_script(script, ShellDialect::Bash).is_err(),
+                "{script:?}"
+            );
+        }
+
+        // Ordinary parameter expansions remain accepted in expanding bodies.
+        for body in ["${HOME}", "${VAR:-fallback}", "${#VAR}"] {
+            let script = format!("cat <<EOF\n{body}\nEOF\ntouch marker\n");
+            let program =
+                parse_script(&script, ShellDialect::Bash).expect("parameter expansion body");
+            let redirect = first_redirect_of(&program);
+            let expected_body = format!("{body}\n");
+            assert_eq!(
+                redirect.here_doc_body.as_deref(),
+                Some(expected_body.as_str())
+            );
+            assert_eq!(
+                collect_commands(&program),
+                vec![
+                    vec!["cat".to_string()],
+                    vec!["touch".to_string(), "marker".to_string()],
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn continued_arithmetic_opener_falls_back_to_nested_subshell() {
+        let script = "(\\\n(true); touch marker); # ))\n";
+        let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+        assert!(
+            collect_commands(&program).contains(&vec!["touch".to_string(), "marker".to_string()]),
+            "{:?}",
+            collect_commands(&program)
+        );
+        assert!(collect_arithmetic_commands(&program).is_empty());
+        assert!(program.collect_dynamic_expressions().is_empty());
+
+        // Normal arithmetic commands and expansions still parse and stay dynamic.
+        let program = parse_script("((1 + 2)); echo $((3 + 4))\n", ShellDialect::Bash)
+            .expect("arithmetic should parse");
+        assert_eq!(
+            collect_arithmetic_commands(&program),
+            vec!["1 + 2".to_string()]
+        );
+        assert_eq!(
+            collect_commands(&program),
+            vec![vec!["echo".to_string(), "$((3 + 4))".to_string()]]
+        );
+        assert!(program
+            .collect_dynamic_expressions()
+            .iter()
+            .any(|expr| matches!(
+                &expr.kind,
+                DynamicKind::ArithmeticExpansion { expr } if expr == "3 + 4"
+            )));
+
+        // Dynamic arithmetic commands/expansions remain rejected.
+        assert!(parse_script("(($(touch marker)))\n", ShellDialect::Bash).is_err());
+        assert!(parse_script("echo $(($(touch marker)))\n", ShellDialect::Bash).is_err());
+        assert!(parse_script("echo $((1); # ))\n", ShellDialect::Bash).is_err());
+    }
+
+    #[test]
+    fn heredoc_empty_delimiter_requires_actual_blank_terminator_line() {
+        for script in [
+            "cat <<''\nhello\n",
+            "cat <<\"\"\nhello\n",
+            "cat <<''\n",
+            "cat <<\"\"\n",
+            "cat <<\\\n\"\"\nhello\n",
+        ] {
+            assert!(
+                parse_script(script, ShellDialect::Bash).is_err(),
+                "{script:?}"
+            );
+        }
+
+        for script in [
+            "cat <<''\nhello\n\ntouch marker\n",
+            "cat <<\"\"\nhello\n\ntouch marker\n",
+            "cat <<\\\n\"\"\nhello\n\ntouch marker\n",
+            "cat <<$''\nhello\n\ntouch marker\n",
+        ] {
+            let program = parse_script(script, ShellDialect::Bash).expect("script should parse");
+            let redirect = first_redirect_of(&program);
+            assert_eq!(redirect.target.display_text(), "", "{script:?}");
+            assert_eq!(
+                redirect.here_doc_body.as_deref(),
+                Some("hello\n"),
+                "{script:?}"
+            );
+            assert_eq!(
+                collect_commands(&program),
+                vec![
+                    vec!["cat".to_string()],
+                    vec!["touch".to_string(), "marker".to_string()],
+                ],
+                "{script:?}"
+            );
+        }
+
+        // Non-empty delimiters still terminate at an actual line at EOF, with or
+        // without a trailing newline, and fail when that line is missing.
+        let redirect = first_redirect("cat <<EOF\nhi\nEOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+        let redirect = first_redirect("cat <<EOF\nEOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some(""));
+        let redirect = first_redirect("cat <<'EOF'\nhi\nEOF");
+        assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
+        assert!(parse_script("cat <<EOF\nhi", ShellDialect::Bash).is_err());
+        assert!(parse_script("cat <<EOF\nhi\nEO", ShellDialect::Bash).is_err());
+        assert!(parse_script("cat <<'EOF'\nhi", ShellDialect::Bash).is_err());
     }
 
     #[test]

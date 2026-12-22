@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use crate::vocab::{NetworkOperation, NetworkTargetKind};
 
 mod options;
@@ -76,228 +74,237 @@ pub(crate) fn git_subcommand(raw_args: &[String]) -> Option<String> {
     None
 }
 
-const GIT_GLOBAL_LONG_OPTIONS: &[(&str, bool)] = &[
-    ("git-dir", true),
-    ("work-tree", true),
-    ("namespace", true),
-    ("exec-path", true),
-    ("config-env", true),
-    ("super-prefix", true),
-    ("attr-source", true),
-    ("bare", false),
-    ("no-pager", false),
-    ("paginate", false),
-    ("no-replace-objects", false),
-    ("literal-pathspecs", false),
-    ("glob-pathspecs", false),
-    ("noglob-pathspecs", false),
-    ("icase-pathspecs", false),
-    ("no-optional-locks", false),
-    ("version", false),
-    ("help", false),
-    ("html-path", false),
-    ("man-path", false),
-    ("info-path", false),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitOptionArity {
+    Flag,
+    RequiredValue,
+    OptionalInline,
+}
+
+use GitOptionArity::{Flag, OptionalInline, RequiredValue};
+
+const GIT_GLOBAL_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
+    ("git-dir", RequiredValue),
+    ("work-tree", RequiredValue),
+    ("namespace", RequiredValue),
+    ("exec-path", OptionalInline),
+    ("config-env", RequiredValue),
+    ("super-prefix", RequiredValue),
+    ("attr-source", RequiredValue),
+    ("bare", Flag),
+    ("no-pager", Flag),
+    ("paginate", Flag),
+    ("no-replace-objects", Flag),
+    ("literal-pathspecs", Flag),
+    ("glob-pathspecs", Flag),
+    ("noglob-pathspecs", Flag),
+    ("icase-pathspecs", Flag),
+    ("no-optional-locks", Flag),
+    ("version", Flag),
+    ("help", Flag),
+    ("html-path", Flag),
+    ("man-path", Flag),
+    ("info-path", Flag),
 ];
 
-const GIT_CLONE_LONG_OPTIONS: &[(&str, bool)] = &[
-    ("depth", true),
-    ("branch", true),
-    ("origin", true),
-    ("config", true),
-    ("reference", true),
-    ("reference-if-able", true),
-    ("separate-git-dir", true),
-    ("template", true),
-    ("upload-pack", true),
-    ("shallow-since", true),
-    ("shallow-exclude", true),
-    ("filter", true),
-    ("jobs", true),
-    ("bundle-uri", true),
-    ("server-option", true),
-    ("negotiation-tip", true),
-    ("recurse-submodules", true),
-    ("revision", true),
-    ("ref-format", true),
-    ("bare", false),
-    ("mirror", false),
-    ("local", false),
-    ("no-hardlinks", false),
-    ("shared", false),
-    ("recursive", false),
-    ("single-branch", false),
-    ("no-single-branch", false),
-    ("quiet", false),
-    ("verbose", false),
-    ("progress", false),
-    ("no-checkout", false),
-    ("checkout", false),
-    ("detached", false),
-    ("ipv4", false),
-    ("ipv6", false),
-    ("dissociate", false),
-    ("sparse", false),
-    ("also-filter-submodules", false),
-    ("remote-head", false),
-    ("no-local", false),
-    ("no-shallow-submodules", false),
-    ("shallow-submodules", false),
-    ("no-recurse-submodules", false),
+const GIT_CLONE_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
+    ("depth", RequiredValue),
+    ("branch", RequiredValue),
+    ("origin", RequiredValue),
+    ("config", RequiredValue),
+    ("reference", RequiredValue),
+    ("reference-if-able", RequiredValue),
+    ("separate-git-dir", RequiredValue),
+    ("template", RequiredValue),
+    ("upload-pack", RequiredValue),
+    ("shallow-since", RequiredValue),
+    ("shallow-exclude", RequiredValue),
+    ("filter", RequiredValue),
+    ("jobs", RequiredValue),
+    ("bundle-uri", RequiredValue),
+    ("server-option", RequiredValue),
+    ("negotiation-tip", RequiredValue),
+    ("recurse-submodules", OptionalInline),
+    ("revision", RequiredValue),
+    ("ref-format", RequiredValue),
+    ("bare", Flag),
+    ("mirror", Flag),
+    ("local", Flag),
+    ("no-hardlinks", Flag),
+    ("shared", Flag),
+    ("recursive", Flag),
+    ("single-branch", Flag),
+    ("no-single-branch", Flag),
+    ("quiet", Flag),
+    ("verbose", Flag),
+    ("progress", Flag),
+    ("no-checkout", Flag),
+    ("checkout", Flag),
+    ("detached", Flag),
+    ("ipv4", Flag),
+    ("ipv6", Flag),
+    ("dissociate", Flag),
+    ("sparse", Flag),
+    ("also-filter-submodules", Flag),
+    ("remote-head", Flag),
+    ("no-local", Flag),
+    ("no-shallow-submodules", Flag),
+    ("shallow-submodules", Flag),
+    ("no-recurse-submodules", Flag),
 ];
 
-const GIT_FETCH_LONG_OPTIONS: &[(&str, bool)] = &[
-    ("depth", true),
-    ("deepen", true),
-    ("shallow-since", true),
-    ("shallow-exclude", true),
-    ("upload-pack", true),
-    ("jobs", true),
-    ("refmap", true),
-    ("server-option", true),
-    ("negotiation-tip", true),
-    ("bundle-uri", true),
-    ("filter", true),
-    ("recurse-submodules", true),
-    ("output", true),
-    ("all", false),
-    ("append", false),
-    ("atomic", false),
-    ("dry-run", false),
-    ("force", false),
-    ("keep", false),
-    ("multiple", false),
-    ("prune", false),
-    ("prune-tags", false),
-    ("tags", false),
-    ("no-tags", false),
-    ("quiet", false),
-    ("verbose", false),
-    ("progress", false),
-    ("update-head-ok", false),
-    ("write-fetch-head", false),
-    ("no-write-fetch-head", false),
-    ("unshallow", false),
-    ("update-shallow", false),
-    ("auto-maintenance", false),
-    ("no-auto-maintenance", false),
-    ("ipv4", false),
-    ("ipv6", false),
-    ("self-update", false),
-    ("show-forced-updates", false),
-    ("no-show-forced-updates", false),
+const GIT_FETCH_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
+    ("depth", RequiredValue),
+    ("deepen", RequiredValue),
+    ("shallow-since", RequiredValue),
+    ("shallow-exclude", RequiredValue),
+    ("upload-pack", RequiredValue),
+    ("jobs", RequiredValue),
+    ("refmap", RequiredValue),
+    ("server-option", RequiredValue),
+    ("negotiation-tip", RequiredValue),
+    ("bundle-uri", RequiredValue),
+    ("filter", RequiredValue),
+    ("recurse-submodules", OptionalInline),
+    ("output", RequiredValue),
+    ("all", Flag),
+    ("append", Flag),
+    ("atomic", Flag),
+    ("dry-run", Flag),
+    ("force", Flag),
+    ("keep", Flag),
+    ("multiple", Flag),
+    ("prune", Flag),
+    ("prune-tags", Flag),
+    ("tags", Flag),
+    ("no-tags", Flag),
+    ("quiet", Flag),
+    ("verbose", Flag),
+    ("progress", Flag),
+    ("update-head-ok", Flag),
+    ("write-fetch-head", Flag),
+    ("no-write-fetch-head", Flag),
+    ("unshallow", Flag),
+    ("update-shallow", Flag),
+    ("auto-maintenance", Flag),
+    ("no-auto-maintenance", Flag),
+    ("ipv4", Flag),
+    ("ipv6", Flag),
+    ("self-update", Flag),
+    ("show-forced-updates", Flag),
+    ("no-show-forced-updates", Flag),
 ];
 
-const GIT_PULL_LONG_OPTIONS: &[(&str, bool)] = &[
-    ("depth", true),
-    ("deepen", true),
-    ("shallow-since", true),
-    ("shallow-exclude", true),
-    ("upload-pack", true),
-    ("jobs", true),
-    ("refmap", true),
-    ("server-option", true),
-    ("negotiation-tip", true),
-    ("bundle-uri", true),
-    ("filter", true),
-    ("recurse-submodules", true),
-    ("strategy", true),
-    ("strategy-option", true),
-    ("rebase", true),
-    ("cleanup", true),
-    ("into-name", true),
-    ("all", false),
-    ("append", false),
-    ("atomic", false),
-    ("dry-run", false),
-    ("force", false),
-    ("keep", false),
-    ("multiple", false),
-    ("prune", false),
-    ("prune-tags", false),
-    ("tags", false),
-    ("no-tags", false),
-    ("quiet", false),
-    ("verbose", false),
-    ("progress", false),
-    ("update-head-ok", false),
-    ("edit", false),
-    ("no-edit", false),
-    ("ff", false),
-    ("no-ff", false),
-    ("ff-only", false),
-    ("stat", false),
-    ("no-stat", false),
-    ("log", false),
-    ("no-log", false),
-    ("summary", false),
-    ("no-summary", false),
-    ("autostash", false),
-    ("no-autostash", false),
-    ("no-rebase", false),
-    ("no-recurse-submodules", false),
-    ("squash", false),
-    ("no-squash", false),
-    ("commit", false),
-    ("no-commit", false),
-    ("signoff", false),
-    ("no-signoff", false),
-    ("verify-signatures", false),
-    ("no-verify-signatures", false),
-    ("allow-unrelated-histories", false),
-    ("ipv4", false),
-    ("ipv6", false),
-    ("update-shallow", false),
-    ("unshallow", false),
+const GIT_PULL_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
+    ("depth", RequiredValue),
+    ("deepen", RequiredValue),
+    ("shallow-since", RequiredValue),
+    ("shallow-exclude", RequiredValue),
+    ("upload-pack", RequiredValue),
+    ("jobs", RequiredValue),
+    ("refmap", RequiredValue),
+    ("server-option", RequiredValue),
+    ("negotiation-tip", RequiredValue),
+    ("bundle-uri", RequiredValue),
+    ("filter", RequiredValue),
+    ("recurse-submodules", OptionalInline),
+    ("strategy", RequiredValue),
+    ("strategy-option", RequiredValue),
+    ("rebase", OptionalInline),
+    ("cleanup", RequiredValue),
+    ("into-name", RequiredValue),
+    ("all", Flag),
+    ("append", Flag),
+    ("atomic", Flag),
+    ("dry-run", Flag),
+    ("force", Flag),
+    ("keep", Flag),
+    ("multiple", Flag),
+    ("prune", Flag),
+    ("prune-tags", Flag),
+    ("tags", Flag),
+    ("no-tags", Flag),
+    ("quiet", Flag),
+    ("verbose", Flag),
+    ("progress", Flag),
+    ("update-head-ok", Flag),
+    ("edit", Flag),
+    ("no-edit", Flag),
+    ("ff", Flag),
+    ("no-ff", Flag),
+    ("ff-only", Flag),
+    ("stat", Flag),
+    ("no-stat", Flag),
+    ("log", Flag),
+    ("no-log", Flag),
+    ("summary", Flag),
+    ("no-summary", Flag),
+    ("autostash", Flag),
+    ("no-autostash", Flag),
+    ("no-rebase", Flag),
+    ("no-recurse-submodules", Flag),
+    ("squash", Flag),
+    ("no-squash", Flag),
+    ("commit", Flag),
+    ("no-commit", Flag),
+    ("signoff", Flag),
+    ("no-signoff", Flag),
+    ("verify-signatures", Flag),
+    ("no-verify-signatures", Flag),
+    ("allow-unrelated-histories", Flag),
+    ("ipv4", Flag),
+    ("ipv6", Flag),
+    ("update-shallow", Flag),
+    ("unshallow", Flag),
 ];
 
-const GIT_PUSH_LONG_OPTIONS: &[(&str, bool)] = &[
-    ("repo", true),
-    ("push-option", true),
-    ("receive-pack", true),
-    ("exec", true),
-    ("force-with-lease", true),
-    ("recurse-submodules", true),
-    ("all", false),
-    ("branches", false),
-    ("mirror", false),
-    ("tags", false),
-    ("delete", false),
-    ("dry-run", false),
-    ("force", false),
-    ("porcelain", false),
-    ("progress", false),
-    ("prune", false),
-    ("quiet", false),
-    ("verbose", false),
-    ("thin", false),
-    ("set-upstream", false),
-    ("follow-tags", false),
-    ("atomic", false),
-    ("ipv4", false),
-    ("ipv6", false),
-    ("no-verify", false),
-    ("verify", false),
-    ("signed", false),
+const GIT_PUSH_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
+    ("repo", RequiredValue),
+    ("push-option", RequiredValue),
+    ("receive-pack", RequiredValue),
+    ("exec", RequiredValue),
+    ("force-with-lease", OptionalInline),
+    ("recurse-submodules", OptionalInline),
+    ("all", Flag),
+    ("branches", Flag),
+    ("mirror", Flag),
+    ("tags", Flag),
+    ("delete", Flag),
+    ("dry-run", Flag),
+    ("force", Flag),
+    ("porcelain", Flag),
+    ("progress", Flag),
+    ("prune", Flag),
+    ("quiet", Flag),
+    ("verbose", Flag),
+    ("thin", Flag),
+    ("set-upstream", Flag),
+    ("follow-tags", Flag),
+    ("atomic", Flag),
+    ("ipv4", Flag),
+    ("ipv6", Flag),
+    ("no-verify", Flag),
+    ("verify", Flag),
+    ("signed", Flag),
 ];
 
-const GIT_LS_REMOTE_LONG_OPTIONS: &[(&str, bool)] = &[
-    ("upload-pack", true),
-    ("repo", true),
-    ("sort", true),
-    ("ref-format", true),
-    ("server-option", true),
-    ("negotiation-tip", true),
-    ("heads", false),
-    ("tags", false),
-    ("refs", false),
-    ("quiet", false),
-    ("branches", false),
-    ("get-url", false),
-    ("symref", false),
-    ("exit-code", false),
-    ("ipv4", false),
-    ("ipv6", false),
+const GIT_LS_REMOTE_LONG_OPTIONS: &[(&str, GitOptionArity)] = &[
+    ("upload-pack", RequiredValue),
+    ("repo", RequiredValue),
+    ("sort", RequiredValue),
+    ("ref-format", RequiredValue),
+    ("server-option", RequiredValue),
+    ("negotiation-tip", RequiredValue),
+    ("heads", Flag),
+    ("tags", Flag),
+    ("refs", Flag),
+    ("quiet", Flag),
+    ("branches", Flag),
+    ("get-url", Flag),
+    ("symref", Flag),
+    ("exit-code", Flag),
+    ("ipv4", Flag),
+    ("ipv6", Flag),
 ];
 
 pub(crate) struct GitLongOption<'a> {
@@ -306,7 +313,7 @@ pub(crate) struct GitLongOption<'a> {
     pub(crate) takes_value: bool,
 }
 
-fn git_subcommand_long_options(subcommand: &str) -> &'static [(&'static str, bool)] {
+fn git_subcommand_long_options(subcommand: &str) -> &'static [(&'static str, GitOptionArity)] {
     match subcommand {
         "clone" => GIT_CLONE_LONG_OPTIONS,
         "fetch" => GIT_FETCH_LONG_OPTIONS,
@@ -317,35 +324,44 @@ fn git_subcommand_long_options(subcommand: &str) -> &'static [(&'static str, boo
     }
 }
 
+enum LongOptionResolution<'a> {
+    Found(GitLongOption<'a>),
+    Ambiguous,
+    NotFound,
+}
+
 fn resolve_long_in_table<'a>(
     flag: &str,
     inline_value: Option<&'a str>,
-    table: &[(&'static str, bool)],
-) -> Option<GitLongOption<'a>> {
-    if let Some(&(option, takes_value)) = table.iter().find(|(name, _)| *name == flag) {
-        return Some(GitLongOption {
+    table: &[(&'static str, GitOptionArity)],
+) -> LongOptionResolution<'a> {
+    if flag.is_empty() {
+        return LongOptionResolution::NotFound;
+    }
+    if let Some(&(option, arity)) = table.iter().find(|(name, _)| *name == flag) {
+        return LongOptionResolution::Found(GitLongOption {
             option,
             inline_value,
-            takes_value,
+            takes_value: arity == RequiredValue,
         });
     }
-    if flag.len() < 3 {
-        return None;
-    }
-    let mut matched: Option<(&'static str, bool)> = None;
-    for &(name, takes_value) in table {
+    let mut matched: Option<(&'static str, GitOptionArity)> = None;
+    for &(name, arity) in table {
         if name.starts_with(flag) {
             if matched.is_some() {
-                return None;
+                return LongOptionResolution::Ambiguous;
             }
-            matched = Some((name, takes_value));
+            matched = Some((name, arity));
         }
     }
-    matched.map(|(option, takes_value)| GitLongOption {
-        option,
-        inline_value,
-        takes_value,
-    })
+    match matched {
+        Some((option, arity)) => LongOptionResolution::Found(GitLongOption {
+            option,
+            inline_value,
+            takes_value: arity == RequiredValue,
+        }),
+        None => LongOptionResolution::NotFound,
+    }
 }
 
 pub(crate) fn git_resolve_long_option<'a>(
@@ -361,13 +377,16 @@ pub(crate) fn git_resolve_long_option<'a>(
         None => (rest, None),
     };
     if let Some(subcommand) = subcommand {
-        if let Some(option) =
-            resolve_long_in_table(flag, inline_value, git_subcommand_long_options(subcommand))
-        {
-            return Some(option);
+        match resolve_long_in_table(flag, inline_value, git_subcommand_long_options(subcommand)) {
+            LongOptionResolution::Found(option) => return Some(option),
+            LongOptionResolution::Ambiguous => return None,
+            LongOptionResolution::NotFound => {}
         }
     }
-    resolve_long_in_table(flag, inline_value, GIT_GLOBAL_LONG_OPTIONS)
+    match resolve_long_in_table(flag, inline_value, GIT_GLOBAL_LONG_OPTIONS) {
+        LongOptionResolution::Found(option) => Some(option),
+        LongOptionResolution::Ambiguous | LongOptionResolution::NotFound => None,
+    }
 }
 
 pub(crate) fn git_short_option_takes_value(subcommand: Option<&str>, ch: char) -> bool {
@@ -596,6 +615,7 @@ pub(crate) fn analyze_network(
     let mut ports = extract_ports(flags, positional, effective_raw_args, name, listen);
     let mut bind_ports = Vec::new();
     let mut ssh_hosts = Vec::new();
+    let mut ssh_config_hosts = Vec::new();
     let mut ssh_jumps = Vec::new();
 
     if name == "socat" {
@@ -605,20 +625,19 @@ pub(crate) fn analyze_network(
         bind_ports = std::mem::take(&mut ports);
     } else if name == "ssh" {
         let transport = ssh_transport_port(raw_args);
+        let (ssh_bind, ssh_remote, hosts) = ssh_forward_ports(raw_args);
         if listen {
-            let (ssh_bind, ssh_remote, hosts) = ssh_forward_ports(raw_args);
             for port in ssh_bind {
                 push_unique(&mut bind_ports, port);
             }
             ports.retain(|port| !bind_ports.contains(port));
-            for port in ssh_remote {
-                push_unique(&mut ports, port);
-            }
-            ssh_hosts = hosts;
         }
-        if listen || ports.is_empty() {
-            push_unique(&mut ports, transport);
+        for port in ssh_remote {
+            push_unique(&mut ports, port);
         }
+        ssh_hosts = hosts;
+        push_unique(&mut ports, transport);
+        ssh_config_hosts = ssh_config_hostnames(raw_args);
         ssh_jumps = ssh_jump_destinations(raw_args);
     } else if name == "docker" {
         if let Some(publication) = docker_publication {
@@ -629,11 +648,6 @@ pub(crate) fn analyze_network(
         bind_ports = std::mem::take(&mut ports);
     }
 
-    let docker_remote_ports = if name == "docker" {
-        ports.clone()
-    } else {
-        Vec::new()
-    };
     let mut collector = TargetCollector::new();
     collector.ports.extend(ports);
 
@@ -661,6 +675,32 @@ pub(crate) fn analyze_network(
                 }
             }
         }
+        for endpoint in curl_explicit_endpoints(raw_args) {
+            collector.add_argument(&endpoint.value);
+            let (host, explicit_port) = if has_url_scheme(&endpoint.value) {
+                parse_url_host_port(&endpoint.value)
+                    .map_or((None, None), |(host, port)| (Some(host), port))
+            } else if has_userinfo_prefix(&endpoint.value) {
+                userinfo_authority(&endpoint.value)
+                    .map(parse_user_host)
+                    .map_or((None, None), |(host, port)| (Some(host), port))
+            } else {
+                let end = endpoint
+                    .value
+                    .find(['/', '?', '#'])
+                    .unwrap_or(endpoint.value.len());
+                let (host, port) = parse_host_port(&endpoint.value[..end]);
+                (Some(host), port)
+            };
+            let valid_host = host
+                .as_deref()
+                .is_some_and(|host| classify_host(host).is_some());
+            if valid_host && explicit_port.is_none() && url_scheme_port(&endpoint.value).is_none() {
+                if let Some(port) = endpoint.default_port {
+                    push_unique(&mut collector.ports, port);
+                }
+            }
+        }
     }
 
     for value in destination_option_values(raw_args, name) {
@@ -680,6 +720,15 @@ pub(crate) fn analyze_network(
     for host in &ssh_hosts {
         collector.add_target(host);
         collector.add_host(host);
+    }
+
+    for host in &ssh_config_hosts {
+        let (host_part, port) = parse_host_port(host);
+        collector.add_target(host);
+        collector.add_host(&host_part);
+        if let Some(port) = port {
+            push_unique(&mut collector.ports, port);
+        }
     }
 
     for jump in &ssh_jumps {
@@ -902,13 +951,6 @@ pub(crate) fn analyze_network(
     if !matches!(name, "docker" | "ssh" | "socat") && listen && !bind_ports.is_empty() {
         collector.ports.retain(|port| !bind_ports.contains(port));
     }
-    if name == "docker" && !docker_remote_ports.is_empty() {
-        let remote_set: HashSet<u16> = docker_remote_ports.into_iter().collect();
-        let daemon_set: HashSet<u16> = docker_daemon_ports(raw_args).into_iter().collect();
-        collector
-            .ports
-            .retain(|port| remote_set.contains(port) || !daemon_set.contains(port));
-    }
 
     let ports = collector.ports;
     NetworkAnalysis {
@@ -924,6 +966,8 @@ pub(crate) fn analyze_network(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -1693,5 +1737,634 @@ mod tests {
             assert!(analysis.domains.contains(&"bastion.example".to_string()));
             assert!(analysis.listen, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn git_optional_inline_options_preserve_operands_and_destinations() {
+        let bare = git_resolve_long_option(Some("clone"), "--recurse-submodules").unwrap();
+        assert_eq!(bare.option, "recurse-submodules");
+        assert!(!bare.takes_value);
+        assert!(bare.inline_value.is_none());
+
+        let attached = git_resolve_long_option(Some("clone"), "--recurse-submodules=sub").unwrap();
+        assert_eq!(attached.option, "recurse-submodules");
+        assert!(!attached.takes_value);
+        assert_eq!(attached.inline_value, Some("sub"));
+
+        let required = git_resolve_long_option(Some("clone"), "--depth").unwrap();
+        assert_eq!(required.option, "depth");
+        assert!(required.takes_value);
+
+        let boolean = git_resolve_long_option(Some("clone"), "--bare").unwrap();
+        assert_eq!(boolean.option, "bare");
+        assert!(!boolean.takes_value);
+
+        let remote = "https://blocked.example:8443/repo.git";
+        for raw in [
+            vec!["clone", "--recurse-submodules", remote, "/restricted/work"],
+            vec![
+                "clone",
+                "--recurse-submodules=sub",
+                remote,
+                "/restricted/work",
+            ],
+            vec![
+                "clone",
+                "--no-recurse-submodules",
+                remote,
+                "/restricted/work",
+            ],
+        ] {
+            assert_eq!(
+                git_remote_operands(&args(&raw)),
+                vec!["clone", remote, "/restricted/work"],
+                "{raw:?}"
+            );
+            let analysis = analyze_network(
+                "git",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send, NetworkOperation::Receive],
+                None,
+            );
+            assert!(
+                analysis.domains.contains(&"blocked.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.targets.contains(&remote.to_string()),
+                "{raw:?}: {:?}",
+                analysis.targets
+            );
+        }
+
+        for script in [
+            "git clone --recurse-submodules https://blocked.example:8443/repo.git /restricted/work",
+            "git clone --recurse-submodules=sub https://blocked.example:8443/repo.git /restricted/work",
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            assert!(
+                command
+                    .network_domains()
+                    .contains(&"blocked.example".to_string()),
+                "{script}: {:?}",
+                command.network_domains()
+            );
+            assert!(
+                command.affected_ports().contains(&8443),
+                "{script}: {:?}",
+                command.affected_ports()
+            );
+            let paths = command.affected_paths();
+            assert!(
+                paths.contains(&"/restricted/work".to_string()),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                !paths.iter().any(|path| path == "sub"),
+                "{script}: {paths:?}"
+            );
+        }
+
+        for (raw, expected) in [
+            (
+                vec!["fetch", "--recurse-submodules", "origin", "main"],
+                vec!["fetch", "origin", "main"],
+            ),
+            (
+                vec!["fetch", "--recurse-submodules=on-demand", "origin", "main"],
+                vec!["fetch", "origin", "main"],
+            ),
+            (
+                vec!["fetch", "--recurse-submodules", remote, "main"],
+                vec!["fetch", remote, "main"],
+            ),
+            (
+                vec!["pull", "--rebase", "origin", "main"],
+                vec!["pull", "origin", "main"],
+            ),
+            (
+                vec!["pull", "--rebase=true", "origin", "main"],
+                vec!["pull", "origin", "main"],
+            ),
+            (
+                vec!["pull", "--rebase", remote, "main"],
+                vec!["pull", remote, "main"],
+            ),
+            (
+                vec!["pull", "--recurse-submodules", remote, "main"],
+                vec!["pull", remote, "main"],
+            ),
+            (
+                vec!["push", "--force-with-lease", "origin", "main"],
+                vec!["push", "origin", "main"],
+            ),
+            (
+                vec!["push", "--force-with-lease=main", "origin", "main"],
+                vec!["push", "origin", "main"],
+            ),
+            (
+                vec!["push", "--force-with-lease", remote, "main"],
+                vec!["push", remote, "main"],
+            ),
+            (
+                vec!["push", "--recurse-submodules=check", "origin", "main"],
+                vec!["push", "origin", "main"],
+            ),
+        ] {
+            assert_eq!(git_remote_operands(&args(&raw)), expected, "{raw:?}");
+        }
+
+        for (subcommand, option) in [
+            ("fetch", "--recurse-submodules"),
+            ("pull", "--rebase"),
+            ("push", "--force-with-lease"),
+        ] {
+            let analysis = analyze_network(
+                "git",
+                &[],
+                &[],
+                &args(&[subcommand, option, remote, "main"]),
+                &[NetworkOperation::Send, NetworkOperation::Receive],
+                None,
+            );
+            assert!(
+                analysis.domains.contains(&"blocked.example".to_string()),
+                "{subcommand} {option}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.ports.contains(&8443),
+                "{subcommand} {option}: {:?}",
+                analysis.ports
+            );
+        }
+    }
+
+    #[test]
+    fn git_two_character_long_option_abbreviations_resolve_bundle_uri() {
+        let bundle = "https://blocked.example:8443/base.bundle";
+        let allowed = "https://allowed.example/repo.git";
+        let abbreviated_flag = format!("--bu={bundle}");
+        let resolved = git_resolve_long_option(Some("clone"), &abbreviated_flag).unwrap();
+        assert_eq!(resolved.option, "bundle-uri");
+        assert_eq!(resolved.inline_value, Some(bundle));
+        assert!(resolved.takes_value);
+
+        let raw = args(&["clone", &format!("--bu={bundle}"), allowed]);
+        assert_eq!(git_remote_operands(&raw), vec!["clone", bundle, allowed]);
+        let analysis = analyze_network(
+            "git",
+            &[],
+            &[],
+            &raw,
+            &[NetworkOperation::Send, NetworkOperation::Receive],
+            None,
+        );
+        assert!(analysis.domains.contains(&"allowed.example".to_string()));
+        assert!(analysis.domains.contains(&"blocked.example".to_string()));
+        assert!(analysis.ports.contains(&8443));
+        assert!(analysis.ports.contains(&443));
+        assert!(analysis.targets.contains(&bundle.to_string()));
+        assert!(analysis.targets.contains(&allowed.to_string()));
+
+        assert!(git_resolve_long_option(Some("clone"), "--b").is_none());
+        assert!(git_resolve_long_option(Some("pull"), "--re").is_none());
+        assert!(git_resolve_long_option(Some("clone"), "--=x").is_none());
+
+        let script =
+            "git clone --bu=https://blocked.example:8443/base.bundle https://allowed.example/repo.git";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        let domains = command.network_domains();
+        assert!(domains.contains(&"allowed.example".to_string()));
+        assert!(domains.contains(&"blocked.example".to_string()));
+        assert!(command.affected_ports().contains(&8443));
+        assert!(command.affected_paths().contains(&"repo".to_string()));
+    }
+
+    #[test]
+    fn curl_request_target_arity_keeps_outputs_and_endpoints() {
+        let url = "https://files.example/report";
+        for raw in [
+            vec!["-O", "--request-target", "/alternate", url],
+            vec!["-O", "--request-target=/alternate", url],
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert_eq!(analysis.domains, vec!["files.example".to_string()]);
+            assert_eq!(analysis.ports, vec![443]);
+            assert_eq!(analysis.targets, vec![url.to_string()]);
+        }
+
+        for script in [
+            "curl -O --request-target /alternate https://files.example/report",
+            "curl -O --request-target=/alternate https://files.example/report",
+        ] {
+            let syntax =
+                abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+            let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+            let command = &lowered.intents[0];
+            assert_eq!(
+                command.network_domains(),
+                vec!["files.example".to_string()],
+                "{script}"
+            );
+            assert_eq!(command.network_targets(), vec![url.to_string()], "{script}");
+            assert_eq!(command.affected_ports(), vec![443], "{script}");
+            let paths = command.affected_paths();
+            assert!(paths.contains(&"report".to_string()), "{script}: {paths:?}");
+            assert!(
+                !paths.iter().any(|path| path.contains("alternate")),
+                "{script}: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn curl_proxy_and_doh_endpoints_are_network_targets() {
+        let nominal = "https://nominal.example:443/report";
+        for raw in [
+            vec!["--proxy", "http://proxy.example:8080", nominal],
+            vec!["--proxy=http://proxy.example:8080", nominal],
+            vec!["-x", "http://proxy.example:8080", nominal],
+            vec!["-xhttp://proxy.example:8080", nominal],
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert!(
+                analysis.domains.contains(&"nominal.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"proxy.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(analysis.ports.contains(&443), "{raw:?}");
+            assert!(
+                analysis.ports.contains(&8080),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(analysis
+                .targets
+                .iter()
+                .any(|target| target.contains("proxy.example")));
+        }
+
+        let preproxy = analyze_network(
+            "curl",
+            &[],
+            &[],
+            &args(&[
+                "--preproxy",
+                "socks5://preproxy.example:1081",
+                "--proxy",
+                "http://proxy.example:8080",
+                nominal,
+            ]),
+            &[NetworkOperation::Send],
+            None,
+        );
+        assert!(preproxy.domains.contains(&"preproxy.example".to_string()));
+        assert!(preproxy.ports.contains(&1081));
+        assert!(preproxy.ports.contains(&8080));
+        assert!(preproxy.ports.contains(&443));
+
+        for raw in [
+            vec!["--doh-url", "https://doh.example:8443/dns-query", nominal],
+            vec!["--doh-url=https://doh.example:8443/dns-query", nominal],
+        ] {
+            let analysis = analyze_network(
+                "curl",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Send],
+                None,
+            );
+            assert!(analysis.domains.contains(&"nominal.example".to_string()));
+            assert!(analysis.domains.contains(&"doh.example".to_string()));
+            assert!(analysis.ports.contains(&443));
+            assert!(
+                analysis.ports.contains(&8443),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(analysis
+                .targets
+                .contains(&"https://doh.example:8443/dns-query".to_string()));
+        }
+
+        let script =
+            "curl -O --proxy http://s3cr3t:p4ss@proxy.example:8080 https://files.example/report";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(command
+            .network_domains()
+            .contains(&"proxy.example".to_string()));
+        assert!(command
+            .network_domains()
+            .contains(&"files.example".to_string()));
+        assert!(command.affected_ports().contains(&8080));
+        assert!(command.affected_ports().contains(&443));
+        let paths = command.affected_paths();
+        assert!(paths.contains(&"report".to_string()), "{paths:?}");
+        assert!(
+            !paths
+                .iter()
+                .any(|path| path.contains("s3cr3t") || path.contains("p4ss")),
+            "{paths:?}"
+        );
+        let actions = command.describe_actions().join(" ");
+        assert!(!actions.contains("s3cr3t"), "{actions}");
+        assert!(!actions.contains("p4ss"), "{actions}");
+        assert!(actions.contains("proxy.example"), "{actions}");
+    }
+
+    #[test]
+    fn docker_daemon_ports_survive_container_publication() {
+        for raw in [
+            vec![
+                "-H",
+                "tcp://daemon.example:2375",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+            vec![
+                "-Htcp://daemon.example:2375",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+            vec![
+                "--host",
+                "tcp://daemon.example:2375",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+            vec![
+                "--host=tcp://daemon.example:2375",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+            vec![
+                "-H=tcp://daemon.example:2375",
+                "run",
+                "-p",
+                "8080:80",
+                "nginx",
+            ],
+        ] {
+            let analysis = analyze_network(
+                "docker",
+                &[],
+                &[],
+                &args(&raw),
+                &[NetworkOperation::Listen],
+                None,
+            );
+            assert_eq!(analysis.bind_ports, vec![8080], "{raw:?}");
+            assert!(
+                analysis.ports.contains(&80),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.ports.contains(&2375),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(
+                analysis.domains.contains(&"daemon.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(analysis
+                .targets
+                .contains(&"tcp://daemon.example:2375".to_string()));
+            assert!(analysis.listen);
+        }
+    }
+
+    #[test]
+    fn ssh_hostname_option_records_actual_endpoint_and_port() {
+        for raw in [
+            vec!["-o", "HostName=actual.example", "bastion.example"],
+            vec!["-oHostName=actual.example", "bastion.example"],
+            vec!["-o", "HostName actual.example", "bastion.example"],
+        ] {
+            let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
+            assert!(
+                analysis.domains.contains(&"actual.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(
+                analysis.domains.contains(&"bastion.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(analysis.targets.contains(&"actual.example".to_string()));
+            assert!(analysis.targets.contains(&"bastion.example".to_string()));
+            assert_eq!(analysis.ports, vec![22], "{raw:?}");
+            assert!(analysis.bind_ports.is_empty());
+            assert!(!analysis.listen);
+        }
+
+        for (raw, port) in [
+            (
+                vec![
+                    "-o",
+                    "HostName=actual.example",
+                    "-o",
+                    "Port=8443",
+                    "bastion.example",
+                ],
+                8443,
+            ),
+            (
+                vec![
+                    "-oHostName=actual.example",
+                    "-oPort=2222",
+                    "bastion.example",
+                ],
+                2222,
+            ),
+            (
+                vec![
+                    "-o",
+                    "HostName actual.example",
+                    "-p",
+                    "2200",
+                    "bastion.example",
+                ],
+                2200,
+            ),
+        ] {
+            let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
+            assert_eq!(analysis.ports, vec![port], "{raw:?}: {:?}", analysis.ports);
+            assert!(analysis.domains.contains(&"actual.example".to_string()));
+            assert!(analysis.domains.contains(&"bastion.example".to_string()));
+            assert!(!analysis.listen);
+        }
+
+        let ip_hostname = analyze_network(
+            "ssh",
+            &[],
+            &[],
+            &args(&["-o", "HostName=192.0.2.44", "bastion.example"]),
+            &[],
+            None,
+        );
+        assert!(ip_hostname.ip_addresses.contains(&"192.0.2.44".to_string()));
+        assert!(ip_hostname.targets.contains(&"192.0.2.44".to_string()));
+        assert!(ip_hostname.domains.contains(&"bastion.example".to_string()));
+        assert_eq!(ip_hostname.ports, vec![22]);
+
+        let script = "ssh -o 'HostName actual.example' -o Port=8443 bastion.example";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(command
+            .network_domains()
+            .contains(&"actual.example".to_string()));
+        assert!(command
+            .network_domains()
+            .contains(&"bastion.example".to_string()));
+        assert_eq!(command.affected_ports(), vec![8443], "{script}");
+    }
+
+    #[test]
+    fn ssh_stdio_forward_w_records_destination_host_port_and_transport() {
+        for raw in [
+            vec!["-W", "internal.example:8443", "bastion.example"],
+            vec!["-Winternal.example:8443", "bastion.example"],
+        ] {
+            let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
+            assert!(
+                analysis.domains.contains(&"internal.example".to_string()),
+                "{raw:?}: {:?}",
+                analysis.domains
+            );
+            assert!(analysis.domains.contains(&"bastion.example".to_string()));
+            assert!(analysis.targets.contains(&"internal.example".to_string()));
+            assert!(analysis.targets.contains(&"bastion.example".to_string()));
+            assert_eq!(
+                analysis.ports.iter().copied().collect::<HashSet<_>>(),
+                HashSet::from([8443, 22]),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(analysis.bind_ports.is_empty());
+            assert!(!analysis.listen);
+        }
+
+        for raw in [
+            vec![
+                "-p",
+                "2222",
+                "-W",
+                "internal.example:8443",
+                "bastion.example",
+            ],
+            vec!["-Winternal.example:8443", "-p2222", "bastion.example"],
+            vec![
+                "-o",
+                "Port=2222",
+                "-W",
+                "internal.example:8443",
+                "bastion.example",
+            ],
+        ] {
+            let analysis = analyze_network("ssh", &[], &[], &args(&raw), &[], None);
+            assert_eq!(
+                analysis.ports.iter().copied().collect::<HashSet<_>>(),
+                HashSet::from([8443, 2222]),
+                "{raw:?}: {:?}",
+                analysis.ports
+            );
+            assert!(!analysis.ports.contains(&22), "{raw:?}");
+        }
+
+        let combined = analyze_network(
+            "ssh",
+            &[],
+            &[],
+            &args(&[
+                "-W",
+                "internal.example:8443",
+                "-L",
+                "8080:remote.example:80",
+                "bastion.example",
+            ]),
+            &[],
+            None,
+        );
+        assert_eq!(combined.bind_ports, vec![8080]);
+        for port in [8443, 80, 22] {
+            assert!(
+                combined.ports.contains(&port),
+                "{port}: {:?}",
+                combined.ports
+            );
+        }
+        assert!(!combined.ports.contains(&8080));
+        for domain in ["internal.example", "remote.example", "bastion.example"] {
+            assert!(
+                combined.domains.contains(&domain.to_string()),
+                "{domain}: {:?}",
+                combined.domains
+            );
+        }
+        assert!(combined.listen);
+
+        let script = "ssh -Winternal.example:8443 -p 2222 bastion.example";
+        let syntax =
+            abalone_syntax::parse_script(script, abalone_syntax::ShellDialect::Sh).unwrap();
+        let lowered = crate::lower_to_intent(&syntax, abalone_syntax::ShellDialect::Sh);
+        let command = &lowered.intents[0];
+        assert!(command
+            .network_domains()
+            .contains(&"internal.example".to_string()));
+        assert!(command.affected_ports().contains(&8443), "{script}");
+        assert!(command.affected_ports().contains(&2222), "{script}");
+        assert!(!command.affected_ports().contains(&22), "{script}");
     }
 }

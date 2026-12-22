@@ -782,11 +782,100 @@ fn has_unresolved_download_source(name: &str, raw_args: &[String]) -> bool {
     false
 }
 
-fn resolve_curl_output_path(output_dir: Option<&str>, file: &str) -> String {
+fn effective_download_dir(name: &str, raw_args: &[String]) -> Option<String> {
+    use crate::network::{short_option_takes_arg, value_flags_for};
+    let value_flags = value_flags_for(name);
+    let (long_flag, short_flag) = match name {
+        "wget" | "wget2" => ("--directory-prefix", 'P'),
+        "aria2c" => ("--dir", 'd'),
+        _ => return None,
+    };
+    let mut dir = None;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == long_flag {
+            if let Some(value) = raw_args.get(i + 1) {
+                dir = (!value.is_empty()).then(|| value.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg
+            .strip_prefix(long_flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            dir = (!value.is_empty()).then(|| value.to_string());
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                if ch == short_flag {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        dir = (!value.is_empty()).then(|| value.clone());
+                    }
+                    i += 2;
+                } else {
+                    i += if short_option_takes_arg(name, ch) {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == short_flag {
+                    let rest: String = chars.collect();
+                    let value = if rest.is_empty() {
+                        consumes_next = true;
+                        raw_args.get(i + 1).cloned()
+                    } else {
+                        Some(rest)
+                    };
+                    if let Some(value) = value {
+                        dir = (!value.is_empty()).then(|| value.clone());
+                    }
+                    break;
+                }
+                if short_option_takes_arg(name, ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    dir
+}
+
+fn resolve_download_output_path(output_dir: Option<&str>, file: &str) -> String {
     match output_dir {
-        // curl prepends --output-dir to both -o and -O names, including
-        // absolute paths and directory components, without normalizing them.
-        Some(dir) if !file.is_empty() => format!("{}/{}", dir.trim_end_matches('/'), file),
+        // curl prepends --output-dir to both -o and -O names, aria2c prepends
+        // --dir to derived and --out names, and wget prepends -P to derived
+        // names, including absolute paths and directory components, without
+        // normalizing them.
+        Some(dir) if !dir.is_empty() && !file.is_empty() => {
+            format!("{}/{}", dir.trim_end_matches('/'), file)
+        }
         _ => file.to_string(),
     }
 }
@@ -799,7 +888,7 @@ fn push_curl_explicit_output(
     if path.is_empty() || path == "-" {
         return;
     }
-    let resolved = resolve_curl_output_path(output_dir, path);
+    let resolved = resolve_download_output_path(output_dir, path);
     push_download_target(targets, &resolved, false);
 }
 
@@ -827,19 +916,23 @@ pub(super) fn download_output_target_details(
                         None => None,
                     };
                     if let Some(file) = derived {
-                        let resolved = resolve_curl_output_path(output_dir, &file);
+                        let resolved = resolve_download_output_path(output_dir, &file);
                         push_download_target(&mut targets, &resolved, false);
                     }
                 }
                 if segment.urls.is_empty() && segment.outputs.iter().any(Option::is_none) {
-                    let resolved = resolve_curl_output_path(output_dir, ".");
+                    let resolved = resolve_download_output_path(output_dir, ".");
                     push_download_target(&mut targets, &resolved, false);
                 }
             }
         }
         "wget" | "wget2" => {
+            let output_dir = effective_download_dir(name, raw_args);
+            let dir = output_dir.as_deref();
             let (explicit_targets, explicit) = scan_wget_outputs(raw_args);
             for target in explicit_targets {
+                // wget applies -P/--directory-prefix only to names derived
+                // from URLs, not to -O/--output-document destinations.
                 push_download_target(&mut targets, &target, false);
             }
             let auxiliary = scan_auxiliary_outputs(
@@ -863,19 +956,26 @@ pub(super) fn download_output_target_details(
                 let urls = crate::network::download_url_candidates(name, raw_args);
                 for url in &urls {
                     let target = derive_download_target_name(url);
-                    push_download_target(&mut targets, &target, false);
+                    let resolved = resolve_download_output_path(dir, &target);
+                    push_download_target(&mut targets, &resolved, false);
                 }
                 if (urls.is_empty() && has_unresolved_download_source(name, raw_args))
                     || has_unresolved_input_file(name, raw_args)
                 {
-                    push_download_target(&mut targets, ".", false);
+                    let resolved = resolve_download_output_path(dir, ".");
+                    push_download_target(&mut targets, &resolved, false);
                 }
             }
         }
         "aria2c" => {
+            let output_dir = effective_download_dir(name, raw_args);
+            let dir = output_dir.as_deref();
             let (explicit_targets, explicit) = scan_aria2c_outputs(raw_args);
             for target in explicit_targets {
-                push_download_target(&mut targets, &target, false);
+                // aria2c --out is always relative to --dir, even when the
+                // output name is absolute.
+                let resolved = resolve_download_output_path(dir, &target);
+                push_download_target(&mut targets, &resolved, false);
             }
             let auxiliary = scan_auxiliary_outputs(
                 name,
@@ -892,13 +992,19 @@ pub(super) fn download_output_target_details(
                 let urls = crate::network::download_url_candidates(name, raw_args);
                 for url in &urls {
                     let target = derive_download_target_name(url);
-                    push_download_target(&mut targets, &target, false);
+                    let resolved = resolve_download_output_path(dir, &target);
+                    push_download_target(&mut targets, &resolved, false);
                 }
-                if (urls.is_empty() && has_unresolved_download_source(name, raw_args))
-                    || has_unresolved_input_file(name, raw_args)
-                {
-                    push_download_target(&mut targets, ".", false);
+                if urls.is_empty() && has_unresolved_download_source(name, raw_args) {
+                    let resolved = resolve_download_output_path(dir, ".");
+                    push_download_target(&mut targets, &resolved, false);
                 }
+            }
+            if has_unresolved_input_file(name, raw_args) {
+                // aria2c --out applies only to command-line URLs; entries read
+                // from --input-file still write to their own unresolved names.
+                let resolved = resolve_download_output_path(dir, ".");
+                push_download_target(&mut targets, &resolved, false);
             }
         }
         _ => {}
@@ -1336,6 +1442,8 @@ mod tests {
             );
         }
 
+        // --out applies only to command-line URLs; entries read from
+        // --input-file still write to their own unresolved remote names.
         assert_eq!(
             download_output_target_details(
                 "aria2c",
@@ -1347,11 +1455,367 @@ mod tests {
                     "https://files.example/known.txt",
                 ]),
             ),
+            vec![
+                DownloadOutputTarget {
+                    path: "out.bin".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: ".".to_string(),
+                    append: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn wget_directory_prefix_resolves_derived_names() {
+        for items in [
+            &["-P", "/tmp/restricted", "https://example.com/report"][..],
+            &["-P/tmp/restricted", "https://example.com/report"][..],
+            &["-qP/tmp/restricted", "https://example.com/report"][..],
+            &["-qP", "/tmp/restricted", "https://example.com/report"][..],
+            &[
+                "--directory-prefix",
+                "/tmp/restricted",
+                "https://example.com/report",
+            ][..],
+            &[
+                "--directory-prefix=/tmp/restricted",
+                "https://example.com/report",
+            ][..],
+            &["-P", "/tmp/restricted/", "https://example.com/report"][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "/tmp/restricted/report".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        // The last prefix wins; an empty prefix resets to the current directory.
+        assert_eq!(
+            download_output_target_details(
+                "wget",
+                &args(&[
+                    "-P",
+                    "/tmp/first",
+                    "--directory-prefix=/tmp/second",
+                    "https://example.com/report",
+                ]),
+            ),
             vec![DownloadOutputTarget {
-                path: "out.bin".to_string(),
+                path: "/tmp/second/report".to_string(),
                 append: false,
             }]
         );
+        assert_eq!(
+            download_output_target_details(
+                "wget",
+                &args(&["-P", "/tmp/first", "-P", "", "https://example.com/report",]),
+            ),
+            vec![DownloadOutputTarget {
+                path: "report".to_string(),
+                append: false,
+            }]
+        );
+
+        let lowered = lower("wget -P /tmp/restricted https://example.com/report");
+        let paths = lowered.intents[0].affected_paths();
+        assert!(
+            paths.contains(&"/tmp/restricted/report".to_string()),
+            "{paths:?}"
+        );
+        assert!(!paths.contains(&"report".to_string()), "{paths:?}");
+    }
+
+    #[test]
+    fn wget_directory_prefix_leaves_explicit_and_auxiliary_paths() {
+        for items in [
+            &[
+                "-P",
+                "/tmp/restricted",
+                "-O",
+                "report.txt",
+                "https://example.com/source",
+            ][..],
+            &[
+                "-P",
+                "/tmp/restricted",
+                "-Oreport.txt",
+                "https://example.com/source",
+            ][..],
+            &[
+                "-P",
+                "/tmp/restricted",
+                "--output-document=report.txt",
+                "https://example.com/source",
+            ][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("wget", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "report.txt".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        let absolute = download_output_target_details(
+            "wget",
+            &args(&[
+                "-P",
+                "/tmp/restricted",
+                "-O",
+                "/var/tmp/report.txt",
+                "https://example.com/source",
+            ]),
+        );
+        assert_eq!(
+            absolute,
+            vec![DownloadOutputTarget {
+                path: "/var/tmp/report.txt".to_string(),
+                append: false,
+            }]
+        );
+
+        // Auxiliary log and cookie paths are not relocated by -P.
+        let auxiliary = download_output_target_details(
+            "wget",
+            &args(&[
+                "-P",
+                "/tmp/restricted",
+                "-o",
+                "wget.log",
+                "--save-cookies",
+                "cookies.txt",
+                "https://example.com/report",
+            ]),
+        );
+        assert_eq!(
+            auxiliary,
+            vec![
+                DownloadOutputTarget {
+                    path: "wget.log".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "cookies.txt".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "/tmp/restricted/report".to_string(),
+                    append: false,
+                },
+            ]
+        );
+
+        assert_eq!(
+            download_output_target_details(
+                "wget",
+                &args(&[
+                    "-P",
+                    "/tmp/restricted",
+                    "-qiurls.txt",
+                    "https://files.example/known.txt",
+                ]),
+            ),
+            vec![
+                DownloadOutputTarget {
+                    path: "/tmp/restricted/known.txt".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "/tmp/restricted/.".to_string(),
+                    append: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn aria2c_directory_resolves_derived_and_explicit_names() {
+        for items in [
+            &["-d", "/tmp/restricted", "https://example.com/report"][..],
+            &["-d/tmp/restricted", "https://example.com/report"][..],
+            &["-qd/tmp/restricted", "https://example.com/report"][..],
+            &["-qd", "/tmp/restricted", "https://example.com/report"][..],
+            &["--dir", "/tmp/restricted", "https://example.com/report"][..],
+            &["--dir=/tmp/restricted", "https://example.com/report"][..],
+            &["-d", "/tmp/restricted/", "https://example.com/report"][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("aria2c", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "/tmp/restricted/report".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        for items in [
+            &[
+                "-d",
+                "/tmp/restricted",
+                "-o",
+                "out.bin",
+                "https://files.example/known.txt",
+            ][..],
+            &[
+                "-d",
+                "/tmp/restricted",
+                "-oout.bin",
+                "https://files.example/known.txt",
+            ][..],
+            &[
+                "-d",
+                "/tmp/restricted",
+                "--out=out.bin",
+                "https://files.example/known.txt",
+            ][..],
+            &[
+                "--dir=/tmp/restricted/",
+                "--out",
+                "out.bin",
+                "https://files.example/known.txt",
+            ][..],
+        ] {
+            assert_eq!(
+                download_output_target_details("aria2c", &args(items)),
+                vec![DownloadOutputTarget {
+                    path: "/tmp/restricted/out.bin".to_string(),
+                    append: false,
+                }],
+                "{items:?}"
+            );
+        }
+
+        // aria2c documents --out as relative to --dir even when absolute.
+        assert_eq!(
+            download_output_target_details(
+                "aria2c",
+                &args(&[
+                    "-d",
+                    "/tmp/restricted",
+                    "-o",
+                    "/var/tmp/out.bin",
+                    "https://files.example/known.txt",
+                ]),
+            ),
+            vec![DownloadOutputTarget {
+                path: "/tmp/restricted//var/tmp/out.bin".to_string(),
+                append: false,
+            }]
+        );
+
+        // The last --dir wins.
+        assert_eq!(
+            download_output_target_details(
+                "aria2c",
+                &args(&[
+                    "--dir=/tmp/first",
+                    "-d",
+                    "/tmp/second",
+                    "https://example.com/report",
+                ]),
+            ),
+            vec![DownloadOutputTarget {
+                path: "/tmp/second/report".to_string(),
+                append: false,
+            }]
+        );
+
+        // Input-file entries are unresolved but originate under --dir, while
+        // --out applies only to the command-line URL.
+        assert_eq!(
+            download_output_target_details(
+                "aria2c",
+                &args(&[
+                    "-d",
+                    "/tmp/restricted",
+                    "-i",
+                    "urls.txt",
+                    "-o",
+                    "out.bin",
+                    "https://files.example/known.txt",
+                ]),
+            ),
+            vec![
+                DownloadOutputTarget {
+                    path: "/tmp/restricted/out.bin".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "/tmp/restricted/.".to_string(),
+                    append: false,
+                },
+            ]
+        );
+
+        // Auxiliary log and session paths are not relocated by --dir.
+        let auxiliary = download_output_target_details(
+            "aria2c",
+            &args(&[
+                "-d/tmp/restricted",
+                "--log",
+                "aria.log",
+                "--save-session",
+                "aria.session",
+                "https://example.com/report",
+            ]),
+        );
+        assert_eq!(
+            auxiliary,
+            vec![
+                DownloadOutputTarget {
+                    path: "aria.log".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "aria.session".to_string(),
+                    append: false,
+                },
+                DownloadOutputTarget {
+                    path: "/tmp/restricted/report".to_string(),
+                    append: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn curl_request_target_arity_preserves_remote_name_derivation() {
+        // `--request-target` is part of the shared curl value-flag arity
+        // table; check the remote-name scanner honors it when present.
+        if !crate::network::value_flags_for("curl").contains(&"--request-target") {
+            return;
+        }
+        let details = download_output_target_details(
+            "curl",
+            &args(&[
+                "-O",
+                "--request-target",
+                "/alternate",
+                "https://files.example/report",
+            ]),
+        );
+        assert_eq!(
+            details,
+            vec![DownloadOutputTarget {
+                path: "report".to_string(),
+                append: false,
+            }]
+        );
+
+        let lowered = lower("curl -O --request-target /alternate https://files.example/report");
+        let paths = lowered.intents[0].affected_paths();
+        assert!(paths.contains(&"report".to_string()), "{paths:?}");
+        assert!(!paths.contains(&"alternate".to_string()), "{paths:?}");
     }
 
     #[test]
