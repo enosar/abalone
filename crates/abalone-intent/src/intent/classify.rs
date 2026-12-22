@@ -1168,6 +1168,9 @@ fn vcs_global_option_takes_value(name: &str, arg: &str) -> bool {
     if arg.contains('=') {
         return false;
     }
+    if crate::network::value_flags_for(name).contains(&arg) {
+        return true;
+    }
     let options: &[&str] = match name {
         "hg" => &[
             "-R",
@@ -1177,27 +1180,9 @@ fn vcs_global_option_takes_value(name: &str, arg: &str) -> bool {
             "--encoding",
             "--encodingmode",
         ],
-        "svn" => &[
-            "-r",
-            "--revision",
-            "--config-dir",
-            "--config-option",
-            "--username",
-            "--password",
-            "--trust-server-cert-failures",
-        ],
         "cvs" => &["-d"],
         "fossil" => &["-R", "--repository", "--user", "--admin-user"],
         "git-lfs" | "hub" | "tea" => &["-c", "--config"],
-        "jj" => &[
-            "-R",
-            "--repository",
-            "--config",
-            "--config-toml",
-            "--config-file",
-            "--at-operation",
-            "--at-time",
-        ],
         _ => &[],
     };
     options.contains(&arg)
@@ -1958,16 +1943,34 @@ fn strip_ssh_keygen_sensitive_operands(raw_args: &[String]) -> Vec<String> {
 
 const SVN_SENSITIVE_VALUE_OPTIONS: &[&str] = &["--username", "--password", "--config-option"];
 
-fn svn_sensitive_option_inline(arg: &str) -> Option<bool> {
-    if !arg.starts_with("--") {
+/// Return whether `arg` is an SVN option that takes a value (`Some(true)` when
+/// the value is attached inline, `Some(false)` when the next argument is the
+/// value). Both sensitive credential options and non-sensitive value-taking
+/// options are recognized so option-like values are consumed as values instead
+/// of being mistaken for credential flags.
+fn svn_option_takes_value(arg: &str) -> Option<bool> {
+    if !arg.starts_with('-') || arg == "-" || arg == "--" {
         return None;
     }
-    let (flag, inline) = arg
-        .split_once('=')
-        .map_or((arg, false), |(flag, _)| (flag, true));
-    SVN_SENSITIVE_VALUE_OPTIONS
-        .contains(&flag)
-        .then_some(inline)
+    let value_flags = crate::network::value_flags_for("svn");
+    if arg.starts_with("--") {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, false), |(flag, _)| (flag, true));
+        return (SVN_SENSITIVE_VALUE_OPTIONS.contains(&flag) || value_flags.contains(&flag))
+            .then_some(inline);
+    }
+    let short = &arg[1..];
+    for (offset, ch) in short.char_indices() {
+        let takes_value = value_flags
+            .iter()
+            .any(|flag| flag.len() == 2 && flag.starts_with('-') && flag[1..].starts_with(ch));
+        if takes_value {
+            let rest = &short[offset + ch.len_utf8()..];
+            return Some(!rest.is_empty());
+        }
+    }
+    None
 }
 
 fn strip_svn_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
@@ -1980,7 +1983,7 @@ fn strip_svn_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
             filtered.extend(raw_args[index + 1..].iter().cloned());
             break;
         }
-        if let Some(inline) = svn_sensitive_option_inline(arg) {
+        if let Some(inline) = svn_option_takes_value(arg) {
             index += if inline { 1 } else { 2 };
             continue;
         }

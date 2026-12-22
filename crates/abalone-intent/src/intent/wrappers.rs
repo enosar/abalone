@@ -285,6 +285,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     let mut resolved = false;
     let mut unresolved_runner = None;
     let mut busybox_install = None;
+    let mut traversed_wrapper = false;
     loop {
         if current_name == "busybox" {
             match parse_busybox_raw(current) {
@@ -292,6 +293,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
                     current_name = name;
                     current = &current[next..];
                     resolved = true;
+                    traversed_wrapper = true;
                     continue;
                 }
                 BusyboxParse::Unresolved => {
@@ -334,6 +336,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
                 current_name = base;
                 current = &current[next..];
                 resolved = true;
+                traversed_wrapper = true;
                 continue;
             }
             break;
@@ -344,7 +347,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
         return None;
     }
     Some(WrapperResolution {
-        delegated_program: if busybox_install.is_some() {
+        delegated_program: if busybox_install.is_some() && !traversed_wrapper {
             None
         } else {
             Some(current_name)

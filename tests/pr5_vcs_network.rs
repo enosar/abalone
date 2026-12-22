@@ -96,6 +96,24 @@ fn remote_vcs_operations_emit_network_intents_effects_and_targets() {
             "example.org",
             443,
         ),
+        (
+            "jj --color never git fetch https://example.org/repo",
+            "https://example.org/repo",
+            "example.org",
+            443,
+        ),
+        (
+            "jj --color=never git fetch https://example.org/repo",
+            "https://example.org/repo",
+            "example.org",
+            443,
+        ),
+        (
+            "jj --config-toml ui.color=never git fetch https://example.org/repo",
+            "https://example.org/repo",
+            "example.org",
+            443,
+        ),
     ] {
         let command = lower(script);
         assert!(
@@ -158,6 +176,13 @@ fn local_vcs_commands_have_no_network_effects() {
         "jj status",
         "jj log",
         "jj --ignore-working-copy status",
+        "jj --color never status",
+        "jj --color=never log",
+        "jj --color never git init",
+        "jj --color never git clone file:///srv/repo",
+        "jj --config user.name=test status",
+        "jj --config-toml ui.color=never log",
+        "jj --repository /srv/repo git init",
         "jj git init",
         "jj git clone file:///srv/repo",
     ] {
@@ -199,7 +224,20 @@ fn local_vcs_commands_have_no_network_effects() {
         git_lfs_fetch.effects
     );
 
-    for script in ["jj git fetch", "jj -R /srv/repo git push"] {
+    for script in [
+        "jj git fetch",
+        "jj -R /srv/repo git push",
+        "jj --color never git fetch",
+        "jj --color=never git push",
+        "jj --color never -R /srv/repo git pull",
+        "jj -R /srv/repo --color never git sync",
+        "jj --repository /srv/repo git fetch",
+        "jj --repository=/srv/repo git fetch",
+        "jj --config user.name=test git fetch",
+        "jj --config-toml ui.color=never git pull",
+        "jj --config-file /srv/jj.toml git sync",
+        "jj --at-operation abc123 git push",
+    ] {
         let command = lower(script);
         assert!(
             command.has_network_effect(),
@@ -296,6 +334,97 @@ fn svn_credentials_are_filtered_before_file_and_network_classification() {
         "{:?}",
         local.describe_actions()
     );
+}
+
+#[test]
+fn svn_credentials_after_option_values_are_filtered() {
+    for script in [
+        "svn commit -m '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit --message '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit -F '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit --file '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit -r '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit --revision '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit -c '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit --change '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit -l '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit --limit '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit -t '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit --transaction '--password' --password TOKENMARKER https://example.org/repo",
+        "svn commit -m '--password' --password=TOKENMARKER https://example.org/repo",
+        "svn commit -m--password --password TOKENMARKER https://example.org/repo",
+        "svn commit --message=--password --password TOKENMARKER https://example.org/repo",
+        "svn commit -m -- --password TOKENMARKER https://example.org/repo",
+        "svn commit -F --password --password TOKENMARKER https://example.org/repo",
+        "svn commit -m -m --password TOKENMARKER https://example.org/repo",
+        "svn commit -m '--username' --username USERMARKER --password TOKENMARKER https://example.org/repo",
+        "svn --message '--password' --password TOKENMARKER commit https://example.org/repo",
+    ] {
+        let command = lower(script);
+        assert!(
+            command.has_network_effect(),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(command.has_network_send(), "{script}");
+        assert!(command.has_network_receive(), "{script}");
+        assert_eq!(
+            command.network_targets(),
+            vec!["https://example.org/repo".to_string()],
+            "{script}"
+        );
+        let paths = command.affected_paths();
+        assert!(
+            paths.contains(&"https://example.org/repo".to_string()),
+            "{script}: {paths:?}"
+        );
+        let actions = command.describe_actions().join(" ");
+        let intents = format!("{:?}", command.intents);
+        let effects = format!("{:?}", command.effects);
+        for marker in ["TOKENMARKER", "USERMARKER"] {
+            assert!(
+                paths.iter().all(|path| !path.contains(marker)),
+                "{script}: {paths:?}"
+            );
+            assert!(
+                command
+                    .network_targets()
+                    .iter()
+                    .all(|target| !target.contains(marker)),
+                "{script}: {:?}",
+                command.network_targets()
+            );
+            assert!(
+                !actions.contains(marker),
+                "{script}: {actions}"
+            );
+            assert!(!intents.contains(marker), "{script}: {intents}");
+            assert!(!effects.contains(marker), "{script}: {effects}");
+        }
+    }
+
+    for script in [
+        "svn status -m '--password' --password TOKENMARKER",
+        "svn status --transaction '--password' --password TOKENMARKER",
+    ] {
+        let command = lower(script);
+        assert!(
+            !command.has_network_effect(),
+            "{script}: {:?}",
+            command.effects
+        );
+        let paths = command.affected_paths();
+        let actions = command.describe_actions().join(" ");
+        let intents = format!("{:?}", command.intents);
+        let effects = format!("{:?}", command.effects);
+        assert!(
+            paths.iter().all(|path| !path.contains("TOKENMARKER")),
+            "{script}: {paths:?}"
+        );
+        assert!(!actions.contains("TOKENMARKER"), "{script}: {actions}");
+        assert!(!intents.contains("TOKENMARKER"), "{script}: {intents}");
+        assert!(!effects.contains("TOKENMARKER"), "{script}: {effects}");
+    }
 }
 
 #[test]
