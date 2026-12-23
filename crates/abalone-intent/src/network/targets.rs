@@ -197,6 +197,103 @@ pub(super) fn parse_user_host(raw: &str) -> (String, Option<u16>) {
     }
     (authority.to_string(), None)
 }
+// Split the host boundary of a transfer destination (`[user@]host:path` or
+// `host::module`) without treating colons in the path/module or an
+// unbracketed IPv6 literal as an invalid multi-colon authority. Returns the
+// host slice and whether the suffix starts with rsync's daemon `::` marker.
+pub(super) fn split_transfer_host(raw: &str) -> Option<(&str, bool)> {
+    if raw.is_empty()
+        || parse_ip_literal(raw).is_some()
+        || has_url_scheme(raw)
+        || raw.starts_with('/')
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with("~/")
+        || raw == "."
+        || raw == ".."
+    {
+        return None;
+    }
+    let mut host_start = 0usize;
+    if let Some(at) = raw.find('@') {
+        let before = &raw[..at];
+        if !before.is_empty() && !before.contains([':', '/', '\\', '?', '#']) {
+            host_start = at + 1;
+        }
+    }
+    let rest = &raw[host_start..];
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with('[') {
+        let Some(close) = rest.find(']') else {
+            let colon = rest.find(':')?;
+            let host = &rest[..colon];
+            if host.is_empty()
+                || host.contains(['/', '\\', '?', '#'])
+                || host.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return None;
+            }
+            return Some((host, false));
+        };
+        let after = &rest[close + 1..];
+        let colon = after.find(':')?;
+        let host = &rest[..close + 1 + colon];
+        if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        let daemon = after[colon + 1..].starts_with(':');
+        return Some((host, daemon));
+    }
+    let mut first_colon = None;
+    let mut boundary = None;
+    for (index, ch) in rest.char_indices() {
+        if ch != ':' {
+            continue;
+        }
+        if first_colon.is_none() {
+            first_colon = Some(index);
+        }
+        if parse_ip_literal(&rest[..index]).is_some() {
+            boundary = Some(index);
+            break;
+        }
+    }
+    let colon = match boundary {
+        Some(index) => index,
+        None => {
+            let first = first_colon?;
+            let prefix = &rest[..first];
+            let after = &rest[first + 1..];
+            let slash = rest.find('/').unwrap_or(rest.len());
+            let after_authority_slash = after.find('/').unwrap_or(after.len());
+            let ipv6_like_prefix = !prefix.is_empty()
+                && prefix.len() <= 4
+                && prefix.bytes().all(|byte| byte.is_ascii_hexdigit());
+            if ipv6_like_prefix && after[..after_authority_slash].contains(':') {
+                // A multi-colon hex-prefixed authority is a malformed
+                // unbracketed IPv6 destination (for example `fe80::1%:path`),
+                // not a single-label hostname `fe80` with a colon path.
+                slash.min(rest.len())
+            } else {
+                first
+            }
+        }
+    };
+    let host = &rest[..colon];
+    if host.is_empty()
+        || host.contains(['/', '\\', '?', '#'])
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let daemon = rest
+        .get(colon + 1..)
+        .is_some_and(|tail| tail.starts_with(':'));
+    Some((host, daemon))
+}
+
 /// Split a URL with a valid leading scheme (`scheme://...`); embedded `://` in
 /// paths or queries is not treated as a scheme.
 pub(crate) fn split_url_scheme(raw: &str) -> Option<(&str, &str)> {
@@ -391,6 +488,14 @@ impl TargetCollector {
         }
     }
 
+    fn add_unresolved_host(&mut self) {
+        self.add_target(UNRESOLVED_NETWORK_TARGET);
+        self.add_normalized_host(
+            NetworkTargetKind::Domain,
+            UNRESOLVED_NETWORK_DOMAIN.to_string(),
+        );
+    }
+
     pub(super) fn add_user_host(&mut self, raw: &str) {
         if let Some(authority) = userinfo_authority(raw) {
             let (host, port) = parse_user_host(authority);
@@ -400,13 +505,31 @@ impl TargetCollector {
                 if let Some(port) = port {
                     self.add_port(port);
                 }
-            } else if !host_has_dynamic_text(&host) {
-                self.add_target(UNRESOLVED_NETWORK_TARGET);
-                self.add_normalized_host(
-                    NetworkTargetKind::Domain,
-                    UNRESOLVED_NETWORK_DOMAIN.to_string(),
-                );
+            } else if host_has_dynamic_text(&host) {
+                // Dynamic destinations remain policy-visible as raw target
+                // evidence without fabricating resolved hosts/IPs; dynamic
+                // target text fails closed through Unknown downstream.
+                self.add_target(raw);
+                if let Some(port) = port {
+                    self.add_port(port);
+                }
+            } else {
+                self.add_unresolved_host();
+                if let Some(port) = port {
+                    self.add_port(port);
+                }
             }
+        }
+    }
+
+    pub(super) fn add_bare_host(&mut self, raw: &str) {
+        if classify_host(raw).is_some() {
+            self.add_target(raw);
+            self.add_host(raw);
+        } else if host_has_dynamic_text(raw) {
+            self.add_target(raw);
+        } else if !is_local_path_like(raw) {
+            self.add_unresolved_host();
         }
     }
 
@@ -416,6 +539,12 @@ impl TargetCollector {
             if classify_host(&host).is_some() {
                 self.add_target(raw);
                 self.add_host(&host);
+                self.add_port(port);
+            } else if host_has_dynamic_text(&host) {
+                self.add_target(raw);
+                self.add_port(port);
+            } else if !is_local_path_like(&host) {
+                self.add_unresolved_host();
                 self.add_port(port);
             }
         }
@@ -438,12 +567,54 @@ impl TargetCollector {
                     self.add_target(raw);
                     self.add_host(&host);
                     self.add_port(port);
+                } else if host_has_dynamic_text(&host) {
+                    self.add_target(raw);
+                    self.add_port(port);
+                } else if !is_local_path_like(&host) {
+                    self.add_unresolved_host();
+                    self.add_port(port);
                 }
             } else if classify_host(authority).is_some() {
                 self.add_target(raw);
                 self.add_host(authority);
+            } else if !authority.is_empty()
+                && !host_has_dynamic_text(authority)
+                && !is_local_path_like(authority)
+            {
+                self.add_unresolved_host();
+            } else if host_has_dynamic_text(authority) {
+                self.add_target(authority);
             }
         }
+    }
+
+    // Transfer tools use `[user@]host:path` / `host::module` syntax rather
+    // than an authority/port split: parse the transfer host boundary before
+    // IPv6 validation so colons in paths/modules are not mistaken for a
+    // malformed multi-colon IPv6 authority.
+    pub(super) fn add_transfer_destination(&mut self, raw: &str, tool: &str) -> bool {
+        let Some((host, daemon_suffix)) = split_transfer_host(raw) else {
+            return false;
+        };
+        let daemon = tool == "rsync" && daemon_suffix;
+        if classify_host(host).is_some() {
+            self.add_target(raw);
+            self.add_host(host);
+            if daemon {
+                self.add_port(873);
+            }
+        } else if host_has_dynamic_text(host) {
+            self.add_target(raw);
+            if daemon {
+                self.add_port(873);
+            }
+        } else {
+            self.add_unresolved_host();
+            if daemon {
+                self.add_port(873);
+            }
+        }
+        true
     }
 }
 
@@ -454,6 +625,13 @@ fn host_has_dynamic_text(value: &str) -> bool {
         || value.contains("}}")
         || value.contains("<(")
         || value.contains(">(")
+}
+
+fn is_local_path_like(value: &str) -> bool {
+    value.starts_with('.')
+        || value.starts_with('/')
+        || value.starts_with('~')
+        || value.contains(['/', '\\'])
 }
 
 fn push_unique_host(values: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {

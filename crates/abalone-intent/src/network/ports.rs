@@ -7,7 +7,10 @@ use super::options::{
     candidate_target_args, canonical_curl_option, docker_value_flags, long_option_takes_value,
     short_option_takes_arg, value_flags_for, walk_curl_short_cluster,
 };
-use super::targets::{has_url_scheme, parse_host_port, parse_url_host_port, split_url_scheme};
+use super::targets::{
+    has_url_scheme, parse_host_port, parse_url_host_port, split_transfer_host, split_url_scheme,
+    TRANSFER_TOOLS,
+};
 
 fn push_unique_string(values: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
     if !seen.contains(&value) {
@@ -1488,6 +1491,12 @@ pub(super) fn extract_ports(
             continue;
         }
         if name == "git" && super::split_scp_remote(arg).is_some() {
+            continue;
+        }
+        if TRANSFER_TOOLS.contains(&name) && split_transfer_host(arg).is_some() {
+            // Transfer remotes are `[user@]host:path` / `host::module`: path
+            // colons are not ports. Daemon port defaults are added during
+            // target collection.
             continue;
         }
         if let Some(value) = arg

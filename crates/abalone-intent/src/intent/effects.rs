@@ -627,22 +627,171 @@ fn unresolved_dev_network_intent(operation: NetworkOperation) -> IntentKind {
     }
 }
 
+// Return the end of a structured dynamic expansion rendered in flattened
+// target text (`$VAR`, `${...}`, `$((...))`, `$(...)`, backticks, `{{...}}`,
+// or process substitution), so literal host validation and path/port splitting
+// do not inspect operators or slashes inside expansion syntax as literal text.
+fn dynamic_expansion_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let first = *bytes.get(start)?;
+    match first {
+        b'$' => {
+            let next = *bytes.get(start + 1)?;
+            if next == b'(' || next == b'{' {
+                let (open, close) = if next == b'(' {
+                    (b'(', b')')
+                } else {
+                    (b'{', b'}')
+                };
+                let mut depth = 0usize;
+                let mut index = start + 1;
+                while index < bytes.len() {
+                    if bytes[index] == open {
+                        depth += 1;
+                    } else if bytes[index] == close {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(index + 1);
+                        }
+                    }
+                    index += 1;
+                }
+                None
+            } else {
+                let mut end = start + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end == start + 1 && end < bytes.len() {
+                    end += 1;
+                }
+                Some(end)
+            }
+        }
+        b'`' => {
+            let mut index = start + 1;
+            while index < bytes.len() {
+                if bytes[index] == b'`' {
+                    return Some(index + 1);
+                }
+                index += 1;
+            }
+            None
+        }
+        b'{' if bytes.get(start + 1) == Some(&b'{') => {
+            let mut depth = 0usize;
+            let mut index = start;
+            while index < bytes.len() {
+                if bytes.get(index) == Some(&b'{') && bytes.get(index + 1) == Some(&b'{') {
+                    depth += 1;
+                    index += 2;
+                } else if bytes.get(index) == Some(&b'}') && bytes.get(index + 1) == Some(&b'}') {
+                    depth = depth.saturating_sub(1);
+                    index += 2;
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            None
+        }
+        b'<' | b'>' if bytes.get(start + 1) == Some(&b'(') => {
+            let mut depth = 0usize;
+            let mut index = start + 1;
+            while index < bytes.len() {
+                if bytes[index] == b'(' {
+                    depth += 1;
+                } else if bytes[index] == b')' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(index + 1);
+                    }
+                }
+                index += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn host_literal_bytes_invalid(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = dynamic_expansion_end(host, index) {
+            index = end;
+            continue;
+        }
+        let byte = bytes[index];
+        if byte.is_ascii_whitespace()
+            || byte.is_ascii_control()
+            || matches!(byte, b'/' | b'?' | b'#' | b'@' | b'\\' | b'\'' | b'"')
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn host_literal_has_bracket(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = dynamic_expansion_end(host, index) {
+            index = end;
+            continue;
+        }
+        if matches!(bytes[index], b'[' | b']') {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn split_dev_network_host_port(rest: &str) -> (&str, Option<u16>) {
+    let bytes = rest.as_bytes();
+    let mut index = 0usize;
+    let mut last_slash = None;
+    while index < bytes.len() {
+        if let Some(end) = dynamic_expansion_end(rest, index) {
+            index = end;
+            continue;
+        }
+        if bytes[index] == b'/' {
+            last_slash = Some(index);
+        }
+        index += 1;
+    }
+    match last_slash {
+        Some(slash) => (&rest[..slash], rest[slash + 1..].parse::<u16>().ok()),
+        None => (rest, None),
+    }
+}
+
 // Validate complete host structure independently of dynamic expansion so
 // dynamic text cannot smuggle paths, schemes, userinfo, quotes, or whitespace
 // into a raw policy-visible target. Brackets are either one balanced pair
 // around a static IPv6 literal (optionally zoned) or one unresolved bracketed
 // dynamic expression; any other bracket shape stays unresolved. Repeated
-// trailing hostname separators are malformed, while a single root dot is a
-// normal DNS root suffix.
+// trailing hostname separators are malformed only for DNS hosts, while a
+// single root dot is a normal DNS root suffix and an IPv6 zone may contain
+// dots (including consecutive dots) as RFC 6874 unreserved characters.
 fn is_valid_dev_network_host(host: &str) -> bool {
-    if host.is_empty()
-        || host.trim() != host
-        || host.bytes().any(|byte| {
-            byte.is_ascii_whitespace()
-                || byte.is_ascii_control()
-                || matches!(byte, b'/' | b'?' | b'#' | b'@' | b'\\' | b'\'' | b'"')
-        })
-        || host.ends_with("..")
+    if host.is_empty() || host.trim() != host || host_literal_bytes_invalid(host) {
+        return false;
+    }
+    if host.ends_with("..")
+        && !matches!(
+            crate::network::classify_host(host),
+            Some((crate::vocab::NetworkTargetKind::IpAddress, _))
+        )
     {
         return false;
     }
@@ -650,7 +799,7 @@ fn is_valid_dev_network_host(host: &str) -> bool {
         let Some(inner) = rest.strip_suffix(']') else {
             return false;
         };
-        if inner.is_empty() || inner.trim() != inner || inner.contains(['[', ']']) {
+        if inner.is_empty() || inner.trim() != inner || host_literal_has_bracket(inner) {
             return false;
         }
         if target_text_is_dynamic(inner) {
@@ -661,7 +810,7 @@ fn is_valid_dev_network_host(host: &str) -> bool {
                 crate::network::classify_host(host),
                 Some((crate::vocab::NetworkTargetKind::IpAddress, _))
             );
-    } else if host.contains(['[', ']']) {
+    } else if host_literal_has_bracket(host) {
         return false;
     }
     true
@@ -678,10 +827,7 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
         .strip_prefix("/dev/tcp/")
         .or_else(|| target.strip_prefix("/dev/udp/"))
         .unwrap_or(target);
-    let (host, port) = rest
-        .rsplit_once('/')
-        .map(|(host, port)| (host, port.parse::<u16>().ok()))
-        .unwrap_or((rest, None));
+    let (host, port) = split_dev_network_host_port(rest);
     if !is_valid_dev_network_host(host) {
         return unresolved_dev_network_intent(operation);
     }

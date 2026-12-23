@@ -1227,6 +1227,9 @@ pub(crate) fn analyze_network(
                 }
                 continue;
             }
+            if TRANSFER_TOOLS.contains(&name) && collector.add_transfer_destination(arg, name) {
+                continue;
+            }
             if has_userinfo_prefix(arg) {
                 collector.add_user_host(arg);
                 if URL_TOOLS.contains(&name) {
@@ -1292,20 +1295,17 @@ pub(crate) fn analyze_network(
                 let arg = arg.as_str();
                 if arg.starts_with('/')
                     || arg.starts_with('.')
-                    || arg == "-"
+                    || arg.starts_with('-')
                     || has_url_scheme(arg)
                     || has_userinfo_prefix(arg)
                     || parse_ip_literal(arg).is_some()
                 {
                     continue;
                 }
-                if arg.parse::<u16>().is_ok() {
+                if arg.parse::<u16>().is_ok() || parse_host_port(arg).1.is_some() {
                     continue;
                 }
-                if let Some((_, value)) = classify_host(arg) {
-                    collector.add_target(arg);
-                    collector.add_host(&value);
-                }
+                collector.add_bare_host(arg);
             }
         }
         if URL_TOOLS.contains(&name) {
@@ -1346,26 +1346,8 @@ pub(crate) fn analyze_network(
                             collector.add_port(port);
                         }
                     }
-                }
-            }
-        }
-        if TRANSFER_TOOLS.contains(&name) {
-            for (arg, _) in &candidate_entries {
-                let arg = arg.as_str();
-                if has_url_scheme(arg)
-                    || has_userinfo_prefix(arg)
-                    || parse_ip_literal(arg).is_some()
-                {
-                    continue;
-                }
-                if let Some((host, port)) = arg.split_once(':') {
-                    if let Some((_, value)) = classify_host(host) {
-                        collector.add_target(arg);
-                        collector.add_host(&value);
-                        if let Ok(port) = port.parse::<u16>() {
-                            collector.add_port(port);
-                        }
-                    }
+                } else {
+                    collector.add_bare_host(arg);
                 }
             }
         }

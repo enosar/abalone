@@ -18,6 +18,11 @@ const TRAP_EVIDENCE_MAX_BYTES: usize = 1024 * 1024;
 
 const TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON: &str =
     "trap redirect evidence exceeded the bounded synthesis budget";
+// Arithmetic-loop header variable evidence is bounded once per loop and
+// attached to the first body intent at the loop's lowering depth; later body
+// intents receive only the constant-size `has_variable` presence flag.
+const ARITHMETIC_LOOP_EVIDENCE_OVERFLOW_REASON: &str =
+    "arithmetic loop variable evidence exceeded the bounded synthesis budget";
 // Redirect records charge two copies of the target (record plus derived
 // effects/contexts), so the largest retainable target is half the byte cap.
 const REDIRECT_TARGET_MAX_BYTES: usize = TRAP_EVIDENCE_MAX_BYTES / 2;
@@ -764,24 +769,63 @@ impl LowerCtx {
                 self.has_conditionals = true;
                 let mut loop_variables = Vec::new();
                 let mut loop_variables_seen = HashSet::new();
+                let mut loop_variable_limits = RedirectEvidenceLimits::new();
+                let mut header_has_variable = false;
                 for expr in [init, cond, step] {
                     for name in abalone_syntax::ir::arithmetic_expression_variables(expr) {
-                        if loop_variables_seen.insert(name.clone()) {
-                            loop_variables.push(name);
+                        header_has_variable = true;
+                        if loop_variables_seen.contains(name.as_str()) {
+                            continue;
                         }
+                        // Charge two copies per retained name: the collected
+                        // header evidence and the copy attached to its carrier
+                        // intent. Failed charges keep the presence flag and
+                        // fail closed below.
+                        let Some(copy_bytes) = loop_variable_limits.reserve_local(name.len())
+                        else {
+                            continue;
+                        };
+                        loop_variable_limits.commit_local(copy_bytes);
+                        loop_variables_seen.insert(name.clone());
+                        loop_variables.push(name);
                     }
                 }
                 let body_start = self.intents.len();
                 self.lower_program(body, true, in_sub, in_bg, in_pipeline);
-                if !loop_variables.is_empty() {
+                if header_has_variable {
+                    let body_end = self.intents.len();
                     let depth = self.substitution_depth;
-                    for index in body_start..self.intents.len() {
+                    let mut overflow = loop_variable_limits.overflow;
+                    if !loop_variables.is_empty()
+                        && !crate::budget::try_consume_synthesis_budget(loop_variable_limits.bytes)
+                    {
+                        overflow = true;
+                        loop_variables.clear();
+                    }
+                    let carrier = self.first_intent_at_depth(body_start, body_end, depth);
+                    if let Some(carrier) = carrier {
+                        let intent = &mut self.intents[carrier];
+                        merge_unique_strings(&mut intent.variables_used, &loop_variables);
+                        intent.has_variable = true;
+                        if overflow
+                            && !intent.effects.iter().any(|effect| {
+                                matches!(
+                                    effect,
+                                    Effect::Unknown { reason }
+                                        if reason == ARITHMETIC_LOOP_EVIDENCE_OVERFLOW_REASON
+                                )
+                            })
+                        {
+                            intent.effects.push(Effect::Unknown {
+                                reason: ARITHMETIC_LOOP_EVIDENCE_OVERFLOW_REASON.to_string(),
+                            });
+                        }
+                    }
+                    for index in body_start..body_end {
                         if self.intent_substitution_depths[index] != depth {
                             continue;
                         }
-                        let intent = &mut self.intents[index];
-                        merge_unique_strings(&mut intent.variables_used, &loop_variables);
-                        intent.has_variable = true;
+                        self.intents[index].has_variable = true;
                     }
                 }
             }
