@@ -210,6 +210,70 @@ pub struct DynamicExpression {
     pub quoted: bool,
 }
 
+/// Collect unbraced parameter-expansion variable names from an arithmetic
+/// expression string accepted by the parser (`$NAME`, `$1`, and special
+/// parameters such as `$?`/`$#`). Dynamic braced expansions and command
+/// substitutions are rejected by the parser before reaching this helper.
+#[must_use]
+pub fn arithmetic_expression_variables(expr: &str) -> Vec<String> {
+    let bytes = expr.as_bytes();
+    let mut variables = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+        let next = bytes.get(index + 1).copied();
+        match next {
+            Some(byte) if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = index + 1;
+                let mut end = start + 1;
+                while let Some(&byte) = bytes.get(end) {
+                    if byte.is_ascii_alphanumeric() || byte == b'_' {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                variables.push(expr[start..end].to_string());
+                index = end;
+            }
+            Some(byte)
+                if matches!(
+                    byte,
+                    b'?' | b'#' | b'@' | b'*' | b'$' | b'!' | b'-' | b'0'..=b'9'
+                ) =>
+            {
+                variables.push((byte as char).to_string());
+                index += 2;
+            }
+            _ => index += 1,
+        }
+    }
+    variables
+}
+
+fn push_arithmetic_dynamic(expr: &str, role: &str, quoted: bool, out: &mut Vec<DynamicExpression>) {
+    out.push(DynamicExpression {
+        kind: DynamicKind::ArithmeticExpansion {
+            expr: expr.to_string(),
+        },
+        role: role.to_string(),
+        quoted,
+    });
+    for name in arithmetic_expression_variables(expr) {
+        out.push(DynamicExpression {
+            kind: DynamicKind::VariableExpansion {
+                name,
+                has_modifier: false,
+            },
+            role: role.to_string(),
+            quoted,
+        });
+    }
+}
+
 /// Top-level IR representation of a parsed shell script or command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrProgram {
@@ -967,11 +1031,7 @@ impl IrWordPart {
                 }
             }
             IrWordPart::Arithmetic(expr) => {
-                out.push(DynamicExpression {
-                    kind: DynamicKind::ArithmeticExpansion { expr: expr.clone() },
-                    role: role.to_string(),
-                    quoted,
-                });
+                push_arithmetic_dynamic(expr, role, quoted, out);
             }
             IrWordPart::CommandSub(prog) => {
                 out.push(DynamicExpression {
@@ -1045,11 +1105,7 @@ impl IrStatement {
                     ("arith_for_step", step),
                 ] {
                     if !expr.trim().is_empty() {
-                        out.push(DynamicExpression {
-                            kind: DynamicKind::ArithmeticExpansion { expr: expr.clone() },
-                            role: role.to_string(),
-                            quoted: false,
-                        });
+                        push_arithmetic_dynamic(expr, role, false, out);
                     }
                 }
                 for s in &body.statements {
@@ -1100,11 +1156,9 @@ impl IrStatement {
                     redir.target.collect_dynamic("trap_redirect", out);
                 }
             }
-            IrStatement::Arithmetic(expr) => out.push(DynamicExpression {
-                kind: DynamicKind::ArithmeticExpansion { expr: expr.clone() },
-                role: "arithmetic_cmd".to_string(),
-                quoted: false,
-            }),
+            IrStatement::Arithmetic(expr) => {
+                push_arithmetic_dynamic(expr, "arithmetic_cmd", false, out);
+            }
             IrStatement::ExtendedTest(words) => {
                 for w in words {
                     w.collect_dynamic("extended_test", out);

@@ -50,6 +50,14 @@ pub(super) fn collect_part_effects(
                 }
             }
         }
+        IrWordPart::Arithmetic(expr) => {
+            for name in abalone_syntax::ir::arithmetic_expression_variables(expr) {
+                if !vars_seen.contains(&name) {
+                    vars_seen.insert(name.clone());
+                    vars.push(name);
+                }
+            }
+        }
         IrWordPart::CommandSub(_) | IrWordPart::ProcessSub { .. } => {
             *has_sub = true;
         }
@@ -58,10 +66,7 @@ pub(super) fn collect_part_effects(
                 collect_part_effects(p, vars, vars_seen, has_sub);
             }
         }
-        IrWordPart::Literal(_)
-        | IrWordPart::SingleQuoted(_)
-        | IrWordPart::AnsiCQuoted(_)
-        | IrWordPart::Arithmetic(_) => {}
+        IrWordPart::Literal(_) | IrWordPart::SingleQuoted(_) | IrWordPart::AnsiCQuoted(_) => {}
     }
 }
 

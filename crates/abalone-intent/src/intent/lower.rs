@@ -196,19 +196,16 @@ impl RedirectGroup {
     fn collect_part_effects(&mut self, part: &IrWordPart) {
         match part {
             IrWordPart::Variable(variable) => {
-                self.has_variable = true;
-                if !self.variables_seen.contains(variable.name.as_str()) {
-                    if self.variable_limits.charge(variable.name.len()) {
-                        self.variables_seen.insert(variable.name.clone());
-                        self.variables_used.push(variable.name.clone());
-                    } else {
-                        self.overflow = true;
-                    }
-                }
+                self.record_variable_name(&variable.name);
                 if let Some(modifier) = &variable.modifier {
                     for inner in modifier.parts() {
                         self.collect_part_effects(inner);
                     }
+                }
+            }
+            IrWordPart::Arithmetic(expr) => {
+                for name in abalone_syntax::ir::arithmetic_expression_variables(expr) {
+                    self.record_variable_name(&name);
                 }
             }
             IrWordPart::CommandSub(_) | IrWordPart::ProcessSub { .. } => {
@@ -219,10 +216,19 @@ impl RedirectGroup {
                     self.collect_part_effects(inner);
                 }
             }
-            IrWordPart::Literal(_)
-            | IrWordPart::SingleQuoted(_)
-            | IrWordPart::AnsiCQuoted(_)
-            | IrWordPart::Arithmetic(_) => {}
+            IrWordPart::Literal(_) | IrWordPart::SingleQuoted(_) | IrWordPart::AnsiCQuoted(_) => {}
+        }
+    }
+
+    fn record_variable_name(&mut self, name: &str) {
+        self.has_variable = true;
+        if !self.variables_seen.contains(name) {
+            if self.variable_limits.charge(name.len()) {
+                self.variables_seen.insert(name.to_string());
+                self.variables_used.push(name.to_string());
+            } else {
+                self.overflow = true;
+            }
         }
     }
 
@@ -429,33 +435,42 @@ impl TrapEvidenceLimits {
     }
 }
 
-fn collect_trap_word_evidence<'a>(
-    word: &'a IrWord,
+fn collect_trap_word_evidence(
+    word: &IrWord,
     evidence: &mut TrapEnvEvidence,
     limits: &mut TrapEvidenceLimits,
-    vars_seen: &mut HashSet<&'a str>,
+    vars_seen: &mut HashSet<String>,
 ) {
     for part in &word.parts {
         collect_trap_part_evidence(part, evidence, limits, vars_seen);
     }
 }
 
-fn collect_trap_part_evidence<'a>(
-    part: &'a IrWordPart,
+fn collect_trap_part_evidence(
+    part: &IrWordPart,
     evidence: &mut TrapEnvEvidence,
     limits: &mut TrapEvidenceLimits,
-    vars_seen: &mut HashSet<&'a str>,
+    vars_seen: &mut HashSet<String>,
 ) {
     match part {
         IrWordPart::Variable(variable) => {
             evidence.has_variable = true;
             if !vars_seen.contains(variable.name.as_str()) && limits.charge(variable.name.len()) {
-                vars_seen.insert(variable.name.as_str());
+                vars_seen.insert(variable.name.clone());
                 evidence.variables_used.push(variable.name.clone());
             }
             if let Some(modifier) = &variable.modifier {
                 for inner in modifier.parts() {
                     collect_trap_part_evidence(inner, evidence, limits, vars_seen);
+                }
+            }
+        }
+        IrWordPart::Arithmetic(expr) => {
+            for name in abalone_syntax::ir::arithmetic_expression_variables(expr) {
+                evidence.has_variable = true;
+                if !vars_seen.contains(&name) && limits.charge(name.len()) {
+                    vars_seen.insert(name.clone());
+                    evidence.variables_used.push(name);
                 }
             }
         }
@@ -467,10 +482,7 @@ fn collect_trap_part_evidence<'a>(
                 collect_trap_part_evidence(inner, evidence, limits, vars_seen);
             }
         }
-        IrWordPart::Literal(_)
-        | IrWordPart::SingleQuoted(_)
-        | IrWordPart::AnsiCQuoted(_)
-        | IrWordPart::Arithmetic(_) => {}
+        IrWordPart::Literal(_) | IrWordPart::SingleQuoted(_) | IrWordPart::AnsiCQuoted(_) => {}
     }
 }
 
@@ -503,7 +515,7 @@ fn merge_unique_strings(target: &mut Vec<String>, additions: &[String]) {
 fn redirect_metadata_exceeds_local_limits(redirects: &[IrRedirect]) -> bool {
     let mut target_limits = RedirectEvidenceLimits::new();
     let mut variable_limits = RedirectEvidenceLimits::new();
-    let mut variables_seen: HashSet<&str> = HashSet::new();
+    let mut variables_seen: HashSet<String> = HashSet::new();
     for redirect in redirects {
         let target_len = display_text_len(&redirect.target);
         if target_len > REDIRECT_TARGET_MAX_BYTES {
@@ -526,9 +538,9 @@ fn redirect_metadata_exceeds_local_limits(redirects: &[IrRedirect]) -> bool {
 
 // Traverse a redirect word the same way `collect_word_effects` does, charging
 // deduplicated variable names against only the local variable limits.
-fn word_variables_exceed_local_limits<'a>(
-    word: &'a IrWord,
-    variables_seen: &mut HashSet<&'a str>,
+fn word_variables_exceed_local_limits(
+    word: &IrWord,
+    variables_seen: &mut HashSet<String>,
     limits: &mut RedirectEvidenceLimits,
 ) -> bool {
     word.parts
@@ -536,9 +548,9 @@ fn word_variables_exceed_local_limits<'a>(
         .any(|part| part_variables_exceed_local_limits(part, variables_seen, limits))
 }
 
-fn part_variables_exceed_local_limits<'a>(
-    part: &'a IrWordPart,
-    variables_seen: &mut HashSet<&'a str>,
+fn part_variables_exceed_local_limits(
+    part: &IrWordPart,
+    variables_seen: &mut HashSet<String>,
     limits: &mut RedirectEvidenceLimits,
 ) -> bool {
     match part {
@@ -549,7 +561,7 @@ fn part_variables_exceed_local_limits<'a>(
                     return true;
                 };
                 limits.commit_local(copy_bytes);
-                variables_seen.insert(name);
+                variables_seen.insert(variable.name.clone());
             }
             variable.modifier.as_ref().is_some_and(|modifier| {
                 modifier
@@ -558,13 +570,24 @@ fn part_variables_exceed_local_limits<'a>(
                     .any(|inner| part_variables_exceed_local_limits(inner, variables_seen, limits))
             })
         }
+        IrWordPart::Arithmetic(expr) => {
+            for name in abalone_syntax::ir::arithmetic_expression_variables(expr) {
+                if !variables_seen.contains(&name) {
+                    let Some(copy_bytes) = limits.reserve_local(name.len()) else {
+                        return true;
+                    };
+                    limits.commit_local(copy_bytes);
+                    variables_seen.insert(name);
+                }
+            }
+            false
+        }
         IrWordPart::DoubleQuoted(parts) => parts
             .iter()
             .any(|inner| part_variables_exceed_local_limits(inner, variables_seen, limits)),
         IrWordPart::Literal(_)
         | IrWordPart::SingleQuoted(_)
         | IrWordPart::AnsiCQuoted(_)
-        | IrWordPart::Arithmetic(_)
         | IrWordPart::CommandSub(_)
         | IrWordPart::ProcessSub { .. } => false,
     }
@@ -732,9 +755,35 @@ impl LowerCtx {
                 }
                 self.lower_program(&ir_for.body, true, in_sub, in_bg, in_pipeline);
             }
-            IrStatement::ArithmeticFor { body, .. } => {
+            IrStatement::ArithmeticFor {
+                init,
+                cond,
+                step,
+                body,
+            } => {
                 self.has_conditionals = true;
+                let mut loop_variables = Vec::new();
+                let mut loop_variables_seen = HashSet::new();
+                for expr in [init, cond, step] {
+                    for name in abalone_syntax::ir::arithmetic_expression_variables(expr) {
+                        if loop_variables_seen.insert(name.clone()) {
+                            loop_variables.push(name);
+                        }
+                    }
+                }
+                let body_start = self.intents.len();
                 self.lower_program(body, true, in_sub, in_bg, in_pipeline);
+                if !loop_variables.is_empty() {
+                    let depth = self.substitution_depth;
+                    for index in body_start..self.intents.len() {
+                        if self.intent_substitution_depths[index] != depth {
+                            continue;
+                        }
+                        let intent = &mut self.intents[index];
+                        merge_unique_strings(&mut intent.variables_used, &loop_variables);
+                        intent.has_variable = true;
+                    }
+                }
             }
             IrStatement::While(lp) | IrStatement::Until(lp) => {
                 self.has_conditionals = true;
@@ -1469,7 +1518,7 @@ impl LowerCtx {
         let mut key_limits = TrapEvidenceLimits::new();
         let mut var_limits = TrapEvidenceLimits::new();
         let mut keys_seen: HashSet<&str> = HashSet::new();
-        let mut vars_seen: HashSet<&str> = HashSet::new();
+        let mut vars_seen: HashSet<String> = HashSet::new();
         for assignment in env_assignments {
             if !keys_seen.contains(assignment.key.as_str())
                 && key_limits.charge(assignment.key.len())

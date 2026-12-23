@@ -648,9 +648,19 @@ impl SyntaxFeatures {
                 }
                 self.visit_program(&ir_for.body);
             }
-            IrStatement::ArithmeticFor { body, .. } => {
+            IrStatement::ArithmeticFor {
+                init,
+                cond,
+                step,
+                body,
+            } => {
                 self.has_loop = true;
                 self.has_arithmetic = true;
+                if [init, cond, step].iter().any(|expr| {
+                    !abalone_syntax::ir::arithmetic_expression_variables(expr).is_empty()
+                }) {
+                    self.has_variable = true;
+                }
                 self.visit_program(body);
             }
             IrStatement::Repeat(rep) => {
@@ -706,8 +716,11 @@ impl SyntaxFeatures {
                     self.visit_word(&r.target);
                 }
             }
-            IrStatement::Arithmetic(_) => {
+            IrStatement::Arithmetic(expr) => {
                 self.has_arithmetic = true;
+                if !abalone_syntax::ir::arithmetic_expression_variables(expr).is_empty() {
+                    self.has_variable = true;
+                }
             }
             IrStatement::ExtendedTest(words) => {
                 self.has_extended_test = true;
@@ -805,8 +818,11 @@ impl SyntaxFeatures {
                     }
                 }
             }
-            IrWordPart::Arithmetic(_) => {
+            IrWordPart::Arithmetic(expr) => {
                 self.has_arithmetic = true;
+                if !abalone_syntax::ir::arithmetic_expression_variables(expr).is_empty() {
+                    self.has_variable = true;
+                }
             }
             IrWordPart::CommandSub(program) => {
                 self.has_command_sub = true;

@@ -10378,3 +10378,633 @@ fn dev_network_hosts_validate_complete_ip_and_ipv6_only_zones() {
         );
     }
 }
+
+#[test]
+fn ipv6_zone_targets_preserve_ip_and_reject_malformed_zones() {
+    for (script, expected_target, expected_ip, expected_port) in [
+        (
+            "ssh demo@fe80::1%lan~0",
+            "demo@fe80::1%lan~0",
+            "fe80::1",
+            22,
+        ),
+        (
+            "ssh demo@fe80::1%eth-0",
+            "demo@fe80::1%eth-0",
+            "fe80::1",
+            22,
+        ),
+        (
+            "ssh demo@fe80::1%eth_0",
+            "demo@fe80::1%eth_0",
+            "fe80::1",
+            22,
+        ),
+        (
+            "ssh demo@fe80::1%eth.0",
+            "demo@fe80::1%eth.0",
+            "fe80::1",
+            22,
+        ),
+        (
+            "ssh demo@fe80::1%eth%30",
+            "demo@fe80::1%eth%30",
+            "fe80::1",
+            22,
+        ),
+        (
+            "ssh demo@fe80::1%lan~0%20",
+            "demo@fe80::1%lan~0%20",
+            "fe80::1",
+            22,
+        ),
+        (
+            "ssh demo@[fe80::1%lan~0]",
+            "demo@[fe80::1%lan~0]",
+            "fe80::1",
+            22,
+        ),
+        ("ssh demo@fe80::1", "demo@fe80::1", "fe80::1", 22),
+        ("ssh demo@[fe80::1]", "demo@[fe80::1]", "fe80::1", 22),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("valid IPv6 destination must parse: {script}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap_or_else(|| panic!("network intent missing: {script}"));
+        assert_eq!(
+            intent.network_domains(),
+            Vec::<String>::new(),
+            "valid IPv6 zone must not publish a DNS domain: {script}"
+        );
+        assert_eq!(
+            intent.network_ip_addresses(),
+            vec![expected_ip.to_string()],
+            "{script}"
+        );
+        assert!(
+            intent
+                .network_targets()
+                .contains(&expected_target.to_string()),
+            "{script}: {:?}",
+            intent.network_targets()
+        );
+        assert!(intent.affected_ports().contains(&expected_port), "{script}");
+        assert!(
+            !intent.has_unknown(),
+            "valid IPv6 destination must not fail closed: {script}: {:?}",
+            intent.effects
+        );
+    }
+
+    for (script, forbidden) in [
+        ("ssh 'demo@fe80::1%lan~0%zz'", "fe80"),
+        ("ssh demo@fe80::1%", "fe80"),
+        ("ssh demo@fe80::1%eth0%extra", "fe80"),
+        ("ssh 'demo@fe80::1%eth 0'", "fe80"),
+        ("ssh 'demo@[fe80::1%eth 0]'", "fe80"),
+        ("ssh demo@192.0.2.1%eth0", "192.0.2.1"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("malformed IPv6 destination must parse: {script}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap_or_else(|| panic!("network intent missing: {script}"));
+        assert_eq!(
+            intent.network_domains(),
+            vec!["unknown.invalid".to_string()],
+            "malformed IPv6 destination must stay unresolved: {script}"
+        );
+        assert!(
+            intent.network_ip_addresses().is_empty(),
+            "malformed IPv6 destination must not publish an IP prefix: {script}"
+        );
+        assert_eq!(
+            intent.network_targets(),
+            vec!["https://unknown.invalid/unresolved".to_string()],
+            "{script}"
+        );
+        assert!(intent.has_unknown(), "{script}");
+        assert!(
+            intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason }
+                    if reason.len() < 1024 && reason.contains("unresolved network target")
+            )),
+            "{script}: {:?}",
+            intent.effects
+        );
+        let actions = intent.describe_actions().join(" ");
+        assert!(
+            !actions.contains(forbidden),
+            "malformed destination must not leak prefix into actions: {script}: {actions}"
+        );
+    }
+}
+
+#[test]
+fn dev_network_malformed_dynamic_hosts_stay_unresolved_and_redacted() {
+    for (script, raw_target) in [
+        (
+            r#"echo hi >"/dev/tcp/https://demo:PLACEHOLDER@$HOST/443""#,
+            "/dev/tcp/https://demo:PLACEHOLDER@$HOST/443",
+        ),
+        (
+            r#"echo hi >"/dev/tcp/demo:PLACEHOLDER@$HOST/443""#,
+            "/dev/tcp/demo:PLACEHOLDER@$HOST/443",
+        ),
+        (
+            r#"echo hi >"/dev/tcp/https:/demo:PLACEHOLDER@$HOST/443""#,
+            "/dev/tcp/https:/demo:PLACEHOLDER@$HOST/443",
+        ),
+        (
+            r#"echo hi >"/dev/tcp/$USER:PLACEHOLDER@$HOST/443""#,
+            "/dev/tcp/$USER:PLACEHOLDER@$HOST/443",
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("malformed dynamic host must parse: {script}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap_or_else(|| panic!("network intent missing: {script}"));
+        assert_eq!(
+            intent.network_domains(),
+            vec!["unknown.invalid".to_string()],
+            "{script}"
+        );
+        assert!(intent.network_ip_addresses().is_empty(), "{script}");
+        assert_eq!(
+            intent.network_targets(),
+            vec!["https://unknown.invalid/unresolved".to_string()],
+            "{script}"
+        );
+        assert!(intent.has_unknown(), "{script}");
+        assert!(
+            intent
+                .redirects
+                .iter()
+                .any(|redirect| redirect.target == raw_target),
+            "structured raw redirect target must stay intact: {script}: {:?}",
+            intent.redirects
+        );
+        let actions = intent.describe_actions().join(" ");
+        assert!(
+            !actions.contains("PLACEHOLDER"),
+            "embedded URL userinfo must not leak into actions: {script}: {actions}"
+        );
+    }
+
+    // Normal dynamic hosts keep their raw target, known port, no fabricated
+    // domain, and bounded Unknown evidence.
+    let program = parse_script("echo hi >/dev/tcp/$HOST/443", ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_network_effect())
+        .unwrap();
+    assert!(intent.network_domains().is_empty());
+    assert!(intent.network_ip_addresses().is_empty());
+    assert_eq!(
+        intent.network_targets(),
+        vec!["/dev/tcp/$HOST/443".to_string()]
+    );
+    assert_eq!(intent.affected_ports(), vec![443]);
+    assert!(intent.has_unknown());
+
+    // Valid static aliases remain resolved without Unknown.
+    let program = parse_script("echo hi >/dev/tcp/db_service/443", ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_network_effect())
+        .unwrap();
+    assert_eq!(intent.network_domains(), vec!["db_service".to_string()]);
+    assert_eq!(
+        intent.network_targets(),
+        vec!["/dev/tcp/db_service/443".to_string()]
+    );
+    assert_eq!(intent.affected_ports(), vec![443]);
+    assert!(!intent.has_unknown());
+}
+
+#[test]
+fn dev_network_rejects_repeated_trailing_host_separators() {
+    for script in [
+        "echo hi >/dev/tcp/db_service../443",
+        "echo hi >/dev/tcp/db_service.../443",
+        "echo hi >/dev/tcp/example.org../443",
+        "echo hi >/dev/udp/DB_Service.Internal../53",
+        "echo hi >/dev/tcp/$HOST../443",
+        "ssh demo@example.org..",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("malformed trailing dots must parse: {script}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap_or_else(|| panic!("network intent missing: {script}"));
+        assert_eq!(
+            intent.network_domains(),
+            vec!["unknown.invalid".to_string()],
+            "{script}"
+        );
+        assert!(
+            intent.network_ip_addresses().is_empty(),
+            "{script}: {:?}",
+            intent.network_ip_addresses()
+        );
+        assert_eq!(
+            intent.network_targets(),
+            vec!["https://unknown.invalid/unresolved".to_string()],
+            "{script}"
+        );
+        assert!(intent.has_unknown(), "{script}");
+        assert!(
+            intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason }
+                    if reason.len() < 1024 && reason.contains("unresolved network target")
+            )),
+            "{script}: {:?}",
+            intent.effects
+        );
+    }
+
+    for (script, expected_target, expected_domain, expected_port) in [
+        (
+            "echo hi >/dev/tcp/db_service./443",
+            "/dev/tcp/db_service./443",
+            "db_service",
+            443,
+        ),
+        (
+            "echo hi >/dev/tcp/DB_Service.Internal./5432",
+            "/dev/tcp/DB_Service.Internal./5432",
+            "db_service.internal",
+            5432,
+        ),
+        (
+            "echo hi >/dev/tcp/example.org./443",
+            "/dev/tcp/example.org./443",
+            "example.org",
+            443,
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert_eq!(
+            intent.network_domains(),
+            vec![expected_domain.to_string()],
+            "{script}"
+        );
+        assert_eq!(
+            intent.network_targets(),
+            vec![expected_target.to_string()],
+            "{script}"
+        );
+        assert_eq!(intent.affected_ports(), vec![expected_port], "{script}");
+        assert!(!intent.has_unknown(), "{script}: {:?}", intent.effects);
+    }
+
+    let program = parse_script("ssh demo@example.org.", ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_network_effect())
+        .unwrap();
+    assert_eq!(intent.network_domains(), vec!["example.org".to_string()]);
+    assert!(!intent.has_unknown());
+}
+
+#[test]
+fn dev_network_bracketed_dynamic_hosts_preserve_target_and_port() {
+    for (script, expect_send, raw_target, fragment, expected_port) in [
+        (
+            r#"echo hi >"/dev/tcp/[$ADDR]/443""#,
+            true,
+            "/dev/tcp/[$ADDR]/443",
+            "$ADDR",
+            443,
+        ),
+        (
+            "cat </dev/udp/[$ADDR]/53",
+            false,
+            "/dev/udp/[$ADDR]/53",
+            "$ADDR",
+            53,
+        ),
+        (
+            r#"echo hi >"/dev/tcp/[fe80::$ADDR]/443""#,
+            true,
+            "/dev/tcp/[fe80::$ADDR]/443",
+            "$ADDR",
+            443,
+        ),
+        (
+            r#"echo hi >"/dev/tcp/[${ADDR}]/443""#,
+            true,
+            "/dev/tcp/[$ADDR]/443",
+            "$ADDR",
+            443,
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("bracketed dynamic host must parse: {script}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap_or_else(|| panic!("network intent missing: {script}"));
+        assert_eq!(intent.has_network_send(), expect_send, "{script}");
+        assert_eq!(intent.has_network_receive(), !expect_send, "{script}");
+        assert!(
+            intent.network_domains().is_empty(),
+            "bracketed dynamic host must not fabricate a domain: {script}: {:?}",
+            intent.network_domains()
+        );
+        assert!(intent.network_ip_addresses().is_empty(), "{script}");
+        assert_eq!(
+            intent.network_targets(),
+            vec![raw_target.to_string()],
+            "{script}"
+        );
+        assert_eq!(intent.affected_ports(), vec![expected_port], "{script}");
+        assert!(intent.has_unknown(), "{script}");
+        assert!(
+            intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason }
+                    if reason.len() < 1024 && reason.contains("unresolved network target")
+            )),
+            "{script}: {:?}",
+            intent.effects
+        );
+        assert!(
+            intent
+                .redirects
+                .iter()
+                .any(|redirect| redirect.target == raw_target),
+            "{script}: {:?}",
+            intent.redirects
+        );
+        let actions = intent.describe_actions().join(" ");
+        assert!(actions.contains(fragment), "{script}: {actions}");
+        assert!(!actions.contains("unknown.invalid"), "{script}: {actions}");
+    }
+
+    // Valid static bracketed IPv6 literals remain resolved with no Unknown.
+    for (script, expected_target, expected_ip, expected_port) in [
+        (
+            "echo hi >/dev/tcp/[2001:db8::1]/443",
+            "/dev/tcp/[2001:db8::1]/443",
+            "2001:db8::1",
+            443,
+        ),
+        (
+            "echo hi >/dev/tcp/[fe80::1%lan~0]/443",
+            "/dev/tcp/[fe80::1%lan~0]/443",
+            "fe80::1",
+            443,
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert!(intent.network_domains().is_empty(), "{script}");
+        assert_eq!(
+            intent.network_ip_addresses(),
+            vec![expected_ip.to_string()],
+            "{script}"
+        );
+        assert_eq!(
+            intent.network_targets(),
+            vec![expected_target.to_string()],
+            "{script}"
+        );
+        assert_eq!(intent.affected_ports(), vec![expected_port], "{script}");
+        assert!(!intent.has_unknown(), "{script}: {:?}", intent.effects);
+    }
+
+    // Malformed static bracketed hosts stay unresolved.
+    for script in [
+        "echo hi >/dev/tcp/[db_service]/443",
+        "echo hi >/dev/tcp/[fe80::1/443",
+        "echo hi >/dev/tcp/[[fe80::1]]/443",
+        "echo hi >/dev/tcp/[fe80::1]extra/443",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert_eq!(
+            intent.network_domains(),
+            vec!["unknown.invalid".to_string()],
+            "{script}"
+        );
+        assert_eq!(
+            intent.network_targets(),
+            vec!["https://unknown.invalid/unresolved".to_string()],
+            "{script}"
+        );
+        assert!(intent.has_unknown(), "{script}");
+    }
+}
+
+#[test]
+fn cedar_exposes_arithmetic_for_and_arithmetic_variable_expansions() {
+    let script = "for ((i=0; i<$LIMIT; i++)); do :; done";
+    for dialect in [
+        ShellDialect::Bash,
+        ShellDialect::Zsh,
+        ShellDialect::Ksh,
+        ShellDialect::Mksh,
+    ] {
+        let program = parse_script(script, dialect)
+            .unwrap_or_else(|err| panic!("arithmetic for must parse in {dialect}: {err}"));
+        let dynamic = program.collect_dynamic_expressions();
+        for role in ["arith_for_init", "arith_for_cond", "arith_for_step"] {
+            assert!(
+                dynamic.iter().any(|expr| {
+                    expr.role == role
+                        && matches!(expr.kind, DynamicKind::ArithmeticExpansion { .. })
+                }),
+                "{dialect}: missing arithmetic clause role {role}: {dynamic:?}"
+            );
+        }
+        assert!(
+            dynamic.iter().any(|expr| {
+                expr.role == "arith_for_cond"
+                    && matches!(
+                        &expr.kind,
+                        DynamicKind::VariableExpansion { name, .. } if name == "LIMIT"
+                    )
+            }),
+            "{dialect}: missing condition variable expansion: {dynamic:?}"
+        );
+        let lowered = lower_to_intent(&program, dialect);
+        let colon = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":")
+            .unwrap_or_else(|| panic!("{dialect}: loop body intent missing"));
+        assert!(colon.has_variable, "{dialect}: {colon:?}");
+        assert!(
+            colon.variables_used.iter().any(|name| name == "LIMIT"),
+            "{dialect}: {colon:?}"
+        );
+    }
+
+    let syntax_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"syntax", resource) when {
+            context.has_variable
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(syntax_policy)).unwrap();
+    let denied = engine
+        .check(script, ShellDialect::Bash)
+        .unwrap_or_else(|err| panic!("arithmetic-for Cedar check failed: {err}"));
+    assert!(!denied.allowed, "{:?}", denied.violations);
+    assert!(
+        denied
+            .violations
+            .iter()
+            .any(|violation| violation.rule == "cedar_syntax_deny"),
+        "{:?}",
+        denied.violations
+    );
+
+    let execute_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_variable && context.variables.contains("LIMIT")
+        };
+    "#;
+    let execute_engine = Abalone::new(ValidationSpec::from_policy(execute_policy)).unwrap();
+    let denied = execute_engine.check(script, ShellDialect::Bash).unwrap();
+    assert!(!denied.allowed, "{:?}", denied.violations);
+    assert!(denied
+        .violations
+        .iter()
+        .any(|violation| violation.rule == "cedar_deny"));
+
+    // Static clauses remain valid without fabricating variable evidence.
+    let static_script = "for ((i=0; i<3; i++)); do :; done";
+    let program = parse_script(static_script, ShellDialect::Bash).unwrap();
+    assert!(program
+        .collect_dynamic_expressions()
+        .iter()
+        .all(|expr| { !matches!(expr.kind, DynamicKind::VariableExpansion { .. }) }));
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let colon = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":")
+        .unwrap();
+    assert!(!colon.has_variable);
+    assert!(colon.variables_used.is_empty());
+    let syntax_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        forbid(principal, action == Abalone::Action::"syntax", resource) when {
+            context.has_variable
+        };
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(syntax_policy)).unwrap();
+    let allowed = engine.check(static_script, ShellDialect::Bash).unwrap();
+    assert!(allowed.allowed, "{:?}", allowed.violations);
+
+    // Variables in other arithmetic forms are visible too, while static
+    // arithmetic does not claim variable evidence.
+    let program =
+        parse_script("for ((i=0; i<3; i+=$STEP)); do :; done", ShellDialect::Bash).unwrap();
+    assert!(program.collect_dynamic_expressions().iter().any(|expr| {
+        expr.role == "arith_for_step"
+            && matches!(
+                &expr.kind,
+                DynamicKind::VariableExpansion { name, .. } if name == "STEP"
+            )
+    }));
+
+    for (arithmetic_script, role, expected_name) in [
+        ("(( $LIMIT + 1 )); echo ok", "arithmetic_cmd", "LIMIT"),
+        ("echo $(($LIMIT + 1))", "arg", "LIMIT"),
+    ] {
+        let program = parse_script(arithmetic_script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("arithmetic script must parse: {err}"));
+        assert!(
+            program.collect_dynamic_expressions().iter().any(|expr| {
+                expr.role == role
+                    && matches!(
+                        &expr.kind,
+                        DynamicKind::VariableExpansion { name, .. } if name == expected_name
+                    )
+            }),
+            "{arithmetic_script}: missing variable evidence"
+        );
+        let denied = engine.check(arithmetic_script, ShellDialect::Bash).unwrap();
+        assert!(!denied.allowed, "{arithmetic_script}");
+        assert!(denied
+            .violations
+            .iter()
+            .any(|violation| violation.rule == "cedar_syntax_deny"));
+    }
+    let expansion = parse_script("echo $(($LIMIT + 1))", ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&expansion, ShellDialect::Bash);
+    let echo = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .unwrap();
+    assert!(echo.has_variable);
+    assert!(echo.variables_used.iter().any(|name| name == "LIMIT"));
+
+    let static_arithmetic = "((1 + 2)); echo ok";
+    let program = parse_script(static_arithmetic, ShellDialect::Bash).unwrap();
+    assert!(program
+        .collect_dynamic_expressions()
+        .iter()
+        .all(|expr| { !matches!(expr.kind, DynamicKind::VariableExpansion { .. }) }));
+    let allowed = engine.check(static_arithmetic, ShellDialect::Bash).unwrap();
+    assert!(allowed.allowed, "{:?}", allowed.violations);
+
+    for rejected in [
+        "for ((i=0; i<${LIMIT}; i++)); do :; done",
+        "(( ${LIMIT} ))",
+        "echo $((${LIMIT}))",
+    ] {
+        assert!(
+            parse_script(rejected, ShellDialect::Bash).is_err(),
+            "unsupported braced arithmetic expansion must reject: {rejected}"
+        );
+    }
+}

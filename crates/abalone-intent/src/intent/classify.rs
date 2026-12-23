@@ -2210,7 +2210,7 @@ fn register_openssl_s_client_endpoints(analysis: &mut NetworkAnalysis, endpoints
         };
         match crate::network::classify_network_target(host) {
             crate::vocab::NetworkTargetKind::Domain => {
-                let domain = host.trim_end_matches('.').to_ascii_lowercase();
+                let domain = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
                 let target = endpoint.trim().to_string();
                 if targets_seen.insert(target.clone()) {
                     analysis.targets.push(target);

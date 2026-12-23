@@ -1,14 +1,12 @@
 use std::collections::HashSet;
 
 use super::*;
+use crate::network::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
 
 // Bounded placeholder kept in redirect records when a target cannot be
 // retained within the synthesis budget. It is an analysis marker, never a real
 // path or hostname, so derived effects must not treat it as network evidence.
 pub(super) const TRUNCATED_REDIRECT_TARGET: &str = "<truncated redirect target>";
-// Reserved unresolved-network marker matching the rest of intent analysis.
-const UNRESOLVED_NETWORK_TARGET: &str = "https://unknown.invalid/unresolved";
-const UNRESOLVED_NETWORK_DOMAIN: &str = "unknown.invalid";
 /// Semantic effect annotated on a [`CommandIntent`] during Layer 2 lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 
@@ -344,6 +342,18 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
 /// Raw targets remain available for policy evaluation, but action strings must
 /// not leak URL userinfo or query/fragment data.
 pub(super) fn sanitize_network_target(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("/dev/tcp/") {
+        return format!("/dev/tcp/{}", sanitize_network_target_body(rest));
+    }
+    if let Some(rest) = raw.strip_prefix("/dev/udp/") {
+        return format!("/dev/udp/{}", sanitize_network_target_body(rest));
+    }
+    sanitize_network_target_body(raw)
+}
+
+// Sanitize an ordinary network target body (including an embedded URL after a
+// `/dev/tcp`/`/dev/udp` prefix) without leaking userinfo or query/fragments.
+fn sanitize_network_target_body(raw: &str) -> String {
     let without_fragment = raw.split('#').next().unwrap_or(raw);
     let without_query = without_fragment
         .split('?')
@@ -617,26 +627,40 @@ fn unresolved_dev_network_intent(operation: NetworkOperation) -> IntentKind {
     }
 }
 
-// Validate the complete host before `classify_host` normalizes brackets or
-// whitespace. Brackets are only valid as one balanced pair around an IPv6
-// literal (optionally zoned), and neither the host nor bracketed contents may
-// carry surrounding whitespace. Anything else stays unresolved instead of
-// leaking a trimmed IP/domain prefix into policy evidence.
+// Validate complete host structure independently of dynamic expansion so
+// dynamic text cannot smuggle paths, schemes, userinfo, quotes, or whitespace
+// into a raw policy-visible target. Brackets are either one balanced pair
+// around a static IPv6 literal (optionally zoned) or one unresolved bracketed
+// dynamic expression; any other bracket shape stays unresolved. Repeated
+// trailing hostname separators are malformed, while a single root dot is a
+// normal DNS root suffix.
 fn is_valid_dev_network_host(host: &str) -> bool {
-    if host.is_empty() || host.trim() != host {
+    if host.is_empty()
+        || host.trim() != host
+        || host.bytes().any(|byte| {
+            byte.is_ascii_whitespace()
+                || byte.is_ascii_control()
+                || matches!(byte, b'/' | b'?' | b'#' | b'@' | b'\\' | b'\'' | b'"')
+        })
+        || host.ends_with("..")
+    {
         return false;
     }
     if let Some(rest) = host.strip_prefix('[') {
         let Some(inner) = rest.strip_suffix(']') else {
             return false;
         };
-        if inner.is_empty()
-            || inner.trim() != inner
-            || inner.contains(['[', ']'])
-            || !inner.contains(':')
-        {
+        if inner.is_empty() || inner.trim() != inner || inner.contains(['[', ']']) {
             return false;
         }
+        if target_text_is_dynamic(inner) {
+            return true;
+        }
+        return inner.contains(':')
+            && matches!(
+                crate::network::classify_host(host),
+                Some((crate::vocab::NetworkTargetKind::IpAddress, _))
+            );
     } else if host.contains(['[', ']']) {
         return false;
     }
@@ -681,7 +705,7 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
         if !is_static_host_alias(host) {
             return unresolved_dev_network_intent(operation);
         }
-        let alias = host.trim_end_matches('.').to_ascii_lowercase();
+        let alias = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
         domains.push(alias);
     }
     let ports = port.into_iter().collect();
@@ -705,8 +729,11 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
 // hostname-compatible labels so arbitrary redirect text (queries, fragments,
 // credentials, paths, or whitespace) cannot become a fabricated domain.
 fn is_static_host_alias(host: &str) -> bool {
-    let name = host.trim_end_matches('.');
-    if name.is_empty() || name.len() > 253 {
+    if host.is_empty() || host.trim() != host {
+        return false;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty() || name.len() > 253 || name.ends_with('.') {
         return false;
     }
     name.split('.').all(|label| {
@@ -1557,5 +1584,33 @@ mod tests {
             sanitized,
             "https://files.example/https://mirror.example/report"
         );
+    }
+
+    #[test]
+    fn sanitize_network_target_handles_dev_network_embedded_urls_and_userinfo() {
+        for (raw, expected) in [
+            (
+                "/dev/tcp/https://demo:PLACEHOLDER@$HOST/443",
+                "/dev/tcp/https://$HOST/443",
+            ),
+            (
+                "/dev/tcp/https:/demo:PLACEHOLDER@$HOST/443",
+                "/dev/tcp/https://$HOST/443",
+            ),
+            (
+                "/dev/udp/https:///u:p@example.org/53?token=secret#frag",
+                "/dev/udp/https://example.org/53",
+            ),
+        ] {
+            let sanitized = sanitize_network_target(raw);
+            assert_eq!(sanitized, expected, "{raw}");
+            assert!(!sanitized.contains("PLACEHOLDER"), "{raw}: {sanitized}");
+            assert!(!sanitized.contains("demo"), "{raw}: {sanitized}");
+            assert!(!sanitized.contains("secret"), "{raw}: {sanitized}");
+        }
+        let sanitized = sanitize_network_target("/dev/tcp/user:pass@$HOST/443");
+        assert!(sanitized.starts_with("/dev/tcp/$HOST"), "{sanitized}");
+        assert!(!sanitized.contains("user"), "{sanitized}");
+        assert!(!sanitized.contains("pass"), "{sanitized}");
     }
 }

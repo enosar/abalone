@@ -4,6 +4,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 
 use super::options::url_scheme_port;
+use super::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
 use crate::vocab::NetworkTargetKind;
 
 pub(super) const DNS_RECORD_TYPES: &[&str] = &[
@@ -42,22 +43,50 @@ pub(super) const HOST_FIRST_TOOLS: &[&str] = &[
 pub(super) const URL_TOOLS: &[&str] = &["curl", "wget", "http", "https", "xh", "aria2c"];
 pub(super) const TRANSFER_TOOLS: &[&str] = &["scp", "sftp", "rsync", "rclone"];
 
+// RFC 6874 ZoneID: 1*( unreserved / pct-encoded ). Cap the textual zone so an
+// oversized hostname cannot spend unbounded classification work while still
+// accepting interface names, numeric zones, and escape prefixes.
+fn is_valid_ipv6_zone(zone: &str) -> bool {
+    if zone.is_empty() || zone.len() > 255 {
+        return false;
+    }
+    let bytes = zone.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            index += 1;
+        } else if byte == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            index += 3;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn parse_ip_literal(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let bracketed = trimmed
+    // Validate the complete host: surrounding whitespace is malformed rather
+    // than an address to silently normalize.
+    if raw.is_empty() || raw.trim() != raw {
+        return None;
+    }
+    let bracketed = raw
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
+        .unwrap_or(raw);
     // Only IPv6 literals support a `%zone` identifier. Validate the complete
     // host instead of dropping everything after `%`, so malformed IPv4 zones
     // or empty/invalid/dynamic zone text cannot resolve to a bare IP.
     let (address, zone) = match bracketed.split_once('%') {
         Some((address, zone)) => {
-            if zone.is_empty()
-                || !zone
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-            {
+            if !is_valid_ipv6_zone(zone) {
                 return None;
             }
             (address, Some(zone))
@@ -72,7 +101,13 @@ pub(super) fn parse_ip_literal(raw: &str) -> Option<String> {
 }
 
 pub(super) fn is_domain_name(raw: &str) -> bool {
-    let name = raw.trim().trim_end_matches('.');
+    // Validate the complete host before removing at most one trailing DNS root
+    // separator; `example.com..` is malformed, while `example.com.` is a valid
+    // rooted domain normalized without the root dot.
+    if raw.is_empty() || raw.trim() != raw {
+        return false;
+    }
+    let name = raw.strip_suffix('.').unwrap_or(raw);
     if name.is_empty() || name.len() > 253 || name.starts_with('-') || name.ends_with('-') {
         return false;
     }
@@ -96,9 +131,16 @@ pub(super) fn parse_host_port(raw: &str) -> (String, Option<u16>) {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some((host, after)) = rest.split_once(']') {
-            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-            return (host.to_string(), port);
+            if after.is_empty() || after.starts_with(':') || after.starts_with('/') {
+                let port = after
+                    .strip_prefix(':')
+                    .and_then(|p| p.split('/').next())
+                    .and_then(|p| p.parse::<u16>().ok());
+                return (host.to_string(), port);
+            }
+            return (trimmed.to_string(), None);
         }
+        return (trimmed.to_string(), None);
     }
     if parse_ip_literal(trimmed).is_some() {
         return (trimmed.to_string(), None);
@@ -114,29 +156,46 @@ pub(super) fn parse_host_port(raw: &str) -> (String, Option<u16>) {
 }
 
 // Split `host[:port][/path]` from a user-qualified destination, honoring
-// bracketed IPv6 hosts and scp-style `:/path` suffixes.
+// bracketed IPv6 hosts and scp-style `:/path` suffixes. Unbracketed IPv6-like
+// hosts that fail literal validation never fall back to their first label as a
+// hostname prefix.
 pub(super) fn parse_user_host(raw: &str) -> (String, Option<u16>) {
-    let trimmed = raw.trim();
+    if raw.is_empty() || raw.trim() != raw {
+        return (raw.to_string(), None);
+    }
+    let trimmed = raw;
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some((host, after)) = rest.split_once(']') {
-            let port = after
-                .strip_prefix(':')
-                .and_then(|p| p.split('/').next())
-                .and_then(|p| p.parse::<u16>().ok());
-            return (host.to_string(), port);
+            if after.is_empty() || after.starts_with(':') {
+                let port = after
+                    .strip_prefix(':')
+                    .and_then(|p| p.split('/').next())
+                    .and_then(|p| p.parse::<u16>().ok());
+                return (host.to_string(), port);
+            }
         }
-    }
-    if parse_ip_literal(trimmed).is_some() {
         return (trimmed.to_string(), None);
     }
-    if let Some((host, rest)) = trimmed.split_once(':') {
-        let port = rest.split('/').next().and_then(|p| p.parse::<u16>().ok());
+    let authority_end = trimmed.find('/').unwrap_or(trimmed.len());
+    let authority = &trimmed[..authority_end];
+    if parse_ip_literal(authority).is_some() {
+        return (authority.to_string(), None);
+    }
+    if authority.matches(':').count() > 1 {
+        // Unbracketed IPv6-like host with an invalid literal or zone: keep the
+        // complete malformed authority so classification stays unresolved
+        // instead of publishing its first label as a DNS domain/IP prefix.
+        return (authority.to_string(), None);
+    }
+    if let Some((host, port_field)) = authority.split_once(':') {
+        let port = if port_field.is_empty() {
+            None
+        } else {
+            port_field.parse::<u16>().ok()
+        };
         return (host.to_string(), port);
     }
-    (
-        trimmed.split('/').next().unwrap_or(trimmed).to_string(),
-        None,
-    )
+    (authority.to_string(), None)
 }
 /// Split a URL with a valid leading scheme (`scheme://...`); embedded `://` in
 /// paths or queries is not treated as a scheme.
@@ -186,15 +245,22 @@ pub(super) fn parse_url_host_port(raw: &str) -> Option<(String, Option<u16>)> {
 }
 
 pub(crate) fn classify_host(host: &str) -> Option<(NetworkTargetKind, String)> {
-    let clean = host.trim_matches(['[', ']']);
+    let clean = if let Some(rest) = host.strip_prefix('[') {
+        let inner = rest
+            .strip_suffix(']')
+            .filter(|inner| !inner.contains(['[', ']']))?;
+        inner
+    } else if host.contains(['[', ']']) {
+        return None;
+    } else {
+        host
+    };
     if let Some(ip) = parse_ip_literal(clean) {
         return Some((NetworkTargetKind::IpAddress, ip));
     }
     if is_domain_name(clean) {
-        return Some((
-            NetworkTargetKind::Domain,
-            clean.trim_end_matches('.').to_ascii_lowercase(),
-        ));
+        let normalized = clean.strip_suffix('.').unwrap_or(clean);
+        return Some((NetworkTargetKind::Domain, normalized.to_ascii_lowercase()));
     }
     None
 }
@@ -334,6 +400,12 @@ impl TargetCollector {
                 if let Some(port) = port {
                     self.add_port(port);
                 }
+            } else if !host_has_dynamic_text(&host) {
+                self.add_target(UNRESOLVED_NETWORK_TARGET);
+                self.add_normalized_host(
+                    NetworkTargetKind::Domain,
+                    UNRESOLVED_NETWORK_DOMAIN.to_string(),
+                );
             }
         }
     }
@@ -373,6 +445,15 @@ impl TargetCollector {
             }
         }
     }
+}
+
+fn host_has_dynamic_text(value: &str) -> bool {
+    value.contains('$')
+        || value.contains('`')
+        || value.contains("{{")
+        || value.contains("}}")
+        || value.contains("<(")
+        || value.contains(">(")
 }
 
 fn push_unique_host(values: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
@@ -508,5 +589,83 @@ mod tests {
 
         assert_eq!(collector.domains, expected_domains);
         assert_eq!(collector.ip_addresses, expected_ips);
+    }
+
+    #[test]
+    fn ipv6_zones_and_rooted_domains_validate_complete_hosts() {
+        for raw in [
+            "fe80::1%lan~0",
+            "[fe80::1%eth-0]",
+            "fe80::1%eth_0",
+            "[fe80::1%eth.0]",
+            "fe80::1%eth%30",
+            "fe80::1%25eth0",
+            "fe80::1%lan~0%20",
+        ] {
+            assert_eq!(
+                parse_ip_literal(raw),
+                Some("fe80::1".to_string()),
+                "valid IPv6 zone {raw}"
+            );
+        }
+        for raw in [
+            "fe80::1%",
+            "fe80::1%eth%zz",
+            "fe80::1%eth0%extra",
+            "fe80::1%eth 0",
+            "fe80::1%eth0/4",
+            "192.0.2.1%eth0",
+            "[192.0.2.1%eth0]",
+            " fe80::1%eth0",
+            "fe80::1%eth0 ",
+        ] {
+            assert_eq!(parse_ip_literal(raw), None, "malformed IPv6 zone {raw}");
+        }
+        let max_zone = format!("fe80::1%{}", "a".repeat(255));
+        assert_eq!(parse_ip_literal(&max_zone), Some("fe80::1".to_string()));
+        let long_zone = format!("fe80::1%{}", "a".repeat(256));
+        assert_eq!(parse_ip_literal(&long_zone), None);
+
+        assert_eq!(
+            parse_user_host("fe80::1%lan~0"),
+            ("fe80::1%lan~0".to_string(), None)
+        );
+        assert_eq!(
+            parse_user_host("[fe80::1%lan~0]:2222"),
+            ("fe80::1%lan~0".to_string(), Some(2222))
+        );
+        assert_eq!(
+            parse_user_host("[fe80::1]:/tmp/file"),
+            ("fe80::1".to_string(), None)
+        );
+        for malformed in [
+            "fe80::1%eth 0",
+            "fe80::1%eth%zz",
+            "fe80::1%eth0%extra",
+            "fe80::1%",
+            "[fe80::1]extra",
+        ] {
+            let (host, port) = parse_user_host(malformed);
+            assert_eq!(host, malformed, "{malformed}");
+            assert_eq!(port, None, "{malformed}");
+        }
+
+        assert_eq!(
+            classify_host("Example.COM."),
+            Some((NetworkTargetKind::Domain, "example.com".to_string()))
+        );
+        for malformed in [
+            "Example.COM..",
+            "bad..alias",
+            " example.com ",
+            "example.com ",
+        ] {
+            assert_eq!(classify_host(malformed), None, "{malformed}");
+        }
+        assert_eq!(
+            classify_host("[2001:db8::1]"),
+            Some((NetworkTargetKind::IpAddress, "2001:db8::1".to_string()))
+        );
+        assert_eq!(classify_host("[[2001:db8::1]]"), None);
     }
 }

@@ -3,6 +3,11 @@ use std::hash::Hash;
 
 use crate::vocab::NetworkOperation;
 
+/// Reserved unresolved-network target/domain markers shared by network target
+/// collection and intent effects.
+pub(crate) const UNRESOLVED_NETWORK_TARGET: &str = "https://unknown.invalid/unresolved";
+pub(crate) const UNRESOLVED_NETWORK_DOMAIN: &str = "unknown.invalid";
+
 mod options;
 mod ports;
 mod targets;
