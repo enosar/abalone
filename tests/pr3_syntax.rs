@@ -5379,3 +5379,197 @@ fn trap_prefix_env_evidence_skips_nested_handler_substitutions() {
         assert!(echo.has_variable, "{echo:?}");
     }
 }
+
+#[test]
+fn trap_and_redirect_only_metadata_budget_preserves_effectful_targets() {
+    let wide = "😀".repeat(131_072);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+    for (prefix, tail) in [
+        ("trap - EXIT ", format!("<<< \"{wide}\" >out")),
+        ("trap - EXIT ", format!(">out <<< \"{wide}\"")),
+        ("", format!("<<< \"{wide}\" >out")),
+        ("", format!(">out <<< \"{wide}\"")),
+    ] {
+        let mut script = String::new();
+        for _ in 0..7 {
+            script.push_str(&format!("{prefix}<<< \"{wide}\"; "));
+        }
+        script.push_str(&format!("{prefix}{tail}"));
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("saturating metadata script should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let write_targets: Vec<&str> = lowered
+            .intents
+            .iter()
+            .flat_map(|intent| intent.redirects.iter())
+            .filter(|redirect| redirect.is_write)
+            .map(|redirect| redirect.target.as_str())
+            .collect();
+        assert_eq!(
+            write_targets,
+            vec!["out"],
+            "known write target must survive deferred metadata budget charges: {script:?}"
+        );
+        let write_intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.redirects.iter().any(|redirect| redirect.is_write))
+            .expect("effectful write redirect intent must survive");
+        assert!(
+            write_intent
+                .affected_paths()
+                .iter()
+                .any(|path| path == "out"),
+            "known write path must remain visible: {:?}",
+            write_intent.effects
+        );
+        assert!(
+            lowered.intents.iter().any(|intent| {
+                intent.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Unknown { reason } if reason.contains("redirect evidence")
+                    )
+                })
+            }),
+            "overflowed metadata must still fail closed: {script:?}"
+        );
+        let expect_marker = tail.starts_with("<<<") || prefix.starts_with("trap");
+        if expect_marker {
+            assert!(
+                lowered
+                    .intents
+                    .iter()
+                    .flat_map(|intent| intent.redirects.iter())
+                    .any(|redirect| {
+                        !redirect.is_write && redirect.target.contains("truncated")
+                    }),
+                "overflowed metadata must remain a bounded marker: {script:?}"
+            );
+        }
+        let retained: usize = lowered
+            .intents
+            .iter()
+            .flat_map(|intent| intent.redirects.iter())
+            .map(|redirect| redirect.target.len())
+            .sum();
+        assert!(
+            retained < 4 * 1024 * 1024,
+            "saturating metadata must stay bounded: {retained}"
+        );
+
+        let policy = r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource);
+            forbid(principal, action == Abalone::Action::"execute", resource) when {
+                context.has_write_redirect && !context.affected_paths.contains("out")
+            };
+        "#;
+        let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .expect("saturating metadata policy check must complete");
+        assert!(
+            result.allowed,
+            "Cedar must observe known write path beside overflowed metadata: {:?}",
+            result.violations
+        );
+    }
+}
+
+#[test]
+fn trap_prefix_evidence_charge_failure_is_non_destructive() {
+    let wide = "😀".repeat(131_072);
+    let near = "😀".repeat(131_071);
+    let mut script = String::new();
+    for _ in 0..7 {
+        script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+    }
+    script.push_str(&format!("trap - EXIT <<< \"{near}\"; "));
+    script.push_str("ABCDE=$X trap - EXIT >out");
+    let program = parse_script(&script, ShellDialect::Bash)
+        .expect("near-exhausted trap prefix evidence script should parse");
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let trap = lowered
+        .intents
+        .iter()
+        .rev()
+        .find(|intent| intent.program == "trap")
+        .expect("final trap with prefix assignment must lower");
+    assert!(
+        trap.has_unknown(),
+        "oversized prefix key must fail closed: {trap:?}"
+    );
+    assert!(
+        trap.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("prefix assignment evidence")
+        )),
+        "oversized prefix key must surface its overflow reason: {trap:?}"
+    );
+    assert!(
+        trap.env_keys.is_empty(),
+        "oversized prefix key must not be retained: {trap:?}"
+    );
+    assert!(
+        trap.has_variable,
+        "variable presence must survive oversized prefix key: {trap:?}"
+    );
+    assert!(
+        trap.variables_used.iter().any(|name| name == "X"),
+        "bounded variable evidence must survive oversized prefix key: {trap:?}"
+    );
+
+    let write_intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.redirects.iter().any(|redirect| redirect.is_write))
+        .expect("known write redirect must lower");
+    assert!(
+        write_intent.redirects.iter().any(|redirect| {
+            redirect.kind == RedirectKind::StdoutTruncate
+                && redirect.is_write
+                && redirect.target == "out"
+        }),
+        "known write target must survive oversized prefix key: {:?}",
+        write_intent.redirects
+    );
+    assert!(
+        write_intent
+            .affected_paths()
+            .iter()
+            .any(|path| path == "out"),
+        "known write path must remain visible: {:?}",
+        write_intent.effects
+    );
+    let retained: usize = lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.redirects.iter())
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert!(
+        retained <= 4 * 1024 * 1024,
+        "retained redirect evidence must stay bounded: {retained}"
+    );
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            (context.has_unknown && context.program == "trap" && !context.has_variable) ||
+            (context.has_unknown && context.program == "trap" &&
+                !context.variables.contains("X")) ||
+            (context.has_write_redirect && !context.affected_paths.contains("out"))
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    let result = engine
+        .check(&script, ShellDialect::Bash)
+        .expect("non-destructive prefix evidence policy check must complete");
+    assert!(
+        result.allowed,
+        "Cedar must observe variable presence and known write path after oversized prefix key: {:?}",
+        result.violations
+    );
+}

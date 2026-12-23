@@ -388,7 +388,7 @@ impl TrapEvidenceLimits {
         };
         if next_entries > TRAP_EVIDENCE_MAX_ENTRIES
             || next_bytes > TRAP_EVIDENCE_MAX_BYTES
-            || !crate::budget::consume_synthesis_budget(copy_bytes)
+            || !crate::budget::try_consume_synthesis_budget(copy_bytes)
         {
             self.overflow = true;
             return false;
@@ -842,7 +842,11 @@ impl LowerCtx {
         if redirects.is_empty() {
             return None;
         }
-        let mut effect_free = RedirectGroup::new();
+        // Defer effect-free metadata (targets and variables) until
+        // effectful targets have claimed the shared synthesis budget, so
+        // saturating here-strings cannot evict known write/read/network
+        // targets. Effectful records still charge immediately.
+        let mut effect_free = RedirectGroup::new_deferred_metadata();
         let mut effectful = RedirectGroup::new();
         let mut combined = RedirectGroup::new_deferred_metadata();
         for r in redirects {
@@ -860,6 +864,7 @@ impl LowerCtx {
             }
         }
         if split_effect_free {
+            effect_free.finalize_deferred_metadata_budget();
             let effectful = effectful.into_evidence();
             if !effectful.redirects.is_empty() || effectful.overflow {
                 let mut intents = redirect_intents_only(&effectful.redirects);
@@ -1428,12 +1433,13 @@ impl LowerCtx {
             // Redirect-only commands have no program/args/env words; collect
             // redirect targets and variable evidence through the bounded
             // redirect collector instead of retaining unbounded strings.
-            let mut group = RedirectGroup::new();
+            let mut group = RedirectGroup::new_deferred_metadata();
             for r in &cmd.redirects {
                 let (target, target_truncated) = bounded_redirect_target(&r.target);
                 let lowered = lower_redirect_with_target(r, self.dialect, target);
                 group.record(&r.target, lowered, target_truncated);
             }
+            group.finalize_deferred_metadata_budget();
             let evidence = group.into_evidence();
             redirects = evidence.redirects;
             variables_used = evidence.variables_used;
