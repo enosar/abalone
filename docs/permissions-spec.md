@@ -1,6 +1,6 @@
 # Permissions & Cedar Policy Specification
 
-`abalone` uses [Cedar](https://www.cedarpolicy.com/) via `ValidationSpec` (`crates/abalone-policy/src/cedar_engine.rs`) to evaluate Layer 1 **Syntax IR** (`Action::"syntax"`) and Layer 2 **Intent IR** (`Action::"execute"`).
+`abalone` uses [Cedar](https://www.cedarpolicy.com/) via `ValidationSpec` (`crates/abalone-policy/src/cedar_engine.rs`) to evaluate Layer 1 **Syntax IR** (`Action::"syntax"`) and Layer 2 **Intent IR** (`Action::"execute"`). See [`examples/policies/`](../examples/policies/README.md) for a progression of runnable policy examples from simple denylists to layered sandboxes.
 
 The Cedar check plus the optional maximum risk threshold is the library's combined safety decision: `Abalone::check` and `Abalone::evaluate` return `allowed = true` only when no syntax, execute, or risk-threshold violations are present. `Abalone::check_with_hints` and `Abalone::evaluate_with_hints` accept `IntentHints` and expose the environment flavor hint to Cedar; `Abalone::score_with_hints` accepts `IntentHints` only to lower intents for risk scoring and does not evaluate Cedar or apply the risk threshold. `abalone` does not generate or execute commands.
 
