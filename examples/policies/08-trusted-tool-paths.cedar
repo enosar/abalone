@@ -2,12 +2,16 @@
 // Demonstrates: blocking PATH/env hijacking, rejecting relative or writable-dir
 // executable paths, and requiring network tools such as curl to resolve through
 // a known bare command or a trusted absolute system path.
+@id("allow-baseline")
+@reason("Commands are permitted unless they mutate the environment, use untrusted executable paths, or wrap network tools.")
 permit(
     principal,
     action == Abalone::Action::"execute",
     resource
 );
 
+@id("deny-env-mutation")
+@reason("PATH, loader, and other environment mutations could redirect tool execution.")
 forbid(
     principal,
     action == Abalone::Action::"execute",
@@ -28,6 +32,8 @@ forbid(
     context.env_keys.contains("NODE_OPTIONS")
 };
 
+@id("deny-untrusted-executable-path")
+@reason("Executables must not come from relative, traversal, temporary, shared-memory, or home paths.")
 forbid(
     principal,
     action == Abalone::Action::"execute",
@@ -42,6 +48,8 @@ forbid(
     context.program like "/home/*"
 };
 
+@id("deny-untrusted-network-tool-path")
+@reason("Network tools must use a known bare command name or a trusted absolute system path.")
 forbid(
     principal,
     action == Abalone::Action::"execute",

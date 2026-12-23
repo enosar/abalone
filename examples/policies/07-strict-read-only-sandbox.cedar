@@ -1,6 +1,8 @@
 // Strict read-only sandbox layering flavor, intents, effects, risk, tags,
 // syntax checks, and unknown-analysis rejection.
 // Demonstrates: a realistic combined policy rather than one-off forbid rules.
+@id("forbid-risky-syntax")
+@reason("Background jobs, subshells, command substitution, and redirections are blocked.")
 forbid(
     principal,
     action == Abalone::Action::"syntax",
@@ -12,6 +14,8 @@ forbid(
     context.has_redirect
 };
 
+@id("allow-strict-bsd-read-only")
+@reason("Only low-risk read-only BSD commands with no network, writes, or denied tags are allowed.")
 permit(
     principal,
     action == Abalone::Action::"execute",

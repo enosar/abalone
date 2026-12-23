@@ -29,6 +29,12 @@ impl std::error::Error for PolicyError {}
 pub struct ValidationViolation {
     pub rule: String,
     pub detail: String,
+    /// Human-friendly IDs of the Cedar policies that matched (`@id`, or the
+    /// generated Cedar policy id when `@id` is absent).
+    pub policy_ids: Vec<String>,
+    /// Author-supplied Cedar `@reason`/`@explanation`/`@advice` annotations on
+    /// matching policies.
+    pub explanations: Vec<String>,
 }
 
 impl ValidationViolation {
@@ -37,7 +43,21 @@ impl ValidationViolation {
         Self {
             rule: rule.into(),
             detail: detail.into(),
+            policy_ids: Vec::new(),
+            explanations: Vec::new(),
         }
+    }
+
+    /// Attach matched policy IDs and author-supplied explanations.
+    #[must_use]
+    pub fn with_policy_feedback(
+        mut self,
+        policy_ids: Vec<String>,
+        explanations: Vec<String>,
+    ) -> Self {
+        self.policy_ids = policy_ids;
+        self.explanations = explanations;
+        self
     }
 }
 

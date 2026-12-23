@@ -61,6 +61,12 @@ pub struct CheckResult {
     pub risk: RiskScore,
     pub intent_ir: IntentProgram,
     pub violations: Vec<ValidationViolation>,
+    /// Human-friendly IDs of matched Cedar policies (`@id` annotation or
+    /// generated Cedar policy id).
+    pub policy_ids: Vec<String>,
+    /// Author-supplied `@reason`/`@explanation`/`@advice` annotations from
+    /// matched Cedar policies.
+    pub explanations: Vec<String>,
 }
 
 /// Per-command evaluation showing what actions/effects a command will take and
@@ -79,6 +85,10 @@ pub struct CommandEvaluation {
     pub network_targets: Vec<String>,
     pub allowed: bool,
     pub violation: Option<ValidationViolation>,
+    /// Matched policy IDs for this command's Cedar decision.
+    pub policy_ids: Vec<String>,
+    /// Author-supplied explanations for this command's Cedar decision.
+    pub explanations: Vec<String>,
 }
 
 /// Full evaluation of a script/command returned by [`Abalone::evaluate`], detailing
@@ -93,6 +103,10 @@ pub struct ScriptEvaluation {
     pub all_actions: Vec<String>,
     pub syntax_violations: Vec<ValidationViolation>,
     pub intent_ir: IntentProgram,
+    /// Matched policy IDs aggregated across syntax and command decisions.
+    pub policy_ids: Vec<String>,
+    /// Author-supplied explanations aggregated across syntax and command decisions.
+    pub explanations: Vec<String>,
 }
 
 /// A configurable, multi-instance Cedar-backed shell safety-check engine.
@@ -140,10 +154,9 @@ impl Abalone {
         let intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
         let risk = score_intent_program(&intent_ir);
 
-        let mut violations = match self.validator.evaluate(&syntax_ir, &intent_ir, &risk) {
-            Ok(()) => Vec::new(),
-            Err(vs) => vs,
-        };
+        let (mut violations, policy_ids, explanations) = self
+            .validator
+            .evaluate_with_feedback(&syntax_ir, &intent_ir, &risk);
 
         if let Some(max) = self.validator.max_risk_score() {
             if risk.score() > max {
@@ -163,6 +176,8 @@ impl Abalone {
             risk,
             intent_ir,
             violations,
+            policy_ids,
+            explanations,
         })
     }
 
@@ -205,7 +220,8 @@ impl Abalone {
         let intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
         let risk = score_intent_program(&intent_ir);
 
-        let syntax_violations = self.validator.evaluate_syntax_only(&syntax_ir, dialect);
+        let (syntax_violations, mut policy_ids, mut explanations) =
+            self.validator.evaluate_syntax_feedback(&syntax_ir, dialect);
         let mut commands = Vec::with_capacity(intent_ir.intents.len());
         let mut all_actions = Vec::new();
         let mut any_cmd_denied = false;
@@ -216,11 +232,20 @@ impl Abalone {
             for a in &actions {
                 all_actions.push(format!("{program_label}: {a}"));
             }
-            let violation = self
+            let (violation, cmd_policy_ids, cmd_explanations) = match self
                 .validator
-                .evaluate_single_command(intent, &intent_ir, &risk)
-                .err();
+                .evaluate_single_command_feedback(intent, &intent_ir, &risk)
+            {
+                Ok((ids, exps)) => (None, ids, exps),
+                Err(violation) => {
+                    let ids = violation.policy_ids.clone();
+                    let exps = violation.explanations.clone();
+                    (Some(violation), ids, exps)
+                }
+            };
             let cmd_allowed = violation.is_none();
+            extend_unique(&mut policy_ids, &cmd_policy_ids);
+            extend_unique(&mut explanations, &cmd_explanations);
             if !cmd_allowed {
                 any_cmd_denied = true;
             }
@@ -237,7 +262,14 @@ impl Abalone {
                 network_targets: intent.network_targets(),
                 allowed: cmd_allowed,
                 violation,
+                policy_ids: cmd_policy_ids,
+                explanations: cmd_explanations,
             });
+        }
+
+        for violation in &syntax_violations {
+            extend_unique(&mut policy_ids, &violation.policy_ids);
+            extend_unique(&mut explanations, &violation.explanations);
         }
 
         let risk_ok = self
@@ -254,6 +286,16 @@ impl Abalone {
             all_actions,
             syntax_violations,
             intent_ir,
+            policy_ids,
+            explanations,
         })
+    }
+}
+
+fn extend_unique(target: &mut Vec<String>, values: &[String]) {
+    for value in values {
+        if !target.contains(value) {
+            target.push(value.clone());
+        }
     }
 }

@@ -1,12 +1,16 @@
 // Protect system paths while allowing normal temporary file work.
 // Demonstrates: correlating an operation (write/delete/metadata) with the exact
 // affected paths extracted from redirects, arguments, and command analysis.
+@id("allow-default-command")
+@reason("Most commands are allowed unless they mutate protected system paths.")
 permit(
     principal,
     action == Abalone::Action::"execute",
     resource
 );
 
+@id("deny-protected-system-writes")
+@reason("Writes, deletes, or metadata changes to protected system paths are blocked.")
 forbid(
     principal,
     action == Abalone::Action::"execute",

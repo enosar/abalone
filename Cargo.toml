@@ -28,3 +28,4 @@ abalone-syntax.workspace = true
 abalone-intent.workspace = true
 abalone-scorer.workspace = true
 abalone-policy.workspace = true
+serde_json.workspace = true

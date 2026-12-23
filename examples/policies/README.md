@@ -4,6 +4,13 @@ These files are executable examples of `abalone` authorization rules. They are
 not a default policy pack; load them with `ValidationSpec::from_policy` (for
 example via `include_str!`) and adapt them to your harness.
 
+Every rule carries `@id("...")` and `@reason("...")` annotations. `abalone`
+returns those matched annotations in `CheckResult`/`CommandEvaluation`/
+`ScriptEvaluation` (`policy_ids`, `explanations`) and on `ValidationViolation`,
+and `abalone-hook` prints them to stderr on denials. Cedar annotations are
+arbitrary key/value metadata; `abalone` recognizes `@id`, `@reason`,
+`@explanation`, and `@advice`.
+
 | File | Complexity | What it demonstrates |
 | --- | --- | --- |
 | `01-deny-dangerous-and-unknown.cedar` | Basic | Broad permit plus denylist for dangerous intents and unmodeled analysis (`context.has_unknown`). |

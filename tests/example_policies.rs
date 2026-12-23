@@ -157,3 +157,68 @@ fn example_08_blocks_env_hijacking_and_untrusted_tool_paths() {
     assert!(!check(policy, "/opt/tools/curl https://example.com"));
     assert!(!check(policy, "env curl https://example.com"));
 }
+
+#[test]
+fn example_annotations_expose_human_reasons_for_allow_and_deny() {
+    let policy = include_str!("../examples/policies/01-deny-dangerous-and-unknown.cedar");
+    let engine = Abalone::from_cedar_policy(policy).expect("example policy should compile");
+
+    let allowed = engine
+        .check("ls -la", ShellDialect::Bash)
+        .expect("check should run");
+    assert!(allowed.allowed);
+    assert!(allowed.policy_ids.contains(&"allow-baseline".to_string()));
+    assert!(allowed
+        .explanations
+        .iter()
+        .any(|reason| reason.contains("Baseline permit")));
+
+    let denied = engine
+        .check("rm -rf /tmp/x", ShellDialect::Bash)
+        .expect("check should run");
+    assert!(!denied.allowed);
+    let violation = denied
+        .violations
+        .iter()
+        .find(|violation| violation.rule == "cedar_deny")
+        .expect("cedar deny violation");
+    assert!(violation
+        .policy_ids
+        .contains(&"deny-dangerous-or-unknown".to_string()));
+    assert!(violation
+        .explanations
+        .iter()
+        .any(|reason| reason.contains("Dangerous operations")));
+    assert!(violation.detail.contains("Dangerous operations"));
+
+    let evaluated = engine
+        .evaluate("ls -la", ShellDialect::Bash)
+        .expect("evaluation should run");
+    assert!(evaluated.allowed);
+    assert!(evaluated.commands[0]
+        .policy_ids
+        .contains(&"allow-baseline".to_string()));
+    assert!(evaluated.commands[0]
+        .explanations
+        .iter()
+        .any(|reason| reason.contains("Baseline permit")));
+
+    let syntax_policy = include_str!("../examples/policies/06-syntax-sandbox.cedar");
+    let syntax_engine =
+        Abalone::from_cedar_policy(syntax_policy).expect("example policy should compile");
+    let syntax_denied = syntax_engine
+        .check("(ls)", ShellDialect::Bash)
+        .expect("check should run");
+    let syntax_violation = syntax_denied
+        .violations
+        .iter()
+        .find(|violation| violation.rule == "cedar_syntax_deny")
+        .expect("syntax deny violation");
+    assert!(syntax_violation
+        .policy_ids
+        .contains(&"forbid-risky-syntax".to_string()));
+    assert!(syntax_violation
+        .explanations
+        .iter()
+        .any(|reason| reason.contains("Background jobs")));
+}

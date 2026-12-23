@@ -10,3 +10,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0004](0004-supported-scope-and-unknown.md) | 2026-12-22 | Accepted | ~90% common-command scope, documented known gaps, and policy-visible Unknown effects |
 | [0005](0005-top-250-command-catalog.md) | 2026-12-22 | Accepted | Top-250 external command catalog with standardized intents for new tools |
 | [0006](0006-command-tags.md) | 2026-12-22 | Accepted | Primary-purpose command tags and Cedar tag denylists |
+| [0007](0007-policy-annotations-and-hook-binary.md) | 2026-12-23 | Accepted | Cedar policy annotations and pre-execution hook binary |

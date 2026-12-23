@@ -1,6 +1,8 @@
 // Explicit read-only allowlist.
 // Demonstrates: `containsAll` over the unordered intent set (so secondary
 // intents cannot slip through), explicit effect denials, and risk gating.
+@id("allow-read-only")
+@reason("Only read-only, text-output, and inspection commands under risk 50 are allowed.")
 permit(
     principal,
     action == Abalone::Action::"execute",
@@ -14,6 +16,8 @@ permit(
     context.risk_score < 50
 };
 
+@id("deny-unknown-shells-crypto")
+@reason("Unmodeled commands, shell interpreters, and cryptography tools require a separate policy.")
 forbid(
     principal,
     action == Abalone::Action::"execute",
