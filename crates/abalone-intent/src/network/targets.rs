@@ -48,10 +48,27 @@ pub(super) fn parse_ip_literal(raw: &str) -> Option<String> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    let without_zone = bracketed.split('%').next().unwrap_or(bracketed);
-    IpAddr::from_str(without_zone)
-        .ok()
-        .map(|addr| addr.to_string())
+    // Only IPv6 literals support a `%zone` identifier. Validate the complete
+    // host instead of dropping everything after `%`, so malformed IPv4 zones
+    // or empty/invalid/dynamic zone text cannot resolve to a bare IP.
+    let (address, zone) = match bracketed.split_once('%') {
+        Some((address, zone)) => {
+            if zone.is_empty()
+                || !zone
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            {
+                return None;
+            }
+            (address, Some(zone))
+        }
+        None => (bracketed, None),
+    };
+    let parsed = IpAddr::from_str(address).ok()?;
+    if zone.is_some() && !matches!(parsed, IpAddr::V6(_)) {
+        return None;
+    }
+    Some(parsed.to_string())
 }
 
 pub(super) fn is_domain_name(raw: &str) -> bool {

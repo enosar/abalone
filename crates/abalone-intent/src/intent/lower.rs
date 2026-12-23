@@ -1995,16 +1995,17 @@ impl LowerCtx {
             variables_used = collected_variables;
         }
 
-        // Ordinary-command redirect targets may contain nested substitutions
-        // with effectful redirects. Reserve those targets before lowering
-        // command-word substitutions so their metadata cannot starve a known
-        // redirect target, then lower target substitutions once through the
-        // shared helper in emission order. Redirect-only commands already
-        // reserved and lowered target substitutions in `begin_redirect_evidence`.
+        // Effectful targets reachable through nested substitutions anywhere in
+        // an ordinary command (program, assignments, arguments, or redirect
+        // targets) share one synthesis budget with sibling metadata. Reserve
+        // command-wide targets before lowering any word substitution so an
+        // early substitution's metadata cannot starve a later known
+        // write/read/network target; the pre-scan reservations are reused by
+        // lowering without double charging, and substitutions still lower in
+        // emission order. Redirect-only commands already reserved and lowered
+        // target substitutions in `begin_redirect_evidence`.
         if !redirect_only && !self.redirect_target_prescan_active {
-            for r in &cmd.redirects {
-                self.pre_reserve_word_subs(&r.target);
-            }
+            self.pre_reserve_command_effectful(cmd);
         }
         // Also lower any nested command substitutions so their commands are visible in intents.
         // Redirect-only commands already lowered redirect substitutions in
