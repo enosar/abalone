@@ -11,7 +11,7 @@ use super::targets::{
     has_url_scheme, parse_host_port, parse_url_host_port, split_transfer_host, split_url_scheme,
     TRANSFER_TOOLS,
 };
-use crate::dynamic::authority_end_without_expansions;
+use crate::dynamic::{authority_end_without_expansions, DynamicExpansionScanner};
 
 fn push_unique_string(values: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
     if !seen.contains(&value) {
@@ -919,11 +919,26 @@ pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
 }
 
 fn push_ssh_jump_spec(jumps: &mut Vec<String>, jumps_seen: &mut HashSet<String>, spec: &str) {
-    for entry in spec.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() || entry.eq_ignore_ascii_case("none") {
+    let bytes = spec.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(spec);
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
             continue;
         }
+        if bytes[index] == b',' {
+            let entry = spec[start..index].trim();
+            if !entry.is_empty() && !entry.eq_ignore_ascii_case("none") {
+                push_unique_string(jumps, jumps_seen, entry.to_string());
+            }
+            start = index + 1;
+        }
+        index += 1;
+    }
+    let entry = spec[start..].trim();
+    if !entry.is_empty() && !entry.eq_ignore_ascii_case("none") {
         push_unique_string(jumps, jumps_seen, entry.to_string());
     }
 }
@@ -1548,7 +1563,7 @@ pub(super) fn extract_ports(
         if name == "git" && super::split_scp_remote(arg).is_some() {
             continue;
         }
-        if TRANSFER_TOOLS.contains(&name) && split_transfer_host(arg).is_some() {
+        if TRANSFER_TOOLS.contains(&name) && split_transfer_host(arg, name == "rsync").is_some() {
             // Transfer remotes are `[user@]host:path` / `host::module`: path
             // colons are not ports. Daemon port defaults are added during
             // target collection.

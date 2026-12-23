@@ -34,7 +34,7 @@ For each `CommandIntent` in `IntentProgram`:
   - `flavor`: resolved command environment flavor: `"auto" | "gnu" | "bsd" | "busybox"`
   - `environment_flavor`: caller-supplied `IntentHints::flavor`: `"auto" | "gnu" | "bsd" | "busybox"`
   - `effects`: Cedar string set of annotated effect categories (`"file_read"`, `"file_write"`, `"file_delete"`, `"file_metadata"`, `"network"`, `"port_bind"`, `"process_signal"`, `"process_exec"`, `"privilege_change"`, `"env_mutation"`, `"system_read"`, `"unknown"`)
-  - `affected_paths`, `network_targets`, `domains`, `ip_addresses`: Cedar string sets
+  - `affected_paths`, `network_targets`, `domains`, `ip_addresses`, `network_raw_operands`: Cedar string sets (the last carries rejected/unparsed raw operands such as malformed DNS destinations without polluting classified domain/IP targets)
   - `affected_ports`: Cedar long set of port numbers
   - `network_operations`: Cedar string set of `"send"`, `"receive"`, `"resolve"`, `"listen"`
   - `has_network`, `has_dns`, `has_network_send`, `has_network_receive`, `has_network_listen`, `has_port_bind`, `has_file_write`, `has_file_delete`, `has_unknown`: Cedar booleans

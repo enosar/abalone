@@ -50,6 +50,7 @@ pub enum IntentKind {
         domains: Vec<String>,
         ip_addresses: Vec<String>,
         ports: Vec<u16>,
+        raw_operands: Vec<String>,
     },
     NetworkListen {
         ports: Vec<u16>,
@@ -340,6 +341,27 @@ impl CommandIntent {
             }
         }
         ips
+    }
+
+    /// Return deduplicated rejected/unparsed raw network operands retained as
+    /// policy-visible evidence separately from classified domain/IP targets.
+    #[must_use]
+    pub fn network_raw_operands(&self) -> Vec<String> {
+        let mut operands = Vec::new();
+        let mut seen = HashSet::new();
+        for eff in &self.effects {
+            if let Effect::Network {
+                raw_operands: raws, ..
+            } = eff
+            {
+                for raw in raws {
+                    if seen.insert(raw.as_str()) {
+                        operands.push(raw.clone());
+                    }
+                }
+            }
+        }
+        operands
     }
 
     /// Return deduplicated standardized network operations for this command.
@@ -633,6 +655,7 @@ mod tests {
                 targets: vec![target.clone(), target.clone()],
                 domains: vec![domain.clone(), domain.clone()],
                 ip_addresses: vec![ip.clone(), ip.clone()],
+                raw_operands: Vec::new(),
                 ports: vec![443, 443],
                 operations: vec![NetworkOperation::Send, NetworkOperation::Send],
                 outbound: true,
@@ -646,6 +669,7 @@ mod tests {
                     targets: vec!["https://host0.example/".to_string()],
                     domains: vec!["host0.example".to_string()],
                     ip_addresses: vec!["10.0.2.0".to_string()],
+                    raw_operands: Vec::new(),
                     ports: vec![443],
                     operations: vec![NetworkOperation::Resolve, NetworkOperation::Send],
                     outbound: true,

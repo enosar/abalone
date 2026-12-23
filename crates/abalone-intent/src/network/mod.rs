@@ -885,6 +885,7 @@ pub(crate) struct NetworkAnalysis {
     pub(crate) targets: Vec<String>,
     pub(crate) domains: Vec<String>,
     pub(crate) ip_addresses: Vec<String>,
+    pub(crate) raw_operands: Vec<String>,
     pub(crate) ports: Vec<u16>,
     pub(crate) bind_ports: Vec<u16>,
     pub(crate) operations: Vec<NetworkOperation>,
@@ -1107,12 +1108,23 @@ pub(crate) fn analyze_network(
                 let (host, port) = parse_host_port(&parsed[..end]);
                 (Some(host), port)
             };
-            if let Some(host) = host.as_deref().filter(|host| classify_host(host).is_some()) {
-                collector.add_target(&endpoint.value);
-                collector.add_host(host);
-                if let Some(port) = explicit_port.or(endpoint.default_port) {
-                    collector.add_port(port);
-                }
+            let malformed_port_authority = host.as_deref().is_some_and(|host| {
+                !is_dynamic_target_text(host)
+                    && host.contains(':')
+                    && parse_ip_literal(host).is_none()
+            });
+            if malformed_port_authority {
+                // A malformed nonempty port field is not a rejected hostname
+                // and historically produced no endpoint evidence.
+                continue;
+            }
+            match host.as_deref() {
+                Some(host) => collector.add_endpoint_evidence(
+                    &endpoint.value,
+                    Some(host),
+                    explicit_port.or(endpoint.default_port),
+                ),
+                None => collector.add_endpoint_evidence(&endpoint.value, None, None),
             }
         }
         for server in curl_dns_servers(raw_args) {
@@ -1178,17 +1190,12 @@ pub(crate) fn analyze_network(
     }
 
     for host in &ssh_hosts {
-        collector.add_target(host);
-        collector.add_host(host);
+        collector.add_endpoint_evidence(host, Some(host), None);
     }
 
     for host in &ssh_config_hosts {
         let (host_part, port) = parse_host_port(host);
-        collector.add_target(host);
-        collector.add_host(&host_part);
-        if let Some(port) = port {
-            collector.add_port(port);
-        }
+        collector.add_endpoint_evidence(host, Some(&host_part), port);
     }
 
     for jump in &ssh_jumps {
@@ -1236,10 +1243,8 @@ pub(crate) fn analyze_network(
             }
             if has_url_scheme(arg) {
                 if name == "ssh" {
-                    if let Some((host, _)) = parse_url_host_port(arg) {
-                        collector.add_target(arg);
-                        collector.add_host(&host);
-                    }
+                    let host = parse_url_host_port(arg).map(|(host, _)| host);
+                    collector.add_endpoint_evidence(arg, host.as_deref(), None);
                 } else {
                     collector.add_url(arg);
                 }
@@ -1303,9 +1308,11 @@ pub(crate) fn analyze_network(
                     collector.add_host(server);
                 } else if is_dynamic_target_text(server) {
                     collector.add_target(server);
+                    collector.add_raw_operand(server);
                 } else if !server.is_empty() {
                     collector.add_target(server);
                     collector.add_unresolved_host();
+                    collector.add_raw_operand(server);
                 }
                 continue;
             }
@@ -1314,9 +1321,11 @@ pub(crate) fn analyze_network(
                 collector.add_normalized_host(kind, value);
             } else if is_dynamic_target_text(arg) {
                 collector.add_target(arg);
+                collector.add_raw_operand(arg);
             } else if !arg.is_empty() {
                 collector.add_target(arg);
                 collector.add_unresolved_host();
+                collector.add_raw_operand(arg);
             }
         }
     } else {
@@ -1329,7 +1338,8 @@ pub(crate) fn analyze_network(
                     || has_url_scheme(arg)
                     || has_userinfo_prefix(arg)
                     || parse_ip_literal(arg).is_some()
-                    || (TRANSFER_TOOLS.contains(&name) && split_transfer_host(arg).is_some())
+                    || (TRANSFER_TOOLS.contains(&name)
+                        && split_transfer_host(arg, name == "rsync").is_some())
                 {
                     continue;
                 }
@@ -1446,6 +1456,7 @@ pub(crate) fn analyze_network(
         targets: collector.targets,
         domains: collector.domains,
         ip_addresses: collector.ip_addresses,
+        raw_operands: collector.raw_operands,
         ports,
         bind_ports,
         operations,

@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::dynamic::{last_delimiter_outside_expansions, DynamicExpansionScanner};
+use crate::dynamic::{
+    first_delimiter_outside_expansions, last_delimiter_outside_expansions,
+    split_authority_without_expansions, DynamicExpansionScanner,
+};
 use crate::network::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
 
 // Bounded placeholder kept in redirect records when a target cannot be
@@ -30,6 +33,7 @@ pub enum Effect {
         targets: Vec<String>,
         domains: Vec<String>,
         ip_addresses: Vec<String>,
+        raw_operands: Vec<String>,
         ports: Vec<u16>,
         operations: Vec<NetworkOperation>,
         outbound: bool,
@@ -144,6 +148,7 @@ impl Effect {
                 targets,
                 domains,
                 ip_addresses,
+                raw_operands,
                 ports,
                 operations,
                 outbound,
@@ -184,6 +189,14 @@ impl Effect {
                 }
                 if !ip_addresses.is_empty() {
                     out.push_str(&format!(" [ip addresses: {}]", ip_addresses.join(", ")));
+                }
+                if !raw_operands.is_empty() {
+                    let rendered = raw_operands
+                        .iter()
+                        .map(|operand| sanitize_network_target(operand))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!(" [raw operands: {rendered}]"));
                 }
                 out
             }
@@ -355,28 +368,19 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
 // Sanitize an ordinary network target body (including an embedded URL after a
 // `/dev/tcp`/`/dev/udp` prefix) without leaking userinfo or query/fragments.
 fn sanitize_network_target_body(raw: &str) -> String {
-    let without_fragment = raw.split('#').next().unwrap_or(raw);
-    let without_query = without_fragment
-        .split('?')
-        .next()
-        .unwrap_or(without_fragment);
+    let fragment_end = first_delimiter_outside_expansions(raw, b"#").unwrap_or(raw.len());
+    let without_fragment = &raw[..fragment_end];
+    let query_end = first_delimiter_outside_expansions(without_fragment, b"?")
+        .unwrap_or(without_fragment.len());
+    let without_query = &without_fragment[..query_end];
     if let Some((scheme, rest)) = split_sanitized_url(without_query) {
-        let authority_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        let host = authority
-            .rsplit_once('@')
-            .map(|(_, host)| host)
-            .unwrap_or(authority);
-        let path = &rest[authority_end..];
-        return format!("{scheme}://{host}{path}");
+        let split = split_authority_without_expansions(rest);
+        return format!("{scheme}://{}{}", split.host, split.rest);
     }
     if !without_query.starts_with('@') {
-        let authority_end = without_query.find('/').unwrap_or(without_query.len());
-        let authority = &without_query[..authority_end];
-        if let Some((user, host)) = authority.rsplit_once('@') {
-            if !user.is_empty() {
-                return host.to_string();
-            }
+        let split = split_authority_without_expansions(without_query);
+        if split.userinfo.is_some() {
+            return split.host.to_string();
         }
     }
     without_query.to_string()
@@ -542,16 +546,9 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
                 buffer.push_str(&raw[last_copy..index]);
                 let scheme = &raw[index..colon];
-                let mut authority_end = rest_start;
-                while authority_end < bytes.len()
-                    && !matches!(bytes[authority_end], b'/' | b'?' | b'#')
-                {
-                    authority_end += 1;
-                }
-                let authority = &raw[rest_start..authority_end];
-                let host = authority
-                    .rsplit_once('@')
-                    .map_or(authority, |(_, host)| host);
+                let split = split_authority_without_expansions(&raw[rest_start..]);
+                let authority_end = rest_start + split.authority.len();
+                let host = split.host;
                 buffer.push_str(scheme);
                 buffer.push_str("://");
                 buffer.push_str(host);
@@ -1004,6 +1001,8 @@ pub(super) fn effects_from_intents(
     let mut net_domains_seen = HashSet::new();
     let mut net_ip_addresses = Vec::new();
     let mut net_ip_addresses_seen = HashSet::new();
+    let mut net_raw_operands = Vec::new();
+    let mut net_raw_operands_seen = HashSet::new();
     let mut net_ports = Vec::new();
     let mut net_ports_seen = HashSet::new();
     let mut net_bind_ports = Vec::new();
@@ -1079,6 +1078,7 @@ pub(super) fn effects_from_intents(
                 domains,
                 ip_addresses,
                 ports,
+                raw_operands,
             } => {
                 for domain in domains {
                     push_unique_str(&mut net_domains, &mut net_domains_seen, domain);
@@ -1087,6 +1087,13 @@ pub(super) fn effects_from_intents(
                 for ip in ip_addresses {
                     push_unique_str(&mut net_ip_addresses, &mut net_ip_addresses_seen, ip);
                     push_unique_str(&mut net_targets, &mut net_targets_seen, ip);
+                }
+                for raw_operand in raw_operands {
+                    push_unique_str(
+                        &mut net_raw_operands,
+                        &mut net_raw_operands_seen,
+                        raw_operand,
+                    );
                 }
                 for &port in ports {
                     if net_ports_seen.insert(port) {
@@ -1141,6 +1148,7 @@ pub(super) fn effects_from_intents(
             targets: net_targets,
             domains: net_domains,
             ip_addresses: net_ip_addresses,
+            raw_operands: net_raw_operands,
             ports: net_ports,
             operations: net_operations,
             outbound: net_outbound,
@@ -1225,11 +1233,19 @@ pub(super) fn effects_from_intents(
         unknown_reasons.push("unresolved file target".to_string());
     }
     let has_unresolved_network = effects.iter().any(|effect| match effect {
-        Effect::Network { targets, .. } => targets.iter().any(|target| {
-            target.contains("unknown.invalid")
-                || target.contains("unresolved")
-                || target_text_is_dynamic(target)
-        }),
+        Effect::Network {
+            targets,
+            raw_operands,
+            ..
+        } => {
+            targets.iter().any(|target| {
+                target.contains("unknown.invalid")
+                    || target.contains("unresolved")
+                    || target_text_is_dynamic(target)
+            }) || raw_operands
+                .iter()
+                .any(|operand| target_text_is_dynamic(operand))
+        }
         _ => false,
     });
     let dynamic_network_operand = effects
@@ -1444,6 +1460,7 @@ mod tests {
                     domains: vec![domain.clone(), domain],
                     ip_addresses: vec![ip.clone(), ip],
                     ports: vec![53, 53],
+                    raw_operands: Vec::new(),
                 });
                 expected_targets.push(format!("host{index}.example"));
                 expected_targets.push(format!("10.0.1.{index}"));
@@ -1458,6 +1475,7 @@ mod tests {
             targets,
             domains,
             ip_addresses,
+            raw_operands,
             ports,
             operations,
             outbound,
@@ -1473,6 +1491,7 @@ mod tests {
         assert_eq!(targets, &expected_targets);
         assert_eq!(domains, &expected_domains);
         assert_eq!(ip_addresses, &expected_ips);
+        assert!(raw_operands.is_empty());
         assert_eq!(ports, &vec![443, 53]);
         assert_eq!(
             operations,

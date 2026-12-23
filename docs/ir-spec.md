@@ -53,7 +53,7 @@ Nested command/process/backtick substitutions, parameter-expansion modifiers, Zs
 - `IrPipeline { negated, elements: Vec<IrPipelineElement> }`; an element is either `Command(IrCommand)` or `Compound { stmt, redirects }`.
 - `IrCommand { env_assignments, program: Option<IrWord>, args: Vec<IrWord>, redirects }`; `program` is `None` for assignment-only and redirect-only commands (`redirects` nonempty for the latter); environment-assignment splitting requires a lexically raw, unquoted `=` separator (escaped or quoted `=` characters stay in command words); `IrCommand::extract_flags` normalizes GNU/BSD flags.
 - `IrRedirect { fd, kind: RedirectKind, target: IrWord, here_doc_body }`, with `RedirectKind`: `Stdin`, `StdoutTruncate`, `StdoutAppend`, `DupIn`, `DupOut`, `StdoutStderrTruncate`, `StdoutStderrAppend`, `HereString`, `HereDoc`, `HereDocStrip`.
-- `IrWord { parts: Vec<IrWordPart> }`; parts are `Literal`, `SingleQuoted`, `AnsiCQuoted`, `DoubleQuoted`, `Variable(VarExpansion)` (with optional `VarModifier`: `Default`, `Assign`, `Error`, `Alt`), `Arithmetic`, `CommandSub(Box<IrProgram>)`, and `ProcessSub { is_output, program }`.
+- `IrWord { parts: Vec<IrWordPart> }`; parts are `Literal`, `SingleQuoted`, `AnsiCQuoted`, `DoubleQuoted`, `Variable(VarExpansion)` (with optional `VarModifier`: `Default`, `Assign`, `Error`, `Alt`, and an optional raw `suffix` for braced pattern/transform operators such as `/`, `//`, `#`, `%`, `^`, `,`, `@`, or `[`; suffixed expansions render with their enclosing `${...}` boundaries so embedded `/` bytes cannot be mistaken for literal host/path separators), `Arithmetic`, `CommandSub(Box<IrProgram>)`, and `ProcessSub { is_output, program }`.
 - `IrProgram::collect_dynamic_expressions()` walks the tree and reports unresolved variables, arithmetic expansions, command substitutions, and process substitutions with role and quoting context.
 
 ## Layer 2 — Intent IR
@@ -102,7 +102,7 @@ Nested command/process/backtick substitutions, parameter-expansion modifiers, Zs
 | `DeleteFiles { targets, recursive, force }` | `delete_files` | `delete` |
 | `NetworkSend { targets, domains, ip_addresses, ports }` | `network_send` | `send` |
 | `NetworkReceive { targets, domains, ip_addresses, ports }` | `network_receive` | `receive` |
-| `DnsResolve { domains, ip_addresses, ports }` | `dns_resolve` | `resolve` |
+| `DnsResolve { domains, ip_addresses, ports, raw_operands }` | `dns_resolve` | `resolve` |
 | `NetworkListen { ports }` | `network_listen` | `listen` |
 | `ProcessControl { targets, signal }` | `process_control` | `signal` |
 | `PrivilegeEscalation` | `privilege_escalation` | `elevate` |
@@ -120,7 +120,7 @@ Catalog entries carry a primary-first list of catalog intents; lowering can appe
 `Effect` annotates the semantic consequence of a command:
 
 - `FileRead { paths }`, `FileWrite { paths, append }`, `FileDelete { paths, recursive }`, `FileMetadata { paths }`.
-- `Network { targets, domains, ip_addresses, ports, operations, outbound, listen }`.
+- `Network { targets, domains, ip_addresses, raw_operands, ports, operations, outbound, listen }`.
 - `PortBind { ports }`.
 - `ProcessSignal { targets, signal }`, `ProcessExec { runner }`, `PrivilegeChange`.
 - `EnvMutation { keys }`, `SystemRead`.
@@ -129,6 +129,6 @@ Catalog entries carry a primary-first list of catalog intents; lowering can appe
 ### Invariants
 
 1. Every `CommandIntent` has a nonempty `intents` list with the primary intent first.
-2. A command with `DnsResolve` exposes only domain/IP-address network targets.
+2. A command with `DnsResolve` exposes only domain/IP-address classified network targets (`domains`/`ip_addresses` and their normalized `network_targets` entries); rejected or dynamic raw DNS operands are carried separately in `raw_operands` (exposed to Cedar as `network_raw_operands` and in action descriptions) without fabricating a normalized domain.
 3. Canonical Syntax IR JSON round-trips deterministically; variable names and environment keys follow shell identifier rules during parsing.
 4. Every lowered `CommandIntent` (including nested command substitutions lowered from command words, environment assignments, and arguments) is validated by Cedar `Action::"execute"` before callers execute the original script. This does not guarantee a separate intent for every shell construct; see [`security-model.md`](security-model.md).

@@ -41,8 +41,11 @@ Rust.  Each definition maps to the retained source paths documented below.
   each tag to its snake-case string (`file_operations`, ..., `monitoring`).
   `allCommandTags` lists all 31 in declaration order.
 - `CommandIntent`: carries `program : String`, `intents : List IntentKind`
-  (primary intent first), `tags : List CommandTag` (default empty), and
-  `networkTargets : List NetworkTarget`.  A
+  (primary intent first), `tags : List CommandTag` (default empty),
+  `networkTargets : List NetworkTarget`, and `rawOperands : List String`
+  (default empty; rejected/unparsed operands such as malformed DNS operands
+  kept separate from classified targets and exposed as
+  `context.network_raw_operands`).  A
   well-formed cataloged command has a nonempty `intents` list
   (`CommandIntent.IsWellFormed`); `CommandIntent.wellFormedCheck` is its
   Boolean decision procedure and `primaryIntentVerb?` returns the primary

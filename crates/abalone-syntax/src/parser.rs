@@ -4370,7 +4370,7 @@ fn read_dollar(
                 return Err(ParseError::new("unterminated `${...}`", Some(i)));
             }
             let body = &input[start..j - 1];
-            let (name, modifier) = parse_braced_var(
+            let (name, modifier, suffix) = parse_braced_var(
                 input,
                 body,
                 dialect,
@@ -4383,6 +4383,7 @@ fn read_dollar(
                     name,
                     braced: true,
                     modifier,
+                    suffix,
                 }),
                 j,
             ))
@@ -4398,6 +4399,7 @@ fn read_dollar(
                     name: (c as char).to_string(),
                     braced: false,
                     modifier: None,
+                    suffix: None,
                 }),
                 look + 1,
             ))
@@ -4422,6 +4424,7 @@ fn read_dollar(
                     name,
                     braced: false,
                     modifier: None,
+                    suffix: None,
                 }),
                 j,
             ))
@@ -4441,7 +4444,7 @@ fn parse_braced_var(
     body_offset: usize,
     in_double_quotes: bool,
     strict_semicolons: bool,
-) -> Result<(String, Option<VarModifier>), ParseError> {
+) -> Result<(String, Option<VarModifier>, Option<String>), ParseError> {
     if body.is_empty() {
         return Err(ParseError::new("empty `${}` expansion", None));
     }
@@ -4524,20 +4527,64 @@ fn parse_braced_var(
                     in_double_quotes,
                     strict_semicolons,
                 )?;
-                return Ok((name, Some(ctor(parts))));
+                return Ok((name, Some(ctor(parts)), None));
             }
         }
+    }
+    let tail = if name_end > 0 {
+        &body[after_name_index..]
+    } else {
+        ""
+    };
+    let plain_name = name_end > 0
+        && !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if plain_name
+        && tail.as_bytes().first().is_some_and(|byte| {
+            matches!(byte, b'/' | b'#' | b'%' | b'^' | b',' | b'@' | b':' | b'[')
+        })
+    {
+        // Braced pattern/transform operators retain their raw suffix while the
+        // parameter name stays structured for variable evidence. Rendering
+        // keeps the enclosing `${...}` so embedded `/` bytes cannot be
+        // mistaken for literal host/path separators.
+        let mut escaped = false;
+        for ch in tail.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '$' || ch == '`' {
+                return Err(ParseError::new(
+                    "unsupported dynamic parameter expansion",
+                    None,
+                ));
+            }
+            if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '{' | '}') {
+                return Err(ParseError::new(
+                    "unsupported parameter expansion syntax",
+                    None,
+                ));
+            }
+        }
+        return Ok((name, None, Some(tail.to_string())));
     }
     let fallback = if name_end > 0 {
         let mut joined = String::with_capacity(body.len());
         joined.push_str(&name);
-        joined.push_str(&body[after_name_index..]);
+        joined.push_str(tail);
         joined
     } else {
         body.to_string()
     };
     if fallback == "$" {
-        return Ok((fallback, None));
+        return Ok((fallback, None, None));
     }
     if fallback.contains('$') || fallback.contains('`') {
         return Err(ParseError::new(
@@ -4554,7 +4601,7 @@ fn parse_braced_var(
             None,
         ));
     }
-    Ok((fallback, None))
+    Ok((fallback, None, None))
 }
 
 // Parse a parameter-expansion modifier operand into structured word parts so
@@ -5938,6 +5985,7 @@ mod tests {
                 name: "SECRET".to_string(),
                 braced: false,
                 modifier: None,
+                suffix: None,
             })]
         );
         assert_eq!(command.args[0].display_text(), "$SECRET");
@@ -5961,6 +6009,7 @@ mod tests {
                     name: "SECRET".to_string(),
                     braced: false,
                     modifier: None,
+                    suffix: None,
                 }
             )])]
         );
@@ -5977,6 +6026,7 @@ mod tests {
                 name: "VAR".to_string(),
                 braced: false,
                 modifier: None,
+                suffix: None,
             })]
         );
         assert_eq!(command.args[0].display_text(), "$VAR");
@@ -5986,6 +6036,7 @@ mod tests {
                 name: "1".to_string(),
                 braced: false,
                 modifier: None,
+                suffix: None,
             })]
         );
         assert_eq!(
@@ -5996,6 +6047,7 @@ mod tests {
                 modifier: Some(VarModifier::Default(vec![IrWordPart::Literal(
                     "x".to_string()
                 )])),
+                suffix: None,
             })]
         );
         assert_eq!(
@@ -6163,6 +6215,7 @@ mod tests {
                 name: "SECRET".to_string(),
                 braced: true,
                 modifier: None,
+                suffix: None,
             })]
         );
         assert_eq!(command.args[0].display_text(), "$SECRET");
@@ -6184,6 +6237,7 @@ mod tests {
                 modifier: Some(VarModifier::Default(vec![IrWordPart::Literal(
                     "x".to_string()
                 )])),
+                suffix: None,
             })]
         );
         assert_eq!(command.args[0].display_text(), "$SECRET");
@@ -7213,6 +7267,7 @@ mod tests {
                         name: "HOME".to_string(),
                         braced: false,
                         modifier: None,
+                        suffix: None,
                     }
                 )])],
                 "{dialect}"

@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use super::options::url_scheme_port;
 use super::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
-use crate::dynamic::authority_end_without_expansions;
+use crate::dynamic::{authority_end_without_expansions, split_authority_without_expansions};
 use crate::vocab::NetworkTargetKind;
 
 // Longest textual unbracketed IPv6 host is an IPv4-mapped address (45 bytes)
@@ -254,13 +254,47 @@ fn finish_transfer_host(rest: &str, colon: usize) -> Option<(&str, bool)> {
     Some((host, daemon))
 }
 
+// Split rsync daemon `host::module` syntax ahead of hex-looking unbracketed
+// IPv6 interpretation. A bracketed host is handled by the bracketed path; an
+// unbracketed IPv6 host is accepted only when the text before the final `::`
+// is itself a valid IPv6 literal (for example
+// `2001:db8::1:2::module`). A colon-free host such as `db::abc` is a daemon
+// hostname even if the whole string also looks like a compressed IPv6 value.
+fn split_rsync_daemon_host(rest: &str) -> Option<(&str, bool)> {
+    if rest.starts_with('[') {
+        return None;
+    }
+    let mut search_end = rest.len();
+    while search_end > 0 {
+        let separator = rest[..search_end].rfind("::")?;
+        let prefix = &rest[..separator];
+        let suffix = &rest[separator + 2..];
+        if !suffix.is_empty() && !suffix.starts_with(':') {
+            let valid_host = if prefix.contains(':') {
+                parse_ip_literal(prefix).is_some()
+            } else {
+                !prefix.is_empty()
+            };
+            if valid_host {
+                if let Some((host, daemon)) = finish_transfer_host(rest, separator) {
+                    return Some((host, daemon));
+                }
+            }
+        }
+        if separator == 0 {
+            break;
+        }
+        search_end = separator;
+    }
+    None
+}
+
 // Split the host boundary of a transfer destination (`[user@]host:path` or
 // `host::module`) without treating colons in the path/module or an
 // unbracketed IPv6 literal as an invalid multi-colon authority. Returns the
 // host slice and whether the suffix starts with rsync's daemon `::` marker.
-pub(super) fn split_transfer_host(raw: &str) -> Option<(&str, bool)> {
+pub(super) fn split_transfer_host(raw: &str, rsync_daemon: bool) -> Option<(&str, bool)> {
     if raw.is_empty()
-        || parse_ip_literal(raw).is_some()
         || has_url_scheme(raw)
         || raw.starts_with('/')
         || raw.starts_with("./")
@@ -280,6 +314,14 @@ pub(super) fn split_transfer_host(raw: &str) -> Option<(&str, bool)> {
     }
     let rest = &raw[host_start..];
     if rest.is_empty() {
+        return None;
+    }
+    if rsync_daemon {
+        if let Some(found) = split_rsync_daemon_host(rest) {
+            return Some(found);
+        }
+    }
+    if parse_ip_literal(raw).is_some() {
         return None;
     }
     if rest.starts_with('[') {
@@ -393,15 +435,11 @@ pub(crate) fn has_url_scheme(raw: &str) -> bool {
 
 pub(super) fn parse_url_host_port(raw: &str) -> Option<(String, Option<u16>)> {
     let (_, rest) = split_url_scheme(raw)?;
-    let authority_end = authority_end_without_expansions(rest);
-    let authority = &rest[..authority_end];
-    if authority.is_empty() {
+    let split = split_authority_without_expansions(rest);
+    if split.authority.is_empty() {
         return None;
     }
-    let host_part = authority
-        .rsplit_once('@')
-        .map(|(_, host)| host)
-        .unwrap_or(authority);
+    let host_part = split.host;
     // Curl accepts an empty explicit port field (for example
     // `https://dns.example:/dns-query`) and uses the scheme default. Strip
     // only that trailing empty-port marker so malformed nonempty ports stay
@@ -443,13 +481,12 @@ pub(crate) fn classify_host(host: &str) -> Option<(NetworkTargetKind, String)> {
 
 /// Return the host portion after userinfo within the authority/path prefix.
 pub(super) fn userinfo_authority(raw: &str) -> Option<&str> {
-    let end = authority_end_without_expansions(raw);
-    let prefix = &raw[..end];
-    let (user, host) = prefix.rsplit_once('@')?;
-    if user.is_empty() || host.is_empty() {
+    let split = split_authority_without_expansions(raw);
+    split.userinfo?;
+    if split.host.is_empty() {
         None
     } else {
-        Some(host)
+        Some(split.host)
     }
 }
 
@@ -492,10 +529,12 @@ pub(super) struct TargetCollector {
     pub(super) targets: Vec<String>,
     pub(super) domains: Vec<String>,
     pub(super) ip_addresses: Vec<String>,
+    pub(super) raw_operands: Vec<String>,
     pub(super) ports: Vec<u16>,
     targets_seen: HashSet<String>,
     domains_seen: HashSet<String>,
     ip_addresses_seen: HashSet<String>,
+    raw_operands_seen: HashSet<String>,
     ports_seen: HashSet<u16>,
 }
 
@@ -505,11 +544,21 @@ impl TargetCollector {
             targets: Vec::new(),
             domains: Vec::new(),
             ip_addresses: Vec::new(),
+            raw_operands: Vec::new(),
             ports: Vec::new(),
             targets_seen: HashSet::new(),
             domains_seen: HashSet::new(),
             ip_addresses_seen: HashSet::new(),
+            raw_operands_seen: HashSet::new(),
             ports_seen: HashSet::new(),
+        }
+    }
+
+    pub(super) fn add_raw_operand(&mut self, raw: &str) {
+        if !self.raw_operands_seen.contains(raw) {
+            let value = raw.to_string();
+            self.raw_operands_seen.insert(value.clone());
+            self.raw_operands.push(value);
         }
     }
 
@@ -579,6 +628,46 @@ impl TargetCollector {
         );
     }
 
+    /// Record a parsed explicit endpoint host, preserving its raw target text,
+    /// any independently known port, and conservative unresolved evidence for
+    /// rejected static hosts without fabricating a normalized domain.
+    pub(super) fn add_endpoint_evidence(
+        &mut self,
+        raw: &str,
+        host: Option<&str>,
+        port: Option<u16>,
+    ) {
+        if let Some(host) = host {
+            if classify_host(host).is_some() {
+                self.add_target(raw);
+                self.add_host(host);
+                if let Some(port) = port {
+                    self.add_port(port);
+                }
+                return;
+            }
+            if host_has_dynamic_text(host) {
+                self.add_target(raw);
+                if let Some(port) = port {
+                    self.add_port(port);
+                }
+                return;
+            }
+        }
+        if host_has_dynamic_text(raw) {
+            self.add_target(raw);
+            if let Some(port) = port {
+                self.add_port(port);
+            }
+            return;
+        }
+        self.add_target(raw);
+        self.add_unresolved_host();
+        if let Some(port) = port {
+            self.add_port(port);
+        }
+    }
+
     pub(super) fn add_user_host(&mut self, raw: &str) {
         if let Some(authority) = userinfo_authority(raw) {
             let (host, port) = parse_user_host(authority);
@@ -642,7 +731,7 @@ impl TargetCollector {
             self.add_target(raw);
             self.add_host(raw);
         } else {
-            let end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
+            let end = authority_end_without_expansions(raw);
             let authority = &raw[..end];
             let (host, port) = parse_host_port(authority);
             if let Some(port) = port {
@@ -681,7 +770,7 @@ impl TargetCollector {
         tool: &str,
         explicit_daemon_port: bool,
     ) -> bool {
-        let Some((host, daemon_suffix)) = split_transfer_host(raw) else {
+        let Some((host, daemon_suffix)) = split_transfer_host(raw, tool == "rsync") else {
             return false;
         };
         let daemon = tool == "rsync" && daemon_suffix;

@@ -114,6 +114,7 @@ fn shell_dialect_and_ir_dynamic_analysis_cover_all_constructs() {
                 name: "X".to_string(),
                 braced: false,
                 modifier: None,
+                suffix: None,
             },
         )])],
     };
@@ -141,6 +142,7 @@ fn shell_dialect_and_ir_dynamic_analysis_cover_all_constructs() {
         name: "X".to_string(),
         braced: false,
         modifier: None,
+        suffix: None,
     })
     .has_variable());
     assert!(!IrWordPart::Literal("x".to_string()).has_command_sub());
@@ -566,6 +568,7 @@ fn intent_vocabulary_and_effect_descriptions_cover_all_variants() {
                 domains: Vec::new(),
                 ip_addresses: Vec::new(),
                 ports: Vec::new(),
+                raw_operands: Vec::new(),
             },
             "dns_resolve",
             IntentVerb::Resolve,
@@ -695,6 +698,7 @@ fn intent_vocabulary_and_effect_descriptions_cover_all_variants() {
                 targets: vec![],
                 domains: vec![],
                 ip_addresses: vec![],
+                raw_operands: vec![],
                 ports: vec![],
                 operations: vec![],
                 outbound: false,
@@ -708,6 +712,7 @@ fn intent_vocabulary_and_effect_descriptions_cover_all_variants() {
                 targets: vec!["t".to_string()],
                 domains: vec!["d.example".to_string()],
                 ip_addresses: vec!["192.0.2.1".to_string()],
+                raw_operands: vec![],
                 ports: vec![443],
                 operations: vec![NetworkOperation::Send, NetworkOperation::Receive],
                 outbound: true,
@@ -721,6 +726,7 @@ fn intent_vocabulary_and_effect_descriptions_cover_all_variants() {
                 targets: vec![],
                 domains: vec![],
                 ip_addresses: vec![],
+                raw_operands: vec![],
                 ports: vec![],
                 operations: vec![],
                 outbound: true,
@@ -734,6 +740,7 @@ fn intent_vocabulary_and_effect_descriptions_cover_all_variants() {
                 targets: vec![],
                 domains: vec![],
                 ip_addresses: vec![],
+                raw_operands: vec![],
                 ports: vec![],
                 operations: vec![],
                 outbound: false,
@@ -815,6 +822,7 @@ fn intent_vocabulary_and_effect_descriptions_cover_all_variants() {
                 domains: vec!["d.example".to_string()],
                 ip_addresses: Vec::new(),
                 ports: vec![53],
+                raw_operands: Vec::new(),
             },
             IntentKind::NetworkReceive {
                 targets: vec!["t".to_string()],
@@ -846,6 +854,7 @@ fn intent_vocabulary_and_effect_descriptions_cover_all_variants() {
                 targets: vec!["t".to_string()],
                 domains: vec!["d.example".to_string()],
                 ip_addresses: vec!["192.0.2.1".to_string()],
+                raw_operands: vec![],
                 ports: vec![443],
                 operations: vec![
                     NetworkOperation::Send,

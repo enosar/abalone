@@ -23,6 +23,7 @@ pub(super) fn network_intent_payload(
             domains: analysis.domains.clone(),
             ip_addresses: analysis.ip_addresses.clone(),
             ports: analysis.ports.clone(),
+            raw_operands: analysis.raw_operands.clone(),
         },
         NetworkOperation::Listen => IntentKind::NetworkListen {
             ports: analysis.bind_ports.clone(),

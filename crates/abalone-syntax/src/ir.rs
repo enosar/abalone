@@ -955,8 +955,15 @@ impl IrWordPart {
                 }
             }
             IrWordPart::Variable(v) => {
-                out.push('$');
-                out.push_str(&v.name);
+                if let Some(suffix) = &v.suffix {
+                    out.push_str("${");
+                    out.push_str(&v.name);
+                    out.push_str(suffix);
+                    out.push('}');
+                } else {
+                    out.push('$');
+                    out.push_str(&v.name);
+                }
             }
             IrWordPart::Arithmetic(expr) => {
                 out.push_str("$((");
@@ -1019,7 +1026,7 @@ impl IrWordPart {
                 out.push(DynamicExpression {
                     kind: DynamicKind::VariableExpansion {
                         name: v.name.clone(),
-                        has_modifier: v.modifier.is_some(),
+                        has_modifier: v.modifier.is_some() || v.suffix.is_some(),
                     },
                     role: role.to_string(),
                     quoted,
@@ -1208,6 +1215,12 @@ pub struct VarExpansion {
     pub name: String,
     pub braced: bool,
     pub modifier: Option<VarModifier>,
+    /// Raw braced pattern/transform suffix (for example `/pattern/replacement`
+    /// or `#prefix`) whose operator has no dedicated structured variant yet.
+    /// Kept verbatim so display rendering preserves the enclosing `${...}`
+    /// boundary instead of leaking operators such as `/` into host parsing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

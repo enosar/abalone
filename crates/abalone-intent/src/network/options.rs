@@ -1867,6 +1867,13 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
     if is_http_tool(name) && out.len() > 1 && is_http_method_token(out[0]) {
         out.remove(0);
     }
+    if is_http_tool(name) {
+        // HTTPie operands after the first destination are request items
+        // (`name=value`, `name:=json`, `Header:value`) or file inputs; they
+        // are not network destinations and must not feed rejected-host
+        // fallback or destination-port parsing.
+        out.truncate(out.len().min(1));
+    }
     out
 }
 

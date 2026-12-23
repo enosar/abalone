@@ -84,7 +84,18 @@ pub(super) fn display_text_len(word: &IrWord) -> usize {
                 .iter()
                 .map(part_len)
                 .fold(0usize, usize::saturating_add),
-            IrWordPart::Variable(variable) => 1usize.saturating_add(variable.name.len()),
+            IrWordPart::Variable(variable) => variable
+                .suffix
+                .as_ref()
+                .map_or(1usize, |_| 3usize)
+                .saturating_add(
+                    variable.name.len().saturating_add(
+                        variable
+                            .suffix
+                            .as_ref()
+                            .map_or(0usize, |suffix| suffix.len()),
+                    ),
+                ),
             IrWordPart::Arithmetic(expr) => 5usize.saturating_add(expr.len()),
             IrWordPart::CommandSub(_) | IrWordPart::ProcessSub { .. } => 6,
         }
@@ -135,8 +146,15 @@ pub(super) fn display_text_bounded(word: &IrWord, max_bytes: usize) -> (String, 
                 }
             }
             IrWordPart::Variable(variable) => {
-                bounded.push("$");
-                bounded.push(&variable.name);
+                if let Some(suffix) = &variable.suffix {
+                    bounded.push("${");
+                    bounded.push(&variable.name);
+                    bounded.push(suffix);
+                    bounded.push("}");
+                } else {
+                    bounded.push("$");
+                    bounded.push(&variable.name);
+                }
             }
             IrWordPart::Arithmetic(expr) => {
                 bounded.push("$((");
@@ -174,7 +192,16 @@ fn visit_display_part<'a>(part: &'a IrWordPart, visitor: &mut dyn FnMut(&'a [u8]
             }
             true
         }
-        IrWordPart::Variable(variable) => visitor(b"$") && visitor(variable.name.as_bytes()),
+        IrWordPart::Variable(variable) => {
+            if let Some(suffix) = &variable.suffix {
+                visitor(b"${")
+                    && visitor(variable.name.as_bytes())
+                    && visitor(suffix.as_bytes())
+                    && visitor(b"}")
+            } else {
+                visitor(b"$") && visitor(variable.name.as_bytes())
+            }
+        }
         IrWordPart::Arithmetic(expr) => {
             visitor(b"$((") && visitor(expr.as_bytes()) && visitor(b"))")
         }
@@ -327,10 +354,12 @@ impl Hash for IntentKind {
                 domains,
                 ip_addresses,
                 ports,
+                raw_operands,
             } => {
                 domains.hash(state);
                 ip_addresses.hash(state);
                 ports.hash(state);
+                raw_operands.hash(state);
             }
             IntentKind::NetworkListen { ports } => ports.hash(state),
             IntentKind::ProcessControl { targets, signal } => {
