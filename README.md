@@ -96,6 +96,7 @@ acceptance explanations).
 ## Repository Layout
 
 - `src/` — Root `abalone` facade crate (`lib.rs` public API/re-exports, `error.rs`, `bin/abalone-hook.rs` pre-execution hook binary, `Abalone` engine)
+- `CONTRIBUTING.md`, `LICENSE` — contribution workflow/DCO and Apache-2.0 licensing
 - `crates/abalone-syntax/` — Layer 1 Syntax IR (`ir.rs`, `ShellDialect` feature matrix), shell parser (`parser.rs`), and parse errors
 - `crates/abalone-intent/` — Layer 2 Intent IR (`intent/{mod,types,lower,classify,effects,git,options,support,wrappers}.rs`), standardized vocabulary (`vocab.rs`), network analysis (`network/{mod,targets,options,ports}.rs`), source-inventory catalog (`catalog/{mod,specs/,sources/}`), and coreutils classification (`coreutils.rs`)
 - `crates/abalone-scorer/` — Deterministic `0..=99` risk scoring for Intent IR
@@ -117,3 +118,21 @@ If Lean 4 (`elan` / `lake`) is installed:
 ```sh
 cd lean && lake build
 ```
+
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development checks, commit/DCO
+expectations, static-only malicious-test rules, and contribution licensing.
+Contributions are accepted under `Apache-2.0` (inbound=outbound); no CLA is
+required.
+
+## License
+
+Licensed under the **Apache License, Version 2.0** (`Apache-2.0`). See
+[`LICENSE`](LICENSE) for the full license text.
+
+Individuals and organizations may use, modify, and redistribute `abalone`
+freely, including in proprietary applications, provided they comply with the
+Apache-2.0 notice, attribution, and change-marking requirements. Apache-2.0 is
+permissive: modifications to `abalone` are not required to be published. This
+summary is not legal advice; the license text governs.
