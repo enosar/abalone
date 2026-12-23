@@ -59,6 +59,7 @@ pub(super) fn network_intents_for_catalog(
 
 pub(super) struct ClassifyOptions<'a> {
     pub(super) install: Option<&'a InstallParse>,
+    pub(super) provenanced_network_args: Option<&'a [String]>,
     pub(super) unresolved_network_targets: &'a mut Vec<String>,
     pub(super) dialect: ShellDialect,
 }
@@ -68,12 +69,11 @@ pub(super) fn classify_intents(
     flags: &[String],
     positional: &[String],
     raw_args: &[String],
-    provenanced_network_args: Option<&[String]>,
     redirects: &[RedirectIntent],
     entry: Option<&CatalogEntry>,
     options: ClassifyOptions<'_>,
 ) -> Vec<IntentKind> {
-    let encoded_network_args = provenanced_network_args.unwrap_or(raw_args);
+    let encoded_network_args = options.provenanced_network_args.unwrap_or(raw_args);
     let catalog_intents = entry.map(|e| e.intents).unwrap_or(&[]);
     let default_port = entry.and_then(|e| e.default_port);
 

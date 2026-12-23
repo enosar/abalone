@@ -1059,12 +1059,10 @@ fn collect_dns_operand(collector: &mut TargetCollector, arg: &str, positional: b
     } else if is_dynamic_target_text(arg) {
         collector.add_target(arg);
         collector.add_raw_operand(arg);
-    } else if !arg.is_empty() {
-        if !has_invalid_owner_label_syntax(arg) {
-            collector.add_target(arg);
-            collector.add_unresolved_host();
-            collector.add_raw_operand(arg);
-        }
+    } else if !arg.is_empty() && !has_invalid_owner_label_syntax(arg) {
+        collector.add_target(arg);
+        collector.add_unresolved_host();
+        collector.add_raw_operand(arg);
     }
 }
 

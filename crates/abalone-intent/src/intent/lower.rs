@@ -2369,11 +2369,11 @@ impl LowerCtx {
                     &flags,
                     &positional_args,
                     &raw_args,
-                    network_raw_args.as_deref(),
                     &redirects,
                     class_entry,
                     ClassifyOptions {
                         install: install_parse.as_ref(),
+                        provenanced_network_args: network_raw_args.as_deref(),
                         unresolved_network_targets: &mut unresolved_network_targets,
                         dialect: self.dialect,
                     },
