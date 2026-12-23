@@ -1,7 +1,46 @@
 # Contributing to abalone
 
-`abalone` is a static shell-safety checker. Contributions are welcome as issues
-and pull requests.
+`abalone` is a static shell-safety checker. Contributions are welcome as
+focused pull requests with tests and a clear explanation of intent.
+
+## Pull request expectations
+
+- **Contribute through a pull request.** Include the change, its tests, and any
+  required docs/decision-record updates in the same PR.
+- **Lead with a human note.** At the top of the PR description, write a short
+  note in your own words explaining:
+  - the intended use case or problem being solved;
+  - why this change is being proposed and what behavior should change;
+  - a concrete example of expected before/after behavior (or an acceptance
+    example).
+  This helps the maintainer understand the purpose and evaluate the design,
+  especially for larger or unusual changes.
+- **AI-assisted contributions are welcome**, but they still need that human
+  intent note. The human submitter remains responsible for reviewing the diff,
+  checking the design against the use case, and answering review questions.
+- Keep PRs focused. Avoid unrelated refactors or formatting churn in behavior
+  PRs. Split independent changes into separate PRs when practical.
+
+## Testing and regressions
+
+- Add or update tests for every behavior change and edge case the PR claims to
+  handle. New behavior without tests will generally be sent back for coverage.
+- Run the relevant checks and record the commands and results in the PR:
+  - `cargo fmt --all --check`
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`
+  - `cargo test --workspace --all-targets --locked`
+  - Lean proofs (`cd lean && lake build`) when Lean files or modeled behavior
+    change.
+- Changes must not introduce regressions. If a change intentionally alters
+  existing behavior, update the affected tests/docs/decision records and
+  explain the behavior change and why it is correct in the PR.
+- If a regression, unresolved conflict, or known limitation cannot be avoided,
+  document it explicitly in the PR (what changed, what now fails or conflicts,
+  and the intended follow-up). Do not hide failures or claim checks were run
+  when they were not.
+- AI agents preparing a contribution must run the checks they report, keep the
+  diff reviewable, avoid inventing test results, and surface any unresolved
+  conflicts or failed checks in the PR description.
 
 ## Ground rules
 
@@ -41,7 +80,8 @@ and never execute hostile command strings on a host.
   of Origin (DCO 1.1): you have the right to submit the contribution under the
   project license.
 - Describe the observable behavior change, tests run, and any known limits in
-  the pull request. Keep unrelated refactors out of behavior changes.
+  the pull request. Put the human intent/use-case note at the start of the
+  description. Keep unrelated refactors out of behavior changes.
 - For security-sensitive reports, avoid public disclosure until a fix is
   available; use the repository's private vulnerability reporting channel when
   enabled.
