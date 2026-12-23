@@ -1566,6 +1566,13 @@ pub(super) struct SshForwardScan {
 
 impl SshForwardCollector {
     fn push_bind(&mut self, port: u16) {
+        if port == 0 {
+            // OpenSSH allocates a dynamic remote listening port for `-R 0`
+            // and lets the OS select an ephemeral local bind for `-L 0` /
+            // `-D 0`; port zero is never a definite forwarding bind.
+            self.mark_unresolved();
+            return;
+        }
         push_unique_port(&mut self.bind, &mut self.bind_seen, port);
     }
 
@@ -1925,6 +1932,15 @@ fn python_http_server_port(raw_args: &[String]) -> Option<&str> {
                 continue;
             }
             if arg.starts_with('-') && arg != "-" {
+                if arg[1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_digit() || ch == '_')
+                {
+                    // A negative-looking integer token is an explicit port
+                    // operand for `int()`, not an `http.server` option.
+                    return Some(arg);
+                }
                 if arg.contains('=') {
                     index += 1;
                     continue;
@@ -1949,9 +1965,56 @@ fn python_http_server_port(raw_args: &[String]) -> Option<&str> {
     None
 }
 
-/// Extract the `PORT` operand of `tcpsvd`/`udpsvd` (`IP PORT PROG`),
-/// skipping options and their values.
-fn tcpsvd_port_operand(raw_args: &[String]) -> Option<&str> {
+/// Parse a Python `int()` base-10 port operand as `http.server` receives it:
+/// surrounding whitespace and single underscores between digits are accepted,
+/// while negative values, hex prefixes, malformed underscores, and out-of-range
+/// values are not definite static ports.
+fn parse_python_port_operand(value: &str) -> Option<u16> {
+    let trimmed = value.trim();
+    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if digits.is_empty() || digits.starts_with('-') {
+        return None;
+    }
+    let mut result: u32 = 0;
+    let mut saw_digit = false;
+    let mut previous_was_digit = false;
+    for ch in digits.chars() {
+        if ch == '_' {
+            if !previous_was_digit {
+                return None;
+            }
+            previous_was_digit = false;
+            continue;
+        }
+        let digit = ch.to_digit(10)?;
+        result = result.checked_mul(10)?.checked_add(digit)?;
+        if result > u32::from(u16::MAX) {
+            return None;
+        }
+        saw_digit = true;
+        previous_was_digit = true;
+    }
+    if !saw_digit || !previous_was_digit {
+        return None;
+    }
+    u16::try_from(result).ok()
+}
+
+struct TcpsvdArgs<'a> {
+    port: Option<&'a str>,
+    program: Option<&'a str>,
+    help: bool,
+}
+
+/// Parse `tcpsvd`/`udpsvd` (`IP PORT PROG`) operands, honoring clustered
+/// short options and their arguments. `-h` selects reverse hostname lookup
+/// rather than help, while BusyBox's `--help` exits without running `PROG`.
+fn parse_tcpsvd_args(raw_args: &[String]) -> TcpsvdArgs<'_> {
+    let mut parsed = TcpsvdArgs {
+        port: None,
+        program: None,
+        help: false,
+    };
     let mut options_ended = false;
     let mut operands = 0usize;
     let mut index = 0usize;
@@ -1963,24 +2026,47 @@ fn tcpsvd_port_operand(raw_args: &[String]) -> Option<&str> {
                 index += 1;
                 continue;
             }
+            if arg == "--help" {
+                parsed.help = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                index += 1;
+                continue;
+            }
             if arg.starts_with('-') && arg != "-" {
-                if arg.contains('=') {
-                    index += 1;
-                    continue;
+                let mut chars = arg[1..].chars().peekable();
+                let mut consumes_next = false;
+                while let Some(ch) = chars.next() {
+                    if matches!(ch, 'c' | 'C' | 'b' | 'u' | 'l' | 'i' | 't' | 'T') {
+                        consumes_next = chars.peek().is_none();
+                        break;
+                    }
                 }
-                let takes_value =
-                    matches!(arg, "-c" | "-C" | "-b" | "-u" | "-l" | "-i" | "-t" | "-T");
-                index += if takes_value { 2 } else { 1 };
+                index += if consumes_next { 2 } else { 1 };
                 continue;
             }
         }
-        if operands == 1 {
-            return Some(arg);
+        match operands {
+            0 => {}
+            1 => parsed.port = Some(arg),
+            2 => parsed.program = Some(arg),
+            _ => {}
         }
         operands += 1;
         index += 1;
     }
-    None
+    parsed
+}
+
+pub(crate) fn tcpsvd_program_operand(raw_args: &[String]) -> Option<&str> {
+    let parsed = parse_tcpsvd_args(raw_args);
+    if parsed.help {
+        None
+    } else {
+        parsed.program
+    }
 }
 
 fn record_gunicorn_bind_value(
@@ -2328,20 +2414,15 @@ pub(super) fn extract_ports(
 
     if matches!(name, "python" | "python3") {
         if let Some(value) = python_http_server_port(raw_args) {
-            if let Ok(port) = value.parse::<u16>() {
-                if port == 0 {
-                    unresolved_listener_port = true;
-                } else {
-                    push_nonzero_port(&mut ports, &mut ports_seen, port);
-                }
-            } else if is_dynamic_target_text(value) {
-                unresolved_listener_port = true;
+            match parse_python_port_operand(value) {
+                Some(0) | None => unresolved_listener_port = true,
+                Some(port) => push_nonzero_port(&mut ports, &mut ports_seen, port),
             }
         }
     }
 
     if matches!(name, "tcpsvd" | "udpsvd") {
-        if let Some(value) = tcpsvd_port_operand(raw_args) {
+        if let Some(value) = parse_tcpsvd_args(raw_args).port {
             if let Ok(port) = value.parse::<u16>() {
                 if port == 0 {
                     unresolved_listener_port = true;

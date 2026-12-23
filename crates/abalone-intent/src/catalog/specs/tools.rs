@@ -18,7 +18,10 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
         "apk", "apt", "apt-get",
     ),
     entries!(40, &[CatalogIntent::NetworkListen, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
-        "fakeidentd", "tcpsvd", "udpsvd",
+        "fakeidentd",
+    ),
+    entries!(40, &[CatalogIntent::ArbitraryExec, CatalogIntent::NetworkListen, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
+        "tcpsvd", "udpsvd",
     ),
     entries!(40, &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
         "brctl", "dhcprelay", "ftpget", "ftpput", "tftpd", "udhcpc", "udhcpd", "zcip",

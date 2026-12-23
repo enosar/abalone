@@ -412,6 +412,8 @@ impl LowerCtx {
                 } else if class_name == "git" {
                     if let Some(projected) = git_archive_positional_operands(&raw_args) {
                         positional_args = projected;
+                    } else if let Some(projected) = git_grep_positional_operands(&raw_args) {
+                        positional_args = projected;
                     }
                 }
                 classify_intents(

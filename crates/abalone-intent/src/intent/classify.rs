@@ -689,6 +689,15 @@ pub(super) fn classify_intents(
         }
     }
 
+    if matches!(name, "tcpsvd" | "udpsvd")
+        && crate::network::tcpsvd_program_operand(raw_args).is_none()
+    {
+        // Service supervisors run the supplied PROG operand only when it is
+        // present; help and no-program forms keep their listener and network
+        // evidence without reporting arbitrary execution.
+        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+    }
+
     if name == "curl" {
         let url_list_read_targets = curl_url_list_read_paths(raw_args);
         if !url_list_read_targets.is_empty() {
@@ -1391,6 +1400,9 @@ fn git_execution_override(raw_args: &[String]) -> bool {
     };
     if subcommand == "archive" {
         return git_archive_exec_override(&raw_args[i..]);
+    }
+    if subcommand == "grep" {
+        return git_grep_exec_override(&raw_args[i..]);
     }
     if !matches!(
         subcommand,

@@ -238,11 +238,20 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
         base_end += 1;
     }
     let last_at = raw[start..base_end].rfind('@');
+    let final_host_like = last_at.is_some_and(|at| {
+        let host_start = start + at + 1;
+        let host = &raw[host_start..base_end];
+        host.contains('.')
+            || host.contains(':')
+            || matches!(bytes.get(base_end), Some(b'/' | b'?' | b'#'))
+    });
     let mut host_len = 0usize;
     let mut colon_seen = false;
     let mut port_all_digits = true;
     let mut port_dynamic = false;
     let mut in_brackets = false;
+    let mut userinfo_like = false;
+    let mut at_seen = false;
     let mut index = start;
     while index < base_end {
         let byte = bytes[index];
@@ -252,14 +261,21 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
             port_all_digits = true;
             port_dynamic = false;
             in_brackets = false;
+            userinfo_like = false;
+            at_seen = true;
             index += 1;
             continue;
         }
         let before_final_at = last_at.is_some_and(|at| index - start < at);
+        let later_same_userinfo = before_final_at && !at_seen && (userinfo_like || final_host_like);
         if matches!(byte, b'&' | b';')
             && host_len > 0
             && (!colon_seen || port_all_digits || port_dynamic)
-            && (stop_at_enclosing_separators || !before_final_at)
+            && (if stop_at_enclosing_separators {
+                !later_same_userinfo
+            } else {
+                !before_final_at
+            })
         {
             return index;
         }
@@ -278,6 +294,9 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
             continue;
         }
         if byte == b':' {
+            if colon_seen {
+                userinfo_like = true;
+            }
             colon_seen = true;
             port_all_digits = true;
             port_dynamic = false;
@@ -296,6 +315,9 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
                 || (matches!(byte, b'<' | b'>') && next == Some(b'('))
             {
                 port_dynamic = true;
+            }
+            if !byte.is_ascii_digit() && !port_dynamic {
+                userinfo_like = true;
             }
         } else {
             host_len += 1;
@@ -468,6 +490,7 @@ struct SchemelessScan<'a> {
     next_double_dot: Vec<usize>,
     prev_at: Vec<usize>,
     prev_colon: Vec<usize>,
+    prev_boundary: Vec<usize>,
     non_digit_prefix: Vec<usize>,
     dynamic_single_prefix: Vec<usize>,
     dynamic_pair_prefix: Vec<usize>,
@@ -519,19 +542,26 @@ impl<'a> SchemelessScan<'a> {
         }
         let mut prev_at = vec![usize::MAX; len + 1];
         let mut prev_colon = vec![usize::MAX; len + 1];
+        let mut prev_boundary = vec![usize::MAX; len + 1];
         let mut last_at = usize::MAX;
         let mut last_colon = usize::MAX;
+        let mut last_boundary = usize::MAX;
         for (index, &byte) in bytes.iter().enumerate() {
             prev_at[index] = last_at;
             prev_colon[index] = last_colon;
+            prev_boundary[index] = last_boundary;
             if byte == b'@' {
                 last_at = index;
             } else if byte == b':' {
                 last_colon = index;
             }
+            if matches!(byte, b'/' | b'?' | b'#') || byte.is_ascii_whitespace() {
+                last_boundary = index;
+            }
         }
         prev_at[len] = last_at;
         prev_colon[len] = last_colon;
+        prev_boundary[len] = last_boundary;
         let mut non_digit_prefix = Vec::with_capacity(len + 1);
         let mut dynamic_single_prefix = Vec::with_capacity(len + 1);
         let mut dynamic_pair_prefix = Vec::with_capacity(len + 1);
@@ -571,6 +601,7 @@ impl<'a> SchemelessScan<'a> {
             next_double_dot,
             prev_at,
             prev_colon,
+            prev_boundary,
             non_digit_prefix,
             dynamic_single_prefix,
             dynamic_pair_prefix,
@@ -665,20 +696,13 @@ impl<'a> SchemelessScan<'a> {
                 // separator is present.
                 let host = &self.raw[host_start..colon];
                 if host.eq_ignore_ascii_case("file") {
-                    let mut index = host_start.saturating_sub(1);
-                    let mut has_colon = false;
-                    while index > 0 {
-                        let byte = bytes[index - 1];
-                        if matches!(byte, b'/' | b'?' | b'#') || byte.is_ascii_whitespace() {
-                            break;
-                        }
-                        if byte == b':' {
-                            has_colon = true;
-                            break;
-                        }
-                        index -= 1;
+                    if host_start == 0 {
+                        return false;
                     }
-                    return has_colon;
+                    let at = host_start - 1;
+                    let colon = self.prev_colon[at];
+                    let boundary = self.prev_boundary[at];
+                    return colon != usize::MAX && (boundary == usize::MAX || colon > boundary);
                 }
                 return true;
             }
@@ -2218,35 +2242,49 @@ pub(super) fn effects_from_intents(
                     .iter()
                     .any(|intent| matches!(intent, IntentKind::VariableAssignment))))
     {
-        let set_positional_prefix = if effective_name == "set" && !raw_args.is_empty() {
-            let mut count = 0usize;
-            for arg in raw_args {
-                if arg == "--" {
-                    break;
-                }
-                if arg == "-" || !arg.starts_with('-') {
-                    count += 1;
+        if effective_name == "getopts" {
+            let getopts_args = if raw_args.is_empty() {
+                positional
+            } else {
+                raw_args
+            };
+            if let Some(destination) = getopts_destination_variable(getopts_args) {
+                if is_shell_identifier(destination) {
+                    push_unique_str(&mut keys, &mut keys_seen, destination);
                 }
             }
-            count.min(positional.len())
         } else {
-            positional.len()
-        };
-        for (index, arg) in positional.iter().enumerate() {
-            if arg.starts_with('-') {
-                continue;
-            }
-            if effective_name == "set" && (index >= set_positional_prefix || !arg.contains('=')) {
-                // `set -- args` assigns positional parameters, not named
-                // environment variables; preserve `set VAR=...` assignments.
-                continue;
-            }
-            if !arg.contains('=') && !declaration_builtin {
-                continue;
-            }
-            let key = arg.split('=').next().unwrap_or(arg);
-            if !key.is_empty() {
-                push_unique_str(&mut keys, &mut keys_seen, key);
+            let set_positional_prefix = if effective_name == "set" && !raw_args.is_empty() {
+                let mut count = 0usize;
+                for arg in raw_args {
+                    if arg == "--" {
+                        break;
+                    }
+                    if arg == "-" || !arg.starts_with('-') {
+                        count += 1;
+                    }
+                }
+                count.min(positional.len())
+            } else {
+                positional.len()
+            };
+            for (index, arg) in positional.iter().enumerate() {
+                if arg.starts_with('-') {
+                    continue;
+                }
+                if effective_name == "set" && (index >= set_positional_prefix || !arg.contains('='))
+                {
+                    // `set -- args` assigns positional parameters, not named
+                    // environment variables; preserve `set VAR=...` assignments.
+                    continue;
+                }
+                if !arg.contains('=') && !declaration_builtin {
+                    continue;
+                }
+                let key = arg.split('=').next().unwrap_or(arg);
+                if is_shell_identifier(key) {
+                    push_unique_str(&mut keys, &mut keys_seen, key);
+                }
             }
         }
     }
@@ -2314,6 +2352,35 @@ pub(super) fn effects_from_intents(
     }
 
     effects
+}
+
+fn is_shell_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Resolve the destination variable operand of `getopts optstring name ...`.
+/// Shell builtins may accept a leading `--` (or `-`) terminator; the option
+/// specification and parsed option operands are not environment destinations.
+fn getopts_destination_variable(args: &[String]) -> Option<&str> {
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" || arg == "-" {
+            index += 1;
+            break;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    args.get(index.checked_add(1)?).map(String::as_str)
 }
 
 fn target_text_is_dynamic(value: &str) -> bool {
