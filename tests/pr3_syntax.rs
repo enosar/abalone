@@ -762,17 +762,153 @@ fn coproc_body_stops_at_pipeline_boundary() {
 
 #[test]
 fn numeric_trap_reset_form_parses_as_reset_signals() {
-    for (script, expected_signals) in [
-        ("trap 2 15", vec!["2".to_string(), "15".to_string()]),
-        ("trap -- 2 15", vec!["2".to_string(), "15".to_string()]),
-        ("trap 2", vec!["2".to_string()]),
+    for dialect in [ShellDialect::Sh, ShellDialect::Bash] {
+        for (script, expected_signals) in [
+            ("trap 2 15", vec!["2".to_string(), "15".to_string()]),
+            ("trap -- 2 15", vec!["2".to_string(), "15".to_string()]),
+            ("trap 2", vec!["2".to_string()]),
+            ("trap 0", vec!["0".to_string()]),
+            ("trap 64", vec!["64".to_string()]),
+            ("trap 2 64", vec!["2".to_string(), "64".to_string()]),
+        ] {
+            let program = parse_script(script, dialect)
+                .unwrap_or_else(|err| panic!("{dialect} {script:?} should parse: {err}"));
+            let (action, signals) = trap_parts(&program);
+            assert!(matches!(action, TrapAction::Reset), "{dialect} {script:?}");
+            assert_eq!(signals, expected_signals, "{dialect} {script:?}");
+            round_trip(&program, dialect);
+        }
+    }
+}
+
+#[test]
+fn trap_numeric_reset_operands_validate_signal_range() {
+    for dialect in [ShellDialect::Sh, ShellDialect::Bash] {
+        for script in [
+            "trap 65",
+            "trap 65 EXIT",
+            "trap 999999 EXIT",
+            "trap -- 65",
+            "trap 2 65",
+            "trap - 65",
+            "trap '' 65",
+            "trap -p 65",
+        ] {
+            let err = parse_script(script, dialect)
+                .expect_err("out-of-range numeric trap signal operand must reject");
+            assert!(
+                err.message.contains("signal number") || err.message.contains("trap"),
+                "{dialect} {script:?}: {err}"
+            );
+        }
+    }
+
+    // Multi-operand Bash signal operands use the same inventory/bounds.
+    for (script, expected_signal) in [
+        ("trap '' SIGINFO", "SIGINFO"),
+        ("trap '' SIGRTMIN+30", "SIGRTMIN+30"),
+        ("trap '' SIGRTMAX-30", "SIGRTMAX-30"),
+        ("trap - 2", "2"),
     ] {
-        let program = parse_script(script, ShellDialect::Sh)
+        let program = parse_script(script, ShellDialect::Bash)
             .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
         let (action, signals) = trap_parts(&program);
-        assert!(matches!(action, TrapAction::Reset), "{script:?}");
-        assert_eq!(signals, expected_signals, "{script:?}");
-        round_trip(&program, ShellDialect::Sh);
+        assert_eq!(signals, vec![expected_signal.to_string()], "{script:?}");
+        assert!(matches!(action, TrapAction::Ignore | TrapAction::Reset));
+    }
+    for script in [
+        "trap '' SIGRTMIN+31",
+        "trap '' SIGRTMAX-31",
+        "trap - not_a_signal",
+        "trap 'echo ok' SIGEXIT",
+    ] {
+        let err = parse_script(script, ShellDialect::Bash)
+            .expect_err("invalid Bash signal operand must reject");
+        assert!(err.message.contains("signal"), "{script:?}: {err}");
+    }
+
+    // Negative-like operands are not decimal reset forms; they remain handler
+    // commands rather than being silently discarded.
+    for dialect in [ShellDialect::Sh, ShellDialect::Bash] {
+        let program = parse_script("trap -1 EXIT", dialect)
+            .unwrap_or_else(|err| panic!("{dialect} `trap -1 EXIT` should parse: {err}"));
+        let (action, signals) = trap_parts(&program);
+        assert!(
+            matches!(action, TrapAction::Handler(_)),
+            "{dialect}: negative-like action must stay a handler, got {action:?}"
+        );
+        assert_eq!(signals, vec!["EXIT".to_string()]);
+    }
+    let single = parse_script("trap -1", ShellDialect::Bash).unwrap();
+    let (action, signals) = trap_parts(&single);
+    assert!(matches!(action, TrapAction::Handler(_)));
+    assert!(signals.is_empty());
+}
+
+#[test]
+fn bash_trap_signal_inventory_matches_supported_names_and_rt_bounds() {
+    for (script, expected_signal) in [
+        ("trap HUP", "HUP"),
+        ("trap SIGINT", "SIGINT"),
+        ("trap SIGTERM", "SIGTERM"),
+        ("trap CHLD", "CHLD"),
+        ("trap CLD", "CLD"),
+        ("trap IOT", "IOT"),
+        ("trap PIPE", "PIPE"),
+        ("trap SYS", "SYS"),
+        ("trap INFO", "INFO"),
+        ("trap SIGINFO", "SIGINFO"),
+        ("trap siginfo", "siginfo"),
+        ("trap EXIT", "EXIT"),
+        ("trap ERR", "ERR"),
+        ("trap DEBUG", "DEBUG"),
+        ("trap RETURN", "RETURN"),
+        ("trap RTMIN", "RTMIN"),
+        ("trap SIGRTMIN", "SIGRTMIN"),
+        ("trap RTMIN+0", "RTMIN+0"),
+        ("trap SIGRTMIN+1", "SIGRTMIN+1"),
+        ("trap SIGRTMIN+30", "SIGRTMIN+30"),
+        ("trap RTMAX", "RTMAX"),
+        ("trap SIGRTMAX", "SIGRTMAX"),
+        ("trap RTMAX-0", "RTMAX-0"),
+        ("trap SIGRTMAX-1", "SIGRTMAX-1"),
+        ("trap SIGRTMAX-30", "SIGRTMAX-30"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        let (action, signals) = trap_parts(&program);
+        assert!(
+            matches!(action, TrapAction::Reset),
+            "{script:?} should be recognized as a Bash reset, got {action:?}"
+        );
+        assert_eq!(signals, vec![expected_signal.to_string()], "{script:?}");
+        round_trip(&program, ShellDialect::Bash);
+    }
+
+    // Invalid names and out-of-range real-time offsets are not reset forms;
+    // they stay conservative handlers instead of silently discarding analysis.
+    for script in [
+        "trap SIGRTMIN+31",
+        "trap SIGRTMIN+999999",
+        "trap RTMIN+31",
+        "trap SIGRTMAX-31",
+        "trap SIGRTMAX-999999",
+        "trap RTMAX-31",
+        "trap SIGRTMIN-1",
+        "trap SIGRTMAX+1",
+        "trap RTMIN+",
+        "trap RTMAX-",
+        "trap SIGEXIT",
+        "trap not_a_signal",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse conservatively: {err}"));
+        let (action, signals) = trap_parts(&program);
+        assert!(
+            matches!(action, TrapAction::Handler(_)),
+            "{script:?} must not be treated as reset, got {action:?}"
+        );
+        assert!(signals.is_empty(), "{script:?}: {signals:?}");
     }
 }
 
@@ -1395,6 +1531,135 @@ fn deep_coproc_ir_round_trips_canonical_json_with_bounded_depth() {
         err.message.contains("maximum nesting depth"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn trap_handler_rejects_explicit_semicolons_after_incomplete_statements() {
+    for script in [
+        "trap 'echo ok && ; echo next' EXIT",
+        "trap 'echo ok || ; echo next' EXIT",
+        "trap 'echo ok | ; cat' EXIT",
+        "trap 'echo ok |& ; cat' EXIT",
+        "trap 'echo ok &;' EXIT",
+        "trap '{ ; }' EXIT",
+        "trap '( ; )' EXIT",
+        "trap 'if ; then echo ok; fi' EXIT",
+        "trap 'if true; then ; fi' EXIT",
+        "trap 'while ; do echo ok; done' EXIT",
+        "trap 'until ; do echo ok; done' EXIT",
+        "trap 'for x in a; do ; done' EXIT",
+        "trap 'case x in ; esac' EXIT",
+        "trap 'case x in a) ; esac' EXIT",
+        "trap 'echo ok\n; echo next' EXIT",
+        "trap 'echo ok &&\n; echo next' EXIT",
+    ] {
+        let err = parse_script(script, ShellDialect::Bash)
+            .expect_err("semicolon where a statement is required must reject");
+        assert!(!err.message.is_empty(), "{script:?}");
+    }
+
+    // Newlines remain valid separators after connectors and headers, and
+    // trailing semicolons after complete commands stay accepted.
+    for script in [
+        "trap 'echo ok; echo next' EXIT",
+        "trap 'echo ok;' EXIT",
+        "trap 'echo ok && echo next' EXIT",
+        "trap 'echo ok &&\necho next' EXIT",
+        "trap 'echo ok ||\necho next' EXIT",
+        "trap 'echo ok |\ncat' EXIT",
+        "trap 'echo ok |&\ncat' EXIT",
+        "trap '{ echo ok; }' EXIT",
+        "trap '( echo ok );' EXIT",
+        "trap 'if\ntrue; then\necho ok\nfi' EXIT",
+        "trap 'while true; do echo ok; done' EXIT",
+        "trap 'for x in a; do echo $x; done' EXIT",
+        "trap 'for x in; do echo ok; done' EXIT",
+        "trap 'echo ok\n echo next' EXIT",
+        "trap 'case x in a) echo ok;; esac' EXIT",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        assert!(
+            matches!(trap_parts(&program).0, TrapAction::Handler(_)),
+            "{script:?} should remain a static handler"
+        );
+        round_trip(&program, ShellDialect::Bash);
+    }
+}
+
+#[test]
+fn trap_prefix_overflow_preserves_command_sub_and_variable_evidence() {
+    let huge_key = format!("K{}", "x".repeat(524_289));
+    let script = format!("{huge_key}=$FOO-$(echo hi) trap - EXIT");
+    let program =
+        parse_script(&script, ShellDialect::Sh).expect("huge trap prefix assignment should parse");
+    let lowered = lower_to_intent(&program, ShellDialect::Sh);
+    assert!(
+        lowered
+            .intents
+            .iter()
+            .any(|intent| intent.program == "echo"),
+        "nested command substitution must still lower"
+    );
+    let trap = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap")
+        .expect("reset trap with prefix assignment must emit a trap intent");
+    assert!(
+        trap.has_command_sub,
+        "prefix command substitution evidence must survive key truncation: {trap:?}"
+    );
+    assert!(
+        trap.variables_used.contains(&"FOO".to_string()),
+        "prefix variable evidence must survive key truncation: {trap:?}"
+    );
+    assert!(trap.env_keys.is_empty(), "oversized key must be truncated");
+    assert!(trap.has_unknown(), "overflow must still fail closed");
+
+    let deny_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_command_sub
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(deny_policy)).unwrap();
+    let result = engine
+        .check(&script, ShellDialect::Sh)
+        .expect("policy check must complete");
+    assert!(
+        !result.allowed,
+        "Cedar policy must see has_command_sub from the truncated prefix evidence"
+    );
+    assert!(result
+        .violations
+        .iter()
+        .any(|violation| violation.rule == "cedar_deny"));
+    assert!(
+        result
+            .risk
+            .factors
+            .iter()
+            .any(|factor| factor.category == "command_substitution"),
+        "risk scoring must include the command-substitution penalty: {:?}",
+        result.risk
+    );
+
+    // A later assignment after an already-overflowed key still contributes
+    // its command-substitution and variable flags.
+    let later_script = format!("{huge_key}=one X=$BAR-$(echo later) trap 'echo cleanup' EXIT");
+    let later_program = parse_script(&later_script, ShellDialect::Sh).unwrap();
+    let later_lowered = lower_to_intent(&later_program, ShellDialect::Sh);
+    let echo = later_lowered
+        .intents
+        .iter()
+        .find(|intent| {
+            intent.program == "echo" && intent.positional_args == vec!["cleanup".to_string()]
+        })
+        .expect("handler command must lower");
+    assert!(echo.has_command_sub);
+    assert!(echo.variables_used.contains(&"BAR".to_string()));
+    assert!(echo.has_unknown());
 }
 
 #[test]

@@ -6,9 +6,12 @@ use crate::vocab::CommandTag;
 
 // Leading trap prefix assignments are copied into policy-visible intent
 // evidence once. Bound both entry count and expanded bytes (charged against
-// the program synthesis budget); over-budget evidence is truncated and fails
-// closed with a static `Effect::Unknown` reason instead of growing without
-// bound or multiplying keys across handler command intents.
+// the program synthesis budget); over-budget string evidence is truncated and
+// fails closed with a static `Effect::Unknown` reason instead of growing
+// without bound or multiplying keys across handler command intents. Prefix
+// keys and value-derived variable names use independent budgets, and value
+// words are always traversed so constant-size flags such as
+// `has_command_sub` survive evidence truncation.
 const TRAP_EVIDENCE_MAX_ENTRIES: usize = 65_536;
 const TRAP_EVIDENCE_MAX_BYTES: usize = 1024 * 1024;
 const TRAP_EVIDENCE_OVERFLOW_REASON: &str =
@@ -83,13 +86,7 @@ fn collect_trap_word_evidence<'a>(
     limits: &mut TrapEvidenceLimits,
     vars_seen: &mut HashSet<&'a str>,
 ) {
-    if limits.overflow {
-        return;
-    }
     for part in &word.parts {
-        if limits.overflow {
-            break;
-        }
         collect_trap_part_evidence(part, evidence, limits, vars_seen);
     }
 }
@@ -110,9 +107,6 @@ fn collect_trap_part_evidence<'a>(
             }
             if let Some(modifier) = &variable.modifier {
                 for inner in modifier.parts() {
-                    if limits.overflow {
-                        break;
-                    }
                     collect_trap_part_evidence(inner, evidence, limits, vars_seen);
                 }
             }
@@ -122,9 +116,6 @@ fn collect_trap_part_evidence<'a>(
         }
         IrWordPart::DoubleQuoted(parts) => {
             for inner in parts {
-                if limits.overflow {
-                    break;
-                }
                 collect_trap_part_evidence(inner, evidence, limits, vars_seen);
             }
         }
@@ -473,27 +464,25 @@ impl LowerCtx {
         env_assignments: &[abalone_syntax::ir::EnvAssignment],
     ) -> TrapEnvEvidence {
         let mut evidence = TrapEnvEvidence::empty();
-        let mut limits = TrapEvidenceLimits::new();
+        let mut key_limits = TrapEvidenceLimits::new();
+        let mut var_limits = TrapEvidenceLimits::new();
         let mut keys_seen: HashSet<&str> = HashSet::new();
         let mut vars_seen: HashSet<&str> = HashSet::new();
         for assignment in env_assignments {
-            if limits.overflow {
-                break;
-            }
-            if keys_seen.insert(assignment.key.as_str()) && limits.charge(assignment.key.len()) {
+            if !key_limits.overflow
+                && keys_seen.insert(assignment.key.as_str())
+                && key_limits.charge(assignment.key.len())
+            {
                 evidence.env_keys.push(assignment.key.clone());
-            }
-            if limits.overflow {
-                break;
             }
             collect_trap_word_evidence(
                 &assignment.value,
                 &mut evidence,
-                &mut limits,
+                &mut var_limits,
                 &mut vars_seen,
             );
         }
-        evidence.overflow = limits.overflow;
+        evidence.overflow = key_limits.overflow || var_limits.overflow;
         evidence
     }
 

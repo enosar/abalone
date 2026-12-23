@@ -10,6 +10,13 @@ use crate::ir::{
 pub(crate) const MAX_PARSE_DEPTH: usize = 64;
 const MAX_PARSE_WORK: usize = 2_000_000;
 
+// Bounded portable numeric trap signal range: 0 is the EXIT pseudo-condition
+// and Linux signal numbers span 1..=64 (NSIG - 1).
+const MAX_TRAP_SIGNAL_NUMBER: u32 = 64;
+// Bash real-time signal names accept SIGRTMIN+N / SIGRTMAX-N offsets within
+// the Linux window SIGRTMIN (34) ..= SIGRTMAX (64), i.e. 0..=30.
+const MAX_BASH_RT_SIGNAL_OFFSET: u32 = 30;
+
 thread_local! {
     static PARSE_DEPTH: Cell<usize> = const { Cell::new(0) };
     static PARSE_WORK: Cell<usize> = const { Cell::new(0) };
@@ -278,9 +285,10 @@ impl WordSourceMap {
 /// - Subshells (`(...)`) and brace groups (`{ ...; }`)
 /// - Coprocesses (`coproc [NAME] command` in bash/zsh/ksh/mksh) and `trap` signal handlers
 ///   (recursive static handlers; whitespace/comment/newline-only no-op handlers are accepted,
-///   malformed semicolon-only handlers are rejected, and Bash single-operand named signal
-///   resets are recognized; dynamic handlers and `$-`/special-parameter operands lower
-///   conservatively)
+///   malformed explicit semicolons where a statement is required are rejected, numeric reset
+///   operands are bounded to 0..=64, and Bash single-operand named signal resets use the
+///   documented POSIX/SIGINFO/bounded-RT inventory; dynamic handlers and `$-`/special-parameter
+///   operands lower conservatively)
 /// - Variables (`$VAR`, `${VAR:-default}`, `$?`, etc.), command substitutions (`$(...)`, `` `...` ``),
 ///   process substitutions (`<(...)`, `>(...)`), and ANSI-C quotes (`$'...'`)
 /// - Redirections (`<`, `>`, `>>`, `2>`, `2>&1`, `&>`, `&>>`, `<<<`, `<<`, `<<-`)
@@ -314,28 +322,88 @@ fn parse_trap_handler_script(input: &str, dialect: ShellDialect) -> Result<IrPro
     parse_tokenized_script(input, dialect, &tokens)
 }
 
-// Reject leading or consecutive explicit `;` separators in a static trap
-// handler. Newlines remain ordinary statement separators; a single trailing
-// `;` after a command is valid shell syntax and stays accepted.
+// Reject explicit `;` separators where a static trap handler statement is
+// required: leading/consecutive `;`, after list/pipeline/background
+// connectors (`&&`, `||`, `|`, `|&`, `&`), after compound openers (`{`,
+// `(`), and after control keywords that introduce a command or body (`if`,
+// `then`, `elif`, `else`, `while`, `until`, `do`, `for`, `select`, `case`,
+// `function`, `coproc`, `repeat`). Newlines remain ordinary separators, and
+// a trailing `;` after a real command stays accepted.
 fn validate_trap_handler_semicolons(tokens: &[Token]) -> Result<(), ParseError> {
-    let mut at_statement_start = true;
+    let mut expecting_command = true;
+    let mut paren_depth = 0usize;
+    // Track whether the next `in` header belongs to `case` (which requires a
+    // pattern) or `for`/`select` (where `in; do` may have an empty word list).
+    let mut pending_in_header: Option<bool> = None;
     for token in tokens {
         match token {
             Token::Semi { explicit: false } => {
-                at_statement_start = true;
+                expecting_command = true;
             }
-            Token::Semi { explicit: true } => {
-                if at_statement_start {
+            Token::Semi { explicit: true } | Token::DoubleSemi => {
+                if expecting_command {
                     return Err(ParseError::new(
-                        "unexpected `;` separator in empty trap handler statement",
+                        "unexpected `;` separator where a trap handler command is required",
                         None,
                     ));
                 }
-                at_statement_start = true;
+                expecting_command = true;
             }
-            _ => {
-                at_statement_start = false;
+            Token::AndIf
+            | Token::OrIf
+            | Token::Pipe
+            | Token::PipeBoth
+            | Token::Amp
+            | Token::Bang => {
+                expecting_command = true;
             }
+            Token::LParen => {
+                paren_depth += 1;
+                expecting_command = true;
+            }
+            Token::RParen => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    expecting_command = false;
+                } else {
+                    // A `)` closing a case arm pattern or function parameter
+                    // list still requires the following arm/body command.
+                    expecting_command = true;
+                }
+            }
+            Token::Word { word, bare, .. } => {
+                let keyword = if *bare && word.parts.len() == 1 {
+                    match &word.parts[0] {
+                        IrWordPart::Literal(text) => Some(text.as_str()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                match keyword {
+                    Some(
+                        "{" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
+                        | "function" | "coproc" | "repeat",
+                    ) => expecting_command = true,
+                    Some("for" | "select") => {
+                        expecting_command = true;
+                        pending_in_header = Some(false);
+                    }
+                    Some("case") => {
+                        expecting_command = true;
+                        pending_in_header = Some(true);
+                    }
+                    Some("in") => {
+                        expecting_command = pending_in_header.take() == Some(true);
+                    }
+                    Some("}" | "fi" | "done" | "esac") => expecting_command = false,
+                    _ => expecting_command = false,
+                }
+            }
+            Token::ArithCmd(_) | Token::ExtendedTest(_) => {
+                expecting_command = false;
+            }
+            Token::Redirect { .. } | Token::HereDocBody(_) => {}
         }
     }
     Ok(())
@@ -967,12 +1035,22 @@ impl<'a> Parser<'a> {
         let action_word = &action.word;
 
         // A leading unsigned decimal operand is the POSIX numeric reset form
-        // (`trap 2 15`), not a handler command named `2`.
+        // (`trap 2 15`), not a handler command named `2`. Bash only accepts
+        // valid signal numbers here; out-of-range numeric operands fail closed
+        // instead of silently discarding handler analysis.
         let action_text = action_word.display_text();
         if action_word.is_fully_static()
             && !action_text.is_empty()
             && action_text.bytes().all(|byte| byte.is_ascii_digit())
         {
+            if !is_valid_trap_signal_number(&action_text) {
+                return Err(ParseError::with_span(
+                    format!(
+                        "trap signal number `{action_text}` is outside supported range 0..={MAX_TRAP_SIGNAL_NUMBER}"
+                    ),
+                    crate::ir::SourceSpan::from_offsets(self.input, action.start, action.end),
+                ));
+            }
             let signals = self.static_trap_signals(&cmd[idx..])?;
             return Ok(IrStatement::Trap(IrTrap {
                 action: TrapAction::Reset,
@@ -1027,7 +1105,8 @@ impl<'a> Parser<'a> {
     }
 
     // Validate and quote-remove static trap signal operands. Dynamic signal
-    // words are rejected so substitutions can never be silently discarded.
+    // words and out-of-range numeric signal operands are rejected so
+    // substitutions can never be silently discarded.
     fn static_trap_signals(&self, words: &[TrapWord]) -> Result<Vec<String>, ParseError> {
         let mut signals = Vec::with_capacity(words.len());
         for item in words {
@@ -1037,7 +1116,24 @@ impl<'a> Parser<'a> {
                     crate::ir::SourceSpan::from_offsets(self.input, item.start, item.end),
                 ));
             }
-            signals.push(item.word.display_text());
+            let text = item.word.display_text();
+            let span = crate::ir::SourceSpan::from_offsets(self.input, item.start, item.end);
+            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+                if !is_valid_trap_signal_number(&text) {
+                    return Err(ParseError::with_span(
+                        format!(
+                            "trap signal number `{text}` is outside supported range 0..={MAX_TRAP_SIGNAL_NUMBER}"
+                        ),
+                        span,
+                    ));
+                }
+            } else if self.dialect == ShellDialect::Bash && !is_bash_trap_signal_name(&text) {
+                return Err(ParseError::with_span(
+                    format!("invalid Bash trap signal operand `{text}`"),
+                    span,
+                ));
+            }
+            signals.push(text);
         }
         Ok(signals)
     }
@@ -1732,10 +1828,22 @@ fn is_valid_env_key(key: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+// Return true when `text` is an unsigned decimal trap signal number within
+// the bounded portable range 0..=64.
+fn is_valid_trap_signal_number(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && text
+            .parse::<u32>()
+            .is_ok_and(|number| number <= MAX_TRAP_SIGNAL_NUMBER)
+}
+
 // Return true when a quote-removed trap operand names a signal accepted by
 // Bash's `trap` builtin. Bash matches signal names case-insensitively with an
-// optional `SIG` prefix, accepts the common aliases and real-time spellings,
-// and accepts `EXIT`/`ERR`/`DEBUG`/`RETURN` pseudo-signals without `SIG`.
+// optional `SIG` prefix, accepts the common POSIX/Linux aliases plus SIGINFO
+// (where available), and accepts `EXIT`/`ERR`/`DEBUG`/`RETURN` pseudo-signals
+// without `SIG`. Real-time spellings are bounded to RTMIN+0..=30 and
+// RTMAX-0..=30; out-of-range offsets are not recognized as reset forms.
 fn is_bash_trap_signal_name(name: &str) -> bool {
     if name.is_empty() || !name.is_ascii() {
         return false;
@@ -1781,20 +1889,29 @@ fn is_bash_trap_signal_name(name: &str) -> bool {
             | "POLL"
             | "PWR"
             | "SYS"
+            | "INFO"
             | "RTMIN"
             | "RTMAX"
     ) {
         return true;
     }
-    match signal.split_once('+') {
-        Some(("RTMIN", offset)) => !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit()),
-        _ => match signal.split_once('-') {
-            Some(("RTMAX", offset)) => {
-                !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit())
-            }
-            _ => false,
-        },
+    if let Some(offset) = signal.strip_prefix("RTMIN+") {
+        return is_valid_bash_rt_signal_offset(offset);
     }
+    if let Some(offset) = signal.strip_prefix("RTMAX-") {
+        return is_valid_bash_rt_signal_offset(offset);
+    }
+    false
+}
+
+// Validate the decimal offset in `RTMIN+N` / `RTMAX-N` against the bounded
+// Linux real-time signal window.
+fn is_valid_bash_rt_signal_offset(offset: &str) -> bool {
+    !offset.is_empty()
+        && offset.bytes().all(|byte| byte.is_ascii_digit())
+        && offset
+            .parse::<u32>()
+            .is_ok_and(|number| number <= MAX_BASH_RT_SIGNAL_OFFSET)
 }
 
 // Tokenizer state for pipeline-leading detection across words and separators.
