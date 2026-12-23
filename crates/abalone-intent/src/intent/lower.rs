@@ -268,6 +268,12 @@ impl LowerCtx {
                 busybox_install = resolved.busybox_install;
             }
         }
+        if matches!(
+            delegated_program.as_deref().unwrap_or(base_name.as_str()),
+            "mapfile" | "readarray"
+        ) {
+            positional_args = mapfile_operands(&raw_args);
+        }
 
         let mut variables_used = Vec::new();
         let mut variables_seen = HashSet::new();

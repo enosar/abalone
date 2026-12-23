@@ -249,6 +249,9 @@ fn trap_inspection_reset_and_ignore_forms_do_not_report_execution() {
             vec!["INT", "TERM"],
         ),
         ("trap SIGINT", ShellDialect::Bash, vec!["SIGINT"]),
+        ("trap 2 15", ShellDialect::Sh, vec!["2", "15"]),
+        ("trap -- 2 15", ShellDialect::Bash, vec!["2", "15"]),
+        ("trap '2' SIGINT", ShellDialect::Sh, vec!["2", "SIGINT"]),
     ];
     for (script, dialect, expected_targets) in non_execution_cases {
         let command = lower_with(script, dialect);
@@ -324,6 +327,7 @@ fn cedar_denying_arbitrary_exec_sees_command_bearing_traps() {
         "trap -l",
         "trap - SIGINT",
         "trap '' SIGINT",
+        "trap 2 15",
     ] {
         let result = engine.check(script, ShellDialect::Sh).unwrap();
         assert!(

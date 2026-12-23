@@ -904,6 +904,70 @@ fn is_dynamic_target_text(value: &str) -> bool {
         || value.contains(">(")
 }
 
+fn ssh_jump_authority(jump: &str) -> Option<&str> {
+    if let Some((_, rest)) = split_url_scheme(jump) {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return None;
+        }
+        return Some(
+            authority
+                .rsplit_once('@')
+                .map(|(_, host)| host)
+                .unwrap_or(authority),
+        );
+    }
+    if has_userinfo_prefix(jump) {
+        return userinfo_authority(jump);
+    }
+    let end = jump.find(['/', '?', '#']).unwrap_or(jump.len());
+    let authority = &jump[..end];
+    (!authority.is_empty()).then_some(authority)
+}
+
+/// Split a jump endpoint authority into its host text and raw port field while
+/// preserving bracketed IPv6 literals and dynamic port placeholders.
+fn split_ssh_jump_host_port(authority: &str) -> (&str, Option<&str>) {
+    if parse_ip_literal(authority).is_some() {
+        return (authority, None);
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            return (host, after.strip_prefix(':'));
+        }
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if !host.is_empty() {
+            return (host, Some(port));
+        }
+    }
+    (authority, None)
+}
+
+/// Preserve independently static host/port evidence from a dynamic jump entry
+/// (for example `$USER@jump.example:2201`) without inventing a host for a fully
+/// dynamic value such as `$JUMP`. The raw jump remains a target so unresolved
+/// evidence and `Effect::Unknown` stay policy-visible.
+fn add_dynamic_ssh_jump_components(collector: &mut TargetCollector, jump: &str) {
+    let Some(authority) = ssh_jump_authority(jump) else {
+        return;
+    };
+    let (host, port_field) = split_ssh_jump_host_port(authority);
+    let host_static = classify_host(host).is_some();
+    if host_static {
+        collector.add_host(host);
+    }
+    if let Some(port) = port_field
+        .and_then(|field| field.parse::<u16>().ok())
+        .filter(|port| *port > 0)
+    {
+        collector.add_port(port);
+    }
+    if host_static && port_field.is_none() {
+        collector.add_port(22);
+    }
+}
+
 pub(crate) fn normalize_curl_url(raw: &str) -> Option<String> {
     if curl_schemeless_empty_port_host(raw).is_some() {
         return None;
@@ -1000,6 +1064,7 @@ pub(crate) fn analyze_network(
     let mut ssh_hosts = Vec::new();
     let mut ssh_config_hosts = Vec::new();
     let mut ssh_jumps = Vec::new();
+    let mut ssh_port_unresolved = false;
 
     if name == "socat" {
         bind_ports = socat_listen_ports(positional);
@@ -1009,7 +1074,7 @@ pub(crate) fn analyze_network(
         bind_ports = std::mem::take(&mut ports);
         bind_ports_seen = bind_ports.iter().copied().collect();
     } else if name == "ssh" {
-        let transport = ssh_transport_port(effective_raw_args);
+        let transport = ssh_transport_port_state(effective_raw_args);
         let (ssh_bind, ssh_remote, hosts) = ssh_forward_ports(effective_raw_args);
         if listen {
             for port in ssh_bind {
@@ -1022,7 +1087,13 @@ pub(crate) fn analyze_network(
             push_unique(&mut ports, &mut ports_seen, port);
         }
         ssh_hosts = hosts;
-        push_unique(&mut ports, &mut ports_seen, transport);
+        match transport {
+            SshTransportPortState::Port(port) => {
+                push_unique(&mut ports, &mut ports_seen, port);
+            }
+            SshTransportPortState::Unset => push_unique(&mut ports, &mut ports_seen, 22),
+            SshTransportPortState::Unresolved => ssh_port_unresolved = true,
+        }
         ssh_config_hosts = ssh_config_hostnames(effective_raw_args);
         ssh_jumps = ssh_jump_destinations(effective_raw_args);
     } else if name == "docker" {
@@ -1174,6 +1245,7 @@ pub(crate) fn analyze_network(
     for jump in &ssh_jumps {
         if is_dynamic_target_text(jump) {
             collector.add_target(jump);
+            add_dynamic_ssh_jump_components(&mut collector, jump);
             continue;
         }
         collector.add_argument(jump);
@@ -1216,7 +1288,7 @@ pub(crate) fn analyze_network(
                     continue;
                 }
             }
-            if name == "scp" {
+            if matches!(name, "scp" | "rsync") {
                 if let Some((host, _path)) = split_scp_remote(arg) {
                     collector.add_target(arg);
                     collector.add_host(host);
@@ -1368,7 +1440,7 @@ pub(crate) fn analyze_network(
                 if has_url_scheme(arg)
                     || has_userinfo_prefix(arg)
                     || parse_ip_literal(arg).is_some()
-                    || (name == "scp" && split_scp_remote(arg).is_some())
+                    || (matches!(name, "scp" | "rsync") && split_scp_remote(arg).is_some())
                 {
                     continue;
                 }
@@ -1407,7 +1479,7 @@ pub(crate) fn analyze_network(
         }
     }
 
-    if bind_ports.is_empty() && collector.ports.is_empty() {
+    if bind_ports.is_empty() && collector.ports.is_empty() && !ssh_port_unresolved {
         let fallback = scheme_default_port(name, effective_raw_args)
             .or(default_port)
             .or_else(|| {
@@ -1435,6 +1507,13 @@ pub(crate) fn analyze_network(
         collector
             .ports
             .retain(|port| !bind_ports_seen.contains(port));
+    }
+
+    if ssh_port_unresolved {
+        // An explicit SSH transport port could not be resolved statically.
+        // Retain a policy-visible unresolved marker instead of fabricating the
+        // default port.
+        collector.add_target(SSH_UNRESOLVED_PORT_MARKER);
     }
 
     if docker_publication_unresolved {

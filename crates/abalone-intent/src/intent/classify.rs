@@ -104,8 +104,10 @@ pub(super) fn classify_intents(
     // `trap` arguments are `[action] signal_spec ...` rather than simple
     // positional operands: a command action schedules shell execution, `-` or
     // an absent action resets, an empty action ignores, and `-p`/`-l`/`-P`/`-L`
-    // inspect existing handlers.
-    if name == "trap" {
+    // inspect existing handlers. Only the resolved shell builtin has this
+    // grammar; external `/path/trap` or wrapped `env trap` fallbacks have no
+    // catalog entry and must follow the normal external-command/unknown path.
+    if name == "trap" && entry.is_some_and(|entry| entry.family == CoreutilFamily::ShellBuiltin) {
         return classify_trap_intents(raw_args, redirects);
     }
 
@@ -359,6 +361,29 @@ pub(super) fn classify_intents(
                     _ => {}
                 }
             }
+            "config" => {
+                let parsed = parse_git_config_args(&sub_positional);
+                let target = parsed
+                    .file
+                    .unwrap_or_else(|| parsed.scope.unwrap_or(".git/config").to_string());
+                let read_only = if parsed.write_mode {
+                    false
+                } else if parsed.read_mode {
+                    true
+                } else {
+                    parsed.operands.len() <= 1
+                };
+                if read_only {
+                    intents.push(IntentKind::ReadFiles {
+                        targets: vec![target],
+                    });
+                } else {
+                    intents.push(IntentKind::WriteFiles {
+                        targets: vec![target],
+                        append: false,
+                    });
+                }
+            }
             _ => {
                 let lfs_remote = subcommand == "lfs"
                     && vcs_subcommand("git-lfs", &sub_positional)
@@ -423,6 +448,8 @@ pub(super) fn classify_intents(
             | "npm"
             | "pnpm"
             | "cargo"
+            | "mapfile"
+            | "readarray"
     ) {
         strip_sensitive_operands(name, raw_args, positional)
     } else {
@@ -722,15 +749,18 @@ pub(super) fn classify_intents(
     let execution_runner = match name {
         "nc" | "ncat" | "netcat" => nc_exec_runner(name, raw_args),
         "socat" => socat_exec_runner(raw_args),
-        "nice" | "nohup" | "setsid" if launcher_command_present(name, raw_args) => {
+        "nice" | "nohup" | "setsid" | "taskset" | "ssh-agent"
+            if launcher_command_present(name, raw_args) =>
+        {
             Some(format!("{name} delegated command"))
         }
+        "mapfile" | "readarray" if mapfile_callback(raw_args) => Some(format!("{name} callback")),
         "pylint" if pylint_init_hook(raw_args) => Some("pylint --init-hook".to_string()),
         _ => None,
     };
     let mut intents = apply_redirect_intents(intents, redirects);
     if let Some(runner) = execution_runner {
-        if matches!(name, "nice" | "nohup" | "setsid") {
+        if matches!(name, "nice" | "nohup" | "setsid" | "taskset" | "ssh-agent") {
             intents.retain(|intent| {
                 !matches!(
                     intent,
@@ -743,6 +773,125 @@ pub(super) fn classify_intents(
         intents.insert(0, IntentKind::ArbitraryExec { runner });
     }
     intents
+}
+
+struct GitConfigParse {
+    operands: Vec<String>,
+    file: Option<String>,
+    scope: Option<&'static str>,
+    read_mode: bool,
+    write_mode: bool,
+}
+
+fn parse_git_config_args(args: &[String]) -> GitConfigParse {
+    let mut parsed = GitConfigParse {
+        operands: Vec::new(),
+        file: None,
+        scope: None,
+        read_mode: false,
+        write_mode: false,
+    };
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < args.len() {
+        let arg = &args[index];
+        if end_options {
+            parsed.operands.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_options = true;
+            index += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--global" => {
+                parsed.scope = Some("~/.gitconfig");
+                index += 1;
+                continue;
+            }
+            "--local" => {
+                parsed.scope = Some(".git/config");
+                index += 1;
+                continue;
+            }
+            "--system" => {
+                parsed.scope = Some("/etc/gitconfig");
+                index += 1;
+                continue;
+            }
+            "--worktree" => {
+                parsed.scope = Some(".git/config.worktree");
+                index += 1;
+                continue;
+            }
+            "--file" | "-f" => {
+                if let Some(value) = args.get(index + 1) {
+                    if !value.is_empty() {
+                        parsed.file = Some(value.clone());
+                    }
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+                continue;
+            }
+            "--blob" => {
+                index += if args.get(index + 1).is_some() { 2 } else { 1 };
+                continue;
+            }
+            "--type" | "--default" | "--comment" => {
+                index += if args.get(index + 1).is_some() { 2 } else { 1 };
+                continue;
+            }
+            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--get-color"
+            | "--get-colorbool" | "--list" | "-l" => {
+                parsed.read_mode = true;
+                index += 1;
+                continue;
+            }
+            "--add" | "--replace-all" | "--unset" | "--unset-all" | "--unset-value"
+            | "--rename-section" | "--remove-section" | "--edit" | "-e" => {
+                parsed.write_mode = true;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(value) = arg.strip_prefix("--file=") {
+            if !value.is_empty() {
+                parsed.file = Some(value.to_string());
+            }
+            index += 1;
+            continue;
+        }
+        if arg.starts_with("-f") && arg.len() > 2 && !arg.starts_with("--") {
+            let value = &arg[2..];
+            if !value.is_empty() {
+                parsed.file = Some(value.to_string());
+            }
+            index += 1;
+            continue;
+        }
+        if arg.starts_with("--blob=")
+            || arg.starts_with("--type=")
+            || arg.starts_with("--default=")
+            || arg.starts_with("--comment=")
+        {
+            index += 1;
+            continue;
+        }
+        // Other flags (scope/display/type modifiers, `--fixed-value`, etc.)
+        // are not config key/value operands.
+        if arg.starts_with('-') && arg != "-" {
+            index += 1;
+            continue;
+        }
+        parsed.operands.push(arg.clone());
+        index += 1;
+    }
+    parsed
 }
 
 fn trap_inspection_option(arg: &str) -> bool {
@@ -780,6 +929,21 @@ fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> V
         return apply_redirect_intents(vec![IntentKind::SystemInspect], redirects);
     }
     let action = args[0].as_str();
+    // POSIX/Bash treat an unsigned decimal first operand as a list of signal
+    // conditions to reset, so `trap 2 15` resets both signals rather than
+    // installing "2" as a handler. The shell IR strips quoting, and a static
+    // decimal literal such as `trap '2' SIG` is still a signal number under
+    // shell semantics; command-bearing handlers contain non-digit text such as
+    // `'echo 2'` and remain executable actions.
+    if !action.is_empty() && action.bytes().all(|byte| byte.is_ascii_digit()) {
+        return apply_redirect_intents(
+            vec![IntentKind::ProcessControl {
+                targets: args.to_vec(),
+                signal: None,
+            }],
+            redirects,
+        );
+    }
     if action == "-" || action.is_empty() {
         return apply_redirect_intents(
             vec![IntentKind::ProcessControl {
@@ -810,6 +974,112 @@ fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> V
         });
     }
     apply_redirect_intents(intents, redirects)
+}
+
+struct MapfileParse {
+    operands: Vec<String>,
+    callback: bool,
+}
+
+fn parse_mapfile_args(raw_args: &[String]) -> MapfileParse {
+    let mut parsed = MapfileParse {
+        operands: Vec::new(),
+        callback: false,
+    };
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with("--") && arg.len() > 2 {
+                let long = &arg[2..];
+                let (name, inline) = long
+                    .split_once('=')
+                    .map_or((long, None), |(name, value)| (name, Some(value)));
+                if name == "callback" {
+                    if let Some(value) = inline {
+                        if !value.is_empty() {
+                            parsed.callback = true;
+                        }
+                        index += 1;
+                    } else if let Some(value) = raw_args.get(index + 1) {
+                        if !value.is_empty() {
+                            parsed.callback = true;
+                        }
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    continue;
+                }
+                if matches!(
+                    name,
+                    "delim" | "count" | "origin" | "skip" | "fd" | "quantum"
+                ) {
+                    index += if inline.is_some() {
+                        1
+                    } else if raw_args.get(index + 1).is_some() {
+                        2
+                    } else {
+                        1
+                    };
+                    continue;
+                }
+                index += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                let short = &arg[1..];
+                let mut consumed_next = false;
+                for (offset, ch) in short.char_indices() {
+                    let rest = &short[offset + ch.len_utf8()..];
+                    match ch {
+                        // `-t` is a boolean flag; its following token is still
+                        // a positional array name, not an option value.
+                        't' => continue,
+                        'C' => {
+                            if rest.is_empty() {
+                                if let Some(value) = raw_args.get(index + 1) {
+                                    if !value.is_empty() {
+                                        parsed.callback = true;
+                                    }
+                                    consumed_next = true;
+                                }
+                            } else {
+                                parsed.callback = true;
+                            }
+                            break;
+                        }
+                        'd' | 'n' | 'O' | 's' | 'u' | 'c' => {
+                            if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                index += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        parsed.operands.push(arg.clone());
+        index += 1;
+    }
+    parsed
+}
+
+pub(super) fn mapfile_operands(raw_args: &[String]) -> Vec<String> {
+    parse_mapfile_args(raw_args).operands
+}
+
+fn mapfile_callback(raw_args: &[String]) -> bool {
+    parse_mapfile_args(raw_args).callback
 }
 
 fn sed_option_flags(raw_args: &[String]) -> (bool, bool) {
@@ -1383,6 +1653,12 @@ fn vcs_subcommand_is_remote(name: &str, subcommand: &str) -> bool {
 }
 
 fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
+    if name == "taskset" {
+        return taskset_command_present(raw_args);
+    }
+    if name == "ssh-agent" {
+        return ssh_agent_command_present(raw_args);
+    }
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -1412,6 +1688,83 @@ fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
         }
     }
     false
+}
+
+fn taskset_command_present(raw_args: &[String]) -> bool {
+    let mut operands = 0usize;
+    let mut pid_mode = false;
+    let mut end_options = false;
+    for arg in raw_args {
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                continue;
+            }
+            if arg.starts_with("--") {
+                let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+                if name == "--pid" {
+                    pid_mode = true;
+                }
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                for ch in arg[1..].chars() {
+                    if ch == 'p' {
+                        pid_mode = true;
+                    }
+                }
+                continue;
+            }
+        }
+        operands += 1;
+    }
+    // `taskset mask command...` has at least two non-option operands; with
+    // `-p` the operands address an existing process instead of a command.
+    !pid_mode && operands >= 2
+}
+
+fn ssh_agent_command_present(raw_args: &[String]) -> bool {
+    let mut operands = 0usize;
+    let mut control = false;
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                index += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                let short = &arg[1..];
+                let mut consumed_next = false;
+                for (offset, ch) in short.char_indices() {
+                    let rest = &short[offset + ch.len_utf8()..];
+                    match ch {
+                        'a' | 'E' | 'O' | 'P' | 't' => {
+                            if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'k' | 'l' => control = true,
+                        'c' | 's' | 'D' | 'd' => {}
+                        _ => {}
+                    }
+                }
+                index += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        operands += 1;
+        index += 1;
+    }
+    !control && operands > 0
 }
 
 fn non_option_operands(raw_args: &[String]) -> Vec<String> {
@@ -1834,6 +2187,33 @@ fn cargo_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
     None
 }
 
+fn cargo_config_assignment_is_sensitive(value: &str) -> bool {
+    let trimmed = value.trim();
+    let Some((key, _)) = trimmed.split_once('=') else {
+        return false;
+    };
+    let key = key.trim();
+    if key.is_empty()
+        || key.starts_with('/')
+        || key.starts_with("./")
+        || key.starts_with("~/")
+        || key.contains('/')
+    {
+        return false;
+    }
+    let leaf = key.rsplit('.').next().unwrap_or(key).trim();
+    let leaf = leaf.trim_matches(|ch| matches!(ch, '"' | '\'' | '[' | ']'));
+    let lower = leaf.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("credential")
+        || lower == "auth"
+        || lower.ends_with("_auth")
+        || lower.ends_with("-auth")
+}
+
 fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
     let login_index = cargo_subcommand_index(raw_args)
         .filter(|(_, name)| *name == "login")
@@ -1858,6 +2238,30 @@ fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
             }
             filtered.extend(raw_args[index + 1..].iter().cloned());
             break;
+        }
+        if arg == "--config" {
+            let sensitive = raw_args
+                .get(index + 1)
+                .is_some_and(|value| cargo_config_assignment_is_sensitive(value));
+            if sensitive {
+                index += 2;
+                continue;
+            }
+            filtered.push(arg.clone());
+            if let Some(value) = raw_args.get(index + 1) {
+                filtered.push(value.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--config=") {
+            if !cargo_config_assignment_is_sensitive(value) && !value.is_empty() {
+                filtered.push(value.to_string());
+            }
+            index += 1;
+            continue;
         }
         if matches!(arg.as_str(), "--token" | "--registry-token") {
             index += 2;
@@ -1917,6 +2321,22 @@ fn npm_sensitive_key_name(name: &str) -> bool {
     matches!(name, "_auth" | "_password" | "_authtoken")
 }
 
+fn npm_sensitive_option_name(name: &str) -> bool {
+    matches!(
+        name,
+        "otp"
+            | "password"
+            | "username"
+            | "email"
+            | "auth"
+            | "auth-type"
+            | "token"
+            | "auth-token"
+            | "access-token"
+            | "refresh-token"
+    )
+}
+
 fn npm_is_token_key(arg: &str) -> bool {
     let key = arg.split_once('=').map_or(arg, |(key, _)| key);
     let lower = key.to_ascii_lowercase();
@@ -1927,9 +2347,42 @@ fn npm_is_token_key(arg: &str) -> bool {
             .is_some_and(|(_, suffix)| npm_sensitive_key_name(suffix));
     }
     if let Some(rest) = key.strip_prefix("npm_config_") {
-        return npm_sensitive_key_name(rest);
+        return npm_sensitive_key_name(rest) || npm_sensitive_option_name(rest);
+    }
+    if arg.starts_with('-') {
+        return npm_sensitive_key_name(key) || npm_sensitive_option_name(key);
     }
     npm_sensitive_key_name(key)
+}
+
+fn strip_npm_token_revoke_operands(args: Vec<String>) -> Vec<String> {
+    let non_options: Vec<usize> = args
+        .iter()
+        .enumerate()
+        .filter_map(|(index, arg)| (!arg.starts_with('-') || arg == "-").then_some(index))
+        .collect();
+    let mut remove_index = None;
+    for position in 0..non_options.len() {
+        let command_index = non_options[position];
+        if args[command_index] != "token" {
+            continue;
+        }
+        let Some(&action_index) = non_options.get(position + 1) else {
+            continue;
+        };
+        if !matches!(args[action_index].as_str(), "revoke" | "delete" | "remove") {
+            continue;
+        }
+        remove_index = non_options.get(position + 2).copied();
+        break;
+    }
+    let Some(remove_index) = remove_index else {
+        return args;
+    };
+    args.into_iter()
+        .enumerate()
+        .filter_map(|(index, arg)| (index != remove_index).then_some(arg))
+        .collect()
 }
 
 fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
@@ -1948,7 +2401,7 @@ fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
         filtered.push(arg.clone());
         index += 1;
     }
-    filtered
+    strip_npm_token_revoke_operands(filtered)
 }
 
 fn strip_npm_sensitive_operands(raw_args: &[String]) -> Vec<String> {
@@ -2144,6 +2597,9 @@ fn svn_destination_and_positional_operands(filtered: &[String]) -> Vec<String> {
 }
 
 fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[String]) -> Vec<String> {
+    if name == "mapfile" || name == "readarray" {
+        return mapfile_operands(raw_args);
+    }
     if name == "openssl" {
         return strip_openssl_sensitive_operands(raw_args);
     }

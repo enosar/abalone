@@ -155,6 +155,16 @@ fn is_dynamic_target_text(value: &str) -> bool {
         || value.contains(">(")
 }
 
+/// Interpret a Docker Boolean option value. Dynamic shell expansions return
+/// `None` so callers can fail closed instead of treating them as false.
+fn docker_boolean_value(value: &str) -> Option<bool> {
+    if is_dynamic_target_text(value) {
+        return None;
+    }
+    let value = value.to_ascii_lowercase();
+    Some(matches!(value.as_str(), "true" | "t" | "1"))
+}
+
 /// Split a colon-separated spec into at most the four required fields,
 /// recording whether each field was terminated by a delimiter and whether the
 /// spec continued into a fifth field. Bracketed IPv6 literals and double-brace
@@ -466,6 +476,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
 
     let mut specs = Vec::new();
     let mut publish_all = false;
+    let mut publish_all_unresolved = false;
     let mut saw_publish = false;
     while i < option_end {
         let arg = &raw_args[i];
@@ -473,8 +484,13 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
             break;
         }
         if let Some(value) = arg.strip_prefix("-P=") {
-            let value = value.to_ascii_lowercase();
-            publish_all = matches!(value.as_str(), "true" | "t" | "1");
+            match docker_boolean_value(value) {
+                Some(parsed) => publish_all = parsed,
+                None => {
+                    publication.unresolved = true;
+                    publish_all_unresolved = true;
+                }
+            }
             i = advance_option_cursor(i, false, option_end);
             continue;
         }
@@ -482,6 +498,20 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
             saw_publish = true;
             specs.push(value.to_string());
             i = advance_option_cursor(i, false, option_end);
+            continue;
+        }
+        if arg == "-P" {
+            if raw_args
+                .get(i + 1)
+                .is_some_and(|value| is_dynamic_target_text(value))
+            {
+                publication.unresolved = true;
+                publish_all_unresolved = true;
+                i = advance_option_cursor(i, true, option_end);
+            } else {
+                publish_all = true;
+                i = advance_option_cursor(i, false, option_end);
+            }
             continue;
         }
         if arg.starts_with("--") {
@@ -500,13 +530,27 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
                 continue;
             }
             if arg == "--publish-all" {
-                publish_all = true;
-                i = advance_option_cursor(i, false, option_end);
+                if raw_args
+                    .get(i + 1)
+                    .is_some_and(|value| is_dynamic_target_text(value))
+                {
+                    publication.unresolved = true;
+                    publish_all_unresolved = true;
+                    i = advance_option_cursor(i, true, option_end);
+                } else {
+                    publish_all = true;
+                    i = advance_option_cursor(i, false, option_end);
+                }
                 continue;
             }
             if let Some(value) = arg.strip_prefix("--publish-all=") {
-                let value = value.to_ascii_lowercase();
-                publish_all = matches!(value.as_str(), "true" | "t" | "1");
+                match docker_boolean_value(value) {
+                    Some(parsed) => publish_all = parsed,
+                    None => {
+                        publication.unresolved = true;
+                        publish_all_unresolved = true;
+                    }
+                }
                 i = advance_option_cursor(i, false, option_end);
                 continue;
             }
@@ -535,7 +579,30 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
                         }
                         break;
                     }
-                    'P' => publish_all = true,
+                    'P' => {
+                        let rest: String = chars.clone().collect();
+                        if rest.is_empty() {
+                            publish_all = true;
+                            break;
+                        }
+                        if let Some(value) = rest.strip_prefix('=') {
+                            match docker_boolean_value(value) {
+                                Some(parsed) => publish_all = parsed,
+                                None => {
+                                    publication.unresolved = true;
+                                    publish_all_unresolved = true;
+                                }
+                            }
+                            break;
+                        }
+                        if is_dynamic_target_text(&rest) {
+                            publication.unresolved = true;
+                            publish_all_unresolved = true;
+                            break;
+                        }
+                        // Preserve cluster parsing for attached flags after `-P`.
+                        publish_all = true;
+                    }
                     'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H' => {
                         let rest: String = chars.collect();
                         if rest.is_empty() {
@@ -602,6 +669,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
         publication.remote = finalize(remote_explicit, &remote_ranges, false);
     }
     publication.listen = publish_all
+        || publish_all_unresolved
         || saw_publish
         || !publication.remote.is_empty()
         || !publication.bind.is_empty();
@@ -751,30 +819,92 @@ pub(crate) fn ssh_log_targets(raw_args: &[String]) -> Vec<String> {
     target.into_iter().collect()
 }
 
-fn set_first_port(slot: &mut Option<u16>, port: u16) {
-    if slot.is_none() {
-        *slot = Some(port);
-    }
-}
-
 fn ssh_flag_port(value: &str) -> Option<u16> {
     value.parse::<u16>().ok().filter(|port| *port > 0)
+}
+
+fn ssh_option_port_unresolved(spec: &str) -> bool {
+    ssh_option_value(spec, "port").is_some_and(|value| is_dynamic_target_text(&value))
+}
+
+fn ssh_uri_port_field(arg: &str) -> Option<&str> {
+    let (scheme, rest) = split_url_scheme(arg)?;
+    if !scheme.eq_ignore_ascii_case("ssh") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_part = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if let Some(rest) = host_part.strip_prefix('[') {
+        let (_, after) = rest.split_once(']')?;
+        return after.strip_prefix(':');
+    }
+    let (host, port) = host_part.rsplit_once(':')?;
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    Some(port)
+}
+
+fn ssh_uri_port_unresolved(arg: &str) -> bool {
+    ssh_uri_port_field(arg).is_some_and(is_dynamic_target_text)
 }
 
 /// Resolve the SSH transport port from the single initially unset port used
 /// across `-p`, `-o Port=...`, and an `ssh://host:port` URI. The first valid
 /// value obtained in encounter order wins, matching OpenSSH's first-value
 /// semantics rather than per-class precedence or later overwrites; default 22.
-pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
+///
+/// An explicit port whose value is a dynamic shell expansion yields
+/// `Unresolved` instead of silently falling back to the default: it consumes
+/// the same first-value slot as a static port so later options cannot hide the
+/// uncertainty. Static absence still resolves to `Unset` (default 22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SshTransportPortState {
+    Unset,
+    Port(u16),
+    Unresolved,
+}
+
+impl SshTransportPortState {
+    fn set_port(&mut self, port: u16) {
+        if matches!(self, Self::Unset) {
+            *self = Self::Port(port);
+        }
+    }
+
+    fn set_unresolved(&mut self) {
+        if matches!(self, Self::Unset) {
+            *self = Self::Unresolved;
+        }
+    }
+}
+
+/// Unresolved SSH transport marker recorded when an explicit `-p`, `-o Port`,
+/// or `ssh://host:port` value could not be determined statically. The existing
+/// unresolved-target path turns it into policy-visible `Effect::Unknown` while
+/// avoiding a fabricated default port.
+pub(super) const SSH_UNRESOLVED_PORT_MARKER: &str = "unknown.invalid/unresolved-ssh-port";
+
+pub(super) fn ssh_transport_port_state(raw_args: &[String]) -> SshTransportPortState {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
-    let mut port = None;
+    let mut port = SshTransportPortState::Unset;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         if arg == "--" {
-            if let Some(uri_port) = raw_args.get(i + 1).and_then(|dest| ssh_uri_port(dest)) {
-                set_first_port(&mut port, uri_port);
+            if let Some(dest) = raw_args.get(i + 1) {
+                if let Some(uri_port) = ssh_uri_port(dest) {
+                    port.set_port(uri_port);
+                } else if ssh_uri_port_unresolved(dest) {
+                    port.set_unresolved();
+                }
             }
             break;
         }
@@ -790,9 +920,12 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
             if arg.len() == 2 {
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'p' {
-                    if let Some(found) = raw_args.get(i + 1).and_then(|value| ssh_flag_port(value))
-                    {
-                        set_first_port(&mut port, found);
+                    if let Some(value) = raw_args.get(i + 1) {
+                        if let Some(found) = ssh_flag_port(value) {
+                            port.set_port(found);
+                        } else if is_dynamic_target_text(value) {
+                            port.set_unresolved();
+                        }
                     }
                     i += 2;
                     continue;
@@ -800,7 +933,9 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                 if ch == 'o' {
                     if let Some(spec) = raw_args.get(i + 1) {
                         if let Some(found) = ssh_option_port(spec) {
-                            set_first_port(&mut port, found);
+                            port.set_port(found);
+                        } else if ssh_option_port_unresolved(spec) {
+                            port.set_unresolved();
                         }
                     }
                     i += 2;
@@ -820,13 +955,17 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                     let rest: String = chars.collect();
                     if rest.is_empty() {
                         consumes_next = true;
-                        if let Some(found) =
-                            raw_args.get(i + 1).and_then(|value| ssh_flag_port(value))
-                        {
-                            set_first_port(&mut port, found);
+                        if let Some(value) = raw_args.get(i + 1) {
+                            if let Some(found) = ssh_flag_port(value) {
+                                port.set_port(found);
+                            } else if is_dynamic_target_text(value) {
+                                port.set_unresolved();
+                            }
                         }
                     } else if let Some(found) = ssh_flag_port(&rest) {
-                        set_first_port(&mut port, found);
+                        port.set_port(found);
+                    } else if is_dynamic_target_text(&rest) {
+                        port.set_unresolved();
                     }
                     break;
                 }
@@ -836,11 +975,15 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
                             if let Some(found) = ssh_option_port(spec) {
-                                set_first_port(&mut port, found);
+                                port.set_port(found);
+                            } else if ssh_option_port_unresolved(spec) {
+                                port.set_unresolved();
                             }
                         }
                     } else if let Some(found) = ssh_option_port(&rest) {
-                        set_first_port(&mut port, found);
+                        port.set_port(found);
+                    } else if ssh_option_port_unresolved(&rest) {
+                        port.set_unresolved();
                     }
                     break;
                 }
@@ -854,11 +997,21 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
             continue;
         }
         if let Some(found) = ssh_uri_port(arg) {
-            set_first_port(&mut port, found);
+            port.set_port(found);
+        } else if ssh_uri_port_unresolved(arg) {
+            port.set_unresolved();
         }
         i += 1;
     }
-    port.unwrap_or(22)
+    port
+}
+
+#[cfg(test)]
+pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
+    match ssh_transport_port_state(raw_args) {
+        SshTransportPortState::Port(port) => port,
+        _ => 22,
+    }
 }
 
 fn ssh_uri_port(arg: &str) -> Option<u16> {
@@ -1515,7 +1668,7 @@ pub(super) fn extract_ports(
             }
             continue;
         }
-        if matches!(name, "git" | "scp") && super::split_scp_remote(arg).is_some() {
+        if matches!(name, "git" | "scp" | "rsync") && super::split_scp_remote(arg).is_some() {
             continue;
         }
         if let Some(value) = arg
