@@ -34,6 +34,11 @@ focused pull requests with tests and a clear explanation of intent.
 - Changes must not introduce regressions. If a change intentionally alters
   existing behavior, update the affected tests/docs/decision records and
   explain the behavior change and why it is correct in the PR.
+- Property tests in `tests/property_policy.rs` check Lean-backed reason,
+  syntax, risk, diagnostics, and SSH policy invariants over deterministic
+  generated commands and policies. Extend their generators instead of adding
+  timing-dependent or ad-hoc random tests, and keep the Lean mapping table in
+  `lean/README.md` current.
 - If a regression, unresolved conflict, or known limitation cannot be avoided,
   document it explicitly in the PR (what changed, what now fails or conflicts,
   and the intended follow-up). Do not hide failures or claim checks were run

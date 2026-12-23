@@ -53,6 +53,8 @@ cargo test --workspace --all-targets --locked
 
 Tests must be deterministic and isolated: no network, no execution of analyzed commands, no reliance on test order; use documentation addresses (`example.com`, `192.0.2.0/24`, `2001:db8::/32`) and clean up any temp files. `hook_binary.rs`/`hostile_hook.rs` drive the built hook binary on static hostile command strings only—never execute those strings.
 
+Property tests live in `tests/property_policy.rs` (`cargo test --test property_policy` for a focused run). They use a deterministic in-tree PRNG and map generated cases to Lean invariants; keep seeds/cases deterministic, no external property-test crate, and update the mapping table in `lean/README.md` when adding or renaming a property test.
+
 ### Ensuring a variety of commands are tested
 
 For every new or changed command/option behavior:

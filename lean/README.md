@@ -416,6 +416,34 @@ separate from remote-command network domains.
   `decision_reasons_consistency_witness`.  `all_reason_codes_complete` lists the
   full canonical code set.
 
+## Executable property tests
+
+`tests/property_policy.rs` adds deterministic, seeded property tests that check
+the Rust adapters against the invariants proved here.  They use an in-tree
+SplitMix64 generator (no external property-testing dependency) and print the
+seed, case index, and generated input on failure; they run as part of
+`cargo test --workspace` (or `cargo test --test property_policy`).
+
+| Rust property test | Lean rules/theorems exercised |
+| --- | --- |
+| `property_check_and_evaluate_agree_on_generated_decisions` | `DecisionReasons.evaluateScript_overall_invariant`, `evaluateScript_overall_allowed_iff`, `evaluateScript_overall_denied_has_reason`, `normalizeReasons_mem`/`nodup`/`ordered`, `evaluateCommand_invariant`, `evaluateSyntax_invariant` |
+| `property_reason_normalization_matches_lean_laws` | `DecisionReason.mkReason_code`/`facts`/`summary`, `normalizeReasons_*`, `attachAnnotations_preserves_*` |
+| `property_forbid_and_annotations_preserve_generated_reason_core` | `Invariants.deny_overrides_allow`, `matched_policy_ids_annotation_independent`, `forbid_with_annotations_witness`, `forbid_without_annotations_witness` |
+| `property_multiple_rules_and_annotations_are_deterministic` | `DecisionReasons.policyIdsOf`, `annotationList`, `cedarDecision_*`, `annotations_preserve_generated_reason_core` |
+| `property_syntax_policy_reasons_match_shell_features` | `DecisionReasons.syntaxAllowed`, `syntaxReasons_eq_nil_iff_allowed`, `syntax_reason_corresponds`, `evaluateSyntax_invariant`, `Invariants.invalid_syntax_denied` |
+| `property_execute_context_fields_match_lowered_command_facts` | `DecisionReasons.execute_reason_corresponds`, `evaluateCommand_invariant`, `Invariants.check_allowed_implies`, `commandAllowed_implies_*` |
+| `property_risk_threshold_boundary_and_fact_invariants` | `DecisionReasons.riskAllowed`, `riskReasons_eq_nil_iff_allowed`, `risk_reason_corresponds`, `Invariants.risk_above_threshold_denied`, `risk_at_threshold_permitted` |
+| `property_diagnostics_and_errors_remain_outside_reason_model` | `DecisionReasons.cedarDecision_evaluationError_iff`, `syntax_diagnostic_reason`, `decisionOutcome_error_is_error`, `error_outcome_has_no_reasons`, `cedar_evaluation_diagnostic_witness` |
+| `property_ssh_remote_command_policy_matches_confirmed_facts` | `SshRemote.SshPolicy.forbids_sound`, `hostPathForbidden_sound`, `evidence_unknown_iff`, `unknown_fail_closed`, `hostCondition_ignores_mergedDomains`, `merged_domain_not_remote_host_not_forbidden` |
+| `property_validator_convenience_methods_agree_with_facade` | `DecisionReasons.evaluateCommand_invariant`, `evaluateSyntax_invariant`, `evaluateScript_overall_invariant` (adapter consistency) |
+| `property_schema_and_entity_builder_surfaces_stay_cedar_spec_errors_or_decisions` | `DecisionReasons.decisionOutcome_error_is_error`, `error_outcome_has_no_reasons` (pre-decision errors stay errors) |
+
+These are sampled empirical checks, not a refinement proof: passing them shows
+the tested Rust paths agree with the stated invariants for the generated cases,
+while the Lean proofs remain the exhaustive statements over their abstract
+models.  Generator coverage and adapter differences (such as summary redaction
+and structured syntax facts) remain as noted below.
+
 ## Assumptions and limitations
 
 - Cedar policies are abstracted to static command/intent/tag/pipe allow-deny
@@ -487,6 +515,11 @@ separate from remote-command network domains.
   `crates/abalone-syntax/src/ir.rs` (Layer 1 shell flavor/syntax).
   These correspondences are by definition mapping, not mechanically extracted
   or verified end-to-end against the Rust code.
+
+- Property tests in `tests/property_policy.rs` sample scripts, policies, and
+  lowered facts; they do not exhaustively enumerate shell grammar or Cedar
+  semantics, and passing them is not a substitute for the Lean proofs or for
+  code review of adapter changes.
 
 ## Building
 

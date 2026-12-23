@@ -15,3 +15,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0009](0009-license-apache.md) | 2026-12-23 | Accepted | Apache-2.0 license and contribution policy |
 | [0010](0010-ssh-remote-command-policy.md) | 2026-12-23 | Accepted | SSH inline remote-command policy visibility and `remote_hosts` |
 | [0011](0011-structured-decision-reasons.md) | 2026-12-23 | Accepted | Structured decision reasons and author-defined Cedar explanations |
+| [0012](0012-property-tests-for-lean-invariants.md) | 2026-12-23 | Accepted | Deterministic property tests for Lean invariants and Cedar policy evaluation |
