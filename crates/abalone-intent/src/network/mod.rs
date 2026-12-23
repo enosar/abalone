@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::hash::Hash;
 
+use crate::dynamic::{authority_end_without_expansions, first_delimiter_outside_expansions};
 use crate::vocab::NetworkOperation;
 
 /// Reserved unresolved-network target/domain markers shared by network target
@@ -30,7 +31,7 @@ pub(crate) fn is_download_operand(raw: &str) -> bool {
     if has_url_scheme(raw) {
         return true;
     }
-    if let Some(end) = raw.find(['/', '?', '#']) {
+    if let Some(end) = first_delimiter_outside_expansions(raw, b"/?#") {
         let authority = &raw[..end];
         if authority.is_empty() {
             return false;
@@ -909,6 +910,21 @@ fn is_dynamic_target_text(value: &str) -> bool {
         || value.contains(">(")
 }
 
+fn looks_like_rejected_hostname(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let mut has_alnum = false;
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() {
+            has_alnum = true;
+        } else if !matches!(ch, '.' | '-' | '_') {
+            return false;
+        }
+    }
+    has_alnum
+}
+
 pub(crate) fn normalize_curl_url(raw: &str) -> Option<String> {
     if curl_schemeless_empty_port_host(raw).is_some() {
         return None;
@@ -1042,6 +1058,8 @@ pub(crate) fn analyze_network(
     collector.extend_ports(ports);
 
     let is_dns = operations_seen.contains(&NetworkOperation::Resolve);
+    let explicit_rsync_daemon_port =
+        name == "rsync" && has_explicit_rsync_daemon_port(effective_raw_args);
 
     if name == "curl" {
         let (resolve_specs, connect_to_specs) = curl_connection_overrides(raw_args);
@@ -1085,7 +1103,7 @@ pub(crate) fn analyze_network(
                     .map(parse_user_host)
                     .map_or((None, None), |(host, port)| (Some(host), port))
             } else {
-                let end = parsed.find(['/', '?', '#']).unwrap_or(parsed.len());
+                let end = authority_end_without_expansions(parsed);
                 let (host, port) = parse_host_port(&parsed[..end]);
                 (Some(host), port)
             };
@@ -1143,7 +1161,7 @@ pub(crate) fn analyze_network(
             collector.add_argument(&value);
         }
         if URL_TOOLS.contains(&name) && normalized.is_none() && !has_url_scheme(&value) {
-            let end = value.find(['/', '?', '#']).unwrap_or(value.len());
+            let end = authority_end_without_expansions(&value);
             let authority = &value[..end];
             let (_, port) = parse_host_port(authority);
             if port.is_none() {
@@ -1182,7 +1200,7 @@ pub(crate) fn analyze_network(
                 .and_then(|authority| parse_user_host(authority).1)
                 .is_some()
         } else {
-            let end = jump.find(['/', '?', '#']).unwrap_or(jump.len());
+            let end = authority_end_without_expansions(jump);
             parse_host_port(&jump[..end]).1.is_some()
         };
         if !has_explicit_port {
@@ -1195,7 +1213,7 @@ pub(crate) fn analyze_network(
             let arg = arg.as_str();
             let proto_default = *proto_default;
             if listen && !bind_ports.is_empty() && !matches!(name, "ssh" | "docker") && {
-                let end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
+                let end = authority_end_without_expansions(arg);
                 let authority = &arg[..end];
                 let (_, port) = parse_host_port(authority);
                 port.is_some_and(|port| bind_ports_seen.contains(&port))
@@ -1227,7 +1245,9 @@ pub(crate) fn analyze_network(
                 }
                 continue;
             }
-            if TRANSFER_TOOLS.contains(&name) && collector.add_transfer_destination(arg, name) {
+            if TRANSFER_TOOLS.contains(&name)
+                && collector.add_transfer_destination(arg, name, explicit_rsync_daemon_port)
+            {
                 continue;
             }
             if has_userinfo_prefix(arg) {
@@ -1281,12 +1301,22 @@ pub(crate) fn analyze_network(
                 if classify_host(server).is_some() {
                     collector.add_target(server);
                     collector.add_host(server);
+                } else if is_dynamic_target_text(server) {
+                    collector.add_target(server);
+                } else if !server.is_empty() {
+                    collector.add_target(server);
+                    collector.add_unresolved_host();
                 }
                 continue;
             }
             if let Some((kind, value)) = classify_host(arg) {
                 collector.add_target(arg);
                 collector.add_normalized_host(kind, value);
+            } else if is_dynamic_target_text(arg) {
+                collector.add_target(arg);
+            } else if !arg.is_empty() {
+                collector.add_target(arg);
+                collector.add_unresolved_host();
             }
         }
     } else {
@@ -1299,6 +1329,7 @@ pub(crate) fn analyze_network(
                     || has_url_scheme(arg)
                     || has_userinfo_prefix(arg)
                     || parse_ip_literal(arg).is_some()
+                    || (TRANSFER_TOOLS.contains(&name) && split_transfer_host(arg).is_some())
                 {
                     continue;
                 }
@@ -1332,7 +1363,7 @@ pub(crate) fn analyze_network(
                         continue;
                     }
                 }
-                let end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
+                let end = authority_end_without_expansions(arg);
                 let authority = &arg[..end];
                 let (host, port) = parse_host_port(authority);
                 if let Some(port) = port {
@@ -1346,6 +1377,11 @@ pub(crate) fn analyze_network(
                             collector.add_port(port);
                         }
                     }
+                } else if is_dynamic_target_text(arg) {
+                    collector.add_target(arg);
+                } else if looks_like_rejected_hostname(&host) {
+                    collector.add_target(arg);
+                    collector.add_unresolved_host();
                 } else {
                     collector.add_bare_host(arg);
                 }

@@ -820,6 +820,54 @@ impl LowerCtx {
                                 reason: ARITHMETIC_LOOP_EVIDENCE_OVERFLOW_REASON.to_string(),
                             });
                         }
+                    } else {
+                        // An arithmetic loop body (for example `((1))`) can
+                        // lower to no command intent at the loop depth. Emit a
+                        // bounded synthetic carrier so loop header variables
+                        // and overflow fail-closed evidence stay policy-visible
+                        // instead of being silently discarded.
+                        let intents = vec![IntentKind::ControlFlowCheck];
+                        let mut effects =
+                            effects_from_intents("for", None, false, &intents, &[], &[], &[]);
+                        if overflow {
+                            effects.push(Effect::Unknown {
+                                reason: ARITHMETIC_LOOP_EVIDENCE_OVERFLOW_REASON.to_string(),
+                            });
+                        }
+                        let entry =
+                            catalog::lookup_catalog_entry_with_flavor("for", self.hints.flavor);
+                        let family = entry
+                            .as_ref()
+                            .map(|e| e.family)
+                            .unwrap_or(CoreutilFamily::ShellBuiltin);
+                        let flavor = entry
+                            .as_ref()
+                            .map(|e| e.flavor)
+                            .unwrap_or(EnvironmentFlavor::Auto);
+                        let tags = entry
+                            .as_ref()
+                            .map(|e| e.tags)
+                            .unwrap_or(CommandTagSet::EMPTY);
+                        self.push_intent(CommandIntent {
+                            program: "for".to_string(),
+                            family,
+                            intents,
+                            flavor,
+                            delegated_program: None,
+                            tags,
+                            effects,
+                            flags: Vec::new(),
+                            positional_args: Vec::new(),
+                            env_keys: Vec::new(),
+                            redirects: Vec::new(),
+                            variables_used: loop_variables,
+                            has_variable: true,
+                            has_command_sub: false,
+                            in_pipeline,
+                            in_conditional: true,
+                            in_subshell: in_sub,
+                            in_background: in_bg,
+                        });
                     }
                     for index in body_start..body_end {
                         if self.intent_substitution_depths[index] != depth {

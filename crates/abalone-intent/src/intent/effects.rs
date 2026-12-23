@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use super::*;
+use crate::dynamic::{last_delimiter_outside_expansions, DynamicExpansionScanner};
 use crate::network::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
 
 // Bounded placeholder kept in redirect records when a target cannot be
@@ -627,103 +628,16 @@ fn unresolved_dev_network_intent(operation: NetworkOperation) -> IntentKind {
     }
 }
 
-// Return the end of a structured dynamic expansion rendered in flattened
-// target text (`$VAR`, `${...}`, `$((...))`, `$(...)`, backticks, `{{...}}`,
-// or process substitution), so literal host validation and path/port splitting
-// do not inspect operators or slashes inside expansion syntax as literal text.
-fn dynamic_expansion_end(text: &str, start: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let first = *bytes.get(start)?;
-    match first {
-        b'$' => {
-            let next = *bytes.get(start + 1)?;
-            if next == b'(' || next == b'{' {
-                let (open, close) = if next == b'(' {
-                    (b'(', b')')
-                } else {
-                    (b'{', b'}')
-                };
-                let mut depth = 0usize;
-                let mut index = start + 1;
-                while index < bytes.len() {
-                    if bytes[index] == open {
-                        depth += 1;
-                    } else if bytes[index] == close {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            return Some(index + 1);
-                        }
-                    }
-                    index += 1;
-                }
-                None
-            } else {
-                let mut end = start + 1;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
-                if end == start + 1 && end < bytes.len() {
-                    end += 1;
-                }
-                Some(end)
-            }
-        }
-        b'`' => {
-            let mut index = start + 1;
-            while index < bytes.len() {
-                if bytes[index] == b'`' {
-                    return Some(index + 1);
-                }
-                index += 1;
-            }
-            None
-        }
-        b'{' if bytes.get(start + 1) == Some(&b'{') => {
-            let mut depth = 0usize;
-            let mut index = start;
-            while index < bytes.len() {
-                if bytes.get(index) == Some(&b'{') && bytes.get(index + 1) == Some(&b'{') {
-                    depth += 1;
-                    index += 2;
-                } else if bytes.get(index) == Some(&b'}') && bytes.get(index + 1) == Some(&b'}') {
-                    depth = depth.saturating_sub(1);
-                    index += 2;
-                    if depth == 0 {
-                        return Some(index);
-                    }
-                } else {
-                    index += 1;
-                }
-            }
-            None
-        }
-        b'<' | b'>' if bytes.get(start + 1) == Some(&b'(') => {
-            let mut depth = 0usize;
-            let mut index = start + 1;
-            while index < bytes.len() {
-                if bytes[index] == b'(' {
-                    depth += 1;
-                } else if bytes[index] == b')' {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(index + 1);
-                    }
-                }
-                index += 1;
-            }
-            None
-        }
-        _ => None,
-    }
-}
+// Structured dynamic expansion recognition is shared with network authority
+// parsing through `crate::dynamic`, which builds match tables once per text
+// so repeated unmatched openers stay linear.
 
 fn host_literal_bytes_invalid(host: &str) -> bool {
     let bytes = host.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(host);
     let mut index = 0usize;
     while index < bytes.len() {
-        if let Some(end) = dynamic_expansion_end(host, index) {
+        if let Some(end) = scanner.expansion_end(index) {
             index = end;
             continue;
         }
@@ -741,9 +655,10 @@ fn host_literal_bytes_invalid(host: &str) -> bool {
 
 fn host_literal_has_bracket(host: &str) -> bool {
     let bytes = host.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(host);
     let mut index = 0usize;
     while index < bytes.len() {
-        if let Some(end) = dynamic_expansion_end(host, index) {
+        if let Some(end) = scanner.expansion_end(index) {
             index = end;
             continue;
         }
@@ -756,20 +671,7 @@ fn host_literal_has_bracket(host: &str) -> bool {
 }
 
 fn split_dev_network_host_port(rest: &str) -> (&str, Option<u16>) {
-    let bytes = rest.as_bytes();
-    let mut index = 0usize;
-    let mut last_slash = None;
-    while index < bytes.len() {
-        if let Some(end) = dynamic_expansion_end(rest, index) {
-            index = end;
-            continue;
-        }
-        if bytes[index] == b'/' {
-            last_slash = Some(index);
-        }
-        index += 1;
-    }
-    match last_slash {
+    match last_delimiter_outside_expansions(rest, b"/") {
         Some(slash) => (&rest[..slash], rest[slash + 1..].parse::<u16>().ok()),
         None => (rest, None),
     }

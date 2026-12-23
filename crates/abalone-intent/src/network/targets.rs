@@ -5,7 +5,12 @@ use std::str::FromStr;
 
 use super::options::url_scheme_port;
 use super::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
+use crate::dynamic::authority_end_without_expansions;
 use crate::vocab::NetworkTargetKind;
+
+// Longest textual unbracketed IPv6 host is an IPv4-mapped address (45 bytes)
+// plus an RFC 6874 zone (`%` + at most 255 bytes).
+const MAX_UNBRACKETED_IPV6_HOST_BYTES: usize = 45 + 1 + 255;
 
 pub(super) const DNS_RECORD_TYPES: &[&str] = &[
     "A", "AAAA", "AFSDB", "ANY", "CAA", "CNAME", "DNSKEY", "DS", "HINFO", "HTTPS", "MX", "NAPTR",
@@ -176,7 +181,7 @@ pub(super) fn parse_user_host(raw: &str) -> (String, Option<u16>) {
         }
         return (trimmed.to_string(), None);
     }
-    let authority_end = trimmed.find('/').unwrap_or(trimmed.len());
+    let authority_end = authority_end_without_expansions(trimmed);
     let authority = &trimmed[..authority_end];
     if parse_ip_literal(authority).is_some() {
         return (authority.to_string(), None);
@@ -197,6 +202,58 @@ pub(super) fn parse_user_host(raw: &str) -> (String, Option<u16>) {
     }
     (authority.to_string(), None)
 }
+fn is_initial_ipv6_hextet(prefix: &str) -> bool {
+    prefix.is_empty() || (prefix.len() <= 4 && prefix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn is_structurally_unbracketed_ipv6(host: &str) -> bool {
+    let Some(first_colon) = host.find(':') else {
+        return false;
+    };
+    if !is_initial_ipv6_hextet(&host[..first_colon]) {
+        return false;
+    }
+    if let Some((address, zone)) = host.split_once('%') {
+        return !zone.contains(':')
+            && address.contains(':')
+            && address
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'));
+    }
+    let mut colon_count = 0usize;
+    let mut previous_colon = false;
+    let mut double_colon = false;
+    for byte in host.bytes() {
+        match byte {
+            b':' => {
+                colon_count += 1;
+                if previous_colon {
+                    double_colon = true;
+                }
+                previous_colon = true;
+            }
+            b'.' => previous_colon = false,
+            byte if byte.is_ascii_hexdigit() => previous_colon = false,
+            _ => return false,
+        }
+    }
+    double_colon || colon_count >= 7
+}
+
+fn finish_transfer_host(rest: &str, colon: usize) -> Option<(&str, bool)> {
+    let host = &rest[..colon];
+    if host.is_empty()
+        || host.contains(['/', '\\', '?', '#'])
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let daemon = rest
+        .get(colon + 1..)
+        .is_some_and(|tail| tail.starts_with(':'));
+    Some((host, daemon))
+}
+
 // Split the host boundary of a transfer destination (`[user@]host:path` or
 // `host::module`) without treating colons in the path/module or an
 // unbracketed IPv6 literal as an invalid multi-colon authority. Returns the
@@ -246,52 +303,73 @@ pub(super) fn split_transfer_host(raw: &str) -> Option<(&str, bool)> {
         let daemon = after[colon + 1..].starts_with(':');
         return Some((host, daemon));
     }
-    let mut first_colon = None;
-    let mut boundary = None;
-    for (index, ch) in rest.char_indices() {
-        if ch != ':' {
-            continue;
-        }
-        if first_colon.is_none() {
-            first_colon = Some(index);
-        }
-        if parse_ip_literal(&rest[..index]).is_some() {
-            boundary = Some(index);
-            break;
-        }
+    let first_colon = rest.find(':')?;
+    if !is_initial_ipv6_hextet(&rest[..first_colon]) {
+        return finish_transfer_host(rest, first_colon);
     }
-    let colon = match boundary {
-        Some(index) => index,
-        None => {
-            let first = first_colon?;
-            let prefix = &rest[..first];
-            let after = &rest[first + 1..];
-            let slash = rest.find('/').unwrap_or(rest.len());
-            let after_authority_slash = after.find('/').unwrap_or(after.len());
-            let ipv6_like_prefix = !prefix.is_empty()
-                && prefix.len() <= 4
-                && prefix.bytes().all(|byte| byte.is_ascii_hexdigit());
-            if ipv6_like_prefix && after[..after_authority_slash].contains(':') {
-                // A multi-colon hex-prefixed authority is a malformed
-                // unbracketed IPv6 destination (for example `fe80::1%:path`),
-                // not a single-label hostname `fe80` with a colon path.
-                slash.min(rest.len())
-            } else {
-                first
+    let candidate_end = rest
+        .char_indices()
+        .find_map(|(index, ch)| {
+            (matches!(ch, '/' | '\\' | '?' | '#') || ch.is_whitespace() || ch.is_control())
+                .then_some(index)
+        })
+        .unwrap_or(rest.len());
+    let candidate = &rest[..candidate_end];
+    if let Some(host_candidate) = candidate.strip_suffix(':') {
+        if !host_candidate.is_empty() && parse_ip_literal(host_candidate).is_some() {
+            return finish_transfer_host(rest, candidate_end - 1);
+        }
+        if is_structurally_unbracketed_ipv6(host_candidate) {
+            // A structurally IPv6 authority that fails literal validation is a
+            // malformed genuine IPv6 destination, not a hostname prefix.
+            if host_candidate.is_empty()
+                || host_candidate.contains(['/', '\\', '?', '#'])
+                || host_candidate
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return None;
+            }
+            return Some((host_candidate, false));
+        }
+    } else if parse_ip_literal(candidate).is_some() {
+        // Preserve an unbracketed literal destination without a path suffix.
+        return Some((candidate, false));
+    }
+    if let Some((address, after_percent)) = candidate.split_once('%') {
+        if parse_ip_literal(address).is_some() {
+            if let Some(colon_offset) = after_percent.find(':') {
+                let zone_end = address.len() + 1 + colon_offset;
+                if parse_ip_literal(&candidate[..zone_end]).is_none() {
+                    return Some((&candidate[..zone_end], false));
+                }
             }
         }
-    };
-    let host = &rest[..colon];
-    if host.is_empty()
-        || host.contains(['/', '\\', '?', '#'])
-        || host.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return None;
     }
-    let daemon = rest
-        .get(colon + 1..)
-        .is_some_and(|tail| tail.starts_with(':'));
-    Some((host, daemon))
+    if is_structurally_unbracketed_ipv6(candidate) {
+        if candidate.is_empty()
+            || candidate.contains(['/', '\\', '?', '#'])
+            || candidate
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        return Some((candidate, false));
+    }
+    // IPv6 syntax is recognized only within the maximum host length and only
+    // up to the host/path boundary, so colon-heavy paths stay linear.
+    let scan_end = candidate.len().min(MAX_UNBRACKETED_IPV6_HOST_BYTES + 1);
+    let mut best_boundary = None;
+    for offset in 0..scan_end {
+        if rest.as_bytes()[offset] == b':' && parse_ip_literal(&rest[..offset]).is_some() {
+            best_boundary = Some(offset);
+        }
+    }
+    if let Some(colon) = best_boundary {
+        return finish_transfer_host(rest, colon);
+    }
+    finish_transfer_host(rest, first_colon)
 }
 
 /// Split a URL with a valid leading scheme (`scheme://...`); embedded `://` in
@@ -315,7 +393,8 @@ pub(crate) fn has_url_scheme(raw: &str) -> bool {
 
 pub(super) fn parse_url_host_port(raw: &str) -> Option<(String, Option<u16>)> {
     let (_, rest) = split_url_scheme(raw)?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority_end = authority_end_without_expansions(rest);
+    let authority = &rest[..authority_end];
     if authority.is_empty() {
         return None;
     }
@@ -364,7 +443,7 @@ pub(crate) fn classify_host(host: &str) -> Option<(NetworkTargetKind, String)> {
 
 /// Return the host portion after userinfo within the authority/path prefix.
 pub(super) fn userinfo_authority(raw: &str) -> Option<&str> {
-    let end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
+    let end = authority_end_without_expansions(raw);
     let prefix = &raw[..end];
     let (user, host) = prefix.rsplit_once('@')?;
     if user.is_empty() || host.is_empty() {
@@ -479,7 +558,11 @@ impl TargetCollector {
     pub(super) fn add_url_with_parsed(&mut self, raw: &str, parsed: &str) {
         if let Some((host, port)) = parse_url_host_port(parsed) {
             self.add_target(raw);
-            self.add_host(&host);
+            if classify_host(&host).is_some() {
+                self.add_host(&host);
+            } else if !host_has_dynamic_text(&host) {
+                self.add_unresolved_host();
+            }
             if let Some(port) = port {
                 self.add_port(port);
             } else if let Some(port) = url_scheme_port(parsed) {
@@ -488,7 +571,7 @@ impl TargetCollector {
         }
     }
 
-    fn add_unresolved_host(&mut self) {
+    pub(super) fn add_unresolved_host(&mut self) {
         self.add_target(UNRESOLVED_NETWORK_TARGET);
         self.add_normalized_host(
             NetworkTargetKind::Domain,
@@ -592,25 +675,31 @@ impl TargetCollector {
     // than an authority/port split: parse the transfer host boundary before
     // IPv6 validation so colons in paths/modules are not mistaken for a
     // malformed multi-colon IPv6 authority.
-    pub(super) fn add_transfer_destination(&mut self, raw: &str, tool: &str) -> bool {
+    pub(super) fn add_transfer_destination(
+        &mut self,
+        raw: &str,
+        tool: &str,
+        explicit_daemon_port: bool,
+    ) -> bool {
         let Some((host, daemon_suffix)) = split_transfer_host(raw) else {
             return false;
         };
         let daemon = tool == "rsync" && daemon_suffix;
+        let add_daemon_port = daemon && !explicit_daemon_port;
         if classify_host(host).is_some() {
             self.add_target(raw);
             self.add_host(host);
-            if daemon {
+            if add_daemon_port {
                 self.add_port(873);
             }
         } else if host_has_dynamic_text(host) {
             self.add_target(raw);
-            if daemon {
+            if add_daemon_port {
                 self.add_port(873);
             }
         } else {
             self.add_unresolved_host();
-            if daemon {
+            if add_daemon_port {
                 self.add_port(873);
             }
         }
