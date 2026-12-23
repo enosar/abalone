@@ -137,3 +137,23 @@ fn example_07_enforces_strict_bsd_read_only_sandbox() {
             .allowed
     );
 }
+
+#[test]
+fn example_08_blocks_env_hijacking_and_untrusted_tool_paths() {
+    let policy = include_str!("../examples/policies/08-trusted-tool-paths.cedar");
+    assert!(check(policy, "ls -la"));
+    assert!(check(policy, "curl https://example.com"));
+    assert!(check(policy, "/usr/bin/curl https://example.com"));
+    assert!(check(policy, "/bin/curl https://example.com"));
+    assert!(!check(policy, "PATH=/tmp curl https://example.com"));
+    assert!(!check(policy, "env PATH=/tmp curl https://example.com"));
+    assert!(!check(policy, "export PATH=/opt/bin"));
+    assert!(!check(
+        policy,
+        "LD_PRELOAD=/tmp/pwn.so curl https://example.com"
+    ));
+    assert!(!check(policy, "./curl https://example.com"));
+    assert!(!check(policy, "/tmp/curl https://example.com"));
+    assert!(!check(policy, "/opt/tools/curl https://example.com"));
+    assert!(!check(policy, "env curl https://example.com"));
+}

@@ -13,6 +13,7 @@ example via `include_str!`) and adapt them to your harness.
 | `05-tag-denylist.cedar` | Intermediate | Blocks whole tool categories via `context.tags` without listing binaries; recognized wrappers keep delegated tags. |
 | `06-syntax-sandbox.cedar` | Advanced | Uses Layer 1 `Action::"syntax"` checks for shell constructs plus Layer 2 execute checks. |
 | `07-strict-read-only-sandbox.cedar` | Advanced | Combines syntax restrictions, intent allowlist, environment flavor, risk threshold, effects, tags, and unknown-analysis rejection. |
+| `08-trusted-tool-paths.cedar` | Advanced | Blocks `PATH`/loader environment mutation, relative or writable-directory executable paths, and network tools not resolved through a known bare name or trusted absolute path. |
 
 ## Evaluation rules to remember
 
