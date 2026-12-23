@@ -343,11 +343,14 @@ pub enum TrapAction {
     List,
 }
 
-/// A `trap` signal-handler statement (`trap [action] [signals...]`).
+/// A `trap` signal-handler statement (`trap [action] [signals...] [redirects...]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrTrap {
     pub action: TrapAction,
+    /// Static signal names/numbers; dynamic signal operands are rejected at parse time.
     pub signals: Vec<String>,
+    /// Interspersed redirections attached to the `trap` builtin invocation.
+    pub redirects: Vec<IrRedirect>,
 }
 
 /// A list of pipelines connected by list operators (`&&`, `||`, `;`, `&`).
@@ -699,15 +702,20 @@ impl IrStatement {
             }
             IrStatement::Function(f) => f.body.collect_dynamic(out),
             IrStatement::Coproc { body, .. } => body.collect_dynamic(out),
-            IrStatement::Trap(t) => match &t.action {
-                TrapAction::Handler(prog) => {
-                    for s in &prog.statements {
-                        s.collect_dynamic(out);
+            IrStatement::Trap(t) => {
+                match &t.action {
+                    TrapAction::Handler(prog) => {
+                        for s in &prog.statements {
+                            s.collect_dynamic(out);
+                        }
                     }
+                    TrapAction::Dynamic(w) => w.collect_dynamic("trap_handler", out),
+                    TrapAction::Reset | TrapAction::Ignore | TrapAction::List => {}
                 }
-                TrapAction::Dynamic(w) => w.collect_dynamic("trap_handler", out),
-                TrapAction::Reset | TrapAction::Ignore | TrapAction::List => {}
-            },
+                for redir in &t.redirects {
+                    redir.target.collect_dynamic("trap_redirect", out);
+                }
+            }
             IrStatement::Arithmetic(expr) => out.push(DynamicExpression {
                 kind: DynamicKind::ArithmeticExpansion { expr: expr.clone() },
                 role: "arithmetic_cmd".to_string(),

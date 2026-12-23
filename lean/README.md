@@ -178,13 +178,13 @@ maximum risk threshold.
   `mksh`.
 - `ShellFeature`: `posixFunctions`, `variables`, `conditionals`, `loops`,
   `functionKeyword`, `extendedTest`, `arithmetic`, `processSubstitution`,
-  `hereString`, `select`, and `repeat`.
+  `hereString`, `select`, `coproc`, and `repeat`.
 - `ShellFlavor.supportedFeatures` / `ShellFlavor.supports`: support matrix:
   - all flavors support `posixFunctions`, `variables`, `conditionals`, and
     `loops`;
   - `bash`, `zsh`, `ksh`, and `mksh` additionally support `functionKeyword`,
-    `extendedTest`, `arithmetic`, `processSubstitution`, `hereString`, and
-    `select`;
+    `extendedTest`, `arithmetic`, `processSubstitution`, `hereString`, `select`,
+    and `coproc`;
   - `zsh` additionally supports `repeat`;
   - `sh` and `ash` reject all bash/zsh/ksh/mksh-only extensions, and `bash`,
     `ksh`, and `mksh` reject `repeat`.

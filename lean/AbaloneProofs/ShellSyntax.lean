@@ -30,6 +30,7 @@ inductive ShellFeature where
   | processSubstitution
   | hereString
   | select
+  | coproc
   | repeat
   deriving Repr, DecidableEq
 
@@ -41,7 +42,7 @@ def basePosixFeatures : List ShellFeature :=
 `sh` and `ash`. -/
 def bashZshExtensions : List ShellFeature :=
   [.functionKeyword, .extendedTest, .arithmetic,
-    .processSubstitution, .hereString, .select]
+    .processSubstitution, .hereString, .select, .coproc]
 
 /-- Features supported by each shell flavor. -/
 def ShellFlavor.supportedFeatures : ShellFlavor -> List ShellFeature
@@ -106,7 +107,9 @@ theorem bash_zsh_support_extensions :
       ShellFlavor.bash.supports .hereString = true ∧
       ShellFlavor.zsh.supports .hereString = true ∧
       ShellFlavor.bash.supports .select = true ∧
-      ShellFlavor.zsh.supports .select = true) := by
+      ShellFlavor.zsh.supports .select = true ∧
+      ShellFlavor.bash.supports .coproc = true ∧
+      ShellFlavor.zsh.supports .coproc = true) := by
   decide
 
 /-- `ksh` and `mksh` support the same bash-extension set as `bash` and `zsh`,
@@ -123,7 +126,9 @@ theorem ksh_mksh_support_extensions :
       ShellFlavor.ksh.supports .hereString = true ∧
       ShellFlavor.mksh.supports .hereString = true ∧
       ShellFlavor.ksh.supports .select = true ∧
-      ShellFlavor.mksh.supports .select = true) ∧
+      ShellFlavor.mksh.supports .select = true ∧
+      ShellFlavor.ksh.supports .coproc = true ∧
+      ShellFlavor.mksh.supports .coproc = true) ∧
     (ShellFlavor.ksh.supports .repeat = false ∧
       ShellFlavor.mksh.supports .repeat = false) := by
   decide
@@ -135,13 +140,15 @@ theorem sh_ash_reject_extensions :
       ShellFlavor.sh.supports .arithmetic = false ∧
       ShellFlavor.sh.supports .processSubstitution = false ∧
       ShellFlavor.sh.supports .hereString = false ∧
-      ShellFlavor.sh.supports .select = false) ∧
+      ShellFlavor.sh.supports .select = false ∧
+      ShellFlavor.sh.supports .coproc = false) ∧
     (ShellFlavor.ash.supports .functionKeyword = false ∧
       ShellFlavor.ash.supports .extendedTest = false ∧
       ShellFlavor.ash.supports .arithmetic = false ∧
       ShellFlavor.ash.supports .processSubstitution = false ∧
       ShellFlavor.ash.supports .hereString = false ∧
-      ShellFlavor.ash.supports .select = false) := by
+      ShellFlavor.ash.supports .select = false ∧
+      ShellFlavor.ash.supports .coproc = false) := by
   decide
 
 /-- `repeat` is supported by `zsh` only. -/
@@ -164,6 +171,8 @@ theorem shell_flavor_witness :
       ShellFlavor.ash.supports .select = false ∧
       ShellFlavor.ksh.supports .arithmetic = true ∧
       ShellFlavor.ksh.supports .select = true ∧
+      ShellFlavor.ksh.supports .coproc = true ∧
+      ShellFlavor.sh.supports .coproc = false ∧
       ShellFlavor.mksh.supports .hereString = true ∧
       ShellFlavor.ksh.supports .repeat = false ∧
       ShellFlavor.mksh.supports .repeat = false := by

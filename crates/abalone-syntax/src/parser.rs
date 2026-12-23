@@ -66,7 +66,14 @@ fn rebase_parse_error(input: &str, mut err: ParseError, offset: usize) -> ParseE
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
-    Word(IrWord),
+    Word {
+        word: IrWord,
+        /// True when the word is lexically unquoted/unescaped so keywords can be recognized.
+        bare: bool,
+        /// Byte offsets of the raw token in the enclosing input.
+        start: usize,
+        end: usize,
+    },
     Pipe,
     PipeBoth,
     AndIf,
@@ -79,8 +86,18 @@ enum Token {
     Bang,
     ArithCmd(String),
     ExtendedTest(Vec<IrWord>),
-    Redirect { fd: Option<u32>, kind: RedirectKind },
+    Redirect {
+        fd: Option<u32>,
+        kind: RedirectKind,
+    },
     HereDocBody(String),
+}
+
+#[derive(Debug, Clone)]
+struct TrapWord {
+    word: IrWord,
+    start: usize,
+    end: usize,
 }
 
 /// Parse a shell script or command string for `dialect` into Layer 1 syntax IR ([`IrProgram`]).
@@ -122,6 +139,7 @@ pub fn parse_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, Par
         tokens: &tokens,
         pos: 0,
         dialect,
+        input,
     };
     let prog = parser.parse_program(&[])?;
     if parser.pos < parser.tokens.len() {
@@ -143,6 +161,7 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     dialect: ShellDialect,
+    input: &'a str,
 }
 
 impl<'a> Parser<'a> {
@@ -154,7 +173,9 @@ impl<'a> Parser<'a> {
     // Return the literal string if the current token is a bare keyword word.
     fn peek_keyword(&self) -> Option<String> {
         match self.peek() {
-            Some(Token::Word(w)) if w.parts.len() == 1 => match &w.parts[0] {
+            Some(Token::Word {
+                word, bare: true, ..
+            }) if word.parts.len() == 1 => match &word.parts[0] {
                 IrWordPart::Literal(s) => Some(s.clone()),
                 _ => None,
             },
@@ -252,16 +273,15 @@ impl<'a> Parser<'a> {
         if self.dialect.supports_bash_extensions() {
             if let Some(Token::ArithCmd(expr)) = self.peek().cloned() {
                 self.pos += 1;
-                let parts: Vec<&str> = expr.splitn(3, ';').collect();
-                if parts.len() != 3 {
+                let Some((init, cond, step)) = split_arithmetic_for_clauses(&expr) else {
                     return Err(ParseError::new(
                         "expected `for (( init; cond; step ))` with 3 semicolon-separated clauses",
                         None,
                     ));
-                }
-                let init = parts[0].trim().to_string();
-                let cond = parts[1].trim().to_string();
-                let step = parts[2].trim().to_string();
+                };
+                let init = init.trim().to_string();
+                let cond = cond.trim().to_string();
+                let step = step.trim().to_string();
                 self.skip_semis();
                 if self.peek_keyword().as_deref() != Some("do") {
                     return Err(ParseError::new(
@@ -302,8 +322,8 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 match tok {
-                    Token::Word(w) => {
-                        words.push(w);
+                    Token::Word { word, .. } => {
+                        words.push(word);
                         self.pos += 1;
                     }
                     _ => return Err(ParseError::new("unexpected token in `for ... in`", None)),
@@ -352,8 +372,8 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 match tok {
-                    Token::Word(w) => {
-                        words.push(w);
+                    Token::Word { word, .. } => {
+                        words.push(word);
                         self.pos += 1;
                     }
                     _ => return Err(ParseError::new("unexpected token in `select ... in`", None)),
@@ -390,7 +410,7 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1; // consume `repeat`
         let count = match self.peek().cloned() {
-            Some(Token::Word(word)) => {
+            Some(Token::Word { word, .. }) => {
                 self.pos += 1;
                 word
             }
@@ -443,9 +463,9 @@ impl<'a> Parser<'a> {
     fn parse_case(&mut self) -> Result<IrStatement, ParseError> {
         self.pos += 1; // consume `case`
         let word = match self.peek().cloned() {
-            Some(Token::Word(w)) => {
+            Some(Token::Word { word, .. }) => {
                 self.pos += 1;
-                w
+                word
             }
             _ => return Err(ParseError::new("expected word after `case`", None)),
         };
@@ -467,7 +487,7 @@ impl<'a> Parser<'a> {
             let mut patterns = Vec::new();
             loop {
                 match self.peek().cloned() {
-                    Some(Token::Word(pat)) => {
+                    Some(Token::Word { word: pat, .. }) => {
                         patterns.push(pat);
                         self.pos += 1;
                     }
@@ -535,61 +555,126 @@ impl<'a> Parser<'a> {
         Ok(IrStatement::Function(IrFunction { name, body }))
     }
 
-    // Parse a `trap [action] [signals...]` signal-handler builtin.
+    // Parse a `trap [action] [signals...] [redirects...]` signal-handler builtin.
     fn parse_trap(&mut self) -> Result<IrStatement, ParseError> {
         use crate::ir::{IrTrap, TrapAction};
 
         self.pos += 1; // consume `trap`
-        let cmd = self.parse_command_tail_words()?;
+        let (cmd, redirects) = self.parse_trap_tail()?;
         if cmd.is_empty() {
             return Ok(IrStatement::Trap(IrTrap {
                 action: TrapAction::List,
                 signals: Vec::new(),
+                redirects,
             }));
         }
 
         // Handle `trap -p ...` or `trap -l ...`
-        let first_text = cmd[0].display_text();
+        let first_text = cmd[0].word.display_text();
         if first_text == "-p" || first_text == "-l" {
-            let signals = cmd[1..].iter().map(|w| w.display_text()).collect();
+            let signals = self.static_trap_signals(&cmd[1..])?;
             return Ok(IrStatement::Trap(IrTrap {
                 action: TrapAction::List,
                 signals,
+                redirects,
             }));
         }
 
         let idx = if first_text == "--" { 1 } else { 0 };
-        let Some(action_word) = cmd.get(idx) else {
+        let Some(action) = cmd.get(idx) else {
             return Ok(IrStatement::Trap(IrTrap {
                 action: TrapAction::List,
                 signals: Vec::new(),
+                redirects,
             }));
         };
+        let action_word = &action.word;
 
-        let signals: Vec<String> = cmd[idx + 1..].iter().map(|w| w.display_text()).collect();
+        // A leading unsigned decimal operand is the POSIX numeric reset form
+        // (`trap 2 15`), not a handler command named `2`.
+        let action_text = action_word.display_text();
+        if action_word.is_fully_static()
+            && !action_text.is_empty()
+            && action_text.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            let signals = self.static_trap_signals(&cmd[idx..])?;
+            return Ok(IrStatement::Trap(IrTrap {
+                action: TrapAction::Reset,
+                signals,
+                redirects,
+            }));
+        }
+
+        let signals = self.static_trap_signals(&cmd[idx + 1..])?;
         let action = if action_word.parts.is_empty()
             || (action_word.is_fully_static() && action_word.display_text().is_empty())
         {
             TrapAction::Ignore
         } else if action_word.is_fully_static() {
-            let text = action_word.display_text();
-            if text == "-" {
+            if action_text == "-" {
                 TrapAction::Reset
             } else {
-                let prog = parse_script(&text, self.dialect)?;
+                let handler_offset = self.handler_source_offset(action_word, action.start);
+                let prog = parse_script(&action_text, self.dialect).map_err(|mut err| {
+                    if err.span.is_none() && err.position.is_none() {
+                        let end = action.end.max(handler_offset).min(self.input.len());
+                        let span =
+                            crate::ir::SourceSpan::from_offsets(self.input, handler_offset, end);
+                        err.span = Some(span);
+                        err.position = Some(handler_offset);
+                        err
+                    } else {
+                        rebase_parse_error(self.input, err, handler_offset)
+                    }
+                })?;
                 TrapAction::Handler(prog)
             }
         } else {
             TrapAction::Dynamic(action_word.clone())
         };
 
-        Ok(IrStatement::Trap(IrTrap { action, signals }))
+        Ok(IrStatement::Trap(IrTrap {
+            action,
+            signals,
+            redirects,
+        }))
     }
 
-    // Parse raw words following a builtin-style keyword (`trap`) until a
-    // command terminator or redirect token.
-    fn parse_command_tail_words(&mut self) -> Result<Vec<IrWord>, ParseError> {
+    // Validate and quote-remove static trap signal operands. Dynamic signal
+    // words are rejected so substitutions can never be silently discarded.
+    fn static_trap_signals(&self, words: &[TrapWord]) -> Result<Vec<String>, ParseError> {
+        let mut signals = Vec::with_capacity(words.len());
+        for item in words {
+            if !item.word.is_fully_static() {
+                return Err(ParseError::with_span(
+                    "dynamic trap signal operand is not supported",
+                    crate::ir::SourceSpan::from_offsets(self.input, item.start, item.end),
+                ));
+            }
+            signals.push(item.word.display_text());
+        }
+        Ok(signals)
+    }
+
+    // Compute the source offset where a static trap handler's text begins.
+    fn handler_source_offset(&self, word: &IrWord, start: usize) -> usize {
+        let prefix = self.input.get(start..).unwrap_or("");
+        let offset = match word.parts.as_slice() {
+            [IrWordPart::SingleQuoted(_)] => start.saturating_add(1),
+            [IrWordPart::AnsiCQuoted(_)] => start.saturating_add(2),
+            [IrWordPart::DoubleQuoted(_)] => {
+                start.saturating_add(if prefix.starts_with("$\"") { 2 } else { 1 })
+            }
+            _ => start,
+        };
+        offset.min(self.input.len())
+    }
+
+    // Parse trap operands and interspersed redirections until a command
+    // terminator, preserving the original word order and byte spans.
+    fn parse_trap_tail(&mut self) -> Result<(Vec<TrapWord>, Vec<IrRedirect>), ParseError> {
         let mut words = Vec::new();
+        let mut redirects = Vec::new();
         while let Some(tok) = self.peek().cloned() {
             match tok {
                 Token::Pipe
@@ -599,23 +684,55 @@ impl<'a> Parser<'a> {
                 | Token::Semi
                 | Token::DoubleSemi
                 | Token::Amp
-                | Token::RParen
-                | Token::Redirect { .. } => break,
+                | Token::RParen => break,
                 Token::HereDocBody(_) => self.pos += 1,
-                Token::Word(w) => {
-                    words.push(w);
+                Token::Word {
+                    word, start, end, ..
+                } => {
+                    words.push(TrapWord { word, start, end });
                     self.pos += 1;
+                }
+                Token::Redirect { fd, kind } => {
+                    self.pos += 1;
+                    match self.peek().cloned() {
+                        Some(Token::Word { word: target, .. }) => {
+                            self.pos += 1;
+                            let here_doc_body = if matches!(
+                                kind,
+                                RedirectKind::HereDoc | RedirectKind::HereDocStrip
+                            ) {
+                                if let Some(Token::HereDocBody(body)) = self.peek().cloned() {
+                                    self.pos += 1;
+                                    Some(body)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            redirects.push(IrRedirect {
+                                fd,
+                                kind,
+                                target,
+                                here_doc_body,
+                            });
+                        }
+                        _ => {
+                            return Err(ParseError::new("expected redirect target in `trap`", None))
+                        }
+                    }
                 }
                 _ => {
                     return Err(ParseError::new("unexpected token in `trap`", None));
                 }
             }
         }
-        Ok(words)
+        Ok((words, redirects))
     }
 
     // Parse a `coproc [NAME] <command|compound>` coprocess.
     fn parse_coproc(&mut self) -> Result<IrStatement, ParseError> {
+        let _scope = enter_parse_scope()?;
         if !self.dialect.supports_bash_extensions() {
             return Err(ParseError::new(
                 format!("`coproc` is not supported in {}", self.dialect),
@@ -624,27 +741,14 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1; // consume `coproc`
         let name = if let Some(cand) = self.peek_keyword() {
-            let is_compound_start = matches!(
-                cand.as_str(),
-                "{" | "if" | "for" | "select" | "while" | "until" | "case" | "function"
-            );
+            let is_compound_start = is_coproc_compound_start(&cand);
             if !is_compound_start && is_valid_env_key(&cand) {
-                // `coproc NAME { ... }` or `coproc NAME ( ... )`
-                let next_is_compound = self
-                    .tokens
-                    .get(self.pos + 1)
-                    .map(|t| {
-                        matches!(t, Token::LParen)
-                            || matches!(
-                                t,
-                                Token::Word(w)
-                                    if matches!(
-                                        w.display_text().as_str(),
-                                        "{" | "if" | "for" | "select" | "while" | "until" | "case"
-                                    )
-                            )
-                    })
-                    .unwrap_or(false);
+                // `coproc NAME { ... }` or `coproc NAME ( ... )`: only bare
+                // compound keywords or `(` start a named coprocess body.
+                let next_is_compound = matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
+                    || self
+                        .keyword_at(self.pos + 1)
+                        .is_some_and(is_coproc_compound_start);
                 if next_is_compound {
                     self.pos += 1;
                     Some(cand)
@@ -657,12 +761,20 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let body = Box::new(self.parse_pipeline().map(|pl| {
-            IrStatement::List(IrList {
-                first: pl,
-                rest: Vec::new(),
-            })
-        })?);
+        let negated = if matches!(self.peek(), Some(Token::Bang)) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let elem = self.parse_pipeline_element()?;
+        let body = Box::new(IrStatement::List(IrList {
+            first: IrPipeline {
+                negated,
+                elements: vec![elem],
+            },
+            rest: Vec::new(),
+        }));
         Ok(IrStatement::Coproc { name, body })
     }
 
@@ -769,116 +881,7 @@ impl<'a> Parser<'a> {
 
         let mut elements = Vec::new();
         loop {
-            let elem = if matches!(self.peek(), Some(Token::LParen)) {
-                let stmt = Box::new(self.parse_subshell()?);
-                let redirects = self.parse_trailing_redirects()?;
-                IrPipelineElement::Compound { stmt, redirects }
-            } else if matches!(self.peek(), Some(Token::ArithCmd(_))) {
-                let Some(Token::ArithCmd(expr)) = self.peek().cloned() else {
-                    unreachable!();
-                };
-                self.pos += 1;
-                let stmt = Box::new(IrStatement::Arithmetic(expr));
-                let redirects = self.parse_trailing_redirects()?;
-                IrPipelineElement::Compound { stmt, redirects }
-            } else if matches!(self.peek(), Some(Token::ExtendedTest(_))) {
-                let Some(Token::ExtendedTest(words)) = self.peek().cloned() else {
-                    unreachable!();
-                };
-                self.pos += 1;
-                let stmt = Box::new(IrStatement::ExtendedTest(words));
-                let redirects = self.parse_trailing_redirects()?;
-                IrPipelineElement::Compound { stmt, redirects }
-            } else if let Some(kw) = self.peek_keyword() {
-                match kw.as_str() {
-                    "{" => {
-                        let stmt = Box::new(self.parse_brace_group()?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    "if" => {
-                        let stmt = Box::new(self.parse_if()?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    "for" => {
-                        let stmt = Box::new(self.parse_for()?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    "select" if self.dialect.supports_select() => {
-                        let stmt = Box::new(self.parse_select()?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    "select" if self.is_select_loop_start() => {
-                        return Err(ParseError::new(
-                            format!("`select` loops are not supported in {}", self.dialect),
-                            None,
-                        ));
-                    }
-                    "repeat" if self.dialect.supports_repeat() => {
-                        let stmt = Box::new(self.parse_repeat()?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    "repeat" if self.is_repeat_loop_start() => {
-                        return Err(ParseError::new(
-                            format!("`repeat` loops are not supported in {}", self.dialect),
-                            None,
-                        ));
-                    }
-                    "while" => {
-                        let stmt = Box::new(self.parse_while_or_until(false)?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    "until" => {
-                        let stmt = Box::new(self.parse_while_or_until(true)?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    "case" => {
-                        let stmt = Box::new(self.parse_case()?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    "coproc" if self.dialect.supports_bash_extensions() => {
-                        let stmt = Box::new(self.parse_coproc()?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    "trap" => {
-                        let stmt = Box::new(self.parse_trap()?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    "then" | "elif" | "else" | "fi" | "do" | "done" | "esac" | "}" => {
-                        return Err(ParseError::new(
-                            format!("unexpected reserved keyword `{kw}`"),
-                            None,
-                        ));
-                    }
-                    "function" => {
-                        let stmt = Box::new(self.parse_function_keyword()?);
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    _ if self.is_posix_function_start() => {
-                        let name = kw;
-                        self.pos += 3; // name, (, )
-                        self.skip_semis();
-                        let body = Box::new(self.parse_compound_body()?);
-                        let stmt = Box::new(IrStatement::Function(IrFunction { name, body }));
-                        let redirects = self.parse_trailing_redirects()?;
-                        IrPipelineElement::Compound { stmt, redirects }
-                    }
-                    _ => IrPipelineElement::Command(self.parse_command()?),
-                }
-            } else {
-                IrPipelineElement::Command(self.parse_command()?)
-            };
-            elements.push(elem);
+            elements.push(self.parse_pipeline_element()?);
 
             if matches!(self.peek(), Some(Token::Pipe | Token::PipeBoth)) {
                 self.pos += 1;
@@ -891,6 +894,133 @@ impl<'a> Parser<'a> {
         Ok(IrPipeline { negated, elements })
     }
 
+    // Parse a single pipeline stage (command or compound statement), including
+    // trailing compound redirections but not `|` separators.
+    fn parse_pipeline_element(&mut self) -> Result<IrPipelineElement, ParseError> {
+        if matches!(self.peek(), Some(Token::LParen)) {
+            let stmt = Box::new(self.parse_subshell()?);
+            let redirects = self.parse_trailing_redirects()?;
+            return Ok(IrPipelineElement::Compound { stmt, redirects });
+        }
+        if matches!(self.peek(), Some(Token::ArithCmd(_))) {
+            let Some(Token::ArithCmd(expr)) = self.peek().cloned() else {
+                unreachable!();
+            };
+            self.pos += 1;
+            let stmt = Box::new(IrStatement::Arithmetic(expr));
+            let redirects = self.parse_trailing_redirects()?;
+            return Ok(IrPipelineElement::Compound { stmt, redirects });
+        }
+        if matches!(self.peek(), Some(Token::ExtendedTest(_))) {
+            let Some(Token::ExtendedTest(words)) = self.peek().cloned() else {
+                unreachable!();
+            };
+            self.pos += 1;
+            let stmt = Box::new(IrStatement::ExtendedTest(words));
+            let redirects = self.parse_trailing_redirects()?;
+            return Ok(IrPipelineElement::Compound { stmt, redirects });
+        }
+        if let Some(kw) = self.peek_keyword() {
+            return match kw.as_str() {
+                "{" => {
+                    let stmt = Box::new(self.parse_brace_group()?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "if" => {
+                    let stmt = Box::new(self.parse_if()?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "for" => {
+                    let stmt = Box::new(self.parse_for()?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "select" if self.dialect.supports_select() => {
+                    let stmt = Box::new(self.parse_select()?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "select" if self.is_select_loop_start() => Err(ParseError::new(
+                    format!("`select` loops are not supported in {}", self.dialect),
+                    None,
+                )),
+                "repeat" if self.dialect.supports_repeat() => {
+                    let stmt = Box::new(self.parse_repeat()?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "repeat" if self.is_repeat_loop_start() => Err(ParseError::new(
+                    format!("`repeat` loops are not supported in {}", self.dialect),
+                    None,
+                )),
+                "while" => {
+                    let stmt = Box::new(self.parse_while_or_until(false)?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "until" => {
+                    let stmt = Box::new(self.parse_while_or_until(true)?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "case" => {
+                    let stmt = Box::new(self.parse_case()?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "coproc" if self.is_posix_function_start() => {
+                    let stmt = Box::new(self.parse_posix_function_definition(kw)?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "coproc" if self.dialect.supports_bash_extensions() => {
+                    let stmt = Box::new(self.parse_coproc()?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "coproc" => Err(ParseError::new(
+                    format!("`coproc` is not supported in {}", self.dialect),
+                    None,
+                )),
+                "trap" if self.is_posix_function_start() => {
+                    let stmt = Box::new(self.parse_posix_function_definition(kw)?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "trap" => {
+                    let stmt = Box::new(self.parse_trap()?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                "then" | "elif" | "else" | "fi" | "do" | "done" | "esac" | "}" => Err(
+                    ParseError::new(format!("unexpected reserved keyword `{kw}`"), None),
+                ),
+                "function" => {
+                    let stmt = Box::new(self.parse_function_keyword()?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                _ if self.is_posix_function_start() => {
+                    let stmt = Box::new(self.parse_posix_function_definition(kw)?);
+                    let redirects = self.parse_trailing_redirects()?;
+                    Ok(IrPipelineElement::Compound { stmt, redirects })
+                }
+                _ => Ok(IrPipelineElement::Command(self.parse_command()?)),
+            };
+        }
+        Ok(IrPipelineElement::Command(self.parse_command()?))
+    }
+
+    // Parse a POSIX `name() body` function definition after its `name` keyword.
+    fn parse_posix_function_definition(&mut self, name: String) -> Result<IrStatement, ParseError> {
+        self.pos += 3; // name, (, )
+        self.skip_semis();
+        let body = Box::new(self.parse_compound_body()?);
+        Ok(IrStatement::Function(IrFunction { name, body }))
+    }
+
     // Check whether the current position starts a POSIX `name()` function definition.
     fn is_posix_function_start(&self) -> bool {
         matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
@@ -900,7 +1030,9 @@ impl<'a> Parser<'a> {
     // Return the bare literal keyword at token index `idx`, if any.
     fn keyword_at(&self, idx: usize) -> Option<&str> {
         match self.tokens.get(idx) {
-            Some(Token::Word(w)) if w.parts.len() == 1 => match &w.parts[0] {
+            Some(Token::Word {
+                word, bare: true, ..
+            }) if word.parts.len() == 1 => match &word.parts[0] {
                 IrWordPart::Literal(s) => Some(s.as_str()),
                 _ => None,
             },
@@ -930,7 +1062,7 @@ impl<'a> Parser<'a> {
     // Check whether `repeat` is being used as a repeat-loop keyword in a dialect
     // that does not support repeat loops (rather than as an ordinary command).
     fn is_repeat_loop_start(&self) -> bool {
-        if !matches!(self.tokens.get(self.pos + 1), Some(Token::Word(_))) {
+        if !matches!(self.tokens.get(self.pos + 1), Some(Token::Word { .. })) {
             return false;
         }
         let after_count = self.pos + 2;
@@ -953,7 +1085,7 @@ impl<'a> Parser<'a> {
         while let Some(Token::Redirect { fd, kind }) = self.peek().cloned() {
             self.pos += 1;
             match self.peek().cloned() {
-                Some(Token::Word(target)) => {
+                Some(Token::Word { word: target, .. }) => {
                     self.pos += 1;
                     let here_doc_body =
                         if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
@@ -1004,7 +1136,7 @@ impl<'a> Parser<'a> {
                 Token::Redirect { fd, kind } => {
                     self.pos += 1;
                     match self.peek().cloned() {
-                        Some(Token::Word(target)) => {
+                        Some(Token::Word { word: target, .. }) => {
                             self.pos += 1;
                             let here_doc_body = if matches!(
                                 kind,
@@ -1029,7 +1161,7 @@ impl<'a> Parser<'a> {
                         _ => return Err(ParseError::new("expected redirect target", None)),
                     }
                 }
-                Token::Word(w) => {
+                Token::Word { word: w, .. } => {
                     if words.is_empty() {
                         if let Some((k, v)) = try_split_env_assignment(&w) {
                             env_assignments.push(EnvAssignment { key: k, value: v });
@@ -1059,6 +1191,94 @@ impl<'a> Parser<'a> {
             redirects,
         })
     }
+}
+
+// Return true when `keyword` starts a compound command that can follow a
+// coprocess name (`coproc NAME { ... }`, `coproc NAME ( ... )`, etc.).
+fn is_coproc_compound_start(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "{" | "if" | "for" | "select" | "while" | "until" | "case" | "function"
+    )
+}
+
+// Split a C-style arithmetic `for (( init; cond; step ))` header into exactly
+// three top-level clauses. Semicolons inside quotes, escapes, or nested
+// parentheses/brackets/braces do not separate clauses.
+fn split_arithmetic_for_clauses(expr: &str) -> Option<(&str, &str, &str)> {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut splits = [0usize; 2];
+    let mut split_count = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(active_quote) = quote {
+            if active_quote == b'\'' {
+                if byte == b'\'' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if byte == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    i += expr[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                continue;
+            }
+            if byte == b'"' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    i += expr[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            b'\'' | b'"' => {
+                quote = Some(byte);
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b';' if depth == 0 => {
+                if split_count == 2 {
+                    return None;
+                }
+                splits[split_count] = i;
+                split_count += 1;
+                i += 1;
+            }
+            _ => {
+                if byte >= 0x80 {
+                    i += expr[i..].chars().next().map_or(1, char::len_utf8);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    if quote.is_some() || split_count != 2 {
+        return None;
+    }
+    Some((
+        &expr[..splits[0]],
+        &expr[splits[0] + 1..splits[1]],
+        &expr[splits[1] + 1..],
+    ))
 }
 
 // Split a leading `KEY=VALUE` word into an assignment key and value word if valid.
@@ -1096,6 +1316,14 @@ struct TokenizeState {
     pipeline_leading: bool,
     expect_header_word: bool,
     expect_function_name: bool,
+    expect_coproc_header: bool,
+    coproc_name_pending: bool,
+}
+
+// Clear coprocess header tracking when a token ends or replaces the coproc command header.
+fn reset_coproc_state(state: &mut TokenizeState) {
+    state.expect_coproc_header = false;
+    state.coproc_name_pending = false;
 }
 
 // Lex shell source text into a stream of tokens for `dialect`.
@@ -1116,6 +1344,8 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
         pipeline_leading: true,
         expect_header_word: false,
         expect_function_name: false,
+        expect_coproc_header: false,
+        coproc_name_pending: false,
     };
 
     while i < bytes.len() {
@@ -1138,6 +1368,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             b'\n' => {
                 tokens.push(Token::Semi);
                 state.pipeline_leading = true;
+                reset_coproc_state(&mut state);
                 i += 1;
                 if !pending_heredocs.is_empty() {
                     let drained = std::mem::take(&mut pending_heredocs);
@@ -1172,6 +1403,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     i += 1;
                 }
                 state.pipeline_leading = true;
+                reset_coproc_state(&mut state);
             }
             b'#' => {
                 while i < bytes.len() && bytes[i] != b'\n' {
@@ -1191,6 +1423,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     i += 1;
                 }
                 state.pipeline_leading = true;
+                reset_coproc_state(&mut state);
             }
             b'&' => {
                 if bytes.get(i + 1) == Some(&b'&') {
@@ -1217,8 +1450,10 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     i += 1;
                     state.pipeline_leading = true;
                 }
+                reset_coproc_state(&mut state);
             }
             b'(' => {
+                reset_coproc_state(&mut state);
                 let second = skip_line_continuations(input, i + 1)?;
                 let arithmetic =
                     if bytes.get(second) == Some(&b'(') && dialect.supports_bash_extensions() {
@@ -1246,6 +1481,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 tokens.push(Token::RParen);
                 i += 1;
                 state.pipeline_leading = true;
+                reset_coproc_state(&mut state);
             }
             b'[' if bytes.get(i + 1) == Some(&b'[')
                 && dialect.supports_bash_extensions()
@@ -1255,6 +1491,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                 tokens.push(Token::ExtendedTest(words));
                 i = next_i;
                 state.pipeline_leading = false;
+                reset_coproc_state(&mut state);
             }
             b'[' if bytes.get(i + 1) == Some(&b'[')
                 && !dialect.supports_bash_extensions()
@@ -1268,6 +1505,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             b'!' => {
                 let look = skip_line_continuations(input, i + 1)?;
                 if state.pipeline_leading
+                    && !state.coproc_name_pending
                     && matches!(
                         bytes.get(look),
                         None | Some(
@@ -1276,19 +1514,21 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     )
                 {
                     tokens.push(Token::Bang);
+                    reset_coproc_state(&mut state);
                     i += 1;
                 } else {
-                    let (word, next_i) = read_word(input, i, dialect, false)?;
-                    push_word_token(&mut tokens, &mut state, word);
+                    let (word, next_i, bare) = read_word(input, i, dialect, false)?;
+                    push_word_token(&mut tokens, &mut state, word, bare, start, next_i);
                     i = next_i;
                 }
             }
             b'<' | b'>' if starts_process_sub => {
-                let (word, next_i) = read_word(input, i, dialect, false)?;
-                push_word_token(&mut tokens, &mut state, word);
+                let (word, next_i, bare) = read_word(input, i, dialect, false)?;
+                push_word_token(&mut tokens, &mut state, word, bare, start, next_i);
                 i = next_i;
             }
             b'<' | b'>' => {
+                reset_coproc_state(&mut state);
                 let (kind, next_i) = read_redirect_op(input, i, dialect)?;
                 tokens.push(Token::Redirect { fd: None, kind });
                 i = consume_dup_dash_target(input, next_i, kind, dialect, &mut tokens, &mut state)?;
@@ -1314,6 +1554,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     parse_fd_redirect(input, i)?
                 };
                 if let Some((fd, operator)) = fd_redirect {
+                    reset_coproc_state(&mut state);
                     let (kind, next_i) = read_redirect_op(input, operator, dialect)?;
                     tokens.push(Token::Redirect { fd: Some(fd), kind });
                     i = consume_dup_dash_target(
@@ -1336,14 +1577,14 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     }
                     state.pipeline_leading = false;
                 } else {
-                    let (word, next_i) = read_word(input, i, dialect, false)?;
-                    push_word_token(&mut tokens, &mut state, word);
+                    let (word, next_i, bare) = read_word(input, i, dialect, false)?;
+                    push_word_token(&mut tokens, &mut state, word, bare, start, next_i);
                     i = next_i;
                 }
             }
             _ => {
-                let (word, next_i) = read_word(input, i, dialect, false)?;
-                push_word_token(&mut tokens, &mut state, word);
+                let (word, next_i, bare) = read_word(input, i, dialect, false)?;
+                push_word_token(&mut tokens, &mut state, word, bare, start, next_i);
                 i = next_i;
             }
         }
@@ -1389,22 +1630,89 @@ fn consume_dup_dash_target(
         IrWord {
             parts: vec![IrWordPart::Literal("-".to_string())],
         },
+        true,
+        dash,
+        dash + 1,
     );
     Ok(dash + 1)
 }
 
 // Append a word token and update pipeline-leading tracking for the next token.
-fn push_word_token(tokens: &mut Vec<Token>, state: &mut TokenizeState, word: IrWord) {
+fn push_word_token(
+    tokens: &mut Vec<Token>,
+    state: &mut TokenizeState,
+    word: IrWord,
+    bare: bool,
+    start: usize,
+    end: usize,
+) {
     if state.expect_function_name {
         // The word after `function` is the function name; the compound body
         // that follows begins at pipeline-leading position.
         state.expect_function_name = false;
         state.pipeline_leading = true;
-        tokens.push(Token::Word(word));
+        tokens.push(Token::Word {
+            word,
+            bare,
+            start,
+            end,
+        });
+        return;
+    }
+    let literal = if bare { word_literal(&word) } else { None };
+    if state.expect_coproc_header {
+        // The first word after `coproc` may be an optional NAME or begin the
+        // command/compound body. Compound bodies start at pipeline-leading
+        // position so `!`/header keywords tokenize like ordinary pipelines.
+        state.expect_coproc_header = false;
+        if literal.is_some_and(is_coproc_compound_start) {
+            let starts_loop_header = matches!(literal, Some("for" | "select" | "repeat"));
+            state.pipeline_leading = word_preserves_pipeline_leading(&word, bare, true);
+            if starts_loop_header {
+                state.expect_header_word = true;
+            }
+            if literal == Some("function") {
+                state.expect_function_name = true;
+            }
+        } else if bare && literal.is_some_and(is_valid_env_key) {
+            state.coproc_name_pending = true;
+            state.pipeline_leading = true;
+        } else {
+            state.pipeline_leading = false;
+        }
+        tokens.push(Token::Word {
+            word,
+            bare,
+            start,
+            end,
+        });
+        return;
+    }
+    if state.coproc_name_pending {
+        // The previous identifier is a coprocess NAME only when this next word
+        // is a bare compound-command starter; otherwise it was a command word.
+        state.coproc_name_pending = false;
+        if literal.is_some_and(is_coproc_compound_start) {
+            let starts_loop_header = matches!(literal, Some("for" | "select" | "repeat"));
+            state.pipeline_leading = word_preserves_pipeline_leading(&word, bare, true);
+            if starts_loop_header {
+                state.expect_header_word = true;
+            }
+            if literal == Some("function") {
+                state.expect_function_name = true;
+            }
+        } else {
+            state.pipeline_leading = false;
+        }
+        tokens.push(Token::Word {
+            word,
+            bare,
+            start,
+            end,
+        });
         return;
     }
     let was_leading = state.pipeline_leading;
-    let literal = word_literal(&word);
     let starts_loop_header = was_leading && matches!(literal, Some("for" | "select" | "repeat"));
     if state.expect_header_word {
         // The variable/count word follows a loop keyword; whatever comes next
@@ -1412,7 +1720,7 @@ fn push_word_token(tokens: &mut Vec<Token>, state: &mut TokenizeState, word: IrW
         state.pipeline_leading = true;
         state.expect_header_word = false;
     } else {
-        state.pipeline_leading = word_preserves_pipeline_leading(&word, was_leading);
+        state.pipeline_leading = word_preserves_pipeline_leading(&word, bare, was_leading);
     }
     if starts_loop_header {
         state.expect_header_word = true;
@@ -1420,10 +1728,19 @@ fn push_word_token(tokens: &mut Vec<Token>, state: &mut TokenizeState, word: IrW
     if was_leading && literal == Some("function") {
         state.expect_function_name = true;
     }
-    tokens.push(Token::Word(word));
+    if was_leading && literal == Some("coproc") {
+        state.expect_coproc_header = true;
+        state.pipeline_leading = true;
+    }
+    tokens.push(Token::Word {
+        word,
+        bare,
+        start,
+        end,
+    });
 }
 
-// Return the literal text when a word consists of a single literal part.
+// Return the literal text when a bare word consists of a single literal part.
 fn word_literal(word: &IrWord) -> Option<&str> {
     match word.parts.as_slice() {
         [IrWordPart::Literal(s)] => Some(s.as_str()),
@@ -1431,14 +1748,16 @@ fn word_literal(word: &IrWord) -> Option<&str> {
     }
 }
 
-// Return true when a word emitted at a pipeline-leading position keeps the
+// Return true when a bare word emitted at a pipeline-leading position keeps the
 // next token at pipeline start, such as control keywords that introduce a
 // command list (`if ! cmd`, `do ! cmd`, `{ ! cmd; }`).
-fn word_preserves_pipeline_leading(word: &IrWord, was_leading: bool) -> bool {
-    match word_literal(word) {
-        Some("if" | "then" | "elif" | "else" | "while" | "until" | "do" | "{") => was_leading,
-        _ => false,
-    }
+fn word_preserves_pipeline_leading(word: &IrWord, bare: bool, was_leading: bool) -> bool {
+    was_leading
+        && bare
+        && matches!(
+            word_literal(word),
+            Some("if" | "then" | "elif" | "else" | "while" | "until" | "do" | "{")
+        )
 }
 
 // Queue a here-document delimiter word and pending body for a `<<` or `<<-`
@@ -1453,9 +1772,15 @@ fn queue_heredoc(
     tokens: &mut Vec<Token>,
     pending_heredocs: &mut Vec<(usize, String, bool, bool)>,
 ) -> Result<usize, ParseError> {
+    let delimiter_start = skip_horizontal_whitespace(input, i)?;
     let (delim, strip_tabs, expand, after_delim) =
         parse_heredoc_delimiter(input, i, kind, dialect)?;
-    tokens.push(Token::Word(IrWord::literal(delim.clone())));
+    tokens.push(Token::Word {
+        word: IrWord::literal(delim.clone()),
+        bare: false,
+        start: delimiter_start,
+        end: after_delim,
+    });
     let slot = tokens.len();
     tokens.push(Token::HereDocBody(String::new()));
     pending_heredocs.push((slot, delim, strip_tabs, expand));
@@ -1472,7 +1797,7 @@ fn parse_heredoc_delimiter(
     dialect: ShellDialect,
 ) -> Result<(String, bool, bool, usize), ParseError> {
     let delimiter_start = skip_horizontal_whitespace(input, i)?;
-    let (delim_word, after_delim) = read_word(input, delimiter_start, dialect, false)?;
+    let (delim_word, after_delim, _) = read_word(input, delimiter_start, dialect, false)?;
     let delimiter_raw = &input[delimiter_start..after_delim];
     if delimiter_raw.is_empty() {
         return Err(ParseError::new(
@@ -2210,7 +2535,7 @@ fn read_extended_test(
             i += 1;
             continue;
         }
-        let (w, next_i) = read_word(input, i, dialect, false)?;
+        let (w, next_i, _) = read_word(input, i, dialect, false)?;
         if next_i == i {
             return Err(ParseError::new("unexpected token in `[[ ... ]]`", Some(i)));
         }
@@ -2322,10 +2647,11 @@ fn read_word(
     mut i: usize,
     dialect: ShellDialect,
     in_double_quotes: bool,
-) -> Result<(IrWord, usize), ParseError> {
+) -> Result<(IrWord, usize, bool), ParseError> {
     let bytes = input.as_bytes();
     let mut parts = Vec::new();
     let mut lit = String::new();
+    let mut bare = true;
 
     while i < bytes.len() {
         charge_parse_work(1)?;
@@ -2347,6 +2673,7 @@ fn read_word(
                 let Some(paren) = process_sub_paren else {
                     break;
                 };
+                bare = false;
                 flush_lit(&mut lit, &mut parts);
                 let is_output = b == b'>';
                 let (inner, next_i) = read_paren_sub(input, paren + 1, dialect)?;
@@ -2360,14 +2687,17 @@ fn read_word(
             }
             b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' => break,
             b'\'' if in_double_quotes => {
+                bare = false;
                 lit.push('\'');
                 i += 1;
             }
             b'"' if in_double_quotes => {
+                bare = false;
                 lit.push('"');
                 i += 1;
             }
             b'\'' => {
+                bare = false;
                 flush_lit(&mut lit, &mut parts);
                 i += 1;
                 let start = i;
@@ -2388,18 +2718,21 @@ fn read_word(
                 i += 1;
             }
             b'"' => {
+                bare = false;
                 flush_lit(&mut lit, &mut parts);
                 let (dq_parts, next_i) = read_double_quoted(input, i + 1, dialect)?;
                 parts.push(IrWordPart::DoubleQuoted(dq_parts));
                 i = next_i;
             }
             b'$' => {
+                bare = false;
                 flush_lit(&mut lit, &mut parts);
                 let (part, next_i) = read_dollar(input, i, dialect, in_double_quotes)?;
                 parts.push(part);
                 i = next_i;
             }
             b'`' => {
+                bare = false;
                 flush_lit(&mut lit, &mut parts);
                 let (part, next_i) = read_backtick(input, i + 1, dialect)?;
                 parts.push(part);
@@ -2410,6 +2743,7 @@ fn read_word(
                     i += 2;
                     continue;
                 }
+                bare = false;
                 i += 1;
                 if i >= bytes.len() {
                     return Err(ParseError::new("trailing backslash", Some(i)));
@@ -2433,7 +2767,7 @@ fn read_word(
     }
 
     flush_lit(&mut lit, &mut parts);
-    Ok((IrWord { parts }, i))
+    Ok((IrWord { parts }, i, bare))
 }
 
 // Flush accumulated literal characters into `parts` if non-empty.
@@ -3284,7 +3618,7 @@ fn parse_modifier_parts(
     let mut i = 0;
     while i < value.len() {
         charge_parse_work(1)?;
-        let (word, next_i) =
+        let (word, next_i, _) =
             read_word(value, i, dialect, in_double_quotes).map_err(|mut err| {
                 if let Some(pos) = err.position {
                     err.position = Some(pos + base_offset);
@@ -3393,6 +3727,7 @@ fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
         tokens: &tokens,
         pos: 0,
         dialect: ShellDialect::Sh,
+        input,
     };
     let prog = parser.parse_program(&[])?;
     if parser.pos < parser.tokens.len() {

@@ -117,12 +117,13 @@ impl LowerCtx {
                         self.lower_program(prog, true, in_sub, in_bg);
                     }
                     abalone_syntax::ir::TrapAction::Dynamic(w) => {
-                        self.lower_nested_subs(w, true, in_sub, in_bg);
+                        self.lower_dynamic_trap_handler(w, in_sub, in_bg);
                     }
                     abalone_syntax::ir::TrapAction::Reset
                     | abalone_syntax::ir::TrapAction::Ignore
                     | abalone_syntax::ir::TrapAction::List => {}
                 }
+                self.lower_trailing_redirect_intents(&trap.redirects, false, true, in_sub, in_bg);
             }
             IrStatement::Arithmetic(_) => {
                 self.has_conditionals = true;
@@ -184,58 +185,122 @@ impl LowerCtx {
                 }
                 IrPipelineElement::Compound { stmt, redirects } => {
                     self.lower_statement(stmt, in_cond, in_sub, in_bg);
-                    if !redirects.is_empty() {
-                        let mut variables_used = Vec::new();
-                        let mut variables_seen = HashSet::new();
-                        let mut has_command_sub = false;
-                        for r in redirects {
-                            collect_word_effects(
-                                &r.target,
-                                &mut variables_used,
-                                &mut variables_seen,
-                                &mut has_command_sub,
-                            );
-                            self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
-                        }
-                        let lowered: Vec<RedirectIntent> = redirects
-                            .iter()
-                            .map(|r| lower_redirect(r, self.dialect))
-                            .collect();
-                        let intents = redirect_intents_only(&lowered);
-                        if !intents.is_empty() {
-                            let effects = effects_from_intents(
-                                ":redirect",
-                                None,
-                                false,
-                                &intents,
-                                &[],
-                                &[],
-                                &[],
-                            );
-                            self.intents.push(CommandIntent {
-                                program: ":redirect".to_string(),
-                                family: CoreutilFamily::ShellBuiltin,
-                                intents,
-                                flavor: EnvironmentFlavor::Auto,
-                                delegated_program: None,
-                                tags: CommandTagSet::EMPTY,
-                                effects,
-                                flags: Vec::new(),
-                                positional_args: Vec::new(),
-                                env_keys: Vec::new(),
-                                redirects: lowered,
-                                variables_used,
-                                has_command_sub,
-                                in_pipeline: is_pipe,
-                                in_conditional: in_cond,
-                                in_subshell: in_sub,
-                                in_background: in_bg,
-                            });
-                        }
-                    }
+                    self.lower_trailing_redirect_intents(
+                        redirects, is_pipe, in_cond, in_sub, in_bg,
+                    );
                 }
             }
         }
+    }
+
+    // Lower redirects attached to a compound statement or trap builtin. Only
+    // effectful redirects produce a synthetic `:redirect` intent; descriptor-only
+    // redirects emit no pseudo command.
+    fn lower_trailing_redirect_intents(
+        &mut self,
+        redirects: &[IrRedirect],
+        in_pipeline: bool,
+        in_cond: bool,
+        in_sub: bool,
+        in_bg: bool,
+    ) {
+        if redirects.is_empty() {
+            return;
+        }
+        let mut variables_used = Vec::new();
+        let mut variables_seen = HashSet::new();
+        let mut has_command_sub = false;
+        for r in redirects {
+            collect_word_effects(
+                &r.target,
+                &mut variables_used,
+                &mut variables_seen,
+                &mut has_command_sub,
+            );
+            self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
+        }
+        let lowered: Vec<RedirectIntent> = redirects
+            .iter()
+            .map(|r| lower_redirect(r, self.dialect))
+            .collect();
+        let intents = redirect_intents_only(&lowered);
+        if !intents.is_empty() {
+            let effects = effects_from_intents(":redirect", None, false, &intents, &[], &[], &[]);
+            self.intents.push(CommandIntent {
+                program: ":redirect".to_string(),
+                family: CoreutilFamily::ShellBuiltin,
+                intents,
+                flavor: EnvironmentFlavor::Auto,
+                delegated_program: None,
+                tags: CommandTagSet::EMPTY,
+                effects,
+                flags: Vec::new(),
+                positional_args: Vec::new(),
+                env_keys: Vec::new(),
+                redirects: lowered,
+                variables_used,
+                has_command_sub,
+                in_pipeline,
+                in_conditional: in_cond,
+                in_subshell: in_sub,
+                in_background: in_bg,
+            });
+        }
+    }
+
+    // Lower a dynamic trap handler conservatively: preserve nested substitutions
+    // and emit a policy-visible arbitrary-exec + unknown-effect intent.
+    fn lower_dynamic_trap_handler(&mut self, word: &IrWord, in_sub: bool, in_bg: bool) {
+        let mut variables_used = Vec::new();
+        let mut variables_seen = HashSet::new();
+        let mut has_command_sub = false;
+        collect_word_effects(
+            word,
+            &mut variables_used,
+            &mut variables_seen,
+            &mut has_command_sub,
+        );
+        self.lower_nested_subs(word, true, in_sub, in_bg);
+
+        let intents = vec![IntentKind::ArbitraryExec {
+            runner: "dynamic trap handler".to_string(),
+        }];
+        let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &[]);
+        effects.push(Effect::Unknown {
+            reason: "dynamic trap handler is not statically resolvable".to_string(),
+        });
+        let entry = catalog::lookup_catalog_entry_with_flavor("trap", self.hints.flavor);
+        let family = entry
+            .as_ref()
+            .map(|e| e.family)
+            .unwrap_or(CoreutilFamily::ShellBuiltin);
+        let flavor = entry
+            .as_ref()
+            .map(|e| e.flavor)
+            .unwrap_or(EnvironmentFlavor::Auto);
+        let tags = entry
+            .as_ref()
+            .map(|e| e.tags)
+            .unwrap_or(CommandTagSet::EMPTY);
+        self.intents.push(CommandIntent {
+            program: "trap".to_string(),
+            family,
+            intents,
+            flavor,
+            delegated_program: None,
+            tags,
+            effects,
+            flags: Vec::new(),
+            positional_args: Vec::new(),
+            env_keys: Vec::new(),
+            redirects: Vec::new(),
+            variables_used,
+            has_command_sub,
+            in_pipeline: false,
+            in_conditional: true,
+            in_subshell: in_sub,
+            in_background: in_bg,
+        });
     }
 
     // Lower a single `IrCommand` into a `CommandIntent` with standardized intents and effects.

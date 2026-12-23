@@ -679,13 +679,28 @@ impl SyntaxFeatures {
                 self.has_background = true;
                 self.visit_statement(body);
             }
-            IrStatement::Trap(trap) => match &trap.action {
-                abalone_syntax::ir::TrapAction::Handler(prog) => self.visit_program(prog),
-                abalone_syntax::ir::TrapAction::Dynamic(w) => self.visit_word(w),
-                abalone_syntax::ir::TrapAction::Reset
-                | abalone_syntax::ir::TrapAction::Ignore
-                | abalone_syntax::ir::TrapAction::List => {}
-            },
+            IrStatement::Trap(trap) => {
+                match &trap.action {
+                    abalone_syntax::ir::TrapAction::Handler(prog) => self.visit_program(prog),
+                    abalone_syntax::ir::TrapAction::Dynamic(w) => self.visit_word(w),
+                    abalone_syntax::ir::TrapAction::Reset
+                    | abalone_syntax::ir::TrapAction::Ignore
+                    | abalone_syntax::ir::TrapAction::List => {}
+                }
+                if !trap.redirects.is_empty() {
+                    self.has_redirect = true;
+                }
+                for r in &trap.redirects {
+                    if matches!(
+                        r.kind,
+                        abalone_syntax::ir::RedirectKind::HereDoc
+                            | abalone_syntax::ir::RedirectKind::HereDocStrip
+                    ) {
+                        self.has_heredoc = true;
+                    }
+                    self.visit_word(&r.target);
+                }
+            }
             IrStatement::Arithmetic(_) => {
                 self.has_arithmetic = true;
             }

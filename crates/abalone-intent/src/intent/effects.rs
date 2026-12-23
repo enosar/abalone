@@ -544,8 +544,11 @@ fn dev_network_operation(
             | RedirectKind::StdoutStderrTruncate
             | RedirectKind::StdoutStderrAppend
     );
+    // Special `/dev/tcp` and `/dev/udp` redirect targets are a documented
+    // Bash/Zsh feature; other dialects (including ksh/mksh) treat them as files.
+    let supports_dev_network = matches!(dialect, ShellDialect::Bash | ShellDialect::Zsh);
     if !file_open
-        || !dialect.supports_bash_extensions()
+        || !supports_dev_network
         || !(target.starts_with("/dev/tcp/") || target.starts_with("/dev/udp/"))
     {
         return None;
