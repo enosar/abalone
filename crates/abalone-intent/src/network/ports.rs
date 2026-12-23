@@ -891,6 +891,13 @@ impl SshTransportPortState {
 /// avoiding a fabricated default port.
 pub(super) const SSH_UNRESOLVED_PORT_MARKER: &str = "unknown.invalid/unresolved-ssh-port";
 
+/// Unresolved SSH forwarding marker recorded when a `-L`/`-R`/`-D`/`-W`
+/// forwarding field contains a dynamic port or destination. The existing
+/// unresolved-target path turns it into policy-visible `Effect::Unknown` while
+/// preserving statically known bind ports, forwarding destinations, host
+/// evidence, and listener status.
+pub(super) const SSH_UNRESOLVED_FORWARD_MARKER: &str = "unknown.invalid/unresolved-ssh-forward";
+
 pub(super) fn ssh_transport_port_state(raw_args: &[String]) -> SshTransportPortState {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
@@ -1227,11 +1234,23 @@ struct SshForwardCollector {
     remote_seen: HashSet<u16>,
     hosts: Vec<String>,
     hosts_seen: HashSet<String>,
+    unresolved: bool,
+}
+
+pub(super) struct SshForwardScan {
+    pub(super) bind: Vec<u16>,
+    pub(super) remote: Vec<u16>,
+    pub(super) hosts: Vec<String>,
+    pub(super) unresolved: bool,
 }
 
 impl SshForwardCollector {
     fn push_bind(&mut self, port: u16) {
         push_unique_port(&mut self.bind, &mut self.bind_seen, port);
+    }
+
+    fn mark_unresolved(&mut self) {
+        self.unresolved = true;
     }
 
     fn push_remote(&mut self, port: u16) {
@@ -1254,7 +1273,7 @@ impl SshForwardCollector {
     }
 }
 
-pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec<String>) {
+pub(super) fn scan_ssh_forward_ports(raw_args: &[String]) -> SshForwardScan {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
     let mut collector = SshForwardCollector::default();
@@ -1334,7 +1353,18 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
         }
         i += 1;
     }
-    (collector.bind, collector.remote, collector.hosts)
+    SshForwardScan {
+        bind: collector.bind,
+        remote: collector.remote,
+        hosts: collector.hosts,
+        unresolved: collector.unresolved,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec<String>) {
+    let scan = scan_ssh_forward_ports(raw_args);
+    (scan.bind, scan.remote, scan.hosts)
 }
 
 /// Tokenize an OpenSSH configuration value, honoring quotes and escapes.
@@ -1459,6 +1489,24 @@ fn is_unix_socket_path(field: &str) -> bool {
     field.trim().contains('/')
 }
 
+fn ssh_forward_port(field: &str, collector: &mut SshForwardCollector) -> Option<u16> {
+    match field.trim().parse::<u16>() {
+        Ok(port) => Some(port),
+        Err(_) => {
+            if is_dynamic_target_text(field) {
+                collector.mark_unresolved();
+            }
+            None
+        }
+    }
+}
+
+fn ssh_forward_host_field(field: &str, collector: &mut SshForwardCollector) {
+    if is_dynamic_target_text(field) {
+        collector.mark_unresolved();
+    }
+}
+
 fn apply_ssh_forward(option: char, spec: &str, collector: &mut SshForwardCollector) {
     let (fields, len, has_tail) = split_colon_fields(spec);
     if has_tail {
@@ -1468,53 +1516,65 @@ fn apply_ssh_forward(option: char, spec: &str, collector: &mut SshForwardCollect
     let fields = &field_values[..len];
     if option == 'W' {
         if fields.len() >= 2 {
-            let host = fields[fields.len() - 2].trim_matches(['[', ']']);
+            let host_field = fields[fields.len() - 2];
+            ssh_forward_host_field(host_field, collector);
+            let host = host_field.trim_matches(['[', ']']);
             if !host.is_empty() {
                 collector.push_host_unique(host);
             }
-            if let Ok(port) = fields[fields.len() - 1].parse::<u16>() {
+            if let Some(port) = ssh_forward_port(fields[fields.len() - 1], collector) {
                 collector.push_remote(port);
+            }
+        } else if let Some(field) = fields.first() {
+            if is_dynamic_target_text(field) {
+                collector.mark_unresolved();
             }
         }
         return;
     }
     if option == 'D' {
-        if let Some(port) = fields.last().and_then(|p| p.parse::<u16>().ok()) {
-            collector.push_bind(port);
+        if let Some(field) = fields.last() {
+            if let Some(port) = ssh_forward_port(field, collector) {
+                collector.push_bind(port);
+            }
+        }
+        for field in &fields[..fields.len().saturating_sub(1)] {
+            ssh_forward_host_field(field, collector);
         }
     } else if fields.len() >= 2
         && fields
             .last()
             .is_some_and(|field| is_unix_socket_path(field))
     {
-        if let Some(port) = fields
-            .get(fields.len() - 2)
-            .and_then(|field| field.trim().parse::<u16>().ok())
-        {
-            collector.push_bind(port);
+        if let Some(field) = fields.get(fields.len() - 2) {
+            if let Some(port) = ssh_forward_port(field, collector) {
+                collector.push_bind(port);
+            }
         }
     } else if fields.len() >= 3 {
-        if let Ok(port) = fields[fields.len() - 3].parse::<u16>() {
+        if let Some(port) = ssh_forward_port(fields[fields.len() - 3], collector) {
             collector.push_bind(port);
         }
-        let host = fields[fields.len() - 2].trim_matches(['[', ']']);
+        let host_field = fields[fields.len() - 2];
+        ssh_forward_host_field(host_field, collector);
+        let host = host_field.trim_matches(['[', ']']);
         if !host.is_empty() {
             collector.push_host(host);
         }
-        if let Ok(port) = fields[fields.len() - 1].parse::<u16>() {
+        if let Some(port) = ssh_forward_port(fields[fields.len() - 1], collector) {
             collector.push_remote(port);
         }
     } else if fields.len() == 2 {
-        if let Ok(port) = fields[0].parse::<u16>() {
+        if let Some(port) = ssh_forward_port(fields[0], collector) {
             collector.push_bind(port);
-            if let Ok(port) = fields[1].parse::<u16>() {
+            if let Some(port) = ssh_forward_port(fields[1], collector) {
                 collector.push_remote(port);
             }
-        } else if let Ok(port) = fields[1].parse::<u16>() {
+        } else if let Some(port) = ssh_forward_port(fields[1], collector) {
             collector.push_bind(port);
         }
     } else if fields.len() == 1 {
-        if let Ok(port) = fields[0].parse::<u16>() {
+        if let Some(port) = ssh_forward_port(fields[0], collector) {
             collector.push_bind(port);
         }
     }
@@ -1655,6 +1715,7 @@ pub(super) fn extract_ports(
         raw_index += 1;
     }
 
+    let rsync_has_explicit_port = name == "rsync" && super::rsync_explicit_port(raw_args);
     let mut has_http_server = false;
     for arg in &candidates {
         if *arg == "http.server" {
@@ -1668,7 +1729,15 @@ pub(super) fn extract_ports(
             }
             continue;
         }
-        if matches!(name, "git" | "scp" | "rsync") && super::split_scp_remote(arg).is_some() {
+        if name == "rsync" && super::split_rsync_daemon_remote(arg).is_some() {
+            if !rsync_has_explicit_port {
+                push_port(super::RSYNC_DAEMON_PORT);
+            }
+            continue;
+        }
+        if matches!(name, "git" | "scp" | "rsync" | "sftp")
+            && super::split_scp_remote(arg).is_some()
+        {
             continue;
         }
         if let Some(value) = arg

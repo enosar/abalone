@@ -114,6 +114,37 @@ pub(crate) fn split_scp_remote(raw: &str) -> Option<(&str, &str)> {
     Some((host, path))
 }
 
+/// Recognized rsync daemon default port for `[user@]host::module` remotes.
+pub(super) const RSYNC_DAEMON_PORT: u16 = 873;
+
+/// Split an rsync daemon remote (`[user@]host::module[/path]`) before the
+/// single-colon SCP-style branch can consume it. The host classification and
+/// path validation are shared with [`split_scp_remote`].
+pub(super) fn split_rsync_daemon_remote(raw: &str) -> Option<(&str, &str)> {
+    let (host, path) = split_scp_remote(raw)?;
+    let module = path.strip_prefix(':')?;
+    Some((host, module))
+}
+
+/// Whether rsync arguments include an explicit daemon/module port option.
+/// Option parsing stops at `--`, matching port extraction and OpenSSH/rsync
+/// option boundaries.
+pub(super) fn rsync_explicit_port(raw_args: &[String]) -> bool {
+    for arg in raw_args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "--port" | "--dport" | "--sport")
+            || arg.starts_with("--port=")
+            || arg.starts_with("--dport=")
+            || arg.starts_with("--sport=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GitOptionArity {
     Flag,
@@ -1065,6 +1096,8 @@ pub(crate) fn analyze_network(
     let mut ssh_config_hosts = Vec::new();
     let mut ssh_jumps = Vec::new();
     let mut ssh_port_unresolved = false;
+    let mut ssh_forward_unresolved = false;
+    let rsync_has_explicit_port = name == "rsync" && rsync_explicit_port(effective_raw_args);
 
     if name == "socat" {
         bind_ports = socat_listen_ports(positional);
@@ -1075,18 +1108,19 @@ pub(crate) fn analyze_network(
         bind_ports_seen = bind_ports.iter().copied().collect();
     } else if name == "ssh" {
         let transport = ssh_transport_port_state(effective_raw_args);
-        let (ssh_bind, ssh_remote, hosts) = ssh_forward_ports(effective_raw_args);
+        let forward = scan_ssh_forward_ports(effective_raw_args);
         if listen {
-            for port in ssh_bind {
+            for port in forward.bind {
                 push_unique(&mut bind_ports, &mut bind_ports_seen, port);
             }
             ports.retain(|port| !bind_ports_seen.contains(port));
         }
         let mut ports_seen: HashSet<u16> = ports.iter().copied().collect();
-        for port in ssh_remote {
+        for port in forward.remote {
             push_unique(&mut ports, &mut ports_seen, port);
         }
-        ssh_hosts = hosts;
+        ssh_hosts = forward.hosts;
+        ssh_forward_unresolved = forward.unresolved;
         match transport {
             SshTransportPortState::Port(port) => {
                 push_unique(&mut ports, &mut ports_seen, port);
@@ -1288,7 +1322,17 @@ pub(crate) fn analyze_network(
                     continue;
                 }
             }
-            if matches!(name, "scp" | "rsync") {
+            if name == "rsync" {
+                if let Some((host, _module)) = split_rsync_daemon_remote(arg) {
+                    collector.add_target(arg);
+                    collector.add_host(host);
+                    if !rsync_has_explicit_port {
+                        collector.add_port(RSYNC_DAEMON_PORT);
+                    }
+                    continue;
+                }
+            }
+            if matches!(name, "scp" | "rsync" | "sftp") {
                 if let Some((host, _path)) = split_scp_remote(arg) {
                     collector.add_target(arg);
                     collector.add_host(host);
@@ -1440,7 +1484,7 @@ pub(crate) fn analyze_network(
                 if has_url_scheme(arg)
                     || has_userinfo_prefix(arg)
                     || parse_ip_literal(arg).is_some()
-                    || (matches!(name, "scp" | "rsync") && split_scp_remote(arg).is_some())
+                    || (matches!(name, "scp" | "rsync" | "sftp") && split_scp_remote(arg).is_some())
                 {
                     continue;
                 }
@@ -1514,6 +1558,13 @@ pub(crate) fn analyze_network(
         // Retain a policy-visible unresolved marker instead of fabricating the
         // default port.
         collector.add_target(SSH_UNRESOLVED_PORT_MARKER);
+    }
+
+    if ssh_forward_unresolved {
+        // A forwarding bind or destination port was dynamic. Retain the
+        // policy-visible unresolved marker alongside statically known bind
+        // ports, destinations, and listener evidence.
+        collector.add_target(SSH_UNRESOLVED_FORWARD_MARKER);
     }
 
     if docker_publication_unresolved {

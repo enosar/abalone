@@ -749,7 +749,7 @@ pub(super) fn classify_intents(
     let execution_runner = match name {
         "nc" | "ncat" | "netcat" => nc_exec_runner(name, raw_args),
         "socat" => socat_exec_runner(raw_args),
-        "nice" | "nohup" | "setsid" | "taskset" | "ssh-agent"
+        "nice" | "nohup" | "setsid" | "taskset" | "ssh-agent" | "ionice" | "chrt"
             if launcher_command_present(name, raw_args) =>
         {
             Some(format!("{name} delegated command"))
@@ -760,7 +760,10 @@ pub(super) fn classify_intents(
     };
     let mut intents = apply_redirect_intents(intents, redirects);
     if let Some(runner) = execution_runner {
-        if matches!(name, "nice" | "nohup" | "setsid" | "taskset" | "ssh-agent") {
+        if matches!(
+            name,
+            "nice" | "nohup" | "setsid" | "taskset" | "ssh-agent" | "ionice" | "chrt"
+        ) {
             intents.retain(|intent| {
                 !matches!(
                     intent,
@@ -783,6 +786,16 @@ struct GitConfigParse {
     write_mode: bool,
 }
 
+/// Classify the modern `git config <subcommand>` action grammar.
+/// Returns `Some(true)` for read actions and `Some(false)` for write actions.
+fn git_config_subcommand_action(arg: &str) -> Option<bool> {
+    match arg {
+        "get" | "list" => Some(true),
+        "set" | "unset" | "rename-section" | "remove-section" | "edit" => Some(false),
+        _ => None,
+    }
+}
+
 fn parse_git_config_args(args: &[String]) -> GitConfigParse {
     let mut parsed = GitConfigParse {
         operands: Vec::new(),
@@ -793,6 +806,7 @@ fn parse_git_config_args(args: &[String]) -> GitConfigParse {
     };
     let mut index = 0usize;
     let mut end_options = false;
+    let mut action_checked = false;
     while index < args.len() {
         let arg = &args[index];
         if end_options {
@@ -837,11 +851,7 @@ fn parse_git_config_args(args: &[String]) -> GitConfigParse {
                 }
                 continue;
             }
-            "--blob" => {
-                index += if args.get(index + 1).is_some() { 2 } else { 1 };
-                continue;
-            }
-            "--type" | "--default" | "--comment" => {
+            "--blob" | "--type" | "--default" | "--comment" | "--value" | "--url" => {
                 index += if args.get(index + 1).is_some() { 2 } else { 1 };
                 continue;
             }
@@ -878,6 +888,8 @@ fn parse_git_config_args(args: &[String]) -> GitConfigParse {
             || arg.starts_with("--type=")
             || arg.starts_with("--default=")
             || arg.starts_with("--comment=")
+            || arg.starts_with("--value=")
+            || arg.starts_with("--url=")
         {
             index += 1;
             continue;
@@ -887,6 +899,21 @@ fn parse_git_config_args(args: &[String]) -> GitConfigParse {
         if arg.starts_with('-') && arg != "-" {
             index += 1;
             continue;
+        }
+        if !action_checked {
+            action_checked = true;
+            // Modern `git config <subcommand>` syntax is recognized before
+            // the legacy operand-count heuristic so action names and their
+            // operands are never mistaken for legacy keys or values.
+            if let Some(read_action) = git_config_subcommand_action(arg) {
+                if read_action {
+                    parsed.read_mode = true;
+                } else {
+                    parsed.write_mode = true;
+                }
+                index += 1;
+                continue;
+            }
         }
         parsed.operands.push(arg.clone());
         index += 1;
@@ -1659,6 +1686,12 @@ fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
     if name == "ssh-agent" {
         return ssh_agent_command_present(raw_args);
     }
+    if name == "ionice" {
+        return ionice_command_present(raw_args);
+    }
+    if name == "chrt" {
+        return chrt_command_present(raw_args);
+    }
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -1691,13 +1724,15 @@ fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
 }
 
 fn taskset_command_present(raw_args: &[String]) -> bool {
-    let mut operands = 0usize;
     let mut pid_mode = false;
+    let mut index = 0usize;
     let mut end_options = false;
-    for arg in raw_args {
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
         if !end_options {
             if arg == "--" {
                 end_options = true;
+                index += 1;
                 continue;
             }
             if arg.starts_with("--") {
@@ -1705,6 +1740,7 @@ fn taskset_command_present(raw_args: &[String]) -> bool {
                 if name == "--pid" {
                     pid_mode = true;
                 }
+                index += 1;
                 continue;
             }
             if arg.starts_with('-') && arg != "-" {
@@ -1713,18 +1749,62 @@ fn taskset_command_present(raw_args: &[String]) -> bool {
                         pid_mode = true;
                     }
                 }
+                index += 1;
                 continue;
             }
         }
-        operands += 1;
+        // First non-option operand is the mask (or PID with `-p`). Stop
+        // option parsing here so flags belonging to the delegated command
+        // (`taskset 1 mkdir -p work`) are never treated as taskset options.
+        break;
     }
-    // `taskset mask command...` has at least two non-option operands; with
-    // `-p` the operands address an existing process instead of a command.
-    !pid_mode && operands >= 2
+    if pid_mode {
+        return false;
+    }
+    // `taskset mask command...` requires a command after the mask operand.
+    index < raw_args.len() && raw_args.get(index + 1).is_some()
 }
 
 fn ssh_agent_command_present(raw_args: &[String]) -> bool {
-    let mut operands = 0usize;
+    let mut control = false;
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            return !control && raw_args.get(index + 1).is_some();
+        }
+        if arg.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let short = &arg[1..];
+            let mut consumed_next = false;
+            for (offset, ch) in short.char_indices() {
+                let rest = &short[offset + ch.len_utf8()..];
+                match ch {
+                    'a' | 'A' | 'E' | 'O' | 'P' | 't' => {
+                        if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'k' | 'l' => control = true,
+                    'c' | 's' | 'D' | 'd' | 'T' | 'u' | 'V' => {}
+                    _ => {}
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        // First non-option operand is the delegated command. Its own flags
+        // (for example `sh -lc ...`) are not ssh-agent options.
+        return !control;
+    }
+    false
+}
+
+fn ionice_command_present(raw_args: &[String]) -> bool {
     let mut control = false;
     let mut index = 0usize;
     let mut end_options = false;
@@ -1737,8 +1817,45 @@ fn ssh_agent_command_present(raw_args: &[String]) -> bool {
                 continue;
             }
             if arg.starts_with("--") {
-                index += 1;
-                continue;
+                let (name, inline) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), false), |(name, _)| (name, true));
+                match name {
+                    "--class" | "--classdata" => {
+                        index += if inline {
+                            1
+                        } else if raw_args.get(index + 1).is_some() {
+                            2
+                        } else {
+                            1
+                        };
+                        continue;
+                    }
+                    "--pid" | "--pgid" | "--uid" => {
+                        control = true;
+                        index += if inline {
+                            1
+                        } else if raw_args.get(index + 1).is_some() {
+                            2
+                        } else {
+                            1
+                        };
+                        continue;
+                    }
+                    "--ignore" => {
+                        index += 1;
+                        continue;
+                    }
+                    "--help" | "--version" => {
+                        control = true;
+                        index += 1;
+                        continue;
+                    }
+                    _ => {
+                        index += 1;
+                        continue;
+                    }
+                }
             }
             if arg.starts_with('-') && arg != "-" {
                 let short = &arg[1..];
@@ -1746,14 +1863,20 @@ fn ssh_agent_command_present(raw_args: &[String]) -> bool {
                 for (offset, ch) in short.char_indices() {
                     let rest = &short[offset + ch.len_utf8()..];
                     match ch {
-                        'a' | 'E' | 'O' | 'P' | 't' => {
+                        'c' | 'n' => {
                             if rest.is_empty() && raw_args.get(index + 1).is_some() {
                                 consumed_next = true;
                             }
                             break;
                         }
-                        'k' | 'l' => control = true,
-                        'c' | 's' | 'D' | 'd' => {}
+                        'p' | 'P' | 'u' => {
+                            control = true;
+                            if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'h' | 'V' => control = true,
                         _ => {}
                     }
                 }
@@ -1761,10 +1884,83 @@ fn ssh_agent_command_present(raw_args: &[String]) -> bool {
                 continue;
             }
         }
-        operands += 1;
-        index += 1;
+        return !control;
     }
-    !control && operands > 0
+    false
+}
+
+fn chrt_priority_operand(arg: &str) -> bool {
+    arg.parse::<i32>().is_ok()
+}
+
+fn chrt_command_present(raw_args: &[String]) -> bool {
+    let mut pid_or_inspect = false;
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                let (name, inline) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), false), |(name, _)| (name, true));
+                match name {
+                    "--sched-runtime" | "--sched-period" | "--sched-deadline" => {
+                        index += if inline {
+                            1
+                        } else if raw_args.get(index + 1).is_some() {
+                            2
+                        } else {
+                            1
+                        };
+                        continue;
+                    }
+                    "--pid" | "--max" | "--help" | "--version" => {
+                        pid_or_inspect = true;
+                        index += 1;
+                        continue;
+                    }
+                    _ => {
+                        index += 1;
+                        continue;
+                    }
+                }
+            }
+            if arg.starts_with('-') && arg != "-" {
+                let short = &arg[1..];
+                let mut consumed_next = false;
+                for (offset, ch) in short.char_indices() {
+                    let rest = &short[offset + ch.len_utf8()..];
+                    match ch {
+                        'T' | 'P' | 'D' => {
+                            if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'p' | 'm' | 'h' | 'V' => pid_or_inspect = true,
+                        _ => {}
+                    }
+                }
+                index += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        break;
+    }
+    if pid_or_inspect {
+        return false;
+    }
+    match raw_args.len().saturating_sub(index) {
+        0 => false,
+        1 => !chrt_priority_operand(&raw_args[index]),
+        _ => true,
+    }
 }
 
 fn non_option_operands(raw_args: &[String]) -> Vec<String> {
@@ -2187,20 +2383,7 @@ fn cargo_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
     None
 }
 
-fn cargo_config_assignment_is_sensitive(value: &str) -> bool {
-    let trimmed = value.trim();
-    let Some((key, _)) = trimmed.split_once('=') else {
-        return false;
-    };
-    let key = key.trim();
-    if key.is_empty()
-        || key.starts_with('/')
-        || key.starts_with("./")
-        || key.starts_with("~/")
-        || key.contains('/')
-    {
-        return false;
-    }
+fn cargo_config_key_is_sensitive(key: &str) -> bool {
     let leaf = key.rsplit('.').next().unwrap_or(key).trim();
     let leaf = leaf.trim_matches(|ch| matches!(ch, '"' | '\'' | '[' | ']'));
     let lower = leaf.to_ascii_lowercase();
@@ -2212,6 +2395,67 @@ fn cargo_config_assignment_is_sensitive(value: &str) -> bool {
         || lower == "auth"
         || lower.ends_with("_auth")
         || lower.ends_with("-auth")
+}
+
+fn cargo_config_value_has_credentials(value: &str) -> bool {
+    // Scan URL userinfo (`scheme://user[:pass]@host`) anywhere in the value,
+    // including inside quoted TOML strings. The authority ends at the first
+    // path/query/fragment delimiter or quote/separator.
+    let mut rest = value;
+    while let Some(index) = rest.find("://") {
+        let after = &rest[index + 3..];
+        let end = after
+            .find(|ch: char| {
+                matches!(
+                    ch,
+                    '/' | '?' | '#' | '"' | '\'' | ' ' | '\t' | ',' | ';' | '}' | ']'
+                )
+            })
+            .unwrap_or(after.len());
+        let authority = &after[..end];
+        if let Some((userinfo, _host)) = authority.rsplit_once('@') {
+            if !userinfo.is_empty() {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    // Also catch credential-bearing query parameters or inline assignments
+    // such as `?token=...`, `password=...`, or `secret=...` in a value.
+    for segment in value.split(|ch: char| {
+        matches!(
+            ch,
+            '?' | '&' | ';' | ' ' | '\t' | '"' | '\'' | ',' | '{' | '}' | '[' | ']'
+        )
+    }) {
+        let Some((name, setting)) = segment.split_once('=') else {
+            continue;
+        };
+        if setting.trim().is_empty() {
+            continue;
+        }
+        if cargo_config_key_is_sensitive(name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn cargo_config_assignment_is_sensitive(value: &str) -> bool {
+    let trimmed = value.trim();
+    let Some((key, assigned)) = trimmed.split_once('=') else {
+        return false;
+    };
+    let key = key.trim();
+    if key.is_empty()
+        || key.starts_with('/')
+        || key.starts_with("./")
+        || key.starts_with("~/")
+        || key.contains('/')
+    {
+        return false;
+    }
+    cargo_config_key_is_sensitive(key) || cargo_config_value_has_credentials(assigned)
 }
 
 fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
@@ -2337,6 +2581,121 @@ fn npm_sensitive_option_name(name: &str) -> bool {
     )
 }
 
+fn npm_long_option_takes_value(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name.starts_with("//") || name.starts_with('@') {
+        return true;
+    }
+    matches!(
+        name.as_str(),
+        "registry"
+            | "userconfig"
+            | "globalconfig"
+            | "cache"
+            | "prefix"
+            | "cwd"
+            | "log"
+            | "loglevel"
+            | "logs-dir"
+            | "logs-max"
+            | "maxsockets"
+            | "fetch-retries"
+            | "fetch-retry-mintimeout"
+            | "fetch-retry-maxtimeout"
+            | "fetch-retry-factor"
+            | "fetch-timeout"
+            | "timeout"
+            | "proxy"
+            | "https-proxy"
+            | "noproxy"
+            | "user-agent"
+            | "ca"
+            | "cafile"
+            | "cert"
+            | "key"
+            | "local-address"
+            | "otp"
+            | "auth"
+            | "auth-type"
+            | "username"
+            | "password"
+            | "email"
+            | "token"
+            | "auth-token"
+            | "access-token"
+            | "refresh-token"
+            | "access"
+            | "tag"
+            | "dist-tag"
+            | "scope"
+            | "workspace"
+            | "omit"
+            | "include"
+            | "only"
+            | "location"
+            | "depth"
+            | "before"
+            | "since"
+            | "os"
+            | "cpu"
+            | "libc"
+            | "cidr"
+            | "node-options"
+            | "script-shell"
+            | "shell"
+            | "save-prefix"
+            | "audit-level"
+            | "filter"
+            | "dir"
+            | "store-dir"
+            | "virtual-store-dir"
+            | "lockfile-dir"
+            | "reporter"
+            | "workspace-concurrency"
+            | "network-concurrency"
+            | "resolution-mode"
+            | "config"
+            | "package-import-method"
+    )
+}
+
+fn npm_option_takes_value(arg: &str) -> bool {
+    if !arg.starts_with('-') || arg == "-" || arg == "--" || arg.contains('=') {
+        return false;
+    }
+    if let Some(long) = arg.strip_prefix("--") {
+        return npm_long_option_takes_value(long);
+    }
+    let short = &arg[1..];
+    short
+        .chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, 'w' | 'F' | 'C'))
+}
+
+fn npm_operand_indices(args: &[String]) -> Vec<usize> {
+    let mut operands = Vec::new();
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < args.len() {
+        let arg = &args[index];
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                index += if npm_option_takes_value(arg) { 2 } else { 1 };
+                continue;
+            }
+        }
+        operands.push(index);
+        index += 1;
+    }
+    operands
+}
+
 fn npm_is_token_key(arg: &str) -> bool {
     let key = arg.split_once('=').map_or(arg, |(key, _)| key);
     let lower = key.to_ascii_lowercase();
@@ -2356,27 +2715,20 @@ fn npm_is_token_key(arg: &str) -> bool {
 }
 
 fn strip_npm_token_revoke_operands(args: Vec<String>) -> Vec<String> {
-    let non_options: Vec<usize> = args
-        .iter()
-        .enumerate()
-        .filter_map(|(index, arg)| (!arg.starts_with('-') || arg == "-").then_some(index))
-        .collect();
-    let mut remove_index = None;
-    for position in 0..non_options.len() {
-        let command_index = non_options[position];
-        if args[command_index] != "token" {
-            continue;
-        }
-        let Some(&action_index) = non_options.get(position + 1) else {
-            continue;
-        };
-        if !matches!(args[action_index].as_str(), "revoke" | "delete" | "remove") {
-            continue;
-        }
-        remove_index = non_options.get(position + 2).copied();
-        break;
+    let operands = npm_operand_indices(&args);
+    let Some(&command_index) = operands.first() else {
+        return args;
+    };
+    if args[command_index] != "token" {
+        return args;
     }
-    let Some(remove_index) = remove_index else {
+    let Some(&action_index) = operands.get(1) else {
+        return args;
+    };
+    if !matches!(args[action_index].as_str(), "revoke" | "delete" | "remove") {
+        return args;
+    }
+    let Some(&remove_index) = operands.get(2) else {
         return args;
     };
     args.into_iter()
