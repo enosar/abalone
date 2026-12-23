@@ -209,22 +209,34 @@ fn scheme_looks_like_host(scheme: &str) -> bool {
         || scheme.parse::<std::net::IpAddr>().is_ok()
 }
 
-/// Find the end of a URL authority, treating comma and semicolon as list
-/// separators only after userinfo. RFC 3986 allows both characters inside
-/// userinfo, before the final `@`.
+fn scheme_is_dynamic(scheme: &str) -> bool {
+    scheme.contains("{{")
+        || scheme.contains("}}")
+        || scheme.contains('$')
+        || scheme.contains('`')
+        || scheme.contains("<(")
+}
+
+fn static_one_slash_hostlike_scheme(scheme: &str, slashes: usize) -> bool {
+    slashes == 1 && !scheme_is_dynamic(scheme) && scheme_looks_like_host(scheme)
+}
+
+/// Find the end of a URL authority, treating comma, semicolon, and ampersand
+/// as list/query separators only after userinfo. RFC 3986 allows the first two
+/// inside userinfo, before the final `@`.
 fn network_authority_end(raw: &str, start: usize) -> usize {
     let bytes = raw.as_bytes();
     let mut base_end = start;
     while base_end < bytes.len() {
         let byte = bytes[base_end];
-        if matches!(byte, b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n') {
+        if matches!(byte, b'/' | b'?' | b'#') || byte.is_ascii_whitespace() {
             break;
         }
         base_end += 1;
     }
     let authority = &raw[start..base_end];
     let host_start = authority.rfind('@').map_or(0, |at| at + 1);
-    if let Some(offset) = authority[host_start..].find([',', ';']) {
+    if let Some(offset) = authority[host_start..].find(['&', ',', ';']) {
         return start + host_start + offset;
     }
     base_end
@@ -276,9 +288,7 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
     // through an explicit output filename.
     let colon = url_scheme_colon(raw)?;
     let scheme = &raw[..colon];
-    let template_scheme = scheme.contains("{{") || scheme.contains("}}");
-    let dynamic_scheme =
-        template_scheme || scheme.contains('$') || scheme.contains('`') || scheme.contains("<(");
+    let dynamic_scheme = scheme_is_dynamic(scheme);
     let mut chars = scheme.chars();
     let first = chars.next()?;
     if !dynamic_scheme
@@ -375,60 +385,201 @@ fn sanitize_display_hostport(hostport: &str) -> String {
     }
 }
 
-/// Whether a schemeless `userinfo@host` piece identifies a URL-like
-/// destination. Userinfo redaction is independent of port resolution, while
-/// bounded/dynamic hostnames still require host or path evidence.
-fn schemeless_host_looks_like_url(hostport: &str, path: &str) -> bool {
-    let (host, port) = split_authority_host_port(hostport);
-    if host.is_empty() {
-        return false;
-    }
-    if host.starts_with('[') {
-        return host.ends_with(']') && host.len() > 2;
-    }
-    let has_port = match port {
-        None => false,
-        Some(port)
-            if !port.is_empty()
-                && (port.bytes().all(|byte| byte.is_ascii_digit()) || port_is_dynamic(port)) =>
-        {
-            true
-        }
-        Some(_) => return false,
-    };
-    if host.starts_with('.') || host.contains("..") {
-        return false;
-    }
-    let hostname = host.strip_suffix('.').unwrap_or(host);
-    if hostname.is_empty() {
-        return false;
-    }
-    hostname.contains('.')
-        || has_port
-        || hostname.eq_ignore_ascii_case("localhost")
-        || hostname.parse::<std::net::IpAddr>().is_ok()
-        || !path.is_empty()
+/// Precomputed boundaries for linear scheme-less authority and userinfo scans.
+///
+/// Every query below is O(1), so callers that visit many comma/semicolon
+/// separated pieces (or probe each separator in a URL path) stay linear in the
+/// input length instead of rescanning the remaining suffix.
+struct SchemelessScan<'a> {
+    raw: &'a str,
+    next_base: Vec<usize>,
+    next_whitespace: Vec<usize>,
+    next_query: Vec<usize>,
+    next_list_sep: Vec<usize>,
+    next_host_sep: Vec<usize>,
+    next_double_dot: Vec<usize>,
+    prev_at: Vec<usize>,
+    prev_colon: Vec<usize>,
 }
 
-fn redact_schemeless_authority(head: &str) -> Option<String> {
-    if head.is_empty() || head.starts_with('@') {
-        return None;
+impl<'a> SchemelessScan<'a> {
+    fn new(raw: &'a str) -> Self {
+        let len = raw.len();
+        let bytes = raw.as_bytes();
+        let mut next_base = vec![len; len + 1];
+        let mut next_whitespace = vec![len; len + 1];
+        let mut next_query = vec![len; len + 1];
+        let mut next_list_sep = vec![len; len + 1];
+        let mut next_host_sep = vec![len; len + 1];
+        let mut next_double_dot = vec![len; len + 1];
+        let mut base = len;
+        let mut whitespace = len;
+        let mut query = len;
+        let mut list_sep = len;
+        let mut host_sep = len;
+        let mut double_dot = len;
+        for index in (0..len).rev() {
+            let byte = bytes[index];
+            if byte.is_ascii_whitespace() {
+                whitespace = index;
+                base = index;
+            } else if matches!(byte, b'/' | b'?' | b'#') {
+                base = index;
+            }
+            if matches!(byte, b'?' | b'#') {
+                query = index;
+            }
+            if matches!(byte, b',' | b';') {
+                list_sep = index;
+            }
+            if matches!(byte, b'&' | b',' | b';') {
+                host_sep = index;
+            }
+            if byte == b'.' && bytes.get(index + 1) == Some(&b'.') {
+                double_dot = index;
+            }
+            next_base[index] = base;
+            next_whitespace[index] = whitespace;
+            next_query[index] = query;
+            next_list_sep[index] = list_sep;
+            next_host_sep[index] = host_sep;
+            next_double_dot[index] = double_dot;
+        }
+        let mut prev_at = vec![usize::MAX; len + 1];
+        let mut prev_colon = vec![usize::MAX; len + 1];
+        let mut last_at = usize::MAX;
+        let mut last_colon = usize::MAX;
+        for (index, &byte) in bytes.iter().enumerate() {
+            prev_at[index] = last_at;
+            prev_colon[index] = last_colon;
+            if byte == b'@' {
+                last_at = index;
+            } else if byte == b':' {
+                last_colon = index;
+            }
+        }
+        prev_at[len] = last_at;
+        prev_colon[len] = last_colon;
+        Self {
+            raw,
+            next_base,
+            next_whitespace,
+            next_query,
+            next_list_sep,
+            next_host_sep,
+            next_double_dot,
+            prev_at,
+            prev_colon,
+        }
     }
-    let authority_end = head.find('/').unwrap_or(head.len());
-    let authority = &head[..authority_end];
-    let (userinfo, hostport) = authority.rsplit_once('@')?;
-    if userinfo.is_empty() || hostport.is_empty() {
-        return None;
+
+    fn authority_end(&self, start: usize) -> usize {
+        let len = self.raw.len();
+        if start >= len {
+            return len;
+        }
+        let base_end = self.next_base[start];
+        let at = self.prev_at[base_end];
+        let host_start = if at != usize::MAX && at >= start {
+            at + 1
+        } else {
+            start
+        };
+        self.next_host_sep[host_start].min(base_end)
     }
-    let raw_path = &head[authority_end..];
-    let path = raw_path.split('@').next().unwrap_or(raw_path);
-    if !schemeless_host_looks_like_url(hostport, path) {
-        return None;
+
+    /// Find one scheme-less authority/path piece, treating comma and
+    /// semicolon as list separators only outside RFC 3986 userinfo (before the
+    /// final `@`).
+    fn piece(&self, start: usize) -> SchemelessPiece {
+        let len = self.raw.len();
+        if start >= len {
+            return SchemelessPiece {
+                end: len,
+                head_end: len,
+                query_at: None,
+            };
+        }
+        let whitespace_end = self.next_whitespace[start];
+        let auth_end = self.authority_end(start);
+        let end = whitespace_end.min(self.next_list_sep[auth_end]);
+        let query = self.next_query[start];
+        let query_at = (query < end).then_some(query);
+        SchemelessPiece {
+            end,
+            head_end: query_at.unwrap_or(end),
+            query_at,
+        }
     }
-    let mut redacted = String::with_capacity(hostport.len() + path.len());
-    redacted.push_str(&sanitize_display_hostport(hostport));
-    redacted.push_str(path);
-    Some(redacted)
+
+    /// Recognize the host/port after userinfo without requiring a dotted
+    /// hostname or a resolved port. Ordinary relative paths (`..`, invalid
+    /// ports, and `scheme://` tails) still fail so local package specs remain
+    /// local.
+    fn hostport_recognized(&self, host_start: usize, auth_end: usize) -> bool {
+        if host_start >= auth_end {
+            return false;
+        }
+        let bytes = self.raw.as_bytes();
+        if bytes[host_start] == b'[' {
+            let rest = &bytes[host_start + 1..auth_end];
+            return rest
+                .iter()
+                .position(|&byte| byte == b']')
+                .is_some_and(|close| close > 0);
+        }
+        if bytes[host_start] == b'.' || self.next_double_dot[host_start] < auth_end {
+            return false;
+        }
+        let colon = self.prev_colon[auth_end];
+        let (host_end, port) = if colon != usize::MAX && colon >= host_start {
+            (colon, Some(&self.raw[colon + 1..auth_end]))
+        } else {
+            (auth_end, None)
+        };
+        if host_end <= host_start {
+            return false;
+        }
+        match port {
+            None => true,
+            Some("") => !bytes[auth_end..].starts_with(b"//"),
+            Some(port) => port.bytes().all(|byte| byte.is_ascii_digit()) || port_is_dynamic(port),
+        }
+    }
+
+    /// Whether the piece beginning at `start` carries recognized userinfo.
+    /// Host and port shape are intentionally not used as URL evidence:
+    /// single-label hosts and empty ports still redact.
+    fn redacts(&self, start: usize) -> bool {
+        let len = self.raw.len();
+        if start >= len || self.raw.as_bytes()[start] == b'@' {
+            return false;
+        }
+        let auth_end = self.authority_end(start);
+        if auth_end <= start {
+            return false;
+        }
+        let at = self.prev_at[auth_end];
+        at != usize::MAX
+            && at > start
+            && at + 1 < auth_end
+            && self.hostport_recognized(at + 1, auth_end)
+    }
+
+    fn redacted_head(&self, start: usize, head_end: usize) -> Option<String> {
+        if !self.redacts(start) {
+            return None;
+        }
+        let auth_end = self.authority_end(start);
+        let at = self.prev_at[auth_end];
+        let hostport = &self.raw[at + 1..auth_end];
+        let raw_path = &self.raw[auth_end..head_end];
+        let path = raw_path.split('@').next().unwrap_or(raw_path);
+        let mut redacted = String::with_capacity(hostport.len() + path.len());
+        redacted.push_str(&sanitize_display_hostport(hostport));
+        redacted.push_str(path);
+        Some(redacted)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -438,50 +589,30 @@ struct SchemelessPiece {
     query_at: Option<usize>,
 }
 
-/// Find one schemeless authority/path piece, treating comma and semicolon as
-/// list separators only outside RFC 3986 userinfo (before the final `@`).
-fn schemeless_piece(raw: &str, start: usize) -> SchemelessPiece {
-    let bytes = raw.as_bytes();
-    let auth_end = network_authority_end(raw, start);
-    let mut end = start;
-    let mut query_at = None;
-    while end < bytes.len() {
-        let byte = bytes[end];
-        if byte.is_ascii_whitespace() {
-            break;
-        }
-        if matches!(byte, b',' | b';') && end >= auth_end {
-            break;
-        }
-        if query_at.is_none() && matches!(byte, b'?' | b'#') {
-            query_at = Some(end);
-        }
-        end += 1;
-    }
-    SchemelessPiece {
-        end,
-        head_end: query_at.unwrap_or(end),
-        query_at,
-    }
-}
-
-fn schemeless_piece_redacts(raw: &str, start: usize) -> bool {
-    if start >= raw.len() {
-        return false;
-    }
-    let piece = schemeless_piece(raw, start);
-    if piece.head_end <= start {
-        return false;
-    }
-    redact_schemeless_authority(&raw[start..piece.head_end]).is_some()
-}
-
 fn sanitize_schemeless_text_state(raw: &str) -> (String, bool) {
     if raw.is_empty() {
         return (String::new(), false);
     }
     let bytes = raw.as_bytes();
+    if !raw.contains('@') {
+        let mut output = String::with_capacity(raw.len());
+        let mut in_query = false;
+        for ch in raw.chars() {
+            if in_query {
+                if ch.is_ascii_whitespace() {
+                    output.push(ch);
+                    in_query = false;
+                }
+            } else if matches!(ch, '?' | '#') {
+                in_query = true;
+            } else {
+                output.push(ch);
+            }
+        }
+        return (output, in_query);
+    }
     let len = bytes.len();
+    let scan = SchemelessScan::new(raw);
     let mut output = String::with_capacity(raw.len());
     let mut index = 0usize;
     let mut in_query = false;
@@ -492,7 +623,7 @@ fn sanitize_schemeless_text_state(raw: &str) -> (String, bool) {
                 output.push(char::from(byte));
                 index += 1;
                 in_query = false;
-            } else if matches!(byte, b',' | b';') && schemeless_piece_redacts(raw, index + 1) {
+            } else if matches!(byte, b',' | b';') && scan.redacts(index + 1) {
                 in_query = false;
             } else {
                 index += 1;
@@ -505,9 +636,9 @@ fn sanitize_schemeless_text_state(raw: &str) -> (String, bool) {
             continue;
         }
         let start = index;
-        let piece = schemeless_piece(raw, start);
+        let piece = scan.piece(start);
         let head = &raw[start..piece.head_end];
-        if let Some(redacted) = redact_schemeless_authority(head) {
+        if let Some(redacted) = scan.redacted_head(start, piece.head_end) {
             output.push_str(&redacted);
         } else {
             output.push_str(head);
@@ -530,8 +661,12 @@ fn sanitize_schemeless_text(raw: &str) -> String {
 }
 
 fn find_redacting_separator(value: &str) -> Option<usize> {
+    if !value.contains('@') || (!value.contains(',') && !value.contains(';')) {
+        return None;
+    }
+    let scan = SchemelessScan::new(value);
     for (index, byte) in value.bytes().enumerate() {
-        if matches!(byte, b',' | b';') && schemeless_piece_redacts(value, index + 1) {
+        if matches!(byte, b',' | b';') && scan.redacts(index + 1) {
             return Some(index);
         }
     }
@@ -632,7 +767,7 @@ fn ordinary_network_url_starts(raw: &str, unresolved: &mut bool) -> Vec<NetworkU
                     let start = run_start + offset;
                     let scheme = &raw[start..index];
                     let skip = scheme.eq_ignore_ascii_case("file")
-                        || (slashes == 1 && scheme_looks_like_host(scheme));
+                        || static_one_slash_hostlike_scheme(scheme, slashes);
                     if !skip
                         && starts
                             .last()
@@ -687,7 +822,7 @@ fn dynamic_network_url_starts(raw: &str) -> Vec<NetworkUrlStart> {
                 let slashes = rest_start - colon - 1;
                 let scheme = &raw[index..colon];
                 if !scheme.eq_ignore_ascii_case("file")
-                    && !(slashes == 1 && scheme_looks_like_host(scheme))
+                    && !static_one_slash_hostlike_scheme(scheme, slashes)
                     && starts
                         .last()
                         .is_none_or(|last: &NetworkUrlStart| last.start != index)
@@ -776,6 +911,7 @@ pub(super) fn network_target_has_userinfo(raw: &str) -> bool {
         }
     }
     let bytes = raw.as_bytes();
+    let scan = SchemelessScan::new(raw);
     let mut index = 0usize;
     while index < bytes.len() {
         let byte = bytes[index];
@@ -783,11 +919,10 @@ pub(super) fn network_target_has_userinfo(raw: &str) -> bool {
             index += 1;
             continue;
         }
-        let piece = schemeless_piece(raw, index);
-        let head = &raw[index..piece.head_end];
-        if redact_schemeless_authority(head).is_some() {
+        if scan.redacts(index) {
             return true;
         }
+        let piece = scan.piece(index);
         index = if piece.end > index {
             piece.end
         } else {
@@ -1287,7 +1422,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 if let Some((nested_colon, nested_rest)) = embedded.get(rest_start) {
                     let nested_scheme = &raw[rest_start..nested_colon];
                     let nested_slashes = nested_rest - nested_colon - 1;
-                    if !(scheme_looks_like_host(nested_scheme) && nested_slashes == 1) {
+                    if !static_one_slash_hostlike_scheme(nested_scheme, nested_slashes) {
                         index = rest_start;
                         at_boundary = true;
                         continue;

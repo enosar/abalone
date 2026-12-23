@@ -1276,7 +1276,7 @@ pub(crate) fn analyze_network(
             );
         }
     }
-    let (mut ports, transfer_option_port) =
+    let (mut ports, transfer_option_port, dns_port_unresolved) =
         extract_ports(flags, positional, effective_raw_args, name, listen);
     let mut bind_ports = Vec::new();
     let mut bind_ports_seen: HashSet<u16> = HashSet::new();
@@ -1341,6 +1341,9 @@ pub(crate) fn analyze_network(
 
     let mut collector = TargetCollector::new();
     collector.extend_ports(ports);
+    if dns_port_unresolved {
+        collector.mark_unresolved_default_port();
+    }
 
     let is_dns = operations_seen.contains(&NetworkOperation::Resolve);
 
@@ -1903,6 +1906,12 @@ pub(crate) fn analyze_network(
         // value. Retain a policy-visible unresolved marker instead of
         // fabricating a default transport port.
         collector.add_target(TRANSFER_UNRESOLVED_PORT_MARKER);
+    }
+
+    if dns_port_unresolved {
+        // An explicit DNS query port option had a dynamic value. Retain a
+        // policy-visible unresolved marker instead of fabricating default 53.
+        collector.add_target(DNS_UNRESOLVED_PORT_MARKER);
     }
 
     if ssh_forward_unresolved {
