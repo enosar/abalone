@@ -1,9 +1,6 @@
 use std::collections::HashSet;
 
-use super::effects::{
-    describe_env_mutation, env_mutation_keys_truncated, sanitize_file_target,
-    sanitize_redirect_payload,
-};
+use super::effects::{describe_env_mutation, env_mutation_keys_truncated, sanitize_file_target};
 use super::*;
 
 /// Layer 2 IR: Semantic intent representation lowered from Layer 1 syntax IR (`IrProgram`).
@@ -544,9 +541,15 @@ fn describe_redirect_list(redirects: &[&RedirectIntent]) -> String {
                 RedirectKind::HereDoc => ("<<", true),
                 RedirectKind::HereDocStrip => ("<<-", true),
             };
+            // Here-string and here-document payloads are arbitrary data that
+            // may embed credential-bearing URLs after any prefix. Omit the
+            // payload from human-readable descriptions instead of trying to
+            // sanitize every embedded URL form; structured redirect records
+            // remain unchanged for policy/IR consumers.
             let target = match redirect.kind {
-                RedirectKind::HereString | RedirectKind::HereDoc | RedirectKind::HereDocStrip => {
-                    sanitize_redirect_payload(&redirect.target)
+                RedirectKind::HereString => "<here-string payload omitted>".to_string(),
+                RedirectKind::HereDoc | RedirectKind::HereDocStrip => {
+                    "<here-document payload omitted>".to_string()
                 }
                 _ => sanitize_file_target(&redirect.target),
             };

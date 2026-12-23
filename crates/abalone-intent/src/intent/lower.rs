@@ -712,7 +712,8 @@ impl LowerCtx {
                 }
                 let action_start = self.intents.len();
                 let mut handler_without_carrier = false;
-                let mut deferred_trap_env = None;
+                let mut handler_prefix_carrier = None;
+                let mut deferred_trap_prefix = None;
                 let redirect_carrier = match &trap.action {
                     abalone_syntax::ir::TrapAction::Handler(prog) => {
                         let handler_depth = self.substitution_depth;
@@ -722,20 +723,12 @@ impl LowerCtx {
                         match self.first_intent_at_depth(before, handler_end, handler_depth) {
                             Some(carrier) => {
                                 if !trap.env_assignments.is_empty() {
-                                    self.attach_trap_env_assignment_evidence(
-                                        carrier,
-                                        handler_depth,
-                                        &trap.env_assignments,
-                                    );
+                                    handler_prefix_carrier =
+                                        Some((carrier, handler_end, handler_depth));
                                 }
                             }
                             None => {
                                 handler_without_carrier = true;
-                                if !trap.env_assignments.is_empty() {
-                                    deferred_trap_env = Some(Self::trap_env_assignment_evidence(
-                                        &trap.env_assignments,
-                                    ));
-                                }
                             }
                         }
                         RedirectCarrier {
@@ -750,11 +743,14 @@ impl LowerCtx {
                         // itself, not to a nested substitution command.
                         let trap_index = self.lower_dynamic_trap_handler(
                             w,
-                            &trap.env_assignments,
+                            !trap.env_assignments.is_empty(),
                             in_sub,
                             in_bg,
                             in_pipeline,
                         );
+                        if !trap.env_assignments.is_empty() {
+                            deferred_trap_prefix = Some(trap_index);
+                        }
                         RedirectCarrier {
                             start: trap_index,
                             end: trap_index + 1,
@@ -770,6 +766,9 @@ impl LowerCtx {
                             in_sub,
                             in_bg,
                         );
+                        if !trap.env_assignments.is_empty() {
+                            deferred_trap_prefix = Some(action_start);
+                        }
                         RedirectCarrier {
                             start: action_start,
                             end: self.intents.len(),
@@ -785,6 +784,33 @@ impl LowerCtx {
                     in_bg,
                     reserved_redirects,
                 );
+                // Prefix evidence is charged only after nested substitutions in
+                // the action and traps redirect targets have lowered and
+                // reserved their budget, so a prefix key cannot starve a known
+                // nested write/read/network target. Carrier intents were
+                // already emitted in source order, so attaching evidence now
+                // preserves intent emission order without double-charging.
+                let mut deferred_trap_env = None;
+                if !trap.env_assignments.is_empty() {
+                    if handler_without_carrier {
+                        deferred_trap_env =
+                            Some(Self::trap_env_assignment_evidence(&trap.env_assignments));
+                    } else if let Some((carrier, handler_end, handler_depth)) =
+                        handler_prefix_carrier
+                    {
+                        self.attach_trap_env_assignment_evidence(
+                            carrier,
+                            handler_end,
+                            handler_depth,
+                            &trap.env_assignments,
+                        );
+                    } else if let Some(index) = deferred_trap_prefix {
+                        let evidence = Self::trap_env_assignment_evidence(&trap.env_assignments);
+                        if index < self.intents.len() {
+                            Self::merge_trap_env_evidence(&mut self.intents[index], evidence, true);
+                        }
+                    }
+                }
                 match redirect_evidence {
                     Some(evidence) if handler_without_carrier => {
                         self.push_trap_synthetic_evidence_intent(
@@ -1127,53 +1153,72 @@ impl LowerCtx {
         evidence
     }
 
-    // Attach leading trap prefix assignments once, to the first handler-depth
-    // command intent, merging input-sized key lists through hash-backed
-    // membership. Other handler-depth intents receive only a key-free
-    // env_mutation marker so Cedar env_mutation policies still see the
-    // inherited mutation without multiplying prefix keys across every command.
-    // Nested substitution intents are lowered at a deeper substitution depth
-    // and never inherit handler prefix evidence.
-    fn attach_trap_env_assignment_evidence(
-        &mut self,
-        start: usize,
-        handler_depth: usize,
-        env_assignments: &[abalone_syntax::ir::EnvAssignment],
+    fn merge_trap_env_evidence(
+        intent: &mut CommandIntent,
+        evidence: TrapEnvEvidence,
+        prepend_variables: bool,
     ) {
-        if start >= self.intents.len() {
-            return;
-        }
         let TrapEnvEvidence {
             env_keys,
             variables_used,
             has_variable,
             has_command_sub,
             overflow,
-        } = Self::trap_env_assignment_evidence(env_assignments);
-        {
-            let intent = &mut self.intents[start];
-            merge_unique_strings(&mut intent.env_keys, &env_keys);
+        } = evidence;
+        let has_variable = has_variable || !variables_used.is_empty();
+        merge_unique_strings(&mut intent.env_keys, &env_keys);
+        if prepend_variables && !intent.variables_used.is_empty() {
+            let existing = std::mem::take(&mut intent.variables_used);
             merge_unique_strings(&mut intent.variables_used, &variables_used);
-            if let Some(Effect::EnvMutation { keys }) = intent
-                .effects
-                .iter_mut()
-                .find(|effect| matches!(effect, Effect::EnvMutation { .. }))
-            {
-                merge_unique_strings(keys, &env_keys);
-            } else {
-                intent.effects.push(Effect::EnvMutation {
-                    keys: env_keys.clone(),
-                });
-            }
-            if overflow {
-                intent.effects.push(Effect::Unknown {
-                    reason: TRAP_EVIDENCE_OVERFLOW_REASON.to_string(),
-                });
-            }
-            intent.has_variable |= has_variable;
-            intent.has_command_sub |= has_command_sub;
+            merge_unique_strings(&mut intent.variables_used, &existing);
+        } else {
+            merge_unique_strings(&mut intent.variables_used, &variables_used);
         }
-        for index in start + 1..self.intents.len() {
+        if let Some(Effect::EnvMutation { keys }) = intent
+            .effects
+            .iter_mut()
+            .find(|effect| matches!(effect, Effect::EnvMutation { .. }))
+        {
+            merge_unique_strings(keys, &env_keys);
+        } else {
+            intent.effects.push(Effect::EnvMutation {
+                keys: env_keys.clone(),
+            });
+        }
+        if overflow {
+            intent.effects.push(Effect::Unknown {
+                reason: TRAP_EVIDENCE_OVERFLOW_REASON.to_string(),
+            });
+        }
+        intent.has_variable |= has_variable;
+        intent.has_command_sub |= has_command_sub;
+    }
+
+    // Attach leading trap prefix assignments once, to the first handler-depth
+    // command intent, merging input-sized key lists through hash-backed
+    // membership. Other handler-depth intents in the handler range receive only
+    // a key-free env_mutation marker so Cedar env_mutation policies still see
+    // the inherited mutation without multiplying prefix keys across every
+    // command. Nested substitution intents are lowered at a deeper substitution
+    // depth and never inherit handler prefix evidence. `end` bounds the range
+    // so synthetic redirect intents emitted for the trap's own redirects are
+    // not treated as handler commands.
+    fn attach_trap_env_assignment_evidence(
+        &mut self,
+        start: usize,
+        end: usize,
+        handler_depth: usize,
+        env_assignments: &[abalone_syntax::ir::EnvAssignment],
+    ) {
+        if start >= self.intents.len() {
+            return;
+        }
+        let evidence = Self::trap_env_assignment_evidence(env_assignments);
+        let has_variable = evidence.has_variable || !evidence.variables_used.is_empty();
+        let has_command_sub = evidence.has_command_sub;
+        Self::merge_trap_env_evidence(&mut self.intents[start], evidence, false);
+        let end = end.min(self.intents.len());
+        for index in start + 1..end {
             if self.intent_substitution_depths[index] != handler_depth {
                 continue;
             }
@@ -1297,10 +1342,11 @@ impl LowerCtx {
         }
     }
 
-    // Emit a policy-visible `trap` intent carrying leading prefix environment
-    // assignments for actions that have no command intent to carry them.
-    // Assignment keys and variable evidence are preserved without inventing
-    // scalar values or execution effects.
+    // Emit a policy-visible `trap` intent slot for actions that have no
+    // command intent to carry leading prefix assignments. The placeholder
+    // reserves the intent position and reports assignment intent kind without
+    // charging prefix evidence yet; `merge_trap_env_evidence` fills in keys,
+    // variable evidence, and overflow after nested writes reserve budget.
     fn lower_trap_env_assignment_intent(
         &mut self,
         env_assignments: &[abalone_syntax::ir::EnvAssignment],
@@ -1311,8 +1357,13 @@ impl LowerCtx {
         if env_assignments.is_empty() {
             return;
         }
-        let evidence = Self::trap_env_assignment_evidence(env_assignments);
-        self.push_trap_synthetic_evidence_intent(Some(evidence), None, in_pipeline, in_sub, in_bg);
+        self.push_trap_synthetic_evidence_intent(
+            Some(TrapEnvEvidence::empty()),
+            None,
+            in_pipeline,
+            in_sub,
+            in_bg,
+        );
     }
 
     // Emit one policy-visible `trap` intent carrying prefix environment
@@ -1410,37 +1461,34 @@ impl LowerCtx {
     }
 
     // Lower a dynamic trap handler conservatively: preserve nested substitutions
-    // and emit a policy-visible arbitrary-exec + unknown-effect intent.
+    // and emit a policy-visible arbitrary-exec + unknown-effect intent. Prefix
+    // env evidence is attached after nested action/redirect substitutions lower
+    // so prefix keys cannot starve a known nested write target.
     fn lower_dynamic_trap_handler(
         &mut self,
         word: &IrWord,
-        env_assignments: &[abalone_syntax::ir::EnvAssignment],
+        has_env_assignments: bool,
         in_sub: bool,
         in_bg: bool,
         in_pipeline: bool,
     ) -> usize {
-        let TrapEnvEvidence {
-            env_keys,
-            mut variables_used,
-            has_variable: env_has_variable,
-            mut has_command_sub,
-            overflow,
-        } = Self::trap_env_assignment_evidence(env_assignments);
-        let mut variables_seen: HashSet<String> = variables_used.iter().cloned().collect();
+        let mut variables_used = Vec::new();
+        let mut variables_seen = HashSet::new();
+        let mut has_command_sub = false;
         collect_word_effects(
             word,
             &mut variables_used,
             &mut variables_seen,
             &mut has_command_sub,
         );
-        let has_variable = env_has_variable || !variables_used.is_empty();
+        let has_variable = !variables_used.is_empty();
         self.lower_nested_subs(word, true, in_sub, in_bg);
 
         let intents = vec![IntentKind::ArbitraryExec {
             runner: "dynamic trap handler".to_string(),
         }];
-        let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &env_keys);
-        if !env_assignments.is_empty()
+        let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &[]);
+        if has_env_assignments
             && !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::EnvMutation { .. }))
@@ -1450,11 +1498,6 @@ impl LowerCtx {
         effects.push(Effect::Unknown {
             reason: "dynamic trap handler is not statically resolvable".to_string(),
         });
-        if overflow {
-            effects.push(Effect::Unknown {
-                reason: TRAP_EVIDENCE_OVERFLOW_REASON.to_string(),
-            });
-        }
         let entry = catalog::lookup_catalog_entry_with_flavor("trap", self.hints.flavor);
         let family = entry
             .as_ref()
@@ -1479,7 +1522,7 @@ impl LowerCtx {
             effects,
             flags: Vec::new(),
             positional_args: Vec::new(),
-            env_keys,
+            env_keys: Vec::new(),
             redirects: Vec::new(),
             variables_used,
             has_variable,
