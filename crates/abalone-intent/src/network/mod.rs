@@ -911,6 +911,40 @@ fn is_dynamic_target_text(value: &str) -> bool {
         || value.contains(">(")
 }
 
+// Collect one DNS query operand (positional or from a query option) with
+// identical classification, raw rejected/dynamic evidence, and unresolved
+// fallback.
+fn collect_dns_operand(collector: &mut TargetCollector, arg: &str) {
+    if arg.starts_with('+') || is_dns_record_type(arg) || is_getent_database(arg) {
+        return;
+    }
+    if let Some(server) = arg.strip_prefix('@') {
+        if classify_host(server).is_some() {
+            collector.add_target(server);
+            collector.add_host(server);
+        } else if is_dynamic_target_text(server) {
+            collector.add_target(server);
+            collector.add_raw_operand(server);
+        } else if !server.is_empty() {
+            collector.add_target(server);
+            collector.add_unresolved_host();
+            collector.add_raw_operand(server);
+        }
+        return;
+    }
+    if let Some((kind, value)) = classify_host(arg) {
+        collector.add_target(arg);
+        collector.add_normalized_host(kind, value);
+    } else if is_dynamic_target_text(arg) {
+        collector.add_target(arg);
+        collector.add_raw_operand(arg);
+    } else if !arg.is_empty() {
+        collector.add_target(arg);
+        collector.add_unresolved_host();
+        collector.add_raw_operand(arg);
+    }
+}
+
 fn looks_like_rejected_hostname(value: &str) -> bool {
     if value.is_empty() {
         return false;
@@ -1108,14 +1142,11 @@ pub(crate) fn analyze_network(
                 let (host, port) = parse_host_port(&parsed[..end]);
                 (Some(host), port)
             };
-            let malformed_port_authority = host.as_deref().is_some_and(|host| {
-                !is_dynamic_target_text(host)
-                    && host.contains(':')
-                    && parse_ip_literal(host).is_none()
-            });
-            if malformed_port_authority {
+            if endpoint_malformed_port(parsed) {
                 // A malformed nonempty port field is not a rejected hostname
-                // and historically produced no endpoint evidence.
+                // and historically produced no endpoint evidence. Check the
+                // actual port field rather than inferring a malformed port
+                // from colons in a rejected IPv6 host.
                 continue;
             }
             match host.as_deref() {
@@ -1151,6 +1182,10 @@ pub(crate) fn analyze_network(
             .collect()
     };
     for (value, proto_default) in destination_values {
+        if is_dns {
+            collect_dns_operand(&mut collector, &value);
+            continue;
+        }
         let scheme_less_host = if name == "curl" {
             curl_schemeless_empty_port_host(&value)
         } else {
@@ -1194,6 +1229,10 @@ pub(crate) fn analyze_network(
     }
 
     for host in &ssh_config_hosts {
+        if host_port_malformed(host) {
+            collector.add_endpoint_evidence(host, None, None);
+            continue;
+        }
         let (host_part, port) = parse_host_port(host);
         collector.add_endpoint_evidence(host, Some(&host_part), port);
     }
@@ -1243,7 +1282,11 @@ pub(crate) fn analyze_network(
             }
             if has_url_scheme(arg) {
                 if name == "ssh" {
-                    let host = parse_url_host_port(arg).map(|(host, _)| host);
+                    let host = if endpoint_malformed_port(arg) {
+                        None
+                    } else {
+                        parse_url_host_port(arg).map(|(host, _)| host)
+                    };
                     collector.add_endpoint_evidence(arg, host.as_deref(), None);
                 } else {
                     collector.add_url(arg);
@@ -1298,35 +1341,7 @@ pub(crate) fn analyze_network(
 
     if is_dns {
         for (arg, _) in &candidate_entries {
-            let arg = arg.as_str();
-            if arg.starts_with('+') || is_dns_record_type(arg) || is_getent_database(arg) {
-                continue;
-            }
-            if let Some(server) = arg.strip_prefix('@') {
-                if classify_host(server).is_some() {
-                    collector.add_target(server);
-                    collector.add_host(server);
-                } else if is_dynamic_target_text(server) {
-                    collector.add_target(server);
-                    collector.add_raw_operand(server);
-                } else if !server.is_empty() {
-                    collector.add_target(server);
-                    collector.add_unresolved_host();
-                    collector.add_raw_operand(server);
-                }
-                continue;
-            }
-            if let Some((kind, value)) = classify_host(arg) {
-                collector.add_target(arg);
-                collector.add_normalized_host(kind, value);
-            } else if is_dynamic_target_text(arg) {
-                collector.add_target(arg);
-                collector.add_raw_operand(arg);
-            } else if !arg.is_empty() {
-                collector.add_target(arg);
-                collector.add_unresolved_host();
-                collector.add_raw_operand(arg);
-            }
+            collect_dns_operand(&mut collector, arg);
         }
     } else {
         if HOST_FIRST_TOOLS.contains(&name) {
@@ -1375,6 +1390,13 @@ pub(crate) fn analyze_network(
                 }
                 let end = authority_end_without_expansions(arg);
                 let authority = &arg[..end];
+                if host_port_malformed(authority) {
+                    if arg.starts_with('[') {
+                        collector.add_target(arg);
+                    }
+                    collector.add_unresolved_host();
+                    continue;
+                }
                 let (host, port) = parse_host_port(authority);
                 if let Some(port) = port {
                     collector.add_port(port);
@@ -1389,7 +1411,11 @@ pub(crate) fn analyze_network(
                     }
                 } else if is_dynamic_target_text(arg) {
                     collector.add_target(arg);
-                } else if looks_like_rejected_hostname(&host) {
+                } else if looks_like_rejected_hostname(&host)
+                    || host.contains('%')
+                    || host.matches(':').count() > 1
+                    || arg.starts_with('[')
+                {
                     collector.add_target(arg);
                     collector.add_unresolved_host();
                 } else {

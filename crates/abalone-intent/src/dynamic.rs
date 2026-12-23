@@ -101,6 +101,82 @@ impl<'a> DynamicExpansionScanner<'a> {
         None
     }
 
+    /// Return the first byte in `delimiters` outside complete expansions,
+    /// additionally treating a delimiter character that is the second byte of
+    /// a one-byte special parameter spelling (`$@`, `$?`, `$#`) as a potential
+    /// literal delimiter. Lexical quoting is unavailable in rendered target
+    /// text, so sanitization uses this conservative fallback to avoid letting
+    /// `$@`/`$?` conceal userinfo or query/fragment delimiters.
+    pub(crate) fn first_ambiguous_delimiter(&mut self, delimiters: &[u8]) -> Option<usize> {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        let mut index = 0usize;
+        while index < bytes.len() {
+            if let Some(end) = self.expansion_end(index) {
+                if end == index + 2
+                    && bytes[index] == b'$'
+                    && delimiters.contains(&bytes[index + 1])
+                {
+                    return Some(index + 1);
+                }
+                index = end;
+                continue;
+            }
+            if delimiters.contains(&bytes[index]) {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// Split `authority[rest]` starting at `start`, returning the absolute
+    /// authority end offset and the last `@` offset. Expansions are skipped
+    /// using this scanner's shared end-position tables. When
+    /// `conservative_specials` is set, `/`, `?`, and `#` inside one-byte
+    /// special parameter spellings are treated as potential literal
+    /// delimiters for sanitization; `@` inside `$@` is always treated as a
+    /// userinfo delimiter candidate.
+    pub(crate) fn authority_bounds_from(
+        &mut self,
+        start: usize,
+        conservative_specials: bool,
+    ) -> (usize, Option<usize>) {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        let mut end = bytes.len();
+        let mut last_at = None;
+        let mut index = start;
+        while index < bytes.len() {
+            if let Some(expansion_end) = self.expansion_end(index) {
+                if expansion_end == index + 2 && bytes[index] == b'$' {
+                    let special = bytes[index + 1];
+                    if special == b'@' {
+                        last_at = Some(index + 1);
+                        index = expansion_end;
+                        continue;
+                    }
+                    if conservative_specials && matches!(special, b'/' | b'?' | b'#') {
+                        end = index + 1;
+                        break;
+                    }
+                }
+                index = expansion_end;
+                continue;
+            }
+            let byte = bytes[index];
+            if matches!(byte, b'/' | b'?' | b'#') {
+                end = index;
+                break;
+            }
+            if byte == b'@' {
+                last_at = Some(index);
+            }
+            index += 1;
+        }
+        (end, last_at)
+    }
+
     /// Return the last byte in `delimiters` outside complete expansions.
     pub(crate) fn last_delimiter(&mut self, delimiters: &[u8]) -> Option<usize> {
         let text = self.text;
@@ -234,6 +310,16 @@ pub(crate) fn first_delimiter_outside_expansions(text: &str, delimiters: &[u8]) 
     DynamicExpansionScanner::new(text).first_delimiter(delimiters)
 }
 
+/// Return the first byte index containing one of `delimiters` outside complete
+/// dynamic expansions, conservatively treating a delimiter character inside a
+/// one-byte special parameter spelling (`$@`, `$?`, `$#`) as a delimiter too.
+pub(crate) fn first_ambiguous_delimiter_outside_expansions(
+    text: &str,
+    delimiters: &[u8],
+) -> Option<usize> {
+    DynamicExpansionScanner::new(text).first_ambiguous_delimiter(delimiters)
+}
+
 /// Return the last byte index containing one of `delimiters` outside complete
 /// dynamic expansions.
 pub(crate) fn last_delimiter_outside_expansions(text: &str, delimiters: &[u8]) -> Option<usize> {
@@ -258,26 +344,25 @@ pub(crate) struct AuthoritySplit<'a> {
 /// expansion-aware pass. `rest` begins at the first literal `/`, `?`, or `#`
 /// (or is empty), and `host` excludes a nonempty userinfo prefix.
 pub(crate) fn split_authority_without_expansions(text: &str) -> AuthoritySplit<'_> {
-    let bytes = text.as_bytes();
     let mut scanner = DynamicExpansionScanner::new(text);
-    let mut end = bytes.len();
-    let mut last_at = None;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if let Some(expansion_end) = scanner.expansion_end(index) {
-            index = expansion_end;
-            continue;
-        }
-        let byte = bytes[index];
-        if matches!(byte, b'/' | b'?' | b'#') {
-            end = index;
-            break;
-        }
-        if byte == b'@' {
-            last_at = Some(index);
-        }
-        index += 1;
-    }
+    let (end, last_at) = scanner.authority_bounds_from(0, false);
+    authority_split_from_bounds(text, end, last_at)
+}
+
+/// Like [`split_authority_without_expansions`], but conservatively treats `/`,
+/// `?`, and `#` inside one-byte special parameter spellings as literal
+/// delimiters so sanitization cannot be bypassed by `$?`/`$#`/`$@`.
+pub(crate) fn split_authority_for_sanitization(text: &str) -> AuthoritySplit<'_> {
+    let mut scanner = DynamicExpansionScanner::new(text);
+    let (end, last_at) = scanner.authority_bounds_from(0, true);
+    authority_split_from_bounds(text, end, last_at)
+}
+
+pub(crate) fn authority_split_from_bounds(
+    text: &str,
+    end: usize,
+    last_at: Option<usize>,
+) -> AuthoritySplit<'_> {
     let authority = &text[..end];
     let rest = &text[end..];
     match last_at {

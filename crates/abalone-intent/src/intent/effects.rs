@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::dynamic::{
-    first_delimiter_outside_expansions, last_delimiter_outside_expansions,
+    first_ambiguous_delimiter_outside_expansions, first_delimiter_outside_expansions,
+    last_delimiter_outside_expansions, split_authority_for_sanitization,
     split_authority_without_expansions, DynamicExpansionScanner,
 };
 use crate::network::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
@@ -357,28 +358,49 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
 /// not leak URL userinfo or query/fragment data.
 pub(super) fn sanitize_network_target(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("/dev/tcp/") {
-        return format!("/dev/tcp/{}", sanitize_network_target_body(rest));
+        return format!("/dev/tcp/{}", sanitize_network_target_body(rest, false));
     }
     if let Some(rest) = raw.strip_prefix("/dev/udp/") {
-        return format!("/dev/udp/{}", sanitize_network_target_body(rest));
+        return format!("/dev/udp/{}", sanitize_network_target_body(rest, false));
     }
-    sanitize_network_target_body(raw)
+    sanitize_network_target_body(raw, true)
 }
 
 // Sanitize an ordinary network target body (including an embedded URL after a
 // `/dev/tcp`/`/dev/udp` prefix) without leaking userinfo or query/fragments.
-fn sanitize_network_target_body(raw: &str) -> String {
-    let fragment_end = first_delimiter_outside_expansions(raw, b"#").unwrap_or(raw.len());
+// URL targets use conservative ambiguous `$@`/`$?`/`$#` delimiter handling
+// because lexical quoting was lost in rendering; `/dev/tcp`/`/dev/udp` host
+// bodies keep real `$?` expansion spelling intact while still stripping literal
+// query/fragment suffixes.
+fn sanitize_network_target_body(raw: &str, ambiguous_delimiters: bool) -> String {
+    let fragment_end = if ambiguous_delimiters {
+        first_ambiguous_delimiter_outside_expansions(raw, b"#")
+    } else {
+        first_delimiter_outside_expansions(raw, b"#")
+    }
+    .unwrap_or(raw.len());
     let without_fragment = &raw[..fragment_end];
-    let query_end = first_delimiter_outside_expansions(without_fragment, b"?")
-        .unwrap_or(without_fragment.len());
+    let query_end = if ambiguous_delimiters {
+        first_ambiguous_delimiter_outside_expansions(without_fragment, b"?")
+    } else {
+        first_delimiter_outside_expansions(without_fragment, b"?")
+    }
+    .unwrap_or(without_fragment.len());
     let without_query = &without_fragment[..query_end];
     if let Some((scheme, rest)) = split_sanitized_url(without_query) {
-        let split = split_authority_without_expansions(rest);
+        let split = if ambiguous_delimiters {
+            split_authority_for_sanitization(rest)
+        } else {
+            split_authority_without_expansions(rest)
+        };
         return format!("{scheme}://{}{}", split.host, split.rest);
     }
     if !without_query.starts_with('@') {
-        let split = split_authority_without_expansions(without_query);
+        let split = if ambiguous_delimiters {
+            split_authority_for_sanitization(without_query)
+        } else {
+            split_authority_without_expansions(without_query)
+        };
         if split.userinfo.is_some() {
             return split.host.to_string();
         }
@@ -522,6 +544,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
     let mut index = 0usize;
     let mut at_boundary = true;
     let mut saw_url = false;
+    let mut scanner = DynamicExpansionScanner::new(raw);
     while index < bytes.len() {
         let byte = bytes[index];
         if saw_url && (byte == b'?' || byte == b'#') {
@@ -546,9 +569,9 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
                 buffer.push_str(&raw[last_copy..index]);
                 let scheme = &raw[index..colon];
-                let split = split_authority_without_expansions(&raw[rest_start..]);
-                let authority_end = rest_start + split.authority.len();
-                let host = split.host;
+                let (authority_end, last_at) = scanner.authority_bounds_from(rest_start, true);
+                let host_start = last_at.map_or(rest_start, |at| at + 1);
+                let host = &raw[host_start..authority_end];
                 buffer.push_str(scheme);
                 buffer.push_str("://");
                 buffer.push_str(host);

@@ -12961,3 +12961,1001 @@ fn adjacent_dynamic_expansions_preserve_boundaries_and_ports() {
         assert!(intent.has_unknown(), "{:?}", intent.effects);
     }
 }
+
+#[test]
+fn quoted_literal_dollar_delimiters_keep_network_redaction() {
+    let policy = r#"permit(principal, action == Abalone::Action::"syntax", resource);
+           permit(principal, action == Abalone::Action::"execute", resource);"#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    for (script, expected_domain, expected_port, secret) in [
+        (
+            "curl 'https://demo:PLACEHOLDER$@files.example:8443/report'",
+            "files.example",
+            8443,
+            "PLACEHOLDER",
+        ),
+        (
+            "curl \"https://demo:PLACEHOLDER$@files.example:8443/report\"",
+            "files.example",
+            8443,
+            "PLACEHOLDER",
+        ),
+        (
+            r#"curl https://demo:PLACEHOLDER\$@files.example:8443/report"#,
+            "files.example",
+            8443,
+            "PLACEHOLDER",
+        ),
+        (
+            "curl 'https://demo:PLACEHOLDER$'@files.example:8443/report",
+            "files.example",
+            8443,
+            "PLACEHOLDER",
+        ),
+        (
+            "curl 'https://files.example:8443/report$?token=PLACEHOLDER'",
+            "files.example",
+            8443,
+            "PLACEHOLDER",
+        ),
+        (
+            "curl 'https://files.example:8443/report$'?token=PLACEHOLDER",
+            "files.example",
+            8443,
+            "PLACEHOLDER",
+        ),
+        (
+            "curl 'https://files.example:8443/report$#fragment=PLACEHOLDER'",
+            "files.example",
+            8443,
+            "PLACEHOLDER",
+        ),
+        (
+            "curl \"https://demo:PLACEHOLDER$HOST@files.example:8443/report\"",
+            "files.example",
+            8443,
+            "PLACEHOLDER",
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("dollar delimiter script must parse: {script}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap_or_else(|| panic!("network intent missing: {script}"));
+        assert!(
+            intent
+                .network_domains()
+                .contains(&expected_domain.to_string()),
+            "destination domain must remain visible: {script}: {:?}",
+            intent.network_domains()
+        );
+        assert!(
+            intent.affected_ports().contains(&expected_port),
+            "known port must remain visible: {script}: {:?}",
+            intent.affected_ports()
+        );
+        let actions = intent.describe_actions().join(" ");
+        assert!(
+            !actions.contains(secret),
+            "secret leaked into describe_actions: {script}: {actions}"
+        );
+        let effect_descriptions = intent
+            .effects
+            .iter()
+            .map(Effect::describe)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !effect_descriptions.contains(secret),
+            "secret leaked into effect descriptions: {script}: {effect_descriptions}"
+        );
+        let evaluation = engine.evaluate(script, ShellDialect::Bash).unwrap();
+        let all_actions = format!(
+            "{} {}",
+            evaluation.commands[0].actions.join(" "),
+            evaluation.all_actions.join(" ")
+        );
+        assert!(
+            !all_actions.contains(secret),
+            "secret leaked into evaluation actions: {script}: {all_actions}"
+        );
+        assert!(
+            all_actions.contains(expected_domain),
+            "destination domain missing from actions: {script}: {all_actions}"
+        );
+    }
+
+    // Quoted literal dollar characters outside URL delimiters render as
+    // literal characters rather than being over-redacted.
+    for (script, literal_fragment) in [
+        ("curl 'https://files.example:8443/report/$*'", "/report/$*"),
+        ("curl 'https://files.example:8443/report/$@'", "/report/$@"),
+        ("curl 'https://files.example:8443/report/$?'", "/report/$"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        let actions = intent.describe_actions().join(" ");
+        assert!(
+            actions.contains("files.example:8443") && actions.contains(literal_fragment),
+            "ordinary quoted literal URL must not be over-redacted: {script}: {actions}"
+        );
+    }
+
+    // Embedded URL redaction in file/redirect targets also handles literal
+    // dollar userinfo delimiters.
+    let redirect_script = "echo ok > '/tmp/https://demo:PLACEHOLDER$@files.example/report'";
+    let program = parse_script(redirect_script, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let actions = lowered
+        .intents
+        .iter()
+        .map(|intent| intent.describe_actions().join(" "))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !actions.contains("PLACEHOLDER"),
+        "file target leaked placeholder userinfo: {actions}"
+    );
+    assert!(
+        actions.contains("files.example"),
+        "file target lost sanitized host: {actions}"
+    );
+}
+
+#[test]
+fn dns_query_options_preserve_rejected_and_dynamic_operands() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.network_raw_operands.contains("example.org..") };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    for name in ["dig", "host", "nslookup"] {
+        for option in [
+            "-q example.org..",
+            "-qexample.org..",
+            "--query=example.org..",
+            "--query example.org..",
+        ] {
+            let script = format!("{name} {option}");
+            let program = parse_script(&script, ShellDialect::Bash)
+                .unwrap_or_else(|err| panic!("DNS option script must parse: {script}: {err}"));
+            let lowered = lower_to_intent(&program, ShellDialect::Bash);
+            let intent = lowered
+                .intents
+                .iter()
+                .find(|intent| intent.has_dns_resolve())
+                .unwrap_or_else(|| panic!("DNS intent missing: {script}"));
+            assert_eq!(
+                intent.network_domains(),
+                vec!["unknown.invalid".to_string()],
+                "rejected query option must stay unresolved: {script}: {:?}",
+                intent.network_domains()
+            );
+            assert!(
+                intent
+                    .network_raw_operands()
+                    .contains(&"example.org..".to_string()),
+                "rejected query option must retain raw operand: {script}: {:?}",
+                intent.network_raw_operands()
+            );
+            assert!(
+                !intent
+                    .network_raw_operands()
+                    .iter()
+                    .any(|operand| operand.starts_with('-')),
+                "option token must not become a raw operand: {script}: {:?}",
+                intent.network_raw_operands()
+            );
+            let actions = intent.describe_actions().join(" ");
+            assert!(
+                actions.contains("example.org.."),
+                "rejected query option must appear in actions: {script}: {actions}"
+            );
+            assert!(intent.has_unknown(), "{script}: {:?}", intent.effects);
+            let evaluation = engine.evaluate(&script, ShellDialect::Bash).unwrap();
+            assert!(
+                !evaluation.allowed,
+                "Cedar must observe rejected DNS query option: {script}"
+            );
+        }
+
+        let dynamic_script = format!("{name} -q\"$NAME\"");
+        let program = parse_script(&dynamic_script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_dns_resolve())
+            .unwrap();
+        assert!(
+            intent.network_raw_operands().contains(&"$NAME".to_string()),
+            "dynamic query option must retain raw operand: {dynamic_script}: {:?}",
+            intent.network_raw_operands()
+        );
+        assert!(intent.has_unknown(), "{dynamic_script}");
+        let actions = intent.describe_actions().join(" ");
+        assert!(
+            actions.contains("$NAME"),
+            "dynamic query option must appear in actions: {dynamic_script}: {actions}"
+        );
+
+        for option in [
+            "-q example.org",
+            "-qexample.org",
+            "--query=example.org",
+            "--query example.org",
+        ] {
+            let script = format!("{name} {option}");
+            let program = parse_script(&script, ShellDialect::Bash).unwrap();
+            let lowered = lower_to_intent(&program, ShellDialect::Bash);
+            let intent = lowered
+                .intents
+                .iter()
+                .find(|intent| intent.has_dns_resolve())
+                .unwrap();
+            assert!(
+                intent
+                    .network_domains()
+                    .contains(&"example.org".to_string()),
+                "valid query option must resolve: {script}: {:?}",
+                intent.network_domains()
+            );
+            assert!(
+                intent.network_raw_operands().is_empty(),
+                "valid query option must not add raw operands: {script}: {:?}",
+                intent.network_raw_operands()
+            );
+            assert!(intent.affected_ports().contains(&53), "{script}");
+            assert!(!intent.has_unknown(), "{script}: {:?}", intent.effects);
+        }
+    }
+
+    let multiple = "dig -q first.example -q second.example";
+    let program = parse_script(multiple, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_dns_resolve())
+        .unwrap();
+    assert_eq!(
+        intent.network_domains(),
+        vec!["first.example".to_string(), "second.example".to_string()],
+        "{:?}",
+        intent.network_domains()
+    );
+    assert!(intent.network_raw_operands().is_empty());
+    assert!(!intent.has_unknown(), "{:?}", intent.effects);
+
+    let duplicate = "dig -q example.org.. example.org..";
+    let program = parse_script(duplicate, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_dns_resolve())
+        .unwrap();
+    assert_eq!(
+        intent.network_raw_operands(),
+        vec!["example.org..".to_string()],
+        "duplicate positional/option DNS evidence must not be repeated"
+    );
+
+    let reverse = "dig -x 192.0.2.1";
+    let program = parse_script(reverse, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_dns_resolve())
+        .unwrap();
+    assert!(intent
+        .network_ip_addresses()
+        .contains(&"192.0.2.1".to_string()));
+    assert!(intent.network_raw_operands().is_empty());
+    assert!(!intent.has_unknown(), "{:?}", intent.effects);
+}
+
+#[test]
+fn httpie_lowercase_and_mixed_methods_retain_destination() {
+    use abalone::{IntentKind, NetworkOperation};
+    for name in ["http", "https", "xh"] {
+        for method in [
+            "get", "post", "put", "delete", "patch", "GeT", "Post", "DELETE", "PATCH",
+        ] {
+            let script = format!(
+                "{name} {method} https://api.example:8443/report name=value X-Header:9999 @payload.txt"
+            );
+            let program = parse_script(&script, ShellDialect::Bash)
+                .unwrap_or_else(|err| panic!("HTTPie script must parse: {script}: {err}"));
+            let lowered = lower_to_intent(&program, ShellDialect::Bash);
+            let intent = lowered
+                .intents
+                .iter()
+                .find(|intent| intent.has_network_send())
+                .unwrap_or_else(|| panic!("HTTPie network intent missing: {script}"));
+            assert_eq!(
+                intent.network_domains(),
+                vec!["api.example".to_string()],
+                "{script}: {:?}",
+                intent.network_domains()
+            );
+            assert!(
+                intent.affected_ports().contains(&8443),
+                "{script}: {:?}",
+                intent.affected_ports()
+            );
+            assert!(
+                !intent.affected_ports().contains(&9999),
+                "header value port must not be collected: {script}: {:?}",
+                intent.affected_ports()
+            );
+            assert!(
+                intent
+                    .network_targets()
+                    .contains(&"https://api.example:8443/report".to_string()),
+                "{script}: {:?}",
+                intent.network_targets()
+            );
+            assert!(
+                intent
+                    .network_targets()
+                    .iter()
+                    .all(|target| !target.eq_ignore_ascii_case(method)
+                        && target != "name=value"
+                        && target != "@payload.txt"),
+                "method/request items must not become targets: {script}: {:?}",
+                intent.network_targets()
+            );
+            assert!(!intent.has_unknown(), "{script}: {:?}", intent.effects);
+            assert!(intent
+                .intents
+                .iter()
+                .any(|kind| matches!(kind, IntentKind::NetworkSend { .. })));
+            let actions = intent.describe_actions().join(" ");
+            assert!(
+                actions.contains("api.example") && actions.contains("8443"),
+                "{script}: {actions}"
+            );
+        }
+
+        let schemeless = format!("{name} get api.example:8443/report name=value");
+        let program = parse_script(&schemeless, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert_eq!(
+            intent.network_domains(),
+            vec!["api.example".to_string()],
+            "{schemeless}"
+        );
+        assert!(intent.affected_ports().contains(&8443), "{schemeless}");
+        assert!(!intent.has_unknown(), "{schemeless}");
+
+        let method_only_destination = format!("{name} get https://api.example:8443/report");
+        let program = parse_script(&method_only_destination, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert_eq!(
+            intent.network_domains(),
+            vec!["api.example".to_string()],
+            "{method_only_destination}"
+        );
+        assert!(
+            intent.affected_ports().contains(&8443),
+            "{method_only_destination}"
+        );
+        assert!(!intent.has_unknown(), "{method_only_destination}");
+
+        let malformed = format!("{name} get https://api.example../report name=value");
+        let program = parse_script(&malformed, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert_eq!(
+            intent.network_domains(),
+            vec!["unknown.invalid".to_string()],
+            "{malformed}: {:?}",
+            intent.network_domains()
+        );
+        assert!(
+            intent
+                .network_targets()
+                .iter()
+                .any(|target| target.contains("api.example..")),
+            "{malformed}: {:?}",
+            intent.network_targets()
+        );
+        assert!(intent.has_unknown(), "{malformed}");
+
+        let dynamic = format!("{name} post \"https://$HOST/report\" name=value");
+        let program = parse_script(&dynamic, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert!(
+            intent
+                .network_targets()
+                .iter()
+                .any(|target| target.contains("$HOST")),
+            "{dynamic}: {:?}",
+            intent.network_targets()
+        );
+        assert!(intent.has_unknown(), "{dynamic}: {:?}", intent.effects);
+
+        // A sole alphabetic operand remains a destination, matching HTTPie's
+        // ambiguity handling rather than dropping it as a method.
+        let sole = format!("{name} get");
+        let program = parse_script(&sole, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert!(
+            intent.network_domains().contains(&"get".to_string()),
+            "{sole}: {:?}",
+            intent.network_domains()
+        );
+        let _ = NetworkOperation::Send;
+    }
+}
+
+#[test]
+fn rejected_ipv6_endpoint_hosts_preserve_ports_but_malformed_ports_stay_malformed() {
+    for (script, raw_fragment, expected_port, extra_domain) in [
+        (
+            "curl --proxy 'https://[fe80::1%lan%zz]:8123' https://destination.example",
+            "[fe80::1%lan%zz]:8123",
+            8123,
+            Some("destination.example"),
+        ),
+        (
+            "curl --doh-url 'https://[fe80::1%lan%zz]:8443/dns-query' https://destination.example",
+            "[fe80::1%lan%zz]:8443",
+            8443,
+            Some("destination.example"),
+        ),
+        (
+            "ssh 'ssh://[fe80::1%lan%zz]:8123'",
+            "ssh://[fe80::1%lan%zz]:8123",
+            8123,
+            None,
+        ),
+        (
+            "curl 'https://[fe80::1%lan%zz]:8123/report'",
+            "https://[fe80::1%lan%zz]:8123/report",
+            8123,
+            None,
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("rejected IPv6 endpoint must parse: {script}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap_or_else(|| panic!("network intent missing: {script}"));
+        assert!(
+            intent.network_ip_addresses().is_empty(),
+            "rejected IPv6 zone must not publish an IP: {script}: {:?}",
+            intent.network_ip_addresses()
+        );
+        assert!(
+            intent
+                .network_domains()
+                .contains(&"unknown.invalid".to_string()),
+            "rejected IPv6 endpoint must be unresolved: {script}: {:?}",
+            intent.network_domains()
+        );
+        if let Some(domain) = extra_domain {
+            assert!(
+                intent.network_domains().contains(&domain.to_string()),
+                "{script}: {:?}",
+                intent.network_domains()
+            );
+        }
+        assert!(
+            !intent
+                .network_domains()
+                .iter()
+                .any(|domain| domain.contains("fe80")),
+            "rejected IPv6 host must not become a domain: {script}: {:?}",
+            intent.network_domains()
+        );
+        assert!(
+            intent.affected_ports().contains(&expected_port),
+            "independently parsed port must survive: {script}: {:?}",
+            intent.affected_ports()
+        );
+        assert!(
+            intent
+                .network_targets()
+                .iter()
+                .any(|target| target.contains(raw_fragment)),
+            "raw rejected endpoint must stay policy-visible: {script}: {:?}",
+            intent.network_targets()
+        );
+        assert!(intent.has_unknown(), "{script}: {:?}", intent.effects);
+    }
+
+    // Invalid zone with missing port remains unresolved without fabricating a
+    // domain or IP.
+    for script in [
+        "curl --proxy 'https://[fe80::1%lan%zz]' https://destination.example",
+        "ssh 'ssh://[fe80::1%lan%zz]'",
+        "curl 'https://[fe80::1%lan%zz]/report'",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert!(intent.network_ip_addresses().is_empty(), "{script}");
+        assert!(intent
+            .network_domains()
+            .contains(&"unknown.invalid".to_string()));
+        assert!(intent.has_unknown(), "{script}");
+    }
+
+    // Valid bracketed IPv6 zones keep their normalized IP and explicit port.
+    for (script, expected_ip, expected_port, extra_domain) in [
+        (
+            "curl --proxy 'https://[2001:db8::1%lan]:8123' https://destination.example",
+            "2001:db8::1",
+            8123,
+            Some("destination.example"),
+        ),
+        (
+            "curl --doh-url 'https://[2001:db8::1%lan]:8443/dns-query' https://destination.example",
+            "2001:db8::1",
+            8443,
+            Some("destination.example"),
+        ),
+        (
+            "ssh 'ssh://[2001:db8::1%lan]:2222'",
+            "2001:db8::1",
+            2222,
+            None,
+        ),
+        (
+            "curl 'https://[2001:db8::1%lan]:8123/report'",
+            "2001:db8::1",
+            8123,
+            None,
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert_eq!(
+            intent.network_ip_addresses(),
+            vec![expected_ip.to_string()],
+            "{script}"
+        );
+        assert!(
+            intent.affected_ports().contains(&expected_port),
+            "{script}: {:?}",
+            intent.affected_ports()
+        );
+        if let Some(domain) = extra_domain {
+            assert!(intent.network_domains().contains(&domain.to_string()));
+        }
+        assert!(!intent.has_unknown(), "{script}: {:?}", intent.effects);
+    }
+
+    // Genuinely malformed or out-of-range port fields stay malformed for
+    // explicit endpoints (no fabricated endpoint evidence) and for
+    // destinations/SSH URIs (raw target plus unresolved evidence, no IP/port).
+    for script in [
+        "curl --proxy 'https://proxy.example:not-a-port' https://destination.example",
+        "curl --proxy 'https://proxy.example:8443:' https://destination.example",
+        "curl --proxy 'https://[fe80::1%lan%zz]:not-a-port' https://destination.example",
+        "curl --proxy 'https://[2001:db8::1%lan]:99999' https://destination.example",
+        "curl --doh-url 'https://dns.example:99999/dns-query' https://destination.example",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert_eq!(
+            intent.network_domains(),
+            vec!["destination.example".to_string()],
+            "malformed explicit port must not fabricate endpoint evidence: {script}: {:?}",
+            intent.network_domains()
+        );
+        assert!(intent.network_ip_addresses().is_empty(), "{script}");
+        assert!(intent.affected_ports().contains(&443), "{script}");
+        assert!(!intent.has_unknown(), "{script}: {:?}", intent.effects);
+    }
+
+    for (script, forbidden_ip) in [
+        (
+            "curl 'https://[2001:db8::1%lan]:99999/report'",
+            "2001:db8::1",
+        ),
+        ("ssh 'ssh://[2001:db8::1%lan]:not-a-port'", "2001:db8::1"),
+        (
+            "curl 'https://[fe80::1%lan%zz]:not-a-port/report'",
+            "fe80::1",
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert!(
+            intent.network_ip_addresses().is_empty(),
+            "malformed port must not classify host: {script}: {:?}",
+            intent.network_ip_addresses()
+        );
+        assert!(
+            !intent
+                .network_ip_addresses()
+                .iter()
+                .any(|ip| ip.contains(forbidden_ip)),
+            "{script}"
+        );
+        assert!(
+            intent
+                .network_domains()
+                .contains(&"unknown.invalid".to_string()),
+            "malformed port destination must stay unresolved: {script}: {:?}",
+            intent.network_domains()
+        );
+        assert!(intent.has_unknown(), "{script}: {:?}", intent.effects);
+    }
+
+    // Scheme-less URL-tool destinations and user-qualified SSH destinations
+    // follow the same rejected-host vs malformed-port rules.
+    let program = parse_script("curl '[fe80::1%lan%zz]:8123'", ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_network_effect())
+        .unwrap();
+    assert!(intent.network_ip_addresses().is_empty());
+    assert!(intent
+        .network_domains()
+        .contains(&"unknown.invalid".to_string()));
+    assert!(intent.affected_ports().contains(&8123));
+    assert!(intent
+        .network_targets()
+        .iter()
+        .any(|target| target.contains("[fe80::1%lan%zz]:8123")));
+    assert!(intent.has_unknown());
+
+    let program = parse_script("curl '[2001:db8::1%lan]:8123'", ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_network_effect())
+        .unwrap();
+    assert_eq!(
+        intent.network_ip_addresses(),
+        vec!["2001:db8::1".to_string()]
+    );
+    assert!(intent.affected_ports().contains(&8123));
+    assert!(!intent.has_unknown());
+
+    for script in [
+        "curl '[2001:db8::1%lan]:not-a-port'",
+        "curl '[2001:db8::1%lan]:99999'",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert!(intent.network_ip_addresses().is_empty(), "{script}");
+        assert!(intent.has_unknown(), "{script}");
+    }
+
+    for (script, expected_port) in [
+        ("ssh 'demo@[fe80::1%lan%zz]:8123'", 8123u16),
+        ("ssh 'demo@[fe80::1%lan%zz]:not-a-port'", 0u16),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap();
+        assert!(intent.network_ip_addresses().is_empty(), "{script}");
+        assert!(
+            intent
+                .network_domains()
+                .contains(&"unknown.invalid".to_string()),
+            "{script}: {:?}",
+            intent.network_domains()
+        );
+        if expected_port != 0 {
+            assert!(
+                intent.affected_ports().contains(&expected_port),
+                "{script}: {:?}",
+                intent.affected_ports()
+            );
+        }
+        assert!(intent.has_unknown(), "{script}");
+    }
+}
+
+#[test]
+fn rsync_daemon_separator_scanning_is_bounded_for_colon_heavy_modules() {
+    let module = format!("{}x", "a::".repeat(2048));
+    let script = format!("rsync files.example::module/{module} ./copy");
+    let program =
+        parse_script(&script, ShellDialect::Bash).expect("colon-heavy rsync module must parse");
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_network_effect())
+        .expect("rsync network intent missing");
+    assert_eq!(
+        intent.network_domains(),
+        vec!["files.example".to_string()],
+        "{:?}",
+        intent.network_domains()
+    );
+    assert!(intent.affected_ports().contains(&873));
+    assert!(intent
+        .network_targets()
+        .iter()
+        .any(|target| target.starts_with("files.example::module/")));
+    assert!(!intent.has_unknown(), "{:?}", intent.effects);
+
+    // Colon-heavy module components also work for complete IPv6 daemon hosts
+    // with and without brackets.
+    let dense_module = format!("rsync files.example::module{} ./copy", "a::".repeat(2048));
+    let program = parse_script(&dense_module, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_network_effect())
+        .unwrap();
+    assert_eq!(intent.network_domains(), vec!["files.example".to_string()]);
+    assert!(intent.affected_ports().contains(&873));
+    assert!(!intent.has_unknown(), "{:?}", intent.effects);
+
+    for (script, expected_ip) in [
+        ("rsync 2001:db8::1::module/a::b::x ./copy", "2001:db8::1"),
+        ("rsync fe80::1::module ./copy", "fe80::1"),
+        ("rsync [2001:db8::1]::module/a::b::x ./copy", "2001:db8::1"),
+        ("rsync demo@2001:db8::1::module/a::b ./copy", "2001:db8::1"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap_or_else(|| panic!("rsync intent missing: {script}"));
+        assert_eq!(
+            intent.network_ip_addresses(),
+            vec![expected_ip.to_string()],
+            "{script}"
+        );
+        assert!(intent.network_domains().is_empty(), "{script}");
+        assert!(intent.affected_ports().contains(&873), "{script}");
+        assert!(!intent.has_unknown(), "{script}: {:?}", intent.effects);
+    }
+
+    // Malformed IPv6-like daemon hosts stay unresolved rather than grabbing a
+    // prefix as a domain/IP and remain bounded for colon-heavy text.
+    let malformed = format!("rsync 2001:db8:zz::module/{module} ./copy");
+    let program = parse_script(&malformed, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_network_effect())
+        .unwrap();
+    assert!(intent.network_ip_addresses().is_empty(), "{:?}", intent);
+    assert!(intent
+        .network_domains()
+        .contains(&"unknown.invalid".to_string()));
+    assert!(intent.has_unknown());
+}
+
+#[test]
+fn file_target_sanitizer_reuses_expansion_index_across_embedded_urls_and_preserves_semantics() {
+    let count = 512usize;
+    let embedded = "https://alice:SECRET@files.example/${X}/";
+    let raw = format!("downloads/{}", embedded.repeat(count));
+    let script = format!("echo ok > '{raw}'");
+    let program = parse_script(&script, ShellDialect::Bash)
+        .expect("repeated embedded URL file target must parse");
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_file_write())
+        .expect("redirect write intent missing");
+    let actions = intent.describe_actions().join(" ");
+    assert!(
+        !actions.contains("alice") && !actions.contains("SECRET"),
+        "embedded URL credentials leaked into actions"
+    );
+    assert!(
+        actions.contains("files.example") && actions.contains("${X}"),
+        "embedded URL host/path semantics lost"
+    );
+    assert!(
+        actions.matches("files.example").count() >= count,
+        "every embedded URL must be sanitized and retained"
+    );
+
+    let query_script = "echo ok > 'downloads/https://example.org/report?token=MARKER'";
+    let program = parse_script(query_script, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.has_file_write())
+        .unwrap();
+    let actions = intent.describe_actions().join(" ");
+    assert!(!actions.contains("MARKER"), "{actions}");
+    assert!(
+        actions.contains("downloads/https://example.org/report"),
+        "{actions}"
+    );
+}
+
+#[test]
+fn ssh_expansion_aware_brackets_and_colons_preserve_jump_ports() {
+    let jumps = [
+        "demo@[fe80::1%${ZONE[0]}]:2200",
+        "demo@[fe80::1%${ZONE:-a/b}]:2200",
+        "demo@${JUMP:1}:2200",
+        "demo@${JUMP:-a/b}:2200",
+        "demo@${JUMP/x/y}:2200",
+        "demo@${ARRAY[0]}:2200",
+    ];
+    for jump in jumps {
+        for script in [
+            format!("ssh -J \"{jump}\" destination.example"),
+            format!("ssh \"-J{jump}\" destination.example"),
+            format!("ssh \"{jump}\" destination.example"),
+        ] {
+            let program = parse_script(&script, ShellDialect::Bash).unwrap_or_else(|err| {
+                panic!("dynamic jump/destination must parse: {script}: {err}")
+            });
+            let lowered = lower_to_intent(&program, ShellDialect::Bash);
+            let intent = lowered
+                .intents
+                .iter()
+                .find(|intent| intent.program == "ssh")
+                .unwrap_or_else(|| panic!("ssh intent missing: {script}"));
+            assert!(
+                intent.affected_ports().contains(&2200),
+                "known port 2200 lost: {script}: {:?}",
+                intent.affected_ports()
+            );
+            assert!(
+                intent.network_ip_addresses().is_empty(),
+                "dynamic host must not fabricate an IP: {script}: {:?}",
+                intent.network_ip_addresses()
+            );
+            assert!(
+                intent.network_targets().iter().any(|target| {
+                    target.contains("2200") && (target.contains('$') || target.contains("{{"))
+                }),
+                "raw dynamic host target lost: {script}: {:?}",
+                intent.network_targets()
+            );
+            if script.contains("-J") {
+                assert!(
+                    intent
+                        .network_domains()
+                        .contains(&"destination.example".to_string()),
+                    "{script}: {:?}",
+                    intent.network_domains()
+                );
+                assert!(
+                    !intent
+                        .network_domains()
+                        .iter()
+                        .any(|domain| domain.contains("fe80") || domain.contains("JUMP")),
+                    "{script}: {:?}",
+                    intent.network_domains()
+                );
+            }
+            assert!(intent.has_unknown(), "{script}: {:?}", intent.effects);
+        }
+    }
+
+    // Userless direct destinations with array subscripts or substitution
+    // colons keep their port and dynamic evidence too.
+    for script in [
+        "ssh \"[fe80::1%${ZONE[0]}]:2200\"",
+        "ssh \"demo@${JUMP:1}:2200\"",
+        "ssh \"${ARRAY[0]}:2200\"",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("direct dynamic destination must parse: {script}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "ssh")
+            .unwrap();
+        assert!(
+            intent.affected_ports().contains(&2200),
+            "{script}: {:?}",
+            intent.affected_ports()
+        );
+        assert!(intent.network_ip_addresses().is_empty(), "{script}");
+        assert!(intent.has_unknown(), "{script}: {:?}", intent.effects);
+    }
+
+    // Malformed literal brackets still fail closed without a fabricated host.
+    for script in [
+        "ssh \"[fe80::1%${ZONE[0]}:2200\"",
+        "ssh \"demo@[fe80::1%${ZONE[0]}]extra:2200\"",
+        "ssh 'demo@[fe80::1%lan~0%zz]:2200'",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap_or_else(|err| {
+            panic!("malformed bracket destination must parse: {script}: {err}")
+        });
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "ssh")
+            .unwrap();
+        assert!(intent.network_ip_addresses().is_empty(), "{script}");
+        assert!(
+            !intent
+                .network_domains()
+                .iter()
+                .any(|domain| domain.contains("fe80")),
+            "{script}: {:?}",
+            intent.network_domains()
+        );
+        assert!(intent.has_unknown(), "{script}: {:?}", intent.effects);
+    }
+}

@@ -5,7 +5,9 @@ use std::str::FromStr;
 
 use super::options::url_scheme_port;
 use super::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
-use crate::dynamic::{authority_end_without_expansions, split_authority_without_expansions};
+use crate::dynamic::{
+    authority_end_without_expansions, split_authority_without_expansions, DynamicExpansionScanner,
+};
 use crate::vocab::NetworkTargetKind;
 
 // Longest textual unbracketed IPv6 host is an IPv4-mapped address (45 bytes)
@@ -132,10 +134,47 @@ pub(super) fn is_domain_name(raw: &str) -> bool {
     has_alpha
 }
 
+fn closing_bracket_outside_expansions(raw: &str, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(raw);
+    let mut index = start;
+    while index < bytes.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
+            continue;
+        }
+        if bytes[index] == b']' {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn last_colon_outside_expansions(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(raw);
+    let mut last = None;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
+            continue;
+        }
+        if bytes[index] == b':' {
+            last = Some(index);
+        }
+        index += 1;
+    }
+    last
+}
+
 pub(super) fn parse_host_port(raw: &str) -> (String, Option<u16>) {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((host, after)) = rest.split_once(']') {
+    if trimmed.starts_with('[') {
+        if let Some(close) = closing_bracket_outside_expansions(trimmed, 1) {
+            let host = &trimmed[1..close];
+            let after = &trimmed[close + 1..];
             if after.is_empty() || after.starts_with(':') || after.starts_with('/') {
                 let port = after
                     .strip_prefix(':')
@@ -150,7 +189,9 @@ pub(super) fn parse_host_port(raw: &str) -> (String, Option<u16>) {
     if parse_ip_literal(trimmed).is_some() {
         return (trimmed.to_string(), None);
     }
-    if let Some((host, port)) = trimmed.rsplit_once(':') {
+    if let Some(colon) = last_colon_outside_expansions(trimmed) {
+        let host = &trimmed[..colon];
+        let port = &trimmed[colon + 1..];
         if !host.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
             if let Ok(p) = port.parse::<u16>() {
                 return (host.to_string(), Some(p));
@@ -158,6 +199,95 @@ pub(super) fn parse_host_port(raw: &str) -> (String, Option<u16>) {
         }
     }
     (trimmed.to_string(), None)
+}
+
+fn host_port_field_malformed(field: &str) -> bool {
+    if field.is_empty() || host_has_dynamic_text(field) {
+        return false;
+    }
+    let field = field.split('/').next().unwrap_or(field);
+    if field.is_empty() || host_has_dynamic_text(field) {
+        return false;
+    }
+    field.parse::<u16>().is_err()
+}
+
+// Report whether a host[:port] authority carries a nonempty port field that
+// is not a valid u16. Empty explicit ports are permitted (curl uses the scheme
+// default), and dynamic port text stays uncertain rather than malformed.
+pub(super) fn host_port_malformed(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('[') {
+        let Some(close) = closing_bracket_outside_expansions(trimmed, 1) else {
+            return false;
+        };
+        let after = &trimmed[close + 1..];
+        return after
+            .strip_prefix(':')
+            .is_some_and(host_port_field_malformed);
+    }
+    if parse_ip_literal(trimmed).is_some() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(trimmed);
+    let mut first_colon = None;
+    let mut last_colon = None;
+    let mut colon_count = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
+            continue;
+        }
+        if bytes[index] == b':' {
+            if first_colon.is_none() {
+                first_colon = Some(index);
+            }
+            last_colon = Some(index);
+            colon_count += 1;
+        }
+        index += 1;
+    }
+    let (Some(first), Some(last)) = (first_colon, last_colon) else {
+        return false;
+    };
+    if colon_count > 1 {
+        // Multiple colons on an unbracketed host are IPv6-like (or a
+        // structurally malformed unbracketed literal); only a hostname prefix
+        // followed by extra colon fields is a malformed port field.
+        return !is_initial_ipv6_hextet(&trimmed[..first]);
+    }
+    if first == 0 {
+        return false;
+    }
+    host_port_field_malformed(&trimmed[last + 1..])
+}
+
+// Report whether an endpoint value (URL or scheme-less authority, optionally
+// user-qualified) has a malformed nonempty port field.
+pub(super) fn endpoint_malformed_port(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if let Some((_, rest)) = split_url_scheme(value) {
+        let split = split_authority_without_expansions(rest);
+        if split.authority.is_empty() {
+            return false;
+        }
+        return host_port_malformed(split.host);
+    }
+    let split = split_authority_without_expansions(value);
+    let host_part = if split.userinfo.is_some() {
+        split.host
+    } else {
+        split.authority
+    };
+    host_port_malformed(host_part)
 }
 
 // Split `host[:port][/path]` from a user-qualified destination, honoring
@@ -169,15 +299,21 @@ pub(super) fn parse_user_host(raw: &str) -> (String, Option<u16>) {
         return (raw.to_string(), None);
     }
     let trimmed = raw;
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((host, after)) = rest.split_once(']') {
-            if after.is_empty() || after.starts_with(':') {
-                let port = after
-                    .strip_prefix(':')
-                    .and_then(|p| p.split('/').next())
-                    .and_then(|p| p.parse::<u16>().ok());
-                return (host.to_string(), port);
+    if trimmed.starts_with('[') {
+        let Some(close) = closing_bracket_outside_expansions(trimmed, 1) else {
+            return (trimmed.to_string(), None);
+        };
+        let host = &trimmed[1..close];
+        let after = &trimmed[close + 1..];
+        if after.is_empty() || after.starts_with(':') {
+            let port_field = after
+                .strip_prefix(':')
+                .map(|p| p.split('/').next().unwrap_or(p));
+            if port_field.is_some_and(host_port_field_malformed) {
+                return (trimmed.to_string(), None);
             }
+            let port = port_field.and_then(|p| p.parse::<u16>().ok());
+            return (host.to_string(), port);
         }
         return (trimmed.to_string(), None);
     }
@@ -186,21 +322,30 @@ pub(super) fn parse_user_host(raw: &str) -> (String, Option<u16>) {
     if parse_ip_literal(authority).is_some() {
         return (authority.to_string(), None);
     }
-    if authority.matches(':').count() > 1 {
+    let Some(colon) = last_colon_outside_expansions(authority) else {
+        return (authority.to_string(), None);
+    };
+    let host = &authority[..colon];
+    let port_field = &authority[colon + 1..];
+    if last_colon_outside_expansions(host).is_some() {
         // Unbracketed IPv6-like host with an invalid literal or zone: keep the
         // complete malformed authority so classification stays unresolved
         // instead of publishing its first label as a DNS domain/IP prefix.
         return (authority.to_string(), None);
     }
-    if let Some((host, port_field)) = authority.split_once(':') {
-        let port = if port_field.is_empty() {
-            None
-        } else {
-            port_field.parse::<u16>().ok()
-        };
-        return (host.to_string(), port);
+    if !host.is_empty()
+        && !port_field.is_empty()
+        && !host_has_dynamic_text(port_field)
+        && port_field.parse::<u16>().is_err()
+    {
+        return (authority.to_string(), None);
     }
-    (authority.to_string(), None)
+    let port = if port_field.is_empty() || host_has_dynamic_text(port_field) {
+        None
+    } else {
+        port_field.parse::<u16>().ok()
+    };
+    (host.to_string(), port)
 }
 fn is_initial_ipv6_hextet(prefix: &str) -> bool {
     prefix.is_empty() || (prefix.len() <= 4 && prefix.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -264,14 +409,32 @@ fn split_rsync_daemon_host(rest: &str) -> Option<(&str, bool)> {
     if rest.starts_with('[') {
         return None;
     }
-    let mut search_end = rest.len();
+    let bytes = rest.as_bytes();
+    // The daemon separator precedes the module/path boundary. Components after
+    // the first path delimiter belong to the module/path and cannot be part of
+    // the host, so stop separator discovery there.
+    let path_end = bytes
+        .iter()
+        .position(|&byte| {
+            matches!(byte, b'/' | b'\\' | b'?' | b'#')
+                || byte.is_ascii_whitespace()
+                || byte.is_ascii_control()
+        })
+        .unwrap_or(bytes.len());
+    let region = &rest[..path_end];
+    let first_colon = region.as_bytes().iter().position(|&byte| byte == b':');
+    let mut search_end = region.len();
     while search_end > 0 {
         let separator = rest[..search_end].rfind("::")?;
         let prefix = &rest[..separator];
         let suffix = &rest[separator + 2..];
         if !suffix.is_empty() && !suffix.starts_with(':') {
-            let valid_host = if prefix.contains(':') {
-                parse_ip_literal(prefix).is_some()
+            // Whether any colon precedes this separator is answered from the
+            // first-colon offset instead of rescanning a growing prefix.
+            let prefix_has_colon = first_colon.is_some_and(|colon| colon < separator);
+            let valid_host = if prefix_has_colon {
+                prefix.len() <= MAX_UNBRACKETED_IPV6_HOST_BYTES
+                    && parse_ip_literal(prefix).is_some()
             } else {
                 !prefix.is_empty()
             };
@@ -607,6 +770,12 @@ impl TargetCollector {
     pub(super) fn add_url_with_parsed(&mut self, raw: &str, parsed: &str) {
         if let Some((host, port)) = parse_url_host_port(parsed) {
             self.add_target(raw);
+            if endpoint_malformed_port(parsed) {
+                // A malformed nonempty port field must not fabricate a
+                // classified host/IP or default port from the prefix field.
+                self.add_unresolved_host();
+                return;
+            }
             if classify_host(&host).is_some() {
                 self.add_host(&host);
             } else if !host_has_dynamic_text(&host) {
@@ -743,6 +912,9 @@ impl TargetCollector {
                     self.add_target(raw);
                     self.add_port(port);
                 } else if !is_local_path_like(&host) {
+                    if raw.starts_with('[') || host.contains([':', '%']) {
+                        self.add_target(raw);
+                    }
                     self.add_unresolved_host();
                     self.add_port(port);
                 }
@@ -753,6 +925,9 @@ impl TargetCollector {
                 && !host_has_dynamic_text(authority)
                 && !is_local_path_like(authority)
             {
+                if authority.starts_with('[') || authority.contains([':', '%']) {
+                    self.add_target(raw);
+                }
                 self.add_unresolved_host();
             } else if host_has_dynamic_text(authority) {
                 self.add_target(authority);
