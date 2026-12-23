@@ -100,6 +100,58 @@ fn hook_fails_closed_with_claude_blocking_exit_for_claude_errors() {
 }
 
 #[test]
+fn hook_supports_cursor_json_permission_responses() {
+    let policy = policy_01();
+    let policy = policy.to_str().expect("utf8 path");
+
+    let allowed = run_hook(
+        &["--policy", policy],
+        Some(r#"{"command":"ls -la","cwd":"/tmp","sandbox":false}"#),
+    );
+    let stdout = String::from_utf8_lossy(&allowed.stdout);
+    assert_eq!(
+        allowed.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&allowed)
+    );
+    assert!(stdout.contains(r#""permission":"allow""#), "{stdout}");
+
+    let denied = run_hook(
+        &["--policy", policy],
+        Some(r#"{"command":"rm -rf /tmp/x","cwd":"/tmp","sandbox":false}"#),
+    );
+    let stdout = String::from_utf8_lossy(&denied.stdout);
+    assert_eq!(denied.status.code(), Some(0), "stderr: {}", stderr(&denied));
+    assert!(stdout.contains(r#""permission":"deny""#), "{stdout}");
+    assert!(stdout.contains("Dangerous operations"), "{stdout}");
+
+    let pre_tool = run_hook(
+        &["--policy", policy],
+        Some(
+            r#"{"hook_event_name":"preToolUse","tool_name":"Shell","tool_input":{"command":"rm -rf /tmp/x"}}"#,
+        ),
+    );
+    let stdout = String::from_utf8_lossy(&pre_tool.stdout);
+    assert_eq!(pre_tool.status.code(), Some(0));
+    assert!(stdout.contains(r#""permission":"deny""#), "{stdout}");
+}
+
+#[test]
+fn hook_supports_codex_and_gemini_shell_tool_json() {
+    let policy = policy_01();
+    let policy = policy.to_str().expect("utf8 path");
+    for json in [
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/x"}}"#,
+        r#"{"hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"command":"rm -rf /tmp/x"}}"#,
+    ] {
+        let output = run_hook(&["--policy", policy], Some(json));
+        assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+        assert!(stderr(&output).contains("Dangerous operations"));
+    }
+}
+
+#[test]
 fn hook_supports_command_flag_and_environment_policy() {
     let policy = policy_01();
     let output = Command::new(hook_bin())

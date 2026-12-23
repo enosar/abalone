@@ -103,21 +103,20 @@ printf '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}' | \
   --policy examples/policies/01-deny-dangerous-and-unknown.cedar
 ```
 
-- For Claude Code `PreToolUse` hook JSON, exit `0` allows the command (normal
-  permission flow continues) and exit `2` blocks the tool call with the reason
-  on stderr, which Claude Code passes back to the model. Claude Code treats
-  exit `1` as a non-blocking hook error, so blocked commands and Claude-hook
-  errors exit `2`.
-- For raw command input, exit `0` allows and exit `1` blocks or reports errors.
-- Blocking reasons (including matching `@id`/`@reason` annotations) and
-  execution/policy errors go to stderr.
-- Non-Bash JSON input exits `0` without analyzing a command.
+- Claude Code, Codex, and Gemini CLI hook JSON: exit `0` allows; exit `2`
+  blocks or reports errors with the reason on stderr.
+- Cursor hook JSON: prints Cursor's `{ "permission": "allow" | "deny", ... }`
+  response to stdout and exits `0`.
+- Raw command input: exit `0` allows; exit `1` blocks or reports errors.
+- Non-shell tool JSON exits `0` without analyzing a command.
 - Options: `--policy` (`ABALONE_POLICY`), `--shell` (`ABALONE_SHELL`),
   `--flavor` (`ABALONE_FLAVOR`), `--max-risk`
-  (`ABALONE_MAX_RISK_SCORE`), `--command`, and `--verbose` (show acceptance
-  explanations).
+  (`ABALONE_MAX_RISK_SCORE`), `--command`, and `--verbose`.
 
-Example Claude Code settings hook:
+<details>
+<summary>Claude Code</summary>
+
+Add to `.claude/settings.json` (or `~/.claude/settings.json`):
 
 ```json
 {
@@ -136,6 +135,98 @@ Example Claude Code settings hook:
   }
 }
 ```
+
+Claude Code treats exit `1` as a non-blocking hook error, so `abalone-hook` uses
+exit `2` with stderr for blocked Claude hook JSON. See the
+[Claude Code hooks reference](https://code.claude.com/docs/en/hooks).
+
+</details>
+
+<details>
+<summary>OpenAI Codex</summary>
+
+Add to `.codex/hooks.json` (project) or `~/.codex/hooks.json` (user):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/abalone-hook --policy /path/to/policy.cedar",
+            "statusMessage": "Checking Bash command"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Codex requires reviewing/trusting new non-managed hooks via `/hooks` before they
+run. It accepts exit `2` with the blocking reason on stderr. See the
+[Codex hooks documentation](https://developers.openai.com/codex/hooks).
+
+</details>
+
+<details>
+<summary>Cursor</summary>
+
+Add to `.cursor/hooks.json` (project) or `~/.cursor/hooks.json` (user):
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "/path/to/abalone-hook --policy /path/to/policy.cedar",
+        "failClosed": true
+      }
+    ]
+  }
+}
+```
+
+Cursor `beforeShellExecution` and `preToolUse` use a different input schema
+(`{"command": ...}`); `abalone-hook` detects it and returns Cursor's JSON
+permission response. `failClosed` keeps hook failures blocking. See the
+[Cursor hooks docs](https://cursor.com/docs/hooks).
+
+</details>
+
+<details>
+<summary>Gemini CLI</summary>
+
+Add to `.gemini/settings.json`:
+
+```json
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "abalone",
+            "command": "/path/to/abalone-hook --policy /path/to/policy.cedar"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Gemini CLI's shell tool is `run_shell_command`; blocked calls use exit `2` with
+the reason on stderr. See the
+[Gemini CLI hooks reference](https://geminicli.com/docs/hooks/reference/).
+
+</details>
 
 ## Development
 
