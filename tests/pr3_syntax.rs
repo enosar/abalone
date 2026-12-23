@@ -6115,3 +6115,402 @@ fn redirect_overflow_markers_do_not_starve_known_effectful_targets() {
         );
     }
 }
+
+#[test]
+fn compound_redirect_modifier_variable_overflow_is_bounded_and_fail_closed() {
+    let huge_name = "A".repeat(524_289);
+    let huge_ref = ["${", huge_name.as_str(), "}"].concat();
+    let target = ["${X:-", huge_ref.as_str(), "}"].concat();
+    let scripts = [
+        format!("{{ echo ok; }} <<< \"{target}\""),
+        format!("{{ echo ok; }} <<< \"{target}\" >out"),
+    ];
+    for (index, script) in scripts.iter().enumerate() {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("modifier overflow script should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let redirect = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .unwrap_or_else(|| {
+                panic!("oversized modifier variable must retain a synthetic carrier: {script}")
+            });
+        assert!(
+            redirect.has_variable,
+            "variable presence must survive modifier overflow: {redirect:?}"
+        );
+        assert!(
+            redirect.has_unknown(),
+            "modifier variable overflow must fail closed: {redirect:?}"
+        );
+        assert!(
+            redirect.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("redirect evidence")
+            )),
+            "modifier variable overflow must surface its reason: {redirect:?}"
+        );
+        assert!(
+            redirect.variables_used.iter().any(|name| name == "X"),
+            "bounded variable name must survive modifier overflow: {redirect:?}"
+        );
+        assert!(
+            redirect.variables_used.iter().all(|name| name.len() < 1024),
+            "oversized modifier variable name must not be retained: {redirect:?}"
+        );
+        let variable_bytes: usize = redirect.variables_used.iter().map(String::len).sum();
+        assert!(
+            variable_bytes < 1024,
+            "retained variable evidence must stay bounded: {variable_bytes}"
+        );
+        let target_bytes: usize = redirect
+            .redirects
+            .iter()
+            .map(|record| record.target.len())
+            .sum();
+        assert!(
+            target_bytes < 1024,
+            "retained redirect metadata must stay bounded: {target_bytes}"
+        );
+        if index == 1 {
+            assert!(
+                redirect.affected_paths().iter().any(|path| path == "out"),
+                "known write path must survive modifier variable overflow: {:?}",
+                redirect.effects
+            );
+        }
+    }
+
+    // Deduplicated variable names that fit the local limits must remain
+    // discardable metadata: `${X:-${A}-${A}}` charges X and A once each.
+    let fit_name = "A".repeat(300_000);
+    let fit_ref = ["${", fit_name.as_str(), "}"].concat();
+    let dedup_target = ["${X:-", fit_ref.as_str(), "-", fit_ref.as_str(), "}"].concat();
+    let dedup_script = format!("{{ echo ok; }} <<< \"{dedup_target}\"");
+    let dedup_program = parse_script(&dedup_script, ShellDialect::Bash)
+        .expect("deduplicated modifier variable metadata should parse");
+    let dedup_lowered = lower_to_intent(&dedup_program, ShellDialect::Bash);
+    assert!(
+        !dedup_lowered
+            .intents
+            .iter()
+            .any(|intent| intent.program == ":redirect"),
+        "fitted deduplicated metadata must stay discarded: {:?}",
+        dedup_lowered.intents
+    );
+    assert!(
+        dedup_lowered
+            .intents
+            .iter()
+            .all(|intent| !intent.has_unknown()),
+        "fitted deduplicated metadata must not fail closed"
+    );
+}
+
+#[test]
+fn redirect_only_substitutions_lower_before_outer_metadata_charging() {
+    let wide = "😀".repeat(131_072);
+    let build = |trap_count: usize, tail: &str| {
+        let mut script = String::new();
+        for _ in 0..trap_count {
+            script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+        }
+        script.push_str(tail);
+        script
+    };
+    let exact_tail = format!("<<< \"{wide}\" <<< \"$(>out)\"");
+    let reversed_tail = format!("<<< \"$(>out)\" <<< \"{wide}\"");
+    let extra_effectful_tail = format!("<<< \"{wide}\" <<< \"$(>out)\" >final");
+    let fitted_tail = "<<< \"ok\" <<< \"$(>out)\"";
+    let cases = [
+        (build(7, &exact_tail), true, true, false),
+        (build(6, &exact_tail), true, true, false),
+        (build(7, &reversed_tail), true, true, false),
+        (build(7, &extra_effectful_tail), true, true, true),
+        (build(6, fitted_tail), false, true, false),
+    ];
+
+    for (script, expect_unknown, expect_out, expect_final) in cases {
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("redirect-only substitution script should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let out_intents: Vec<_> = lowered
+            .intents
+            .iter()
+            .filter(|intent| {
+                intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+            })
+            .collect();
+        assert_eq!(
+            out_intents.len(),
+            1,
+            "nested write must lower exactly once before metadata charging: {:?}",
+            lowered.intents
+        );
+        assert!(
+            expect_out
+                && out_intents[0]
+                    .affected_paths()
+                    .iter()
+                    .any(|path| path == "out"),
+            "known out path must survive nested write lowering: {:?}",
+            out_intents[0].effects
+        );
+        assert!(
+            out_intents[0].effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileWrite { paths, append: false }
+                    if paths == &vec!["out".to_string()]
+            )),
+            "nested write effect must remain structured: {:?}",
+            out_intents[0].effects
+        );
+
+        if expect_final {
+            assert!(
+                lowered.intents.iter().any(|intent| {
+                    intent
+                        .redirects
+                        .iter()
+                        .any(|redirect| redirect.is_write && redirect.target == "final")
+                        && intent.affected_paths().iter().any(|path| path == "final")
+                }),
+                "known effectful outer target must survive metadata overflow: {:?}",
+                lowered
+                    .intents
+                    .iter()
+                    .map(|intent| (
+                        intent.program.clone(),
+                        intent
+                            .redirects
+                            .iter()
+                            .map(|redirect| {
+                                let target = if redirect.target.len() > 40 {
+                                    format!("<{} bytes>", redirect.target.len())
+                                } else {
+                                    redirect.target.clone()
+                                };
+                                (redirect.kind, target, redirect.is_write)
+                            })
+                            .collect::<Vec<_>>(),
+                        intent.affected_paths(),
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let overflow = lowered.intents.iter().find(|intent| {
+            intent.effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Unknown { reason } if reason.contains("redirect evidence")
+                )
+            })
+        });
+        if expect_unknown {
+            let overflow = overflow.unwrap_or_else(|| {
+                panic!(
+                    "metadata overflow must surface Unknown: {:?}",
+                    lowered.intents
+                )
+            });
+            assert_eq!(overflow.program, ":redirect", "{overflow:?}");
+            assert!(overflow.has_unknown(), "{overflow:?}");
+            let target_bytes: usize = overflow
+                .redirects
+                .iter()
+                .map(|redirect| redirect.target.len())
+                .sum();
+            assert!(
+                target_bytes <= wide.len(),
+                "overflowed redirect metadata must stay bounded: {target_bytes}"
+            );
+            assert!(
+                overflow
+                    .redirects
+                    .iter()
+                    .all(|redirect| redirect.target.len() <= wide.len()),
+                "overflowed redirect targets must stay bounded: {:?}",
+                overflow.redirects
+            );
+            assert!(
+                overflow
+                    .redirects
+                    .iter()
+                    .filter(|redirect| redirect.target.contains("truncated"))
+                    .all(|redirect| redirect.target.len() < 1024),
+                "overflow markers must stay bounded: {:?}",
+                overflow.redirects
+            );
+        } else {
+            let unknown_details: Vec<_> = lowered
+                .intents
+                .iter()
+                .enumerate()
+                .filter(|(_, intent)| intent.has_unknown())
+                .map(|(index, intent)| {
+                    (
+                        index,
+                        intent.program.clone(),
+                        intent
+                            .redirects
+                            .iter()
+                            .map(|redirect| {
+                                let target = if redirect.target.len() > 40 {
+                                    format!("<{} bytes>", redirect.target.len())
+                                } else {
+                                    redirect.target.clone()
+                                };
+                                (redirect.kind, target, redirect.is_write)
+                            })
+                            .collect::<Vec<_>>(),
+                        intent
+                            .effects
+                            .iter()
+                            .filter_map(|effect| match effect {
+                                Effect::Unknown { reason } => Some(reason.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            assert!(
+                overflow.is_none(),
+                "fitted metadata must not emit Unknown: {unknown_details:?}"
+            );
+            let opener = lowered
+                .intents
+                .iter()
+                .rev()
+                .find(|intent| intent.program == ":redirect" && !intent.has_unknown())
+                .expect("fitted redirect-only command must retain an intent");
+            assert!(
+                opener.redirects.iter().any(|redirect| {
+                    redirect.kind == RedirectKind::HereString && redirect.target == "ok"
+                }),
+                "fitted here-string metadata must be retained: {:?}",
+                opener.redirects
+            );
+            assert!(
+                opener.redirects.iter().any(|redirect| {
+                    redirect.kind == RedirectKind::HereString && redirect.target == "$(...)"
+                }),
+                "fitted substitution here-string target must be retained: {:?}",
+                opener.redirects
+            );
+        }
+    }
+
+    let exact = build(7, &exact_tail);
+    let exact_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_write_redirect && !context.affected_paths.contains("out")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(exact_policy)).unwrap();
+    let result = engine
+        .check(&exact, ShellDialect::Bash)
+        .expect("nested write Cedar check must complete");
+    assert!(
+        result.allowed,
+        "Cedar must observe known out path beside overflowing metadata: {:?}",
+        result.violations
+    );
+}
+
+#[test]
+fn trap_lookahead_distinguishes_escaped_or_quoted_assignment_separators() {
+    for (script, expected_program) in [
+        ("X\\=1 trap hello world", "X=1"),
+        ("\\X=1 trap hello world", "X=1"),
+        ("X\"=1\" trap hello world", "X=1"),
+        ("'X=1' trap hello world", "X=1"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("escaped/quoted assignment command should parse: {err}"));
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected list for {script}");
+        };
+        let IrPipelineElement::Command(command) = &list.first.elements[0] else {
+            panic!("expected command for {script}");
+        };
+        assert!(
+            command.env_assignments.is_empty(),
+            "escaped/quoted `=` must not start an assignment: {script}"
+        );
+        assert_eq!(
+            command.program.as_ref().map(|word| word.display_text()),
+            Some(expected_program.to_string()),
+            "{script}"
+        );
+        assert_eq!(
+            command
+                .args
+                .iter()
+                .map(|word| word.display_text())
+                .collect::<Vec<_>>(),
+            vec!["trap", "hello", "world"],
+            "{script}"
+        );
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        assert!(
+            lowered.intents.iter().any(|intent| {
+                intent.program == expected_program
+                    && intent.positional_args
+                        == vec!["trap".to_string(), "hello".to_string(), "world".to_string()]
+            }),
+            "{script} must lower the escaped command, not trap: {:?}",
+            lowered.intents
+        );
+        assert!(
+            !lowered
+                .intents
+                .iter()
+                .any(|intent| intent.program == "trap"),
+            "{script} must not be parsed as a trap builtin"
+        );
+    }
+
+    for (script, expected_value) in [
+        ("X=1 trap - EXIT", "1"),
+        ("X=\\=1 trap - EXIT", "=1"),
+        ("X='a=b' trap - EXIT", "a=b"),
+        ("X=a=b trap - EXIT", "a=b"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("real assignment prefix should parse: {err}"));
+        let IrStatement::Trap(trap) = first_compound_statement(&program) else {
+            panic!("expected trap for {script}");
+        };
+        assert_eq!(trap.action, TrapAction::Reset, "{script}");
+        assert_eq!(trap.signals, vec!["EXIT".to_string()], "{script}");
+        assert_eq!(trap.env_assignments.len(), 1, "{script}");
+        assert_eq!(trap.env_assignments[0].key, "X", "{script}");
+        assert_eq!(
+            trap.env_assignments[0].value.display_text(),
+            expected_value,
+            "{script}"
+        );
+    }
+
+    for script in [
+        "X=1 trap hello world",
+        "X=\\=1 trap hello world",
+        "X='a=b' trap hello world",
+    ] {
+        let err = parse_script(script, ShellDialect::Bash)
+            .expect_err("real assignment with an invalid Bash signal must still reject");
+        assert!(
+            err.message
+                .contains("invalid Bash trap signal operand `world`"),
+            "{script}: {err}"
+        );
+    }
+}

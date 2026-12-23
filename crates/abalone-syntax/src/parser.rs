@@ -112,6 +112,9 @@ enum Token {
         word: IrWord,
         /// True when the word is lexically unquoted/unescaped so keywords can be recognized.
         bare: bool,
+        /// True when a lexically raw/unquoted `NAME=` prefix makes the word
+        /// eligible to split into an environment assignment.
+        env_assignment: bool,
         /// Byte offsets of the raw token in the enclosing input.
         start: usize,
         end: usize,
@@ -933,8 +936,12 @@ impl<'a> Parser<'a> {
                         idx += 1;
                     }
                 }
-                Token::Word { word, .. } => {
-                    if try_split_env_assignment(word).is_some() {
+                Token::Word {
+                    word,
+                    env_assignment,
+                    ..
+                } => {
+                    if try_split_env_assignment(word, *env_assignment).is_some() {
                         idx += 1;
                         continue;
                     }
@@ -963,8 +970,12 @@ impl<'a> Parser<'a> {
                 Some(Token::Redirect { fd, kind }) => {
                     redirects.push(self.parse_redirect_token(fd, kind)?);
                 }
-                Some(Token::Word { word, .. }) => {
-                    let Some((key, value)) = try_split_env_assignment(&word) else {
+                Some(Token::Word {
+                    word,
+                    env_assignment,
+                    ..
+                }) => {
+                    let Some((key, value)) = try_split_env_assignment(&word, env_assignment) else {
                         break;
                     };
                     env_assignments.push(EnvAssignment { key, value });
@@ -1169,7 +1180,7 @@ impl<'a> Parser<'a> {
         end: usize,
     ) -> Result<WordSourceMap, ParseError> {
         let mut map = WordSourceMap::enabled(start, end);
-        let (_, next_i, _) =
+        let (_, next_i, _, _) =
             read_word_mapped(self.input, start, self.dialect, false, &mut map, true)?;
         debug_assert_eq!(next_i, end);
         Ok(map)
@@ -1690,9 +1701,13 @@ impl<'a> Parser<'a> {
                         _ => return Err(ParseError::new("expected redirect target", None)),
                     }
                 }
-                Token::Word { word: w, .. } => {
+                Token::Word {
+                    word: w,
+                    env_assignment,
+                    ..
+                } => {
                     if words.is_empty() {
-                        if let Some((k, v)) = try_split_env_assignment(&w) {
+                        if let Some((k, v)) = try_split_env_assignment(&w, env_assignment) {
                             env_assignments.push(EnvAssignment { key: k, value: v });
                             self.pos += 1;
                             continue;
@@ -1838,8 +1853,14 @@ fn split_arithmetic_for_clauses(expr: &str) -> Option<(&str, &str, &str)> {
     ))
 }
 
-// Split a leading `KEY=VALUE` word into an assignment key and value word if valid.
-fn try_split_env_assignment(word: &IrWord) -> Option<(String, IrWord)> {
+// Split a lexically eligible leading `KEY=VALUE` word into an assignment key
+// and value word if valid. The tokenizer records whether the `=` separator was
+// raw/unquoted so escaped or quoted forms such as `X\=1`, `\X=1`, or `X"=1"`
+// remain ordinary command words.
+fn try_split_env_assignment(word: &IrWord, env_assignment: bool) -> Option<(String, IrWord)> {
+    if !env_assignment {
+        return None;
+    }
     let first = word.parts.first()?;
     let IrWordPart::Literal(s) = first else {
         return None;
@@ -2164,15 +2185,38 @@ fn tokenize(
                     reset_coproc_state(&mut state);
                     i += 1;
                 } else {
-                    let (word, next_i, bare) =
+                    let (word, next_i, bare, env_assignment) =
                         read_word(input, i, dialect, false, strict_semicolons)?;
-                    push_word_token(&mut tokens, &mut state, word, bare, start, next_i, dialect);
+                    push_word_token(
+                        &mut tokens,
+                        &mut state,
+                        LexedWord {
+                            word,
+                            bare,
+                            env_assignment,
+                        },
+                        start,
+                        next_i,
+                        dialect,
+                    );
                     i = next_i;
                 }
             }
             b'<' | b'>' if starts_process_sub => {
-                let (word, next_i, bare) = read_word(input, i, dialect, false, strict_semicolons)?;
-                push_word_token(&mut tokens, &mut state, word, bare, start, next_i, dialect);
+                let (word, next_i, bare, env_assignment) =
+                    read_word(input, i, dialect, false, strict_semicolons)?;
+                push_word_token(
+                    &mut tokens,
+                    &mut state,
+                    LexedWord {
+                        word,
+                        bare,
+                        env_assignment,
+                    },
+                    start,
+                    next_i,
+                    dialect,
+                );
                 i = next_i;
             }
             b'<' | b'>' => {
@@ -2234,15 +2278,38 @@ fn tokenize(
                     }
                     state.pipeline_leading = false;
                 } else {
-                    let (word, next_i, bare) =
+                    let (word, next_i, bare, env_assignment) =
                         read_word(input, i, dialect, false, strict_semicolons)?;
-                    push_word_token(&mut tokens, &mut state, word, bare, start, next_i, dialect);
+                    push_word_token(
+                        &mut tokens,
+                        &mut state,
+                        LexedWord {
+                            word,
+                            bare,
+                            env_assignment,
+                        },
+                        start,
+                        next_i,
+                        dialect,
+                    );
                     i = next_i;
                 }
             }
             _ => {
-                let (word, next_i, bare) = read_word(input, i, dialect, false, strict_semicolons)?;
-                push_word_token(&mut tokens, &mut state, word, bare, start, next_i, dialect);
+                let (word, next_i, bare, env_assignment) =
+                    read_word(input, i, dialect, false, strict_semicolons)?;
+                push_word_token(
+                    &mut tokens,
+                    &mut state,
+                    LexedWord {
+                        word,
+                        bare,
+                        env_assignment,
+                    },
+                    start,
+                    next_i,
+                    dialect,
+                );
                 i = next_i;
             }
         }
@@ -2285,10 +2352,13 @@ fn consume_dup_dash_target(
     push_word_token(
         tokens,
         state,
-        IrWord {
-            parts: vec![IrWordPart::Literal("-".to_string())],
+        LexedWord {
+            word: IrWord {
+                parts: vec![IrWordPart::Literal("-".to_string())],
+            },
+            bare: true,
+            env_assignment: false,
         },
-        true,
         dash,
         dash + 1,
         dialect,
@@ -2296,16 +2366,27 @@ fn consume_dup_dash_target(
     Ok(dash + 1)
 }
 
+// Lexed word plus the lexical flags needed while constructing its token.
+struct LexedWord {
+    word: IrWord,
+    bare: bool,
+    env_assignment: bool,
+}
+
 // Append a word token and update pipeline-leading tracking for the next token.
 fn push_word_token(
     tokens: &mut Vec<Token>,
     state: &mut TokenizeState,
-    word: IrWord,
-    bare: bool,
+    lexed: LexedWord,
     start: usize,
     end: usize,
     dialect: ShellDialect,
 ) {
+    let LexedWord {
+        word,
+        bare,
+        env_assignment,
+    } = lexed;
     if state.expect_function_name {
         // The word after `function` is the function name; the compound body
         // that follows begins at pipeline-leading position.
@@ -2314,6 +2395,7 @@ fn push_word_token(
         tokens.push(Token::Word {
             word,
             bare,
+            env_assignment,
             start,
             end,
         });
@@ -2336,6 +2418,7 @@ fn push_word_token(
         tokens.push(Token::Word {
             word,
             bare,
+            env_assignment,
             start,
             end,
         });
@@ -2353,6 +2436,7 @@ fn push_word_token(
         tokens.push(Token::Word {
             word,
             bare,
+            env_assignment,
             start,
             end,
         });
@@ -2382,6 +2466,7 @@ fn push_word_token(
     tokens.push(Token::Word {
         word,
         bare,
+        env_assignment,
         start,
         end,
     });
@@ -2450,6 +2535,7 @@ fn queue_heredoc(
     tokens.push(Token::Word {
         word: IrWord::literal(delim.clone()),
         bare: false,
+        env_assignment: false,
         start: delimiter_start,
         end: after_delim,
     });
@@ -2470,7 +2556,7 @@ fn parse_heredoc_delimiter(
     strict_semicolons: bool,
 ) -> Result<(String, bool, bool, usize), ParseError> {
     let delimiter_start = skip_horizontal_whitespace(input, i)?;
-    let (delim_word, after_delim, _) =
+    let (delim_word, after_delim, _, _) =
         read_word(input, delimiter_start, dialect, false, strict_semicolons)?;
     let delimiter_raw = &input[delimiter_start..after_delim];
     if delimiter_raw.is_empty() {
@@ -3218,7 +3304,7 @@ fn read_extended_test(
             i += 1;
             continue;
         }
-        let (w, next_i, _) = read_word(input, i, dialect, false, strict_semicolons)?;
+        let (w, next_i, _, _) = read_word(input, i, dialect, false, strict_semicolons)?;
         if next_i == i {
             return Err(ParseError::new("unexpected token in `[[ ... ]]`", Some(i)));
         }
@@ -3328,13 +3414,15 @@ fn read_redirect_op(
 }
 
 // Read a structured shell word (literals, quotes, variables, substitutions).
+// Returns the word, next byte offset, whether the word is lexically bare, and
+// whether it has a lexically raw/unquoted `NAME=` assignment prefix.
 fn read_word(
     input: &str,
     i: usize,
     dialect: ShellDialect,
     in_double_quotes: bool,
     strict_semicolons: bool,
-) -> Result<(IrWord, usize, bool), ParseError> {
+) -> Result<(IrWord, usize, bool, bool), ParseError> {
     let mut map = WordSourceMap::disabled();
     read_word_mapped(
         input,
@@ -3353,11 +3441,15 @@ fn read_word_mapped(
     in_double_quotes: bool,
     map: &mut WordSourceMap,
     strict_semicolons: bool,
-) -> Result<(IrWord, usize, bool), ParseError> {
+) -> Result<(IrWord, usize, bool, bool), ParseError> {
     let bytes = input.as_bytes();
     let mut parts = Vec::new();
     let mut lit = String::new();
     let mut bare = true;
+    let mut env_assignment = false;
+    // True while every character seen so far is raw/unquoted literal text, so
+    // the first raw `=` can split a `NAME=VALUE` prefix.
+    let mut raw_prefix = true;
 
     while i < bytes.len() {
         charge_parse_work(1)?;
@@ -3380,6 +3472,7 @@ fn read_word_mapped(
                     break;
                 };
                 bare = false;
+                raw_prefix = false;
                 flush_lit(&mut lit, &mut parts);
                 let is_output = b == b'>';
                 let (inner, next_i) = read_paren_sub(input, paren + 1, dialect, strict_semicolons)?;
@@ -3394,18 +3487,21 @@ fn read_word_mapped(
             b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' => break,
             b'\'' if in_double_quotes => {
                 bare = false;
+                raw_prefix = false;
                 lit.push('\'');
                 map.record_char('\'', i, i + 1);
                 i += 1;
             }
             b'"' if in_double_quotes => {
                 bare = false;
+                raw_prefix = false;
                 lit.push('"');
                 map.record_char('"', i, i + 1);
                 i += 1;
             }
             b'\'' => {
                 bare = false;
+                raw_prefix = false;
                 flush_lit(&mut lit, &mut parts);
                 i += 1;
                 let start = i;
@@ -3429,6 +3525,7 @@ fn read_word_mapped(
             }
             b'"' => {
                 bare = false;
+                raw_prefix = false;
                 flush_lit(&mut lit, &mut parts);
                 let (dq_parts, next_i) =
                     read_double_quoted(input, i + 1, dialect, map, strict_semicolons)?;
@@ -3437,6 +3534,7 @@ fn read_word_mapped(
             }
             b'$' => {
                 bare = false;
+                raw_prefix = false;
                 flush_lit(&mut lit, &mut parts);
                 let (part, next_i) =
                     read_dollar(input, i, dialect, in_double_quotes, map, strict_semicolons)?;
@@ -3445,6 +3543,7 @@ fn read_word_mapped(
             }
             b'`' => {
                 bare = false;
+                raw_prefix = false;
                 flush_lit(&mut lit, &mut parts);
                 let (part, next_i) = read_backtick(input, i + 1, dialect, strict_semicolons)?;
                 parts.push(part);
@@ -3456,6 +3555,7 @@ fn read_word_mapped(
                     continue;
                 }
                 bare = false;
+                raw_prefix = false;
                 let escape_start = i;
                 i += 1;
                 if i >= bytes.len() {
@@ -3475,6 +3575,12 @@ fn read_word_mapped(
             }
             _ => {
                 let ch = input[i..].chars().next().unwrap();
+                if raw_prefix && ch == '=' {
+                    if is_valid_env_key(&lit) {
+                        env_assignment = true;
+                    }
+                    raw_prefix = false;
+                }
                 lit.push(ch);
                 map.record_char(ch, i, i + ch.len_utf8());
                 i += ch.len_utf8();
@@ -3483,7 +3589,7 @@ fn read_word_mapped(
     }
 
     flush_lit(&mut lit, &mut parts);
-    Ok((IrWord { parts }, i, bare))
+    Ok((IrWord { parts }, i, bare, env_assignment))
 }
 
 // Flush accumulated literal characters into `parts` if non-empty.
@@ -4466,22 +4572,24 @@ fn parse_modifier_parts(
     let mut i = 0;
     while i < value.len() {
         charge_parse_work(1)?;
-        let (word, next_i, _) = read_word(value, i, dialect, in_double_quotes, strict_semicolons)
-            .map_err(|mut err| {
-            if let Some(span) = err.span {
-                let start = span.start.saturating_add(base_offset).min(input.len());
-                let end = span
-                    .end
-                    .saturating_add(base_offset)
-                    .min(input.len())
-                    .max(start);
-                err.span = Some(crate::ir::SourceSpan::from_offsets(input, start, end));
-                err.position = Some(start);
-            } else if let Some(pos) = err.position {
-                err.position = Some(pos.saturating_add(base_offset).min(input.len()));
-            }
-            err
-        })?;
+        let (word, next_i, _, _) =
+            read_word(value, i, dialect, in_double_quotes, strict_semicolons).map_err(
+                |mut err| {
+                    if let Some(span) = err.span {
+                        let start = span.start.saturating_add(base_offset).min(input.len());
+                        let end = span
+                            .end
+                            .saturating_add(base_offset)
+                            .min(input.len())
+                            .max(start);
+                        err.span = Some(crate::ir::SourceSpan::from_offsets(input, start, end));
+                        err.position = Some(start);
+                    } else if let Some(pos) = err.position {
+                        err.position = Some(pos.saturating_add(base_offset).min(input.len()));
+                    }
+                    err
+                },
+            )?;
         if next_i == i {
             let ch = value[i..].chars().next().unwrap();
             parts.push(IrWordPart::Literal(ch.to_string()));

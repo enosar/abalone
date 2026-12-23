@@ -442,33 +442,78 @@ fn merge_unique_strings(target: &mut Vec<String>, additions: &[String]) {
 }
 
 // Probe whether an all-metadata redirect list would exceed the per-bucket
-// local target limits without touching the shared synthesis budget. This lets
-// metadata-only compounds that are discarded skip aggregate charges entirely,
-// while overflowing metadata still emits a bounded fail-closed intent.
+// local target or variable limits without touching the shared synthesis
+// budget. This lets metadata-only compounds that are discarded skip aggregate
+// charges entirely, while overflowing metadata still emits a bounded
+// fail-closed intent.
 fn redirect_metadata_exceeds_local_limits(redirects: &[IrRedirect]) -> bool {
-    let mut bytes = 0usize;
-    let mut entries = 0usize;
+    let mut target_limits = RedirectEvidenceLimits::new();
+    let mut variable_limits = RedirectEvidenceLimits::new();
+    let mut variables_seen: HashSet<&str> = HashSet::new();
     for redirect in redirects {
         let target_len = display_text_len(&redirect.target);
         if target_len > REDIRECT_TARGET_MAX_BYTES {
             return true;
         }
-        let Some(copy_bytes) = target_len.checked_mul(2) else {
+        let Some(copy_bytes) = target_limits.reserve_local(target_len) else {
             return true;
         };
-        let Some(next_bytes) = bytes.checked_add(copy_bytes) else {
-            return true;
-        };
-        let Some(next_entries) = entries.checked_add(1) else {
-            return true;
-        };
-        if next_bytes > TRAP_EVIDENCE_MAX_BYTES || next_entries > TRAP_EVIDENCE_MAX_ENTRIES {
+        target_limits.commit_local(copy_bytes);
+        if word_variables_exceed_local_limits(
+            &redirect.target,
+            &mut variables_seen,
+            &mut variable_limits,
+        ) {
             return true;
         }
-        bytes = next_bytes;
-        entries = next_entries;
     }
     false
+}
+
+// Traverse a redirect word the same way `collect_word_effects` does, charging
+// deduplicated variable names against only the local variable limits.
+fn word_variables_exceed_local_limits<'a>(
+    word: &'a IrWord,
+    variables_seen: &mut HashSet<&'a str>,
+    limits: &mut RedirectEvidenceLimits,
+) -> bool {
+    word.parts
+        .iter()
+        .any(|part| part_variables_exceed_local_limits(part, variables_seen, limits))
+}
+
+fn part_variables_exceed_local_limits<'a>(
+    part: &'a IrWordPart,
+    variables_seen: &mut HashSet<&'a str>,
+    limits: &mut RedirectEvidenceLimits,
+) -> bool {
+    match part {
+        IrWordPart::Variable(variable) => {
+            let name = variable.name.as_str();
+            if !variables_seen.contains(name) {
+                let Some(copy_bytes) = limits.reserve_local(name.len()) else {
+                    return true;
+                };
+                limits.commit_local(copy_bytes);
+                variables_seen.insert(name);
+            }
+            variable.modifier.as_ref().is_some_and(|modifier| {
+                modifier
+                    .parts()
+                    .iter()
+                    .any(|inner| part_variables_exceed_local_limits(inner, variables_seen, limits))
+            })
+        }
+        IrWordPart::DoubleQuoted(parts) => parts
+            .iter()
+            .any(|inner| part_variables_exceed_local_limits(inner, variables_seen, limits)),
+        IrWordPart::Literal(_)
+        | IrWordPart::SingleQuoted(_)
+        | IrWordPart::AnsiCQuoted(_)
+        | IrWordPart::Arithmetic(_)
+        | IrWordPart::CommandSub(_)
+        | IrWordPart::ProcessSub { .. } => false,
+    }
 }
 
 // Render a redirect target within the evidence budget. An oversized target is
@@ -1477,11 +1522,16 @@ impl LowerCtx {
         let mut redirect_only_overflow = false;
 
         if redirect_only {
-            // Redirect-only commands have no program/args/env words; collect
-            // redirect targets and variable evidence through the bounded
-            // redirect collector instead of retaining unbounded strings.
-            let (mut primary, mut effectful) =
-                self.begin_redirect_evidence(&cmd.redirects, false, None);
+            // Redirect-only commands have no program/args/env words; pre-lower
+            // redirect substitutions so nested effects claim the shared budget
+            // before metadata targets are charged, then collect redirect
+            // targets and variable evidence through the bounded collector
+            // instead of retaining unbounded strings.
+            let (mut primary, mut effectful) = self.begin_redirect_evidence(
+                &cmd.redirects,
+                false,
+                Some((in_conditional, in_subshell, in_background)),
+            );
             finish_redirect_evidence(
                 &cmd.redirects,
                 self.dialect,
@@ -1541,6 +1591,8 @@ impl LowerCtx {
         }
 
         // Also lower any nested command substitutions so their commands are visible in intents.
+        // Redirect-only commands already lowered redirect substitutions in
+        // `begin_redirect_evidence` before charging redirect metadata.
         if let Some(prog) = &cmd.program {
             self.lower_nested_subs(prog, in_conditional, in_subshell, in_background);
         }
@@ -1550,8 +1602,10 @@ impl LowerCtx {
         for arg in &cmd.args {
             self.lower_nested_subs(arg, in_conditional, in_subshell, in_background);
         }
-        for r in &cmd.redirects {
-            self.lower_nested_subs(&r.target, in_conditional, in_subshell, in_background);
+        if !redirect_only {
+            for r in &cmd.redirects {
+                self.lower_nested_subs(&r.target, in_conditional, in_subshell, in_background);
+            }
         }
 
         let (mut intents, mut family, flavor) = if redirect_only {
