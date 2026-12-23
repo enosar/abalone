@@ -1773,6 +1773,14 @@ impl LowerCtx {
             &mut has_command_sub,
         );
         let has_variable = !variables_used.is_empty();
+        // Action-word substitutions lower in source order, but sibling
+        // metadata (for example an effect-free here-string) must not starve a
+        // later effectful redirect target. Pre-reserve effectful targets across
+        // the entire action word before lowering any substitution; enclosing
+        // pre-scans already reserved them and skip here.
+        if !self.redirect_target_prescan_active {
+            self.pre_reserve_word_subs(word);
+        }
         self.lower_nested_subs(word, true, in_sub, in_bg);
 
         let intents = vec![IntentKind::ArbitraryExec {

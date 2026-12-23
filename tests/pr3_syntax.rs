@@ -8809,3 +8809,388 @@ fn redirect_overflow_network_marker_uses_reserved_unknown_evidence() {
         );
     }
 }
+
+#[test]
+fn dynamic_trap_action_substitutions_reserve_effectful_targets() {
+    let wide = "😀".repeat(131_072);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+    let build = |near_target: &str, tail: &str| {
+        let mut script = String::new();
+        for _ in 0..7 {
+            script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+        }
+        script.push_str(&format!("trap - EXIT <<< \"{near_target}\"; "));
+        script.push_str(tail);
+        script
+    };
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_write_redirect &&
+            !context.affected_paths.contains("out") &&
+            !context.redirect_targets.contains("<truncated redirect target>")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+
+    // Seven saturating here-strings plus 131,071 emoji leave eight synthesis
+    // bytes. The action here-string `<<< ok` needs four metadata bytes and the
+    // nested write `>out` needs six; effectful targets across the whole
+    // dynamic trap action word must reserve before lowering any substitution
+    // so `out` survives regardless of substitution order, extra siblings, or
+    // trap metadata overflow.
+    let near_exhausted = "😀".repeat(131_071);
+    for (tail, expect_prefix_overflow) in [
+        ("trap \"$(<<< ok)$(>out)\" EXIT", false),
+        ("trap \"$(>out)$(<<< ok)\" EXIT", false),
+        ("trap \"$(<<< ok)$(<<< top)$(>out)\" EXIT", false),
+        ("trap \"$(>out)$(<<< ok)$(<<< top)\" EXIT", false),
+        ("trap \"$(<<< ok)$(>out)$(>err)\" EXIT", false),
+        ("trap $(<<< ok)$(>out) EXIT", false),
+        ("ABC=1 trap \"$(<<< ok)$(>out)\" EXIT", true),
+        ("trap \"$(<<< ok)$(>out)\" EXIT <<< ok", false),
+    ] {
+        let script = build(&near_exhausted, tail);
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("near-exhausted {tail} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let out_intents: Vec<_> = lowered
+            .intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| {
+                intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+            })
+            .collect();
+        assert_eq!(
+            out_intents.len(),
+            1,
+            "nested write out must lower exactly once: {tail}: {:?}",
+            lowered
+                .intents
+                .iter()
+                .map(|intent| intent.program.clone())
+                .collect::<Vec<_>>()
+        );
+        let (_, out_intent) = out_intents[0];
+        assert!(
+            out_intent.affected_paths().iter().any(|path| path == "out"),
+            "known nested write path must survive action metadata: {tail}: {:?}",
+            out_intent.effects
+        );
+        assert!(
+            out_intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileWrite { paths, append } if !append && paths == &vec!["out".to_string()]
+            )),
+            "known nested write effect must remain structured: {tail}: {:?}",
+            out_intent.effects
+        );
+        assert!(
+            lowered.intents.iter().any(|intent| {
+                intent.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Unknown { reason }
+                            if reason.len() < 1024 && reason.contains("redirect evidence")
+                    )
+                })
+            }),
+            "overflowed action metadata must fail closed with bounded Unknown: {tail}: {:?}",
+            lowered.intents
+        );
+        if expect_prefix_overflow {
+            assert!(
+                lowered.intents.iter().any(|intent| {
+                    intent.effects.iter().any(|effect| {
+                        matches!(
+                            effect,
+                            Effect::Unknown { reason }
+                                if reason.len() < 1024
+                                    && reason.contains("prefix assignment evidence")
+                        )
+                    })
+                }),
+                "overflowed prefix evidence must stay bounded: {tail}: {:?}",
+                lowered.intents
+            );
+        }
+        if tail.contains("$(>err)") {
+            assert!(
+                lowered
+                    .intents
+                    .iter()
+                    .flat_map(|intent| intent.redirects.iter())
+                    .any(|redirect| redirect.target.contains("truncated")
+                        && redirect.target.len() < 1024),
+                "overflowing sibling effectful target must keep a bounded marker: {tail}"
+            );
+        }
+        for intent in &lowered.intents {
+            for redirect in &intent.redirects {
+                if redirect.target.contains("truncated") {
+                    assert!(
+                        redirect.target.len() < 1024,
+                        "overflow marker must stay bounded: {tail}: {:?}",
+                        redirect.target
+                    );
+                }
+            }
+            for effect in &intent.effects {
+                if let Effect::Unknown { reason } = effect {
+                    assert!(
+                        reason.len() < 1024,
+                        "Unknown reason must stay bounded: {tail}: {reason}"
+                    );
+                }
+            }
+        }
+        let evaluation = engine
+            .evaluate(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar evaluation for {tail} must complete: {err}"));
+        assert!(
+            evaluation.commands.iter().any(|command| {
+                command.program == ":redirect" && command.affected_paths.iter().any(|p| p == "out")
+            }),
+            "Cedar command context must keep affected_paths out: {tail}: {:?}",
+            evaluation
+                .commands
+                .iter()
+                .map(|command| (&command.program, &command.affected_paths))
+                .collect::<Vec<_>>()
+        );
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar check for {tail} must complete: {err}"));
+        assert!(
+            result.allowed,
+            "Cedar must observe out path beside overflowing action metadata: {tail}: {:?}",
+            result.violations
+        );
+    }
+}
+
+#[test]
+fn dev_network_static_host_aliases_preserve_domain_evidence() {
+    for (script, expect_send, expected_domains, expected_ips, expected_port, expected_target) in [
+        (
+            "echo hi >/dev/tcp/db_service/5432",
+            true,
+            vec!["db_service"],
+            Vec::<&str>::new(),
+            5432,
+            "/dev/tcp/db_service/5432",
+        ),
+        (
+            "echo hi >/dev/tcp/db/5432",
+            true,
+            vec!["db"],
+            Vec::<&str>::new(),
+            5432,
+            "/dev/tcp/db/5432",
+        ),
+        (
+            "echo hi >/dev/tcp/DB_Service.Internal./5432",
+            true,
+            vec!["db_service.internal"],
+            Vec::<&str>::new(),
+            5432,
+            "/dev/tcp/DB_Service.Internal./5432",
+        ),
+        (
+            "echo hi >/dev/udp/192.0.2.1/53",
+            true,
+            Vec::<&str>::new(),
+            vec!["192.0.2.1"],
+            53,
+            "/dev/udp/192.0.2.1/53",
+        ),
+        (
+            "cat </dev/udp/192.0.2.1/53",
+            false,
+            Vec::<&str>::new(),
+            vec!["192.0.2.1"],
+            53,
+            "/dev/udp/192.0.2.1/53",
+        ),
+        (
+            "echo hi >/dev/tcp/[2001:db8::1]/443",
+            true,
+            Vec::<&str>::new(),
+            vec!["2001:db8::1"],
+            443,
+            "/dev/tcp/[2001:db8::1]/443",
+        ),
+        (
+            "cat </dev/tcp/2001:db8::1/443",
+            false,
+            Vec::<&str>::new(),
+            vec!["2001:db8::1"],
+            443,
+            "/dev/tcp/2001:db8::1/443",
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap_or_else(|err| {
+            panic!("static dev-network script should parse: {script}: {err}")
+        });
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap_or_else(|| panic!("static dev-network intent missing: {script}"));
+        assert_eq!(intent.has_network_send(), expect_send, "{script}");
+        assert_eq!(intent.has_network_receive(), !expect_send, "{script}");
+        assert_eq!(
+            intent.network_domains(),
+            expected_domains
+                .iter()
+                .map(|domain| domain.to_string())
+                .collect::<Vec<_>>(),
+            "{script}"
+        );
+        assert_eq!(
+            intent.network_ip_addresses(),
+            expected_ips
+                .iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>(),
+            "{script}"
+        );
+        assert_eq!(intent.affected_ports(), vec![expected_port], "{script}");
+        assert!(
+            intent
+                .network_targets()
+                .iter()
+                .any(|target| target == expected_target),
+            "raw dev-network target must remain policy-visible: {script}: {:?}",
+            intent.network_targets()
+        );
+        assert!(
+            !intent.has_unknown(),
+            "static dev-network host evidence must not silently fail closed: {script}: {:?}",
+            intent.effects
+        );
+    }
+
+    // Dynamic hosts must stay out of DNS domains and still fail closed with
+    // bounded Unknown evidence rather than fabricating a hostname.
+    for (script, target_fragment) in [
+        (">/dev/tcp/$HOST/443", "$HOST"),
+        ("</dev/udp/${HOST}/53", "$HOST"),
+        (">/dev/tcp/$(printf db_service)/5432", "$"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap_or_else(|err| {
+            panic!("dynamic dev-network script should parse: {script}: {err}")
+        });
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.has_network_effect())
+            .unwrap_or_else(|| panic!("dynamic dev-network intent missing: {script}"));
+        assert!(
+            intent.network_domains().is_empty(),
+            "dynamic host must not fabricate DNS domains: {script}: {:?}",
+            intent.network_domains()
+        );
+        assert!(
+            intent.network_ip_addresses().is_empty(),
+            "dynamic host must not fabricate IP addresses: {script}: {:?}",
+            intent.network_ip_addresses()
+        );
+        assert!(
+            intent
+                .network_targets()
+                .iter()
+                .any(|target| target.contains(target_fragment)),
+            "dynamic network target text must stay policy-visible: {script}: {:?}",
+            intent.network_targets()
+        );
+        assert!(
+            intent.has_unknown(),
+            "dynamic dev-network host must fail closed: {script}: {:?}",
+            intent.effects
+        );
+        assert!(
+            intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason }
+                    if reason.len() < 1024 && reason.contains("unresolved network target")
+            )),
+            "dynamic dev-network host must report bounded unresolved network target: {script}: {:?}",
+            intent.effects
+        );
+    }
+
+    // Cedar domain policies must see static underscore/single-label aliases
+    // and must not be altered by fabricated domains for dynamic hosts.
+    let domain_engine = Abalone::new(ValidationSpec::from_policy(
+        r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource);
+            forbid(principal, action == Abalone::Action::"execute", resource) when {
+                context.domains.contains("db_service") ||
+                context.domains.contains("db")
+            };
+        "#,
+    ))
+    .unwrap();
+    for script in [
+        "echo hi >/dev/tcp/db_service/5432",
+        "echo hi >/dev/tcp/db/5432",
+    ] {
+        let result = domain_engine
+            .check(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar domain check for {script} must complete: {err}"));
+        assert!(
+            !result.allowed,
+            "Cedar domain policy must observe static alias for {script}: {:?}",
+            result.violations
+        );
+    }
+    for script in [
+        "echo hi >/dev/tcp/other_service/5432",
+        "echo hi >/dev/udp/192.0.2.1/53",
+    ] {
+        let result = domain_engine
+            .check(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar domain check for {script} must complete: {err}"));
+        assert!(
+            result.allowed,
+            "Cedar domain policy must not match unrelated static host for {script}: {:?}",
+            result.violations
+        );
+    }
+    let dynamic_domain_engine = Abalone::new(ValidationSpec::from_policy(
+        r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource);
+            forbid(principal, action == Abalone::Action::"execute", resource) when {
+                context.domains.contains("$HOST") ||
+                context.domains.contains("HOST") ||
+                context.domains.contains("db_service")
+            };
+        "#,
+    ))
+    .unwrap();
+    for script in [
+        "echo hi >/dev/tcp/$HOST/443",
+        "echo hi >/dev/tcp/$(printf db_service)/5432",
+    ] {
+        let result = dynamic_domain_engine
+            .check(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| {
+                panic!("Cedar dynamic domain check for {script} must complete: {err}")
+            });
+        assert!(
+            result.allowed,
+            "Cedar domain policy must not be altered by fabricated dynamic domains for {script}: {:?}",
+            result.violations
+        );
+    }
+}

@@ -640,6 +640,19 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
             crate::vocab::NetworkTargetKind::Domain => domains.push(value),
             _ => {}
         }
+    } else if !target_text_is_dynamic(host) {
+        // Strict DNS/IP host classification rejects static service aliases
+        // such as single-label underscore names (`db_service`). Keep their
+        // normalized host evidence in `domains` instead of silently dropping
+        // static policy-visible destinations, while dynamic expressions stay
+        // out of DNS domains and fail closed through their raw target text.
+        let alias = host
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !alias.is_empty() {
+            domains.push(alias);
+        }
     }
     let ports = port.into_iter().collect();
     match operation {
