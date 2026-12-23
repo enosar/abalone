@@ -100,7 +100,7 @@ acceptance explanations).
 - `crates/abalone-intent/` — Layer 2 Intent IR (`intent/{mod,types,lower,classify,effects,git,options,support,wrappers}.rs`), standardized vocabulary (`vocab.rs`), network analysis (`network/{mod,targets,options,ports}.rs`), source-inventory catalog (`catalog/{mod,specs/,sources/}`), and coreutils classification (`coreutils.rs`)
 - `crates/abalone-scorer/` — Deterministic `0..=99` risk scoring for Intent IR
 - `crates/abalone-policy/` — Cedar policy validation (`cedar_engine.rs`) and validation violations
-- `tests/` — Integration tests (`pipeline.rs`, `edge_cases.rs`, `regressions.rs`, `hook_binary.rs`, `example_policies.rs`, `policy_corpus.rs`, and the 1,000-command/script `corpus_1000.rs`), plus the 250-policy fixture corpus under `tests/fixtures/policies/` (200 environment policies across five host profiles and 50 hostile-behavior policies)
+- `tests/` — Integration tests (`pipeline.rs`, `edge_cases.rs`, `regressions.rs`, `hook_binary.rs`, `hostile_hook.rs`, `example_policies.rs`, `policy_corpus.rs`, and the 1,000-command/script `corpus_1000.rs`), plus the 250-policy fixture corpus under `tests/fixtures/policies/` (200 environment policies across five host profiles and 50 hostile-behavior policies)
 - `docs/` — Specifications, architecture notes, alpha security model, [decision log](docs/decisions/README.md), [known gaps](docs/known-gaps.md), [command tags](docs/command-tags.md), and [`top-250-commands.md`](docs/top-250-commands.md)
 - `lean/` — Lean 4 formal models and proofs for standardized intents, environment flavor selection, shell flavor features, and retained safety-check rules
 
