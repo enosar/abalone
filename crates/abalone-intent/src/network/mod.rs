@@ -60,12 +60,22 @@ pub(crate) fn git_subcommand(raw_args: &[String]) -> Option<String> {
 /// Split a userless or user-qualified SCP-style remote (`host:path` or
 /// `user@host:path`) while leaving local filesystem paths untouched.
 pub(crate) fn split_scp_remote(raw: &str) -> Option<(&str, &str)> {
-    let (host, path) = split_scp_remote_parts(raw)?;
+    split_scp_remote_with(raw, false)
+}
+
+/// Recognize an SCP-style transfer endpoint, including an empty path
+/// (`host:`) that scp/rsync/sftp interpret as the remote home directory.
+pub(super) fn split_transfer_scp_remote(raw: &str) -> Option<(&str, &str)> {
+    split_scp_remote_with(raw, true)
+}
+
+fn split_scp_remote_with(raw: &str, allow_empty_path: bool) -> Option<(&str, &str)> {
+    let (host, path) = split_scp_remote_parts(raw, allow_empty_path)?;
     classify_host(host)?;
     Some((host, path))
 }
 
-fn split_scp_remote_parts(raw: &str) -> Option<(&str, &str)> {
+fn split_scp_remote_parts(raw: &str, allow_empty_path: bool) -> Option<(&str, &str)> {
     if raw.is_empty()
         || has_url_scheme(raw)
         || raw.starts_with('/')
@@ -109,7 +119,7 @@ fn split_scp_remote_parts(raw: &str) -> Option<(&str, &str)> {
         }
         None => host_part,
     };
-    if host.is_empty() || path.is_empty() {
+    if host.is_empty() || (!allow_empty_path && path.is_empty()) {
         return None;
     }
     if host.len() == 1 && host.chars().all(|ch| ch.is_ascii_alphabetic()) && path.starts_with('\\')
@@ -125,7 +135,7 @@ fn split_dynamic_scp_remote(raw: &str) -> Option<(&str, &str)> {
     if !is_dynamic_target_text(raw) {
         return None;
     }
-    let (host, path) = split_scp_remote_parts(raw)?;
+    let (host, path) = split_scp_remote_parts(raw, true)?;
     if classify_host(host).is_some() {
         return None;
     }
@@ -136,7 +146,7 @@ fn split_dynamic_rsync_daemon_remote(raw: &str) -> Option<(&str, &str)> {
     if !is_dynamic_target_text(raw) {
         return None;
     }
-    let (host, path) = split_scp_remote_parts(raw)?;
+    let (host, path) = split_scp_remote_parts(raw, false)?;
     if classify_host(host).is_some() {
         return None;
     }
@@ -1136,24 +1146,7 @@ impl TransferPortTracker {
 }
 
 fn transfer_uri_port_field(raw: &str) -> Option<&str> {
-    let (_, rest) = split_url_scheme(raw)?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return None;
-    }
-    let host_part = authority
-        .rsplit_once('@')
-        .map(|(_, host)| host)
-        .unwrap_or(authority);
-    if let Some(rest) = host_part.strip_prefix('[') {
-        let (_, after) = rest.split_once(']')?;
-        return after.strip_prefix(':');
-    }
-    let (host, port) = host_part.rsplit_once(':')?;
-    if host.is_empty() || host.contains(':') {
-        return None;
-    }
-    Some(port)
+    url_port_field(raw)
 }
 
 fn transfer_uri_dynamic_host(raw: &str) -> Option<String> {
@@ -1307,7 +1300,6 @@ pub(crate) fn analyze_network(
             SshTransportPortState::Unset => push_unique(&mut ports, &mut ports_seen, 22),
             SshTransportPortState::Unresolved => ssh_port_unresolved = true,
         }
-        ssh_config_hosts = ssh_config_hostnames(effective_raw_args);
     } else if name == "docker" {
         if let Some(publication) = docker_publication {
             bind_ports = publication.bind;
@@ -1317,6 +1309,10 @@ pub(crate) fn analyze_network(
     } else if listen && !ports.is_empty() {
         bind_ports = std::mem::take(&mut ports);
         bind_ports_seen = bind_ports.iter().copied().collect();
+    }
+
+    if matches!(name, "ssh" | "scp" | "sftp") {
+        ssh_config_hosts = ssh_config_hostnames_for(name, effective_raw_args);
     }
 
     let mut collector = TargetCollector::new();
@@ -1525,7 +1521,7 @@ pub(crate) fn analyze_network(
                 }
             }
             if matches!(name, "scp" | "rsync" | "sftp") {
-                if let Some((host, _path)) = split_scp_remote(arg) {
+                if let Some((host, _path)) = split_transfer_scp_remote(arg) {
                     collector.add_target(arg);
                     collector.add_host(host);
                     transfer_tracker.resolve_endpoint(&mut collector, None, default_port, true);
@@ -1716,7 +1712,8 @@ pub(crate) fn analyze_network(
                 if has_url_scheme(arg)
                     || has_userinfo_prefix(arg)
                     || parse_ip_literal(arg).is_some()
-                    || (matches!(name, "scp" | "rsync" | "sftp") && split_scp_remote(arg).is_some())
+                    || (matches!(name, "scp" | "rsync" | "sftp")
+                        && split_transfer_scp_remote(arg).is_some())
                 {
                     continue;
                 }

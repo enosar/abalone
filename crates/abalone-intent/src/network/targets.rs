@@ -168,6 +168,69 @@ pub(super) fn parse_url_host_port(raw: &str) -> Option<(String, Option<u16>)> {
     Some(parse_host_port(host_part))
 }
 
+/// Split a URL authority's host text from its explicit port field while
+/// honoring bracketed IPv6 literals and unresolved `{{...}}` placeholders.
+fn url_authority_host_port_field(raw: &str) -> Option<(&str, &str)> {
+    let (_, rest) = split_url_scheme(raw)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_part = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if parse_ip_literal(host_part).is_some() {
+        return None;
+    }
+    if let Some(rest) = host_part.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        return after.strip_prefix(':').map(|port| (host, port));
+    }
+    let bytes = host_part.as_bytes();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                depth += 1;
+                index += 2;
+                continue;
+            }
+            b'}' if bytes.get(index + 1) == Some(&b'}') && depth > 0 => {
+                depth -= 1;
+                index += 2;
+                continue;
+            }
+            b':' if depth == 0 => {
+                return Some((&host_part[..index], &host_part[index + 1..]));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Return a URL's explicit port field, including empty or dynamic fields, so
+/// callers can distinguish an absent port from an unresolved one.
+pub(super) fn url_port_field(raw: &str) -> Option<&str> {
+    url_authority_host_port_field(raw).map(|(_, port)| port)
+}
+
+pub(super) fn url_port_field_is_dynamic(raw: &str) -> bool {
+    url_port_field(raw).is_some_and(|field| !field.is_empty() && url_component_is_dynamic(field))
+}
+
+fn url_component_is_dynamic(value: &str) -> bool {
+    value.contains('$')
+        || value.contains('`')
+        || value.contains("{{")
+        || value.contains("}}")
+        || value.contains("<(")
+        || value.contains(">(")
+}
+
 pub(super) fn classify_host(host: &str) -> Option<(NetworkTargetKind, String)> {
     let clean = host.trim_matches(['[', ']']);
     if let Some(ip) = parse_ip_literal(clean) {
@@ -297,6 +360,13 @@ impl TargetCollector {
     }
 
     pub(super) fn add_url_with_parsed(&mut self, raw: &str, parsed: &str) {
+        if url_port_field_is_dynamic(parsed) {
+            if let Some((host, _)) = url_authority_host_port_field(parsed) {
+                self.add_target(raw);
+                self.add_host(host);
+            }
+            return;
+        }
         if let Some((host, port)) = parse_url_host_port(parsed) {
             self.add_target(raw);
             self.add_host(&host);

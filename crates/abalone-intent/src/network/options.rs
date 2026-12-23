@@ -516,6 +516,9 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
 
 pub(super) fn url_scheme_port(raw: &str) -> Option<u16> {
     let (scheme, _) = super::targets::split_url_scheme(raw)?;
+    if super::targets::url_port_field_is_dynamic(raw) {
+        return None;
+    }
     protocol_default_port(scheme)
 }
 
@@ -1587,8 +1590,23 @@ pub(super) fn walk_curl_short_cluster(arg: &str, on_separator: &mut dyn FnMut())
     }
 }
 
+fn normalize_package_transport_protocol(protocol: &str) -> &str {
+    if protocol.eq_ignore_ascii_case("git+ssh") || protocol.eq_ignore_ascii_case("ssh+git") {
+        "ssh"
+    } else if protocol.eq_ignore_ascii_case("git+https") {
+        "https"
+    } else if protocol.eq_ignore_ascii_case("git+http") {
+        "http"
+    } else if protocol.eq_ignore_ascii_case("git+file") {
+        "file"
+    } else {
+        protocol
+    }
+}
+
 fn protocol_default_port(protocol: &str) -> Option<u16> {
     let protocol = protocol.trim();
+    let protocol = normalize_package_transport_protocol(protocol);
     if protocol.eq_ignore_ascii_case("http") || protocol.eq_ignore_ascii_case("ws") {
         Some(80)
     } else if protocol.eq_ignore_ascii_case("https") || protocol.eq_ignore_ascii_case("wss") {

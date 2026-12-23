@@ -301,11 +301,7 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
     Some((scheme, rest))
 }
 
-/// Sanitize a raw network target for human-readable action descriptions.
-///
-/// Raw targets remain available for policy evaluation, but action strings must
-/// not leak URL userinfo or query/fragment data.
-pub(super) fn sanitize_network_target(raw: &str) -> String {
+fn sanitize_network_target_single(raw: &str) -> String {
     let without_fragment = raw.split('#').next().unwrap_or(raw);
     let without_query = without_fragment
         .split('?')
@@ -331,6 +327,82 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
         }
     }
     without_query.to_string()
+}
+
+/// Find the start of the URL scheme whose colon is at `colon` in `raw`.
+/// Leading punctuation attached to an option or flag (for example `-vihttps`)
+/// is kept as surrounding text by starting at the first ASCII alphabetic byte
+/// of the contiguous scheme-character run.
+fn url_scheme_start(raw: &str, colon: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    if bytes.get(colon) != Some(&b':') {
+        return None;
+    }
+    let mut run_start = colon;
+    while run_start > 0 {
+        let byte = bytes[run_start - 1];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.') {
+            run_start -= 1;
+        } else {
+            break;
+        }
+    }
+    let run = &raw[run_start..colon];
+    let first_alpha = run.bytes().position(|byte| byte.is_ascii_alphabetic())?;
+    Some(run_start + first_alpha)
+}
+
+/// Sanitize a raw network target for human-readable action descriptions.
+///
+/// Raw targets remain available for policy evaluation, but action strings must
+/// not leak URL userinfo or query/fragment data. Every credential-bearing URL
+/// or authority in a multi-URL argument is processed in one linear pass.
+pub(super) fn sanitize_network_target(raw: &str) -> String {
+    if !raw.contains("://") {
+        return sanitize_network_target_single(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut search = 0usize;
+    while let Some(relative) = raw[search..].find("://") {
+        let colon = search + relative;
+        if let Some(start) = url_scheme_start(raw, colon) {
+            if starts.last().copied() != Some(start) {
+                starts.push(start);
+            }
+        }
+        search = colon + 3;
+    }
+    if starts.is_empty() {
+        return sanitize_network_target_single(raw);
+    }
+    let mut output = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (index, &start) in starts.iter().enumerate() {
+        if start < cursor {
+            continue;
+        }
+        let next_start = starts.get(index + 1).copied().unwrap_or(raw.len());
+        let has_next = index + 1 < starts.len();
+        let whitespace_end = raw[start..]
+            .find(char::is_whitespace)
+            .map_or(raw.len(), |offset| start + offset);
+        let original_end = next_start.min(whitespace_end);
+        let mut content_end = original_end;
+        if has_next {
+            while content_end > start && matches!(bytes[content_end - 1], b'/' | b',' | b';') {
+                content_end -= 1;
+            }
+        }
+        output.push_str(&raw[cursor..start]);
+        output.push_str(&sanitize_network_target_single(&raw[start..content_end]));
+        if has_next {
+            output.push_str(&raw[content_end..original_end]);
+        }
+        cursor = original_end;
+    }
+    output.push_str(&raw[cursor..]);
+    output
 }
 
 fn placeholder_end_map(raw: &str) -> Vec<Option<usize>> {

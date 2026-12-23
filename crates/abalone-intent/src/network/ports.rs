@@ -1076,9 +1076,20 @@ fn ssh_uri_port(arg: &str) -> Option<u16> {
         .filter(|port| *port > 0)
 }
 
+#[cfg(test)]
 pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
-    let raw_args = ssh_pre_command_args(raw_args);
-    let value_flags = value_flags_for("ssh");
+    ssh_config_hostnames_for("ssh", raw_args)
+}
+
+/// Extract OpenSSH `HostName` configuration overrides for `ssh` or the
+/// transfer clients that forward `-o` options to it (`scp`/`sftp`).
+pub(super) fn ssh_config_hostnames_for(name: &str, raw_args: &[String]) -> Vec<String> {
+    let raw_args = if name == "ssh" {
+        ssh_pre_command_args(raw_args)
+    } else {
+        raw_args
+    };
+    let value_flags = value_flags_for(name);
     let mut hostnames = Vec::new();
     let mut hostnames_seen = HashSet::new();
     let mut i = 0;
@@ -1108,7 +1119,7 @@ pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
                     i += 2;
                     continue;
                 }
-                i += if short_option_takes_arg("ssh", ch) {
+                i += if short_option_takes_arg(name, ch) {
                     2
                 } else {
                     1
@@ -1133,7 +1144,7 @@ pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
                     }
                     break;
                 }
-                if short_option_takes_arg("ssh", ch) {
+                if short_option_takes_arg(name, ch) {
                     let rest: String = chars.collect();
                     consumes_next = rest.is_empty();
                     break;
@@ -1988,8 +1999,9 @@ pub(super) fn extract_ports(
         if name == "rsync" && super::split_rsync_daemon_remote(arg).is_some() {
             continue;
         }
-        if matches!(name, "git" | "scp" | "rsync" | "sftp")
-            && super::split_scp_remote(arg).is_some()
+        if (name == "git" && super::split_scp_remote(arg).is_some())
+            || (matches!(name, "scp" | "rsync" | "sftp")
+                && super::split_transfer_scp_remote(arg).is_some())
         {
             continue;
         }
