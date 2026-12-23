@@ -1,24 +1,91 @@
 # Known Gaps and Supported Scope
 
-`abalone` is a static safety checker for the first pass targeting **~90% of common command/CLI use-cases**, not exhaustive coverage of every shell feature, tool, option, or dynamic behavior. This is an evolving known-gaps list for that first-pass scope: LLMs can generate alternatives, and gaps are refined incrementally as they are encountered.
+`abalone` is a static safety checker for the first pass targeting **~90% of
+common command/CLI use-cases**, not exhaustive coverage of every shell feature,
+tool, option, or dynamic behavior. This is an evolving known-gaps list for that
+first-pass scope: LLMs can generate alternatives, and gaps are refined
+incrementally as they are encountered.
 
 `abalone` is only one layer of defense in depth and is not sufficient on its own; combine it with firewall rules, sandboxing, least-privilege permissions, secrets isolation, egress controls, and monitoring.
 
-When analysis cannot confidently classify a command, file target, or network target, it emits the policy-visible `Effect::Unknown { reason }` (category `"unknown"`) alongside conservative structured evidence. Cedar execute context exposes `context.has_unknown` and includes `"unknown"` in `context.effects`; `Effect::describe` and `evaluate().all_actions` render `unknown/unsupported analysis: ...`. This is the explicit extension point for allowing or rejecting cases analysis cannot confidently classify, including future CLI/tool changes. Parser and unsupported-syntax errors still fail closed and deny authorization rather than becoming `Unknown`.
+## How uncertainty appears
+
+When analysis cannot confidently classify a command, file target, or network
+target, it emits policy-visible `Effect::Unknown { reason }` (category
+`"unknown"`) alongside conservative structured evidence.
+
+- Cedar execute context exposes `context.has_unknown` and includes `"unknown"`
+  in `context.effects`.
+- `Effect::describe` and `evaluate().all_actions` (the
+  `ScriptEvaluation::all_actions` field) render
+  `unknown/unsupported analysis: ...`.
+- `Effect::Unknown` is the explicit extension point for allowing or rejecting
+  cases analysis cannot confidently classify, including future CLI/tool changes.
+- Parser and unsupported-syntax errors still fail closed and deny authorization
+  rather than becoming `Unknown`.
 
 ## Known gaps
 
-- **Exotic shell grammar and flavor-specific corners:** Deeply nested substitutions, heredocs, and parameter-expansion modifiers; rare ANSI-C/quoting combinations; and flavor-specific syntax edges are not exhaustively modeled. Unsupported dynamic constructs fail parsing and deny authorization; accepted constructs may still have conservative or incomplete semantic evidence.
-- **Exact arbitrary dynamic expression evaluation:** Runtime variable values, expansions, substitutions, and conditional branches are not evaluated exactly. Unresolved file targets use conservative `.`/`./` markers and suffix markers `/.`/`/./`; unresolved network targets use `unknown.invalid`/`unresolved` markers. Dynamic/unresolved file or network target text containing `$`, backticks, `{{`/`}}`, or `<(`/`>(` is conservatively marked, and dynamic positional operands on network-capable commands emit `Effect::Unknown` while preserving structured evidence (for example `curl "$URL"`, dynamic file targets such as `cat "$FILE"`, and `echo > "$OUT"`).
-- **Command-tag classification:** The ~31 primary-purpose tags classify every cataloged command and are exposed to Cedar as `context.tags`, but tags are coarse static declarations rather than exhaustive capability lists. Multi-purpose tools are capped at a small primary tag set (usually one to three), and uncataloged external commands have no tags (they emit `Unknown`). Refine tag assignments incrementally as new tools or policy use cases appear.
-- **Complete third-party CLI option matrices and future tool changes:** Catalog coverage and lowering focus on common commands and options, not every third-party CLI flag or platform-specific behavior. Unknown/unmodeled commands fall back to `ExternalCommand` plus `Effect::Unknown`, and some rare flag combinations may be imprecise or conservatively over-approximated. Current `Unknown` coverage is explicit: external/unmodeled commands, dynamic/unresolved file and network targets, and unresolved curl outputs. Unknown option flags on already-modeled commands are not universally detected yet and can be added incrementally as catalog/option specs grow.
-- **URL, curl template, transform, and display edge cases:** Beyond the documented semantics, uncommon URL/template/transform/display combinations may use conservative markers or fall back to unknown analysis; unsupported forms fail closed conservatively. Unresolved/overflowed curl `--expand-output` becomes `.`; unresolved `--expand-output-dir` marks the segment `output_dir_unresolved` and emits `.` conservative targets for file/remote/list outputs; unresolved auxiliary file targets (for example `--expand-cookie-jar`, dump-header, and write-out/aux long options) emit `.`; dynamic short `-o` paths are covered by dynamic marker detection. Dynamic-scheme proxy credentials are redacted in action display, and dynamic inline `--resolve`/`--connect-to` values retain known fields plus `Unknown`.
-- **Precision-only false positives:** Some accepted inputs may be over-approximated as conservative unknown/evidence even when a particular runtime invocation would be benign. False positives are acceptable when they preserve deny-by-default safety.
-- **Performance budgets:** Parser and analysis work budgets fail closed conservatively when exceeded; extremely large or deeply nested inputs may be denied or retain bounded conservative evidence rather than complete classification.
+- **Exotic shell grammar and flavor-specific corners:** Deeply nested
+  substitutions, heredocs, and parameter-expansion modifiers; rare ANSI-C/quoting
+  combinations; and flavor-specific syntax edges are not exhaustively modeled.
+  Unsupported dynamic constructs fail parsing and deny authorization; accepted
+  constructs may still have conservative or incomplete semantic evidence.
+
+- **Exact arbitrary dynamic expression evaluation:** Runtime variable values,
+  expansions, substitutions, and conditional branches are not evaluated exactly.
+  - Unresolved file targets use conservative `.`/`./` markers and suffix markers `/.`/`/./`.
+  - Unresolved network targets use `unknown.invalid`/`unresolved` markers.
+  - Dynamic/unresolved file or network target text containing `$`, backticks,
+    `{{`/`}}`, or `<(`/`>(` is conservatively marked.
+  - Dynamic positional operands on network-capable commands emit `Effect::Unknown`
+    while preserving structured evidence (for example `curl "$URL"`, dynamic file
+    targets such as `cat "$FILE"`, and `echo > "$OUT"`).
+
+- **Command-tag classification:** The ~31 primary-purpose tags classify every
+  cataloged command and are exposed to Cedar as `context.tags`, but tags are
+  coarse static declarations rather than exhaustive capability lists.
+  Multi-purpose tools are capped at a small primary tag set (usually one to
+  three), and uncataloged external commands have no tags (they emit `Unknown`).
+  Refine tag assignments incrementally as new tools or policy use cases appear.
+
+- **Complete third-party CLI option matrices and future tool changes:** Catalog
+  coverage and lowering focus on common commands and options, not every
+  third-party CLI flag or platform-specific behavior. Unknown/unmodeled commands
+  fall back to `ExternalCommand` plus `Effect::Unknown`, and some rare flag
+  combinations may be imprecise or conservatively over-approximated. Current
+  `Unknown` coverage is explicit: external/unmodeled commands, dynamic/unresolved
+  file and network targets, and unresolved curl outputs. Unknown option flags on
+  already-modeled commands are not universally detected yet and can be added
+  incrementally as catalog/option specs grow.
+
+- **URL, curl template, transform, and display edge cases:** Beyond the
+  documented semantics, uncommon URL/template/transform/display combinations may
+  use conservative markers or fall back to unknown analysis; unsupported forms
+  fail closed conservatively.
+  - Unresolved/overflowed curl `--expand-output` becomes `.`.
+  - Unresolved `--expand-output-dir` marks the segment `output_dir_unresolved`
+    and emits `.` conservative targets for file/remote/list outputs.
+  - Unresolved auxiliary file targets (for example `--expand-cookie-jar`,
+    dump-header, and write-out/aux long options) emit `.`.
+  - Dynamic short `-o` paths are covered by dynamic marker detection.
+  - Dynamic-scheme proxy credentials are redacted in action display, and dynamic
+    inline `--resolve`/`--connect-to` values retain known fields plus `Unknown`.
+
+- **Precision-only false positives:** Some accepted inputs may be
+  over-approximated as conservative unknown/evidence even when a particular
+  runtime invocation would be benign. False positives are acceptable when they
+  preserve deny-by-default safety.
+
+- **Performance budgets:** Parser and analysis work budgets fail closed
+  conservatively when exceeded; extremely large or deeply nested inputs may be
+  denied or retain bounded conservative evidence rather than complete
+  classification.
 
 ## Policy guidance
 
-Policies should deny unknown analysis unless intentionally allowing it. A recommended default:
+Policies should deny unknown analysis unless intentionally allowing it. A
+recommended default:
 
 ```cedar
 forbid(principal, action == Abalone::Action::"execute", resource) when {
@@ -26,10 +93,26 @@ forbid(principal, action == Abalone::Action::"execute", resource) when {
 };
 ```
 
-Policy authors may instead deliberately allow `Unknown` for an accepted tool or workflow, or use `context.effects.contains("unknown")`/`context.has_unknown` in more selective rules. Parser errors still fail closed and deny authorization and are not represented as `Unknown`.
+Policy authors may instead deliberately allow `Unknown` for an accepted tool or
+workflow, or use `context.effects.contains("unknown")`/`context.has_unknown` in
+more selective rules. Parser errors still fail closed and deny authorization and
+are not represented as `Unknown`.
 
 ## Future CLI and tool changes
 
-The `Unknown` fallback is the extension point for future CLI/tool changes, but the current coverage is narrow and precise: external/unmodeled commands, dynamic/unresolved file and network targets, and unresolved curl outputs. Unknown option flags on already-modeled commands are not universally detected yet; they can be added incrementally as catalog/option specs grow rather than promising that every future flag surfaces as `Unknown`. Commands outside the catalog still fall back to `Unknown` with conservative structured evidence and can be rejected by default or explicitly allowed. This avoids pretending complete emulation while leaving room for catalog, parser, and tooling improvements over time.
+The `Unknown` fallback is the extension point for future CLI/tool changes, but
+the current coverage is narrow and precise: external/unmodeled commands,
+dynamic/unresolved file and network targets, and unresolved curl outputs.
+Unknown option flags on already-modeled commands are not universally detected
+yet; they can be added incrementally as catalog/option specs grow rather than
+promising that every future flag surfaces as `Unknown`.
 
-See [Decision 0004](decisions/0004-supported-scope-and-unknown.md), [IR Specification](ir-spec.md), [Permissions & Cedar Policy Specification](permissions-spec.md), and [Security Model](security-model.md).
+Commands outside the catalog still fall back to `Unknown` with conservative
+structured evidence and can be rejected by default or explicitly allowed. This
+avoids pretending complete emulation while leaving room for catalog, parser, and
+tooling improvements over time.
+
+See [Decision 0004](decisions/0004-supported-scope-and-unknown.md),
+[IR Specification](ir-spec.md),
+[Permissions & Cedar Policy Specification](permissions-spec.md), and
+[Security Model](security-model.md).

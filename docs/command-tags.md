@@ -1,8 +1,8 @@
 # Command Tags
 
-`abalone` attaches a bounded set of primary-purpose **command tags** to cataloged
-commands. Tags bundle tools by role so Cedar policies can allow or deny whole
-classes of tools without listing every command name.
+`abalone` attaches a bounded set of primary-purpose **command tags** to
+cataloged commands. Tags bundle tools by role so Cedar policies can allow or
+deny whole classes of tools without listing every command name.
 
 Tags are exposed in four places:
 
@@ -11,11 +11,17 @@ Tags are exposed in four places:
 - `CommandEvaluation.tags` from `Abalone::evaluate`.
 - `context.tags` (Cedar string set) in `Action::"execute"` checks.
 
+Tags describe what kind of tool a command is; they do not replace operational
+evidence. Use `context.intents`, `context.effects`, paths, domains, IP
+addresses, and ports to restrict specific behavior (for example network
+operations even on an untagged tool).
+
 ## Classification rules
 
-- The vocabulary has 31 stable tags (`CommandTag::ALL`). Each cataloged command
-  carries one to three primary-purpose tags; overlapping multi-purpose tools may
-  carry up to three curated tags plus any tags reserved by an outer wrapper.
+- The vocabulary has **31 stable tags** (`CommandTag::ALL`). Each cataloged
+  command carries one to three primary-purpose tags; overlapping multi-purpose
+  tools may carry up to three curated tags plus any tags reserved by an outer
+  wrapper.
 - Curated primary-purpose tags are assigned first. Operational tags derived from
   the command's catalog intents (`file_operations`, `network`, `dns`,
   `process_management`) and `shell_builtins` fill remaining slots.
@@ -25,22 +31,28 @@ Tags are exposed in four places:
   commands with no more specific tag fall back to `utilities`.
 - Every external command with an explicit catalog specification has curated
   primary-purpose tags; this is enforced by catalog tests.
+
+### Wrappers and uncataloged commands
+
 - `CommandIntent::tags()` returns the union of the wrapper chain and
-  `delegated_program` tags (for example `busybox uuencode`, `busybox busybox base64`,
-  `env busybox uuencode`, and `env openssl`), so recognized wrappers cannot bypass
-  a tag denylist for the delegated tool. Unrecognized BusyBox applets are treated as
-  unmodeled external commands (`ExternalCommand` + `Unknown`, no delegated catalog
-  tags), and `busybox --install ...` (including `env busybox --install ...`) preserves its installer
-  flags/destination while recording a write for the destination directory (`.` when omitted); `env busybox --install` and `env busybox <unknown>` retain `delegated_program = busybox`; installer mode makes `WriteFiles` primary and consumes only optional `-s` before the literal destination (including dash-prefixed directories); a delegated applet argument named `--install` is not installer mode.
-  Unresolved `env -S`/ambiguous wrapper forms conservatively lower to `ArbitraryExec`
-  and may not carry delegated tags; deny unknown/arbitrary-exec usage separately.
+  `delegated_program` tags (for example `busybox uuencode`,
+  `busybox busybox base64`, `env busybox uuencode`, and `env openssl`), so
+  recognized wrappers cannot bypass a tag denylist for the delegated tool.
+- Unrecognized BusyBox applets are treated as unmodeled external commands
+  (`ExternalCommand` + `Unknown`, no delegated catalog tags).
+- `busybox --install ...` (including `env busybox --install ...`) preserves its
+  installer flags/destination while recording a write for the destination
+  directory (`.` when omitted):
+  - `env busybox --install` and `env busybox <unknown>` retain
+    `delegated_program = busybox`.
+  - Installer mode makes `WriteFiles` primary and consumes only optional `-s`
+    before the literal destination (including dash-prefixed directories).
+  - A delegated applet argument named `--install` is not installer mode.
+- Unresolved `env -S`/ambiguous wrapper forms conservatively lower to
+  `ArbitraryExec` and may not carry delegated tags; deny
+  unknown/arbitrary-exec usage separately.
 - Commands outside the catalog have no tags and also emit `Effect::Unknown`
   (`context.has_unknown`). Deny unknown analysis separately when needed.
-
-Tags describe what kind of tool a command is; they do not replace operational
-evidence. Use `context.intents`, `context.effects`, paths, domains, IP addresses,
-and ports to restrict specific behavior (for example network operations even on
-an untagged tool).
 
 ## Tag vocabulary
 
@@ -96,5 +108,6 @@ forbid(principal, action == Abalone::Action::"execute", resource) when {
 
 `openssl` carries both `cryptography` and `encoding`, so either check denies it;
 `base64` carries `encoding`; `bash` carries `programming_language_shells`;
-`busybox uuencode` and `env openssl` retain the delegated tool's tags. A separate
-`forbid` on `context.has_unknown` remains recommended for uncataloged tools.
+`busybox uuencode` and `env openssl` retain the delegated tool's tags. A
+separate `forbid` on `context.has_unknown` remains recommended for uncataloged
+tools.
