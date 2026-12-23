@@ -2,9 +2,8 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::dynamic::{
-    first_ambiguous_delimiter_outside_expansions, first_delimiter_outside_expansions,
-    last_delimiter_outside_expansions, split_authority_for_sanitization,
-    split_authority_without_expansions, DynamicExpansionScanner,
+    first_sanitized_delimiter_outside_expansions, last_delimiter_outside_expansions,
+    split_authority_for_redaction, DynamicExpansionScanner,
 };
 use crate::network::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
 
@@ -373,34 +372,20 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
 // bodies keep real `$?` expansion spelling intact while still stripping literal
 // query/fragment suffixes.
 fn sanitize_network_target_body(raw: &str, ambiguous_delimiters: bool) -> String {
-    let fragment_end = if ambiguous_delimiters {
-        first_ambiguous_delimiter_outside_expansions(raw, b"#")
-    } else {
-        first_delimiter_outside_expansions(raw, b"#")
-    }
-    .unwrap_or(raw.len());
+    let fragment_end =
+        first_sanitized_delimiter_outside_expansions(raw, b"#", ambiguous_delimiters)
+            .unwrap_or(raw.len());
     let without_fragment = &raw[..fragment_end];
-    let query_end = if ambiguous_delimiters {
-        first_ambiguous_delimiter_outside_expansions(without_fragment, b"?")
-    } else {
-        first_delimiter_outside_expansions(without_fragment, b"?")
-    }
-    .unwrap_or(without_fragment.len());
+    let query_end =
+        first_sanitized_delimiter_outside_expansions(without_fragment, b"?", ambiguous_delimiters)
+            .unwrap_or(without_fragment.len());
     let without_query = &without_fragment[..query_end];
     if let Some((scheme, rest)) = split_sanitized_url(without_query) {
-        let split = if ambiguous_delimiters {
-            split_authority_for_sanitization(rest)
-        } else {
-            split_authority_without_expansions(rest)
-        };
+        let split = split_authority_for_redaction(rest, ambiguous_delimiters);
         return format!("{scheme}://{}{}", split.host, split.rest);
     }
     if !without_query.starts_with('@') {
-        let split = if ambiguous_delimiters {
-            split_authority_for_sanitization(without_query)
-        } else {
-            split_authority_without_expansions(without_query)
-        };
+        let split = split_authority_for_redaction(without_query, ambiguous_delimiters);
         if split.userinfo.is_some() {
             return split.host.to_string();
         }
@@ -569,7 +554,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
                 buffer.push_str(&raw[last_copy..index]);
                 let scheme = &raw[index..colon];
-                let (authority_end, last_at) = scanner.authority_bounds_from(rest_start, true);
+                let (authority_end, last_at) = scanner.authority_bounds_sanitized(rest_start, true);
                 let host_start = last_at.map_or(rest_start, |at| at + 1);
                 let host = &raw[host_start..authority_end];
                 buffer.push_str(scheme);
@@ -584,9 +569,14 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
         }
         if byte == b'{' && bytes.get(index + 1) == Some(&b'{') {
             if let Some(end) = valid_placeholder_end(raw, &ends, &prefix, index) {
-                index = end;
-                at_boundary = false;
-                continue;
+                if !raw[index..end]
+                    .bytes()
+                    .any(|byte| matches!(byte, b'@' | b'?' | b'#'))
+                {
+                    index = end;
+                    at_boundary = false;
+                    continue;
+                }
             }
         }
         at_boundary = byte == b'/';

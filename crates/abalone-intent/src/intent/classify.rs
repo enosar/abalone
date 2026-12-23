@@ -62,9 +62,11 @@ pub(super) fn classify_intents(
     flags: &[String],
     positional: &[String],
     raw_args: &[String],
+    provenanced_network_args: Option<&[String]>,
     redirects: &[RedirectIntent],
     entry: Option<&CatalogEntry>,
 ) -> Vec<IntentKind> {
+    let encoded_network_args = provenanced_network_args.unwrap_or(raw_args);
     let catalog_intents = entry.map(|e| e.intents).unwrap_or(&[]);
     let default_port = entry.and_then(|e| e.default_port);
 
@@ -265,7 +267,7 @@ pub(super) fn classify_intents(
                             name,
                             flags,
                             &sub_positional,
-                            raw_args,
+                            encoded_network_args,
                             &ops,
                             default_port,
                         );
@@ -279,8 +281,14 @@ pub(super) fn classify_intents(
                     });
                 } else if matches!(action, "update" | "prune") || has_network_ops {
                     let ops = [NetworkOperation::Send, NetworkOperation::Receive];
-                    let analysis =
-                        analyze_network(name, flags, &sub_positional, raw_args, &ops, default_port);
+                    let analysis = analyze_network(
+                        name,
+                        flags,
+                        &sub_positional,
+                        encoded_network_args,
+                        &ops,
+                        default_port,
+                    );
                     intents.extend(network_intents_for_catalog(
                         &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive],
                         &analysis,
@@ -309,8 +317,14 @@ pub(super) fn classify_intents(
                 }
                 if matches!(action, "add" | "update" | "sync" | "foreach") {
                     let ops = [NetworkOperation::Send, NetworkOperation::Receive];
-                    let analysis =
-                        analyze_network(name, flags, &sub_positional, raw_args, &ops, default_port);
+                    let analysis = analyze_network(
+                        name,
+                        flags,
+                        &sub_positional,
+                        encoded_network_args,
+                        &ops,
+                        default_port,
+                    );
                     intents.extend(network_intents_for_catalog(
                         &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive],
                         &analysis,
@@ -323,8 +337,14 @@ pub(super) fn classify_intents(
             }
             "clone" | "fetch" | "pull" | "push" | "ls-remote" => {
                 let ops = [NetworkOperation::Send, NetworkOperation::Receive];
-                let analysis =
-                    analyze_network(name, flags, &sub_positional, raw_args, &ops, default_port);
+                let analysis = analyze_network(
+                    name,
+                    flags,
+                    &sub_positional,
+                    encoded_network_args,
+                    &ops,
+                    default_port,
+                );
                 intents.extend(network_intents_for_catalog(
                     &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive],
                     &analysis,
@@ -349,8 +369,14 @@ pub(super) fn classify_intents(
             _ => {
                 if sub_positional.iter().any(|arg| looks_remote_target(arg)) {
                     let ops = [NetworkOperation::Send, NetworkOperation::Receive];
-                    let analysis =
-                        analyze_network(name, flags, &sub_positional, raw_args, &ops, default_port);
+                    let analysis = analyze_network(
+                        name,
+                        flags,
+                        &sub_positional,
+                        encoded_network_args,
+                        &ops,
+                        default_port,
+                    );
                     intents.extend(network_intents_for_catalog(
                         &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive],
                         &analysis,
@@ -459,7 +485,7 @@ pub(super) fn classify_intents(
     let network_raw_args = openssl_s_client_endpoint_args
         .as_deref()
         .or(sensitive_network_args.as_deref())
-        .unwrap_or(raw_args);
+        .unwrap_or(encoded_network_args);
     let mut analysis = analyze_network(
         name,
         flags,

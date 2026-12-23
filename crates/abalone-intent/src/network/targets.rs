@@ -6,7 +6,8 @@ use std::str::FromStr;
 use super::options::url_scheme_port;
 use super::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
 use crate::dynamic::{
-    authority_end_without_expansions, split_authority_without_expansions, DynamicExpansionScanner,
+    authority_end_without_expansions, first_delimiter_outside_expansions,
+    split_authority_without_expansions, strip_internal_markers, DynamicExpansionScanner,
 };
 use crate::vocab::NetworkTargetKind;
 
@@ -79,6 +80,8 @@ fn is_valid_ipv6_zone(zone: &str) -> bool {
 }
 
 pub(super) fn parse_ip_literal(raw: &str) -> Option<String> {
+    let raw = strip_internal_markers(raw);
+    let raw = raw.as_ref();
     // Validate the complete host: surrounding whitespace is malformed rather
     // than an address to silently normalize.
     if raw.is_empty() || raw.trim() != raw {
@@ -108,6 +111,8 @@ pub(super) fn parse_ip_literal(raw: &str) -> Option<String> {
 }
 
 pub(super) fn is_domain_name(raw: &str) -> bool {
+    let raw = strip_internal_markers(raw);
+    let raw = raw.as_ref();
     // Validate the complete host before removing at most one trailing DNS root
     // separator; `example.com..` is malformed, while `example.com.` is a valid
     // rooted domain normalized without the root dot.
@@ -170,6 +175,7 @@ fn last_colon_outside_expansions(raw: &str) -> Option<usize> {
 }
 
 pub(super) fn parse_host_port(raw: &str) -> (String, Option<u16>) {
+    let raw = strip_internal_markers(raw);
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
         if let Some(close) = closing_bracket_outside_expansions(trimmed, 1) {
@@ -202,6 +208,8 @@ pub(super) fn parse_host_port(raw: &str) -> (String, Option<u16>) {
 }
 
 fn host_port_field_malformed(field: &str) -> bool {
+    let field = strip_internal_markers(field);
+    let field = field.as_ref();
     if field.is_empty() || host_has_dynamic_text(field) {
         return false;
     }
@@ -216,6 +224,7 @@ fn host_port_field_malformed(field: &str) -> bool {
 // is not a valid u16. Empty explicit ports are permitted (curl uses the scheme
 // default), and dynamic port text stays uncertain rather than malformed.
 pub(super) fn host_port_malformed(raw: &str) -> bool {
+    let raw = strip_internal_markers(raw);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
@@ -295,6 +304,8 @@ pub(super) fn endpoint_malformed_port(value: &str) -> bool {
 // hosts that fail literal validation never fall back to their first label as a
 // hostname prefix.
 pub(super) fn parse_user_host(raw: &str) -> (String, Option<u16>) {
+    let raw = strip_internal_markers(raw);
+    let raw = raw.as_ref();
     if raw.is_empty() || raw.trim() != raw {
         return (raw.to_string(), None);
     }
@@ -385,10 +396,33 @@ fn is_structurally_unbracketed_ipv6(host: &str) -> bool {
     double_colon || colon_count >= 7
 }
 
+// Return the first byte index at or after `start` that is not inside a
+// complete dynamic expansion and matches a path/whitespace boundary.
+fn transfer_boundary_outside_expansions(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(text);
+    let mut index = start;
+    while index < bytes.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
+            continue;
+        }
+        let byte = bytes[index];
+        if matches!(byte, b'/' | b'\\' | b'?' | b'#')
+            || byte.is_ascii_whitespace()
+            || byte.is_ascii_control()
+        {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
 fn finish_transfer_host(rest: &str, colon: usize) -> Option<(&str, bool)> {
     let host = &rest[..colon];
     if host.is_empty()
-        || host.contains(['/', '\\', '?', '#'])
+        || first_delimiter_outside_expansions(host, b"/\\?#").is_some()
         || host.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return None;
@@ -413,24 +447,30 @@ fn split_rsync_daemon_host(rest: &str) -> Option<(&str, bool)> {
     // The daemon separator precedes the module/path boundary. Components after
     // the first path delimiter belong to the module/path and cannot be part of
     // the host, so stop separator discovery there.
-    let path_end = bytes
-        .iter()
-        .position(|&byte| {
-            matches!(byte, b'/' | b'\\' | b'?' | b'#')
-                || byte.is_ascii_whitespace()
-                || byte.is_ascii_control()
-        })
-        .unwrap_or(bytes.len());
+    let path_end = transfer_boundary_outside_expansions(rest, 0).unwrap_or(bytes.len());
     let region = &rest[..path_end];
-    let first_colon = region.as_bytes().iter().position(|&byte| byte == b':');
-    let mut search_end = region.len();
-    while search_end > 0 {
-        let separator = rest[..search_end].rfind("::")?;
+    let region_bytes = region.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(region);
+    let mut separators = Vec::new();
+    let mut first_colon = None;
+    let mut index = 0usize;
+    while index < region_bytes.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
+            continue;
+        }
+        if region_bytes[index] == b':' {
+            first_colon.get_or_insert(index);
+            if region_bytes.get(index + 1) == Some(&b':') {
+                separators.push(index);
+            }
+        }
+        index += 1;
+    }
+    for separator in separators.into_iter().rev() {
         let prefix = &rest[..separator];
         let suffix = &rest[separator + 2..];
         if !suffix.is_empty() && !suffix.starts_with(':') {
-            // Whether any colon precedes this separator is answered from the
-            // first-colon offset instead of rescanning a growing prefix.
             let prefix_has_colon = first_colon.is_some_and(|colon| colon < separator);
             let valid_host = if prefix_has_colon {
                 prefix.len() <= MAX_UNBRACKETED_IPV6_HOST_BYTES
@@ -444,10 +484,6 @@ fn split_rsync_daemon_host(rest: &str) -> Option<(&str, bool)> {
                 }
             }
         }
-        if separator == 0 {
-            break;
-        }
-        search_end = separator;
     }
     None
 }
@@ -469,9 +505,9 @@ pub(super) fn split_transfer_host(raw: &str, rsync_daemon: bool) -> Option<(&str
         return None;
     }
     let mut host_start = 0usize;
-    if let Some(at) = raw.find('@') {
+    if let Some(at) = first_delimiter_outside_expansions(raw, b"@") {
         let before = &raw[..at];
-        if !before.is_empty() && !before.contains([':', '/', '\\', '?', '#']) {
+        if !before.is_empty() && first_delimiter_outside_expansions(before, b":/\\?#").is_none() {
             host_start = at + 1;
         }
     }
@@ -488,11 +524,11 @@ pub(super) fn split_transfer_host(raw: &str, rsync_daemon: bool) -> Option<(&str
         return None;
     }
     if rest.starts_with('[') {
-        let Some(close) = rest.find(']') else {
-            let colon = rest.find(':')?;
+        let Some(close) = closing_bracket_outside_expansions(rest, 1) else {
+            let colon = first_delimiter_outside_expansions(rest, b":")?;
             let host = &rest[..colon];
             if host.is_empty()
-                || host.contains(['/', '\\', '?', '#'])
+                || first_delimiter_outside_expansions(host, b"/\\?#").is_some()
                 || host.chars().any(|c| c.is_whitespace() || c.is_control())
             {
                 return None;
@@ -500,7 +536,7 @@ pub(super) fn split_transfer_host(raw: &str, rsync_daemon: bool) -> Option<(&str
             return Some((host, false));
         };
         let after = &rest[close + 1..];
-        let colon = after.find(':')?;
+        let colon = first_delimiter_outside_expansions(after, b":")?;
         let host = &rest[..close + 1 + colon];
         if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return None;
@@ -508,17 +544,11 @@ pub(super) fn split_transfer_host(raw: &str, rsync_daemon: bool) -> Option<(&str
         let daemon = after[colon + 1..].starts_with(':');
         return Some((host, daemon));
     }
-    let first_colon = rest.find(':')?;
+    let first_colon = first_delimiter_outside_expansions(rest, b":")?;
     if !is_initial_ipv6_hextet(&rest[..first_colon]) {
         return finish_transfer_host(rest, first_colon);
     }
-    let candidate_end = rest
-        .char_indices()
-        .find_map(|(index, ch)| {
-            (matches!(ch, '/' | '\\' | '?' | '#') || ch.is_whitespace() || ch.is_control())
-                .then_some(index)
-        })
-        .unwrap_or(rest.len());
+    let candidate_end = transfer_boundary_outside_expansions(rest, 0).unwrap_or(rest.len());
     let candidate = &rest[..candidate_end];
     if let Some(host_candidate) = candidate.strip_suffix(':') {
         if !host_candidate.is_empty() && parse_ip_literal(host_candidate).is_some() {
@@ -622,6 +652,8 @@ pub(super) fn parse_url_host_port(raw: &str) -> Option<(String, Option<u16>)> {
 }
 
 pub(crate) fn classify_host(host: &str) -> Option<(NetworkTargetKind, String)> {
+    let host = strip_internal_markers(host);
+    let host = host.as_ref();
     let clean = if let Some(rest) = host.strip_prefix('[') {
         let inner = rest
             .strip_suffix(']')

@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::hash::Hash;
 
-use crate::dynamic::{authority_end_without_expansions, first_delimiter_outside_expansions};
+use crate::dynamic::{
+    authority_end_without_expansions, decode_internal_markers, first_delimiter_outside_expansions,
+    DynamicExpansionScanner,
+};
 use crate::vocab::NetworkOperation;
 
 /// Reserved unresolved-network target/domain markers shared by network target
@@ -79,7 +82,14 @@ pub(crate) fn split_scp_remote(raw: &str) -> Option<(&str, &str)> {
     }
     let mut bracket_depth = 0usize;
     let mut separator = None;
-    for (index, ch) in raw.char_indices() {
+    let mut scanner = DynamicExpansionScanner::new(raw);
+    let mut index = 0usize;
+    while index < raw.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
+            continue;
+        }
+        let ch = raw[index..].chars().next().expect("valid utf-8 boundaries");
         match ch {
             '[' => bracket_depth += 1,
             ']' => bracket_depth = bracket_depth.saturating_sub(1),
@@ -89,19 +99,23 @@ pub(crate) fn split_scp_remote(raw: &str) -> Option<(&str, &str)> {
             }
             _ => {}
         }
+        index += ch.len_utf8();
     }
     let separator = separator?;
     let host_part = &raw[..separator];
     let path = &raw[separator + 1..];
     if host_part.is_empty()
+        || first_delimiter_outside_expansions(host_part, b"/\\?#").is_some()
         || host_part
             .chars()
-            .any(|ch| matches!(ch, '/' | '\\' | '?' | '#') || ch.is_whitespace() || ch.is_control())
+            .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return None;
     }
-    let host = match host_part.split_once('@') {
-        Some((user, host)) => {
+    let host = match first_delimiter_outside_expansions(host_part, b"@") {
+        Some(at) => {
+            let user = &host_part[..at];
+            let host = &host_part[at + 1..];
             if user.is_empty() || host.is_empty() {
                 return None;
             }
@@ -911,11 +925,13 @@ fn is_dynamic_target_text(value: &str) -> bool {
         || value.contains(">(")
 }
 
-// Collect one DNS query operand (positional or from a query option) with
-// identical classification, raw rejected/dynamic evidence, and unresolved
-// fallback.
-fn collect_dns_operand(collector: &mut TargetCollector, arg: &str) {
-    if arg.starts_with('+') || is_dns_record_type(arg) || is_getent_database(arg) {
+// Collect one DNS query operand with identical classification/raw evidence.
+// Positional record-type and getent-database shorthand filtering applies only
+// to positional operands: explicit query options (`dig -q ns`, `--query=hosts`)
+// always name the queried host even when the name collides with a type/database
+// keyword.
+fn collect_dns_operand(collector: &mut TargetCollector, arg: &str, positional: bool) {
+    if positional && (arg.starts_with('+') || is_dns_record_type(arg) || is_getent_database(arg)) {
         return;
     }
     if let Some(server) = arg.strip_prefix('@') {
@@ -1183,7 +1199,7 @@ pub(crate) fn analyze_network(
     };
     for (value, proto_default) in destination_values {
         if is_dns {
-            collect_dns_operand(&mut collector, &value);
+            collect_dns_operand(&mut collector, &value, false);
             continue;
         }
         let scheme_less_host = if name == "curl" {
@@ -1267,9 +1283,10 @@ pub(crate) fn analyze_network(
                 continue;
             }
             if name == "git" {
-                let slash_before_colon = arg
-                    .split_once(':')
-                    .is_some_and(|(before, _)| before.contains('/'));
+                let slash_before_colon =
+                    first_delimiter_outside_expansions(arg, b":").is_some_and(|colon| {
+                        first_delimiter_outside_expansions(&arg[..colon], b"/").is_some()
+                    });
                 if split_scp_remote(arg).is_some() || slash_before_colon {
                     continue;
                 }
@@ -1341,7 +1358,7 @@ pub(crate) fn analyze_network(
 
     if is_dns {
         for (arg, _) in &candidate_entries {
-            collect_dns_operand(&mut collector, arg);
+            collect_dns_operand(&mut collector, arg, true);
         }
     } else {
         if HOST_FIRST_TOOLS.contains(&name) {
@@ -1478,11 +1495,17 @@ pub(crate) fn analyze_network(
     }
 
     let ports = collector.ports;
+    let decode = |values: Vec<String>| -> Vec<String> {
+        values
+            .into_iter()
+            .map(|value| decode_internal_markers(&value))
+            .collect()
+    };
     NetworkAnalysis {
-        targets: collector.targets,
-        domains: collector.domains,
-        ip_addresses: collector.ip_addresses,
-        raw_operands: collector.raw_operands,
+        targets: decode(collector.targets),
+        domains: decode(collector.domains),
+        ip_addresses: decode(collector.ip_addresses),
+        raw_operands: decode(collector.raw_operands),
         ports,
         bind_ports,
         operations,

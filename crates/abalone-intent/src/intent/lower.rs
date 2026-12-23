@@ -2039,6 +2039,12 @@ impl LowerCtx {
         let mut flags = cmd.extract_flags();
         let mut positional_args = extract_positional_args(&cmd.args);
         let mut raw_args: Vec<String> = cmd.args.iter().map(IrWord::display_text).collect();
+        let mut network_raw_args: Option<Vec<String>> = Some(
+            cmd.args
+                .iter()
+                .map(super::support::render_network_word)
+                .collect(),
+        );
         let mut env_keys: Vec<String> = cmd.env_assignments.iter().map(|e| e.key.clone()).collect();
         let mut env_keys_seen: HashSet<String> = env_keys.iter().cloned().collect();
         let mut wrapper_env_assignments = false;
@@ -2065,6 +2071,7 @@ impl LowerCtx {
                 flags = resolved.flags;
                 positional_args = resolved.positional;
                 raw_args = resolved.raw_args;
+                network_raw_args = None;
                 if !resolved.env_keys.is_empty() {
                     wrapper_env_assignments = true;
                 }
@@ -2259,6 +2266,7 @@ impl LowerCtx {
                     &flags,
                     &positional_args,
                     &raw_args,
+                    network_raw_args.as_deref(),
                     &redirects,
                     class_entry,
                 )

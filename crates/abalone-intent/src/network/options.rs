@@ -413,8 +413,12 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--history-print",
             "-s",
             "--style",
+            "--pretty",
             "--raw",
+            "--boundary",
             "--format-options",
+            "--response-charset",
+            "--response-mime",
             "--timeout",
             "--proxy",
             "--verify",
@@ -429,6 +433,11 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--max-redirects",
             "--session",
             "--session-read-only",
+            "--resolve",
+            "--interface",
+            "--unix-socket",
+            "--http-version",
+            "--generate",
         ],
         "ssh" | "mosh" => &[
             "-p", "-i", "-l", "-o", "-F", "-L", "-R", "-D", "-J", "-b", "-c", "-e", "-m", "-E",
@@ -1885,6 +1894,23 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
     out
 }
 
+// BIND nslookup parses its options as one `-` token with an attached
+// `name=value` spelling (case-insensitive prefix), unlike dig's `-q name`
+// query-name option. These switches select the record type, never the queried
+// host, so they must not fall through to attached `-q` query-name extraction.
+fn is_nslookup_query_type_option(arg: &str) -> bool {
+    let Some(body) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if body.starts_with('-') || !body.contains('=') {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    ["querytype=", "query=", "type=", "qu=", "ty=", "q="]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
 pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<String> {
     let value_flags = if name == "docker" {
         docker_value_flags(raw_args)
@@ -1911,6 +1937,10 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
         };
         if arg == "--" {
             break;
+        }
+        if name == "nslookup" && is_nslookup_query_type_option(arg) {
+            i += 1;
+            continue;
         }
         if name == "curl" && observe_curl_variables(&mut variables, raw_args, &mut i, raw_arg) {
             continue;

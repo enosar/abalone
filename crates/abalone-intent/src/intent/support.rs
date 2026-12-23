@@ -106,6 +106,80 @@ pub(super) fn display_text_len(word: &IrWord) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
+/// Render `word` for network analysis while preserving lexical provenance for
+/// literal (quoted or escaped) expansion-looking text. Real variable,
+/// arithmetic, command, and process substitutions keep their rendered dynamic
+/// spelling; literal spans containing URL-sensitive delimiters are marked so
+/// parsers treat their internal `@`, `?`, `#`, `:`, and `/` bytes as literal
+/// text rather than skipping them as expansions.
+pub(super) fn render_network_word(word: &IrWord) -> String {
+    struct Renderer {
+        out: String,
+        pending_literal: String,
+    }
+
+    impl Renderer {
+        fn flush_literal(&mut self) {
+            if !self.pending_literal.is_empty() {
+                crate::dynamic::append_internal_literal_text(&mut self.out, &self.pending_literal);
+                self.pending_literal.clear();
+            }
+        }
+
+        fn push_part(&mut self, part: &IrWordPart) {
+            match part {
+                IrWordPart::Literal(text)
+                | IrWordPart::SingleQuoted(text)
+                | IrWordPart::AnsiCQuoted(text) => self.pending_literal.push_str(text),
+                IrWordPart::DoubleQuoted(parts) => {
+                    for inner in parts {
+                        self.push_part(inner);
+                    }
+                }
+                IrWordPart::Variable(variable) => {
+                    self.flush_literal();
+                    if let Some(suffix) = &variable.suffix {
+                        crate::dynamic::push_internal_escaped(&mut self.out, "${");
+                        crate::dynamic::push_internal_escaped(&mut self.out, &variable.name);
+                        crate::dynamic::push_internal_escaped(&mut self.out, suffix);
+                        crate::dynamic::push_internal_escaped(&mut self.out, "}");
+                    } else {
+                        crate::dynamic::push_internal_escaped(&mut self.out, "$");
+                        crate::dynamic::push_internal_escaped(&mut self.out, &variable.name);
+                    }
+                }
+                IrWordPart::Arithmetic(expr) => {
+                    self.flush_literal();
+                    crate::dynamic::push_internal_escaped(&mut self.out, "$((");
+                    crate::dynamic::push_internal_escaped(&mut self.out, expr);
+                    crate::dynamic::push_internal_escaped(&mut self.out, "))");
+                }
+                IrWordPart::CommandSub(_) => {
+                    self.flush_literal();
+                    crate::dynamic::push_internal_escaped(&mut self.out, "$(...)");
+                }
+                IrWordPart::ProcessSub { is_output, .. } => {
+                    self.flush_literal();
+                    crate::dynamic::push_internal_escaped(
+                        &mut self.out,
+                        if *is_output { ">(...)" } else { "<(...)" },
+                    );
+                }
+            }
+        }
+    }
+
+    let mut renderer = Renderer {
+        out: String::new(),
+        pending_literal: String::new(),
+    };
+    for part in &word.parts {
+        renderer.push_part(part);
+    }
+    renderer.flush_literal();
+    renderer.out
+}
+
 // Render `word` like `IrWord::display_text` while retaining at most
 // `max_bytes` (UTF-8 boundary safe). Returns `(text, truncated)` so callers
 // can bound redirect evidence without allocating an oversized target.
