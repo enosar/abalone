@@ -126,25 +126,6 @@ pub(super) fn split_rsync_daemon_remote(raw: &str) -> Option<(&str, &str)> {
     Some((host, module))
 }
 
-/// Whether rsync arguments include an explicit daemon/module port option.
-/// Option parsing stops at `--`, matching port extraction and OpenSSH/rsync
-/// option boundaries.
-pub(super) fn rsync_explicit_port(raw_args: &[String]) -> bool {
-    for arg in raw_args {
-        if arg == "--" {
-            break;
-        }
-        if matches!(arg.as_str(), "--port" | "--dport" | "--sport")
-            || arg.starts_with("--port=")
-            || arg.starts_with("--dport=")
-            || arg.starts_with("--sport=")
-        {
-            return true;
-        }
-    }
-    false
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GitOptionArity {
     Flag,
@@ -1031,6 +1012,130 @@ pub(crate) fn normalize_curl_url(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
+struct TransferPortTracker {
+    option: TransferTransportPortState,
+    option_used: bool,
+    remote_seen: bool,
+    unresolved: bool,
+}
+
+impl TransferPortTracker {
+    fn new(option: TransferTransportPortState) -> Self {
+        Self {
+            option,
+            option_used: false,
+            remote_seen: false,
+            unresolved: false,
+        }
+    }
+
+    fn resolve_endpoint(
+        &mut self,
+        collector: &mut TargetCollector,
+        uri_port: Option<TransferTransportPortState>,
+        default_port: Option<u16>,
+    ) {
+        self.remote_seen = true;
+        match uri_port {
+            Some(TransferTransportPortState::Port(port)) => collector.add_port(port),
+            Some(TransferTransportPortState::Unresolved) => self.unresolved = true,
+            Some(TransferTransportPortState::Unset) | None => {
+                self.option_used = true;
+                match self.option {
+                    TransferTransportPortState::Port(port) => collector.add_port(port),
+                    TransferTransportPortState::Unresolved => self.unresolved = true,
+                    TransferTransportPortState::Unset => {
+                        if let Some(port) = default_port {
+                            collector.add_port(port);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, collector: &mut TargetCollector) {
+        if !self.remote_seen {
+            self.option_used = true;
+        }
+        if self.option_used {
+            match self.option {
+                TransferTransportPortState::Port(port) => collector.add_port(port),
+                TransferTransportPortState::Unresolved => self.unresolved = true,
+                TransferTransportPortState::Unset => {}
+            }
+        }
+    }
+}
+
+fn transfer_uri_port_field(raw: &str) -> Option<&str> {
+    let (_, rest) = split_url_scheme(raw)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_part = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if let Some(rest) = host_part.strip_prefix('[') {
+        let (_, after) = rest.split_once(']')?;
+        return after.strip_prefix(':');
+    }
+    let (host, port) = host_part.rsplit_once(':')?;
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    Some(port)
+}
+
+fn transfer_uri_dynamic_host(raw: &str) -> Option<String> {
+    let (_, rest) = split_url_scheme(raw)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_part = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if let Some(rest) = host_part.strip_prefix('[') {
+        let (host, _) = rest.split_once(']')?;
+        return Some(host.to_string());
+    }
+    let (host, _) = host_part.split_once(':')?;
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Parse a transfer URI into its host and explicit port evidence. A portless
+/// URI returns `Unset` so the transport option or scheme default can apply;
+/// an explicit URI port overrides the transport option.
+fn transfer_uri_endpoint(raw: &str) -> Option<(String, TransferTransportPortState)> {
+    let (host, explicit_port) = parse_url_host_port(raw)?;
+    let state = if let Some(port) = explicit_port {
+        TransferTransportPortState::Port(port)
+    } else {
+        match transfer_uri_port_field(raw) {
+            Some(field) if !field.is_empty() => {
+                if let Ok(port) = field.parse::<u16>() {
+                    TransferTransportPortState::Port(port)
+                } else if is_dynamic_target_text(field) {
+                    TransferTransportPortState::Unresolved
+                } else {
+                    TransferTransportPortState::Unset
+                }
+            }
+            _ => TransferTransportPortState::Unset,
+        }
+    };
+    let host = if matches!(state, TransferTransportPortState::Unresolved) {
+        transfer_uri_dynamic_host(raw).unwrap_or(host)
+    } else {
+        host
+    };
+    Some((host, state))
+}
+
 pub(crate) fn analyze_network(
     name: &str,
     flags: &[String],
@@ -1089,7 +1194,7 @@ pub(crate) fn analyze_network(
             );
         }
     }
-    let (mut ports, transfer_port_unresolved) =
+    let (mut ports, transfer_option_port) =
         extract_ports(flags, positional, effective_raw_args, name, listen);
     let mut bind_ports = Vec::new();
     let mut bind_ports_seen: HashSet<u16> = HashSet::new();
@@ -1098,7 +1203,8 @@ pub(crate) fn analyze_network(
     let mut ssh_jumps = Vec::new();
     let mut ssh_port_unresolved = false;
     let mut ssh_forward_unresolved = false;
-    let rsync_has_explicit_port = name == "rsync" && rsync_explicit_port(effective_raw_args);
+    let transfer_tool = matches!(name, "scp" | "sftp" | "rsync");
+    let mut transfer_tracker = TransferPortTracker::new(transfer_option_port);
 
     if name == "socat" {
         bind_ports = socat_listen_ports(positional);
@@ -1327,9 +1433,11 @@ pub(crate) fn analyze_network(
                 if let Some((host, _module)) = split_rsync_daemon_remote(arg) {
                     collector.add_target(arg);
                     collector.add_host(host);
-                    if !rsync_has_explicit_port {
-                        collector.add_port(RSYNC_DAEMON_PORT);
-                    }
+                    transfer_tracker.resolve_endpoint(
+                        &mut collector,
+                        None,
+                        Some(RSYNC_DAEMON_PORT),
+                    );
                     continue;
                 }
             }
@@ -1337,6 +1445,7 @@ pub(crate) fn analyze_network(
                 if let Some((host, _path)) = split_scp_remote(arg) {
                     collector.add_target(arg);
                     collector.add_host(host);
+                    transfer_tracker.resolve_endpoint(&mut collector, None, default_port);
                     continue;
                 }
             }
@@ -1351,6 +1460,16 @@ pub(crate) fn analyze_network(
                     if let Some((host, _)) = parse_url_host_port(arg) {
                         collector.add_target(arg);
                         collector.add_host(&host);
+                    }
+                } else if transfer_tool {
+                    if let Some((host, port_state)) = transfer_uri_endpoint(arg) {
+                        collector.add_target(arg);
+                        collector.add_host(&host);
+                        transfer_tracker.resolve_endpoint(
+                            &mut collector,
+                            Some(port_state),
+                            url_scheme_port(arg).or(default_port),
+                        );
                     }
                 } else {
                     collector.add_url(arg);
@@ -1384,6 +1503,11 @@ pub(crate) fn analyze_network(
             collector.add_host_port(arg);
         }
     }
+
+    if transfer_tool {
+        transfer_tracker.finish(&mut collector);
+    }
+    let transfer_port_unresolved = transfer_tool && transfer_tracker.unresolved;
 
     if let Some(operands) = &git_operands {
         for arg in operands {

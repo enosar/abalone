@@ -765,15 +765,24 @@ pub(super) fn classify_intents(
     };
     let mut intents = apply_redirect_intents(intents, redirects);
     if let Some(parsed) = options.install {
-        if parsed.stripping {
-            for program in parsed.strip_programs.iter().rev() {
+        if parsed.stripping && !parsed.strip_programs.is_empty() {
+            let mut runner_seen: HashSet<String> = intents
+                .iter()
+                .filter_map(|intent| match intent {
+                    IntentKind::ArbitraryExec { runner } => Some(runner.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut strip_intents =
+                Vec::with_capacity(parsed.strip_programs.len().saturating_add(intents.len()));
+            for program in &parsed.strip_programs {
                 let runner = format!("install --strip-program {program}");
-                if !intents.iter().any(
-                    |intent| matches!(intent, IntentKind::ArbitraryExec { runner: existing } if existing == &runner),
-                ) {
-                    intents.insert(0, IntentKind::ArbitraryExec { runner });
+                if runner_seen.insert(runner.clone()) {
+                    strip_intents.push(IntentKind::ArbitraryExec { runner });
                 }
             }
+            strip_intents.extend(intents);
+            intents = strip_intents;
         }
     }
     if let Some(runner) = execution_runner {
@@ -2416,11 +2425,54 @@ fn cargo_config_key_is_sensitive(key: &str) -> bool {
         || lower.ends_with("-auth")
 }
 
+fn cargo_toml_escape(value: &str, start: usize) -> Option<(char, usize)> {
+    let bytes = value.as_bytes();
+    if bytes.get(start) != Some(&b'\\') {
+        return None;
+    }
+    let marker = *bytes.get(start + 1)?;
+    let simple = match marker {
+        b'b' => Some('\u{0008}'),
+        b't' => Some('\t'),
+        b'n' => Some('\n'),
+        b'f' => Some('\u{000c}'),
+        b'r' => Some('\r'),
+        b'"' => Some('"'),
+        b'\\' => Some('\\'),
+        b'/' => Some('/'),
+        _ => None,
+    };
+    if let Some(ch) = simple {
+        return Some((ch, start + 2));
+    }
+    let digits = match marker {
+        b'u' => 4usize,
+        b'U' => 8usize,
+        b'x' => 2usize,
+        _ => return None,
+    };
+    let begin = start + 2;
+    let end = begin.checked_add(digits)?;
+    let slice = value.get(begin..end)?;
+    let mut code = 0u32;
+    for byte in slice.bytes() {
+        let digit = match byte {
+            b'0'..=b'9' => u32::from(byte - b'0'),
+            b'a'..=b'f' => u32::from(byte - b'a') + 10,
+            b'A'..=b'F' => u32::from(byte - b'A') + 10,
+            _ => return None,
+        };
+        code = code.checked_mul(16)?.checked_add(digit)?;
+    }
+    Some((char::from_u32(code)?, end))
+}
+
 fn cargo_config_value_has_credentials(value: &str) -> bool {
     // Scan URL userinfo (`scheme://user[:pass]@host`) anywhere in the value,
-    // including inside quoted TOML strings. RFC 3986 userinfo may contain
-    // sub-delimiters such as `,`, `;`, `:`, `=` and apostrophes, so only
-    // authority delimiters or the active outer quote terminate the scan.
+    // including inside quoted TOML strings and across TOML escape sequences.
+    // RFC 3986 userinfo may contain sub-delimiters such as `,`, `;`, `:`, `=`
+    // and apostrophes, so only authority delimiters, unescaped outer quotes,
+    // or decoded URL delimiters terminate the authority scan.
     let active_quote = value
         .trim_start()
         .chars()
@@ -2429,27 +2481,44 @@ fn cargo_config_value_has_credentials(value: &str) -> bool {
     let mut rest = value;
     while let Some(index) = rest.find("://") {
         let after = &rest[index + 3..];
-        let end = after
-            .find(|ch: char| {
-                Some(ch) == active_quote
-                    || matches!(
-                        ch,
-                        '/' | '?'
-                            | '#'
-                            | '"'
-                            | ' '
-                            | '\t'
-                            | '\r'
-                            | '\n'
-                            | '{'
-                            | '}'
-                            | ']'
-                            | '`'
-                            | '\\'
-                    )
-            })
-            .unwrap_or(after.len());
-        let authority = &after[..end];
+        let mut authority = String::new();
+        let mut position = 0usize;
+        let mut malformed_escape = false;
+        while position < after.len() {
+            let ch = after[position..].chars().next().unwrap();
+            if ch == '\\' {
+                match cargo_toml_escape(after, position) {
+                    Some((decoded, next)) => {
+                        if matches!(
+                            decoded,
+                            '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '{' | '}' | ']' | '`'
+                        ) {
+                            break;
+                        }
+                        authority.push(decoded);
+                        position = next;
+                    }
+                    None => {
+                        malformed_escape = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if Some(ch) == active_quote
+                || matches!(
+                    ch,
+                    '/' | '?' | '#' | '"' | '\'' | ' ' | '\t' | '\r' | '\n' | '{' | '}' | ']' | '`'
+                )
+            {
+                break;
+            }
+            authority.push(ch);
+            position += ch.len_utf8();
+        }
+        if malformed_escape {
+            return true;
+        }
         if let Some((userinfo, _host)) = authority.rsplit_once('@') {
             if !userinfo.is_empty() {
                 return true;
@@ -2458,24 +2527,50 @@ fn cargo_config_value_has_credentials(value: &str) -> bool {
         rest = after;
     }
     // Also catch credential-bearing query parameters or inline assignments
-    // such as `?token=...`, `password=...`, or `secret=...` in a value.
-    for segment in value.split(|ch: char| {
-        matches!(
+    // such as `?token=...`, `password=...`, or `secret=...` in a value, with
+    // escaped delimiters treated as value content rather than separators.
+    let mut segment = String::new();
+    let mut position = 0usize;
+    let mut malformed_escape = false;
+    while position < value.len() {
+        let ch = value[position..].chars().next().unwrap();
+        if ch == '\\' {
+            match cargo_toml_escape(value, position) {
+                Some((decoded, next)) => {
+                    segment.push(decoded);
+                    position = next;
+                }
+                None => {
+                    malformed_escape = true;
+                    break;
+                }
+            }
+            continue;
+        }
+        if matches!(
             ch,
             '?' | '&' | ';' | ' ' | '\t' | '"' | '\'' | ',' | '{' | '}' | '[' | ']'
-        )
-    }) {
-        let Some((name, setting)) = segment.split_once('=') else {
-            continue;
-        };
-        if setting.trim().is_empty() {
-            continue;
+        ) {
+            if cargo_config_segment_is_sensitive(&segment) {
+                return true;
+            }
+            segment.clear();
+        } else {
+            segment.push(ch);
         }
-        if cargo_config_key_is_sensitive(name) {
-            return true;
-        }
+        position += ch.len_utf8();
     }
-    false
+    if malformed_escape {
+        return true;
+    }
+    cargo_config_segment_is_sensitive(&segment)
+}
+
+fn cargo_config_segment_is_sensitive(segment: &str) -> bool {
+    let Some((name, setting)) = segment.split_once('=') else {
+        return false;
+    };
+    !setting.trim().is_empty() && cargo_config_key_is_sensitive(name)
 }
 
 fn cargo_config_assignment_is_sensitive(value: &str) -> bool {
@@ -2710,6 +2805,20 @@ fn npm_option_takes_value(arg: &str) -> bool {
         .is_some_and(|ch| matches!(ch, 'w' | 'F' | 'C'))
 }
 
+/// Boolean npm options accept a separated `true`/`false` value (`--json true`,
+/// `--color false`, `--no-audit true`), so option discovery consumes it.
+fn npm_option_takes_boolean_value(args: &[String], index: usize) -> bool {
+    let arg = &args[index];
+    let Some(long) = arg.strip_prefix("--") else {
+        return false;
+    };
+    if long.is_empty() || long.contains('=') || npm_long_option_takes_value(long) {
+        return false;
+    }
+    args.get(index + 1)
+        .is_some_and(|value| matches!(value.as_str(), "true" | "false"))
+}
+
 fn npm_operand_indices(args: &[String]) -> Vec<usize> {
     let mut operands = Vec::new();
     let mut index = 0usize;
@@ -2723,7 +2832,9 @@ fn npm_operand_indices(args: &[String]) -> Vec<usize> {
                 continue;
             }
             if arg.starts_with('-') && arg != "-" {
-                index += if npm_option_takes_value(arg) { 2 } else { 1 };
+                let takes_next =
+                    npm_option_takes_value(arg) || npm_option_takes_boolean_value(args, index);
+                index += if takes_next { 2 } else { 1 };
                 continue;
             }
         }
@@ -2778,11 +2889,52 @@ fn strip_npm_token_revoke_operands(args: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+fn strip_npm_config_url_credentials(raw_args: &[String]) -> Vec<String> {
+    let operands = npm_operand_indices(raw_args);
+    if operands.is_empty() {
+        return raw_args.to_vec();
+    }
+    let mut remove: HashSet<usize> = HashSet::new();
+    let operand_values: Vec<(usize, &str)> = operands
+        .iter()
+        .map(|&index| (index, raw_args[index].as_str()))
+        .collect();
+    for &(index, value) in &operand_values {
+        if npm_config_url_assignment_is_sensitive(value) {
+            remove.insert(index);
+        }
+    }
+    if operand_values.len() >= 2 && operand_values[0].1 == "config" && operand_values[1].1 == "set"
+    {
+        let mut cursor = 2usize;
+        while cursor + 1 < operand_values.len() {
+            let (key_index, key) = operand_values[cursor];
+            let (value_index, value) = operand_values[cursor + 1];
+            if !key.contains('=') && npm_config_url_key(key) && url_value_has_userinfo(value) {
+                remove.insert(key_index);
+                remove.insert(value_index);
+                cursor += 2;
+                continue;
+            }
+            cursor += 1;
+        }
+    }
+    if remove.is_empty() {
+        return raw_args.to_vec();
+    }
+    raw_args
+        .iter()
+        .enumerate()
+        .filter_map(|(index, arg)| (!remove.contains(&index)).then_some(arg.clone()))
+        .collect()
+}
+
 fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+    let prefiltered = strip_npm_config_url_credentials(raw_args);
     let mut filtered = Vec::new();
     let mut index = 0usize;
-    while index < raw_args.len() {
-        let arg = &raw_args[index];
+    while index < prefiltered.len() {
+        let arg = &prefiltered[index];
         if npm_is_token_key(arg) {
             if arg.contains('=') {
                 index += 1;
@@ -2795,6 +2947,54 @@ fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
         index += 1;
     }
     strip_npm_token_revoke_operands(filtered)
+}
+
+fn npm_config_url_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit(['.', ':']).next().unwrap_or(lower.as_str());
+    matches!(leaf, "proxy" | "http-proxy" | "https-proxy" | "registry")
+}
+
+fn url_value_has_userinfo(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(index) = rest.find("://") {
+        let after = &rest[index + 3..];
+        let end = after
+            .find(|ch: char| {
+                matches!(
+                    ch,
+                    '/' | '?'
+                        | '#'
+                        | ' '
+                        | '\t'
+                        | '\r'
+                        | '\n'
+                        | '"'
+                        | '\''
+                        | '{'
+                        | '}'
+                        | ']'
+                        | '`'
+                        | '\\'
+                )
+            })
+            .unwrap_or(after.len());
+        let authority = &after[..end];
+        if let Some((userinfo, _host)) = authority.rsplit_once('@') {
+            if !userinfo.is_empty() {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+fn npm_config_url_assignment_is_sensitive(arg: &str) -> bool {
+    let Some((key, value)) = arg.split_once('=') else {
+        return false;
+    };
+    npm_config_url_key(key) && url_value_has_userinfo(value)
 }
 
 fn strip_npm_sensitive_operands(raw_args: &[String]) -> Vec<String> {
@@ -3079,22 +3279,42 @@ fn pip_sanitized_url(url: &str) -> String {
 }
 
 fn pip_network_raw_args(raw_args: &[String]) -> Vec<String> {
-    raw_args
-        .iter()
-        .map(|arg| {
-            if let Some(url) = pip_direct_reference_url(arg) {
-                return pip_sanitized_url(&url);
+    let mut rewritten = Vec::with_capacity(raw_args.len());
+    for arg in raw_args {
+        if let Some(value) = arg
+            .strip_prefix("--index-url=")
+            .or_else(|| arg.strip_prefix("--extra-index-url="))
+        {
+            if let Some(url) = pip_direct_reference_url(value) {
+                rewritten.push(pip_sanitized_url(&url));
+            } else {
+                rewritten.push(arg.clone());
             }
-            if arg.starts_with('-') {
-                if let Some((_, value)) = arg.split_once('=') {
-                    if let Some(url) = pip_direct_reference_url(value) {
-                        return pip_sanitized_url(&url);
-                    }
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("-i").filter(|value| !value.is_empty()) {
+            if let Some(url) = pip_direct_reference_url(value) {
+                rewritten.push(pip_sanitized_url(&url));
+            } else {
+                rewritten.push(arg.clone());
+            }
+            continue;
+        }
+        if let Some(url) = pip_direct_reference_url(arg) {
+            rewritten.push(pip_sanitized_url(&url));
+            continue;
+        }
+        if arg.starts_with('-') {
+            if let Some((_, value)) = arg.split_once('=') {
+                if let Some(url) = pip_direct_reference_url(value) {
+                    rewritten.push(pip_sanitized_url(&url));
+                    continue;
                 }
             }
-            arg.clone()
-        })
-        .collect()
+        }
+        rewritten.push(arg.clone());
+    }
+    rewritten
 }
 
 pub(super) fn pip_file_operands(positional: &[String]) -> Vec<String> {

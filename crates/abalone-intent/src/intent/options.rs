@@ -47,6 +47,7 @@ pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
     let mut target_directory = None;
     let mut stripping = false;
     let mut strip_programs = Vec::new();
+    let mut strip_programs_seen = HashSet::new();
     let mut end_options = false;
     let mut i = 0;
     while i < raw_args.len() {
@@ -101,7 +102,8 @@ pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
                     }
                 } else if name == "strip-program" {
                     if let Some(value) = value {
-                        if !value.is_empty() && !strip_programs.contains(&value) {
+                        if !value.is_empty() && !strip_programs_seen.contains(&value) {
+                            strip_programs_seen.insert(value.clone());
                             strip_programs.push(value);
                         }
                     }
@@ -182,22 +184,16 @@ pub(super) fn rewrite_output_targets(
                 }
                 if arg == "-o" || arg == "--output" {
                     if let Some(value) = raw_args.get(i + 1) {
-                        if value != "-" {
-                            push_unique_string(&mut targets, &mut targets_seen, value);
-                        }
+                        push_unique_string(&mut targets, &mut targets_seen, value);
                     }
                     i += 2;
                     continue;
                 }
                 if let Some(value) = arg.strip_prefix("--output=") {
-                    if value != "-" {
-                        push_unique_string(&mut targets, &mut targets_seen, value);
-                    }
+                    push_unique_string(&mut targets, &mut targets_seen, value);
                 } else if arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--") {
                     let value = &arg[2..];
-                    if value != "-" {
-                        push_unique_string(&mut targets, &mut targets_seen, value);
-                    }
+                    push_unique_string(&mut targets, &mut targets_seen, value);
                 } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
                     let mut chars = arg[1..].chars();
                     let mut consumes_next = false;
@@ -211,9 +207,7 @@ pub(super) fn rewrite_output_targets(
                                 Some(rest)
                             };
                             if let Some(value) = value {
-                                if value != "-" {
-                                    push_unique_string(&mut targets, &mut targets_seen, &value);
-                                }
+                                push_unique_string(&mut targets, &mut targets_seen, &value);
                             }
                             break;
                         }
@@ -8037,9 +8031,14 @@ mod tests {
         raw_args.push("-o-".to_string());
         raw_args.push("--output=-".to_string());
 
+        let mut expected_with_dash = expected.clone();
+        expected_with_dash.push("-".to_string());
         let rewrite = rewrite_output_targets("sort", &raw_args, &[]);
-        assert_eq!(rewrite, expected);
-        assert_eq!(rewrite_output_targets("shuf", &raw_args, &[]), expected);
+        assert_eq!(rewrite, expected_with_dash);
+        assert_eq!(
+            rewrite_output_targets("shuf", &raw_args, &[]),
+            expected_with_dash
+        );
         assert_eq!(
             rewrite_output_targets("uniq", &raw_args, &args(&["input", "result"])),
             vec!["result".to_string()]

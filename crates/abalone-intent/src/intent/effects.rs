@@ -386,6 +386,91 @@ fn valid_placeholder_end(
     Some(end)
 }
 
+/// Consume a shell variable token (`$NAME`, `${...}`, `$(...)`, `$1`) used as
+/// part of a dynamic URL scheme prefix, returning the byte after the token.
+fn shell_variable_end(raw: &str, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let after = start + 1;
+    let first = *bytes.get(after)?;
+    match first {
+        b'{' => {
+            let mut index = after + 1;
+            if index >= bytes.len() || bytes[index] == b'}' {
+                return None;
+            }
+            while index < bytes.len() {
+                let byte = bytes[index];
+                if byte == b'}' {
+                    return Some(index + 1);
+                }
+                if matches!(
+                    byte,
+                    b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'`'
+                ) {
+                    return None;
+                }
+                index += 1;
+            }
+            None
+        }
+        b'(' => {
+            let mut index = after;
+            let mut depth = 0usize;
+            while index < bytes.len() {
+                match bytes[index] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(index + 1);
+                        }
+                    }
+                    b'/' | b'?' | b'#' | b'\r' | b'\n' => return None,
+                    _ => {}
+                }
+                index += 1;
+            }
+            None
+        }
+        byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+            let mut index = after + 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            Some(index)
+        }
+        byte if byte.is_ascii_digit() => Some(after + 1),
+        _ => None,
+    }
+}
+
+/// Consume a backtick-delimited command substitution used in a dynamic URL
+/// scheme prefix. Whitespace and URL delimiters bound the scan so malformed
+/// input stays linear and cannot swallow an entire path.
+fn backtick_scheme_end(raw: &str, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut index = start + 1;
+    if index >= bytes.len() || bytes[index] == b'`' {
+        return None;
+    }
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'`' {
+            return Some(index + 1);
+        }
+        if matches!(
+            byte,
+            b'/' | b'?' | b'#' | b':' | b' ' | b'\t' | b'\r' | b'\n' | b'\\'
+        ) {
+            return None;
+        }
+        index += 1;
+    }
+    None
+}
+
 /// Recognize a URL-like scheme at `start`, returning the scheme colon index and
 /// the first authority byte after one-to-three slash separators. `file` schemes
 /// and one-character ordinary schemes (Windows drive prefixes) are excluded.
@@ -411,11 +496,25 @@ fn embedded_url_start(
             seen_alpha = true;
             continue;
         }
+        if byte == b'$' {
+            index = shell_variable_end(raw, index)?;
+            has_placeholder = true;
+            seen_alpha = true;
+            continue;
+        }
+        if byte == b'`' {
+            index = backtick_scheme_end(raw, index)?;
+            has_placeholder = true;
+            seen_alpha = true;
+            continue;
+        }
         if byte == b':' {
             break;
         }
-        if byte == b'$' || byte == b'`' {
-            seen_alpha = true;
+        if byte == b'_' {
+            if !seen_alpha {
+                return None;
+            }
             ordinary_len += 1;
             index += 1;
             continue;

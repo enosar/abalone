@@ -60,14 +60,10 @@ pub(super) fn git_output_targets(args: &[String]) -> Vec<String> {
             break;
         }
         if let Some(value) = arg.strip_prefix("--output=") {
-            if value != "-" {
-                push_unique_string(&mut targets, &mut seen, value);
-            }
+            push_unique_string(&mut targets, &mut seen, value);
         } else if matches!(arg.as_str(), "--output" | "-o") {
             if let Some(value) = args.get(i + 1) {
-                if value != "-" {
-                    push_unique_string(&mut targets, &mut seen, value);
-                }
+                push_unique_string(&mut targets, &mut seen, value);
             }
             i += 2;
             continue;

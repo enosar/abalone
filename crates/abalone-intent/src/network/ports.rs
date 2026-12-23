@@ -914,6 +914,18 @@ pub(super) const SSH_UNRESOLVED_FORWARD_MARKER: &str = "unknown.invalid/unresolv
 /// policy-visible `Effect::Unknown` while avoiding a fabricated default port.
 pub(super) const TRANSFER_UNRESOLVED_PORT_MARKER: &str = "unknown.invalid/unresolved-transfer-port";
 
+/// Resolution of an explicit rsync, scp, or sftp transport port option.
+///
+/// Unlike OpenSSH `ssh`'s first-value-wins option parsing, these tools keep
+/// the last option value. A dynamic value is retained as `Unresolved` so
+/// callers suppress default ports instead of fabricating them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TransferTransportPortState {
+    Unset,
+    Port(u16),
+    Unresolved,
+}
+
 pub(super) fn ssh_transport_port_state(raw_args: &[String]) -> SshTransportPortState {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
@@ -1570,6 +1582,9 @@ fn apply_ssh_forward(option: char, spec: &str, collector: &mut SshForwardCollect
                 collector.push_bind(port);
             }
         }
+        if let Some(field) = fields.last() {
+            ssh_forward_host_field(field, collector);
+        }
     } else if fields.len() >= 3 {
         for field in &fields[..fields.len() - 3] {
             ssh_forward_host_field(field, collector);
@@ -1608,7 +1623,7 @@ pub(super) fn extract_ports(
     raw_args: &[String],
     name: &str,
     listen: bool,
-) -> (Vec<u16>, bool) {
+) -> (Vec<u16>, TransferTransportPortState) {
     let raw_args = if name == "ssh" {
         ssh_pre_command_args(raw_args)
     } else {
@@ -1634,8 +1649,8 @@ pub(super) fn extract_ports(
         }
     };
     let mut has_port_flag = false;
-    let track_transfer_port = matches!(name, "rsync" | "scp" | "sftp");
-    let mut transport_port_unresolved = false;
+    let transfer_tool = matches!(name, "rsync" | "scp" | "sftp");
+    let mut transfer_option_port = TransferTransportPortState::Unset;
 
     let mut raw_index = 0;
     while raw_index < raw_args.len() {
@@ -1654,9 +1669,13 @@ pub(super) fn extract_ports(
             if matches!(flag, "--port" | "--dport" | "--sport") {
                 has_port_flag = true;
                 if let Some(port) = parse_port_value(value) {
-                    push_port(port);
-                } else if track_transfer_port && is_dynamic_target_text(value) {
-                    transport_port_unresolved = true;
+                    if transfer_tool {
+                        transfer_option_port = TransferTransportPortState::Port(port);
+                    } else {
+                        push_port(port);
+                    }
+                } else if transfer_tool && is_dynamic_target_text(value) {
+                    transfer_option_port = TransferTransportPortState::Unresolved;
                 }
                 raw_index += 1;
                 continue;
@@ -1666,9 +1685,13 @@ pub(super) fn extract_ports(
             has_port_flag = true;
             if let Some(value) = raw_args.get(raw_index + 1) {
                 if let Some(port) = parse_port_value(value) {
-                    push_port(port);
-                } else if track_transfer_port && is_dynamic_target_text(value) {
-                    transport_port_unresolved = true;
+                    if transfer_tool {
+                        transfer_option_port = TransferTransportPortState::Port(port);
+                    } else {
+                        push_port(port);
+                    }
+                } else if transfer_tool && is_dynamic_target_text(value) {
+                    transfer_option_port = TransferTransportPortState::Unresolved;
                 }
             }
             raw_index += 2;
@@ -1695,9 +1718,13 @@ pub(super) fn extract_ports(
                         has_port_flag = true;
                         if let Some(value) = raw_args.get(raw_index + 1) {
                             if let Some(port) = parse_port_value(value) {
-                                push_port(port);
-                            } else if track_transfer_port && is_dynamic_target_text(value) {
-                                transport_port_unresolved = true;
+                                if transfer_tool {
+                                    transfer_option_port = TransferTransportPortState::Port(port);
+                                } else {
+                                    push_port(port);
+                                }
+                            } else if transfer_tool && is_dynamic_target_text(value) {
+                                transfer_option_port = TransferTransportPortState::Unresolved;
                             }
                         }
                     }
@@ -1736,9 +1763,13 @@ pub(super) fn extract_ports(
             }
             if let Some(value) = port_value {
                 if let Some(port) = parse_port_value(&value) {
-                    push_port(port);
-                } else if track_transfer_port && is_dynamic_target_text(&value) {
-                    transport_port_unresolved = true;
+                    if transfer_tool {
+                        transfer_option_port = TransferTransportPortState::Port(port);
+                    } else {
+                        push_port(port);
+                    }
+                } else if transfer_tool && is_dynamic_target_text(&value) {
+                    transfer_option_port = TransferTransportPortState::Unresolved;
                 }
             }
             raw_index += if consumes_next { 2 } else { 1 };
@@ -1747,14 +1778,13 @@ pub(super) fn extract_ports(
         raw_index += 1;
     }
 
-    let rsync_has_explicit_port = name == "rsync" && super::rsync_explicit_port(raw_args);
     let mut has_http_server = false;
     for arg in &candidates {
         if *arg == "http.server" {
             has_http_server = true;
         }
         if has_url_scheme(arg) {
-            if name != "ssh" {
+            if name != "ssh" && !transfer_tool {
                 if let Some((_, Some(port))) = parse_url_host_port(arg) {
                     push_port(port);
                 }
@@ -1762,9 +1792,6 @@ pub(super) fn extract_ports(
             continue;
         }
         if name == "rsync" && super::split_rsync_daemon_remote(arg).is_some() {
-            if !rsync_has_explicit_port {
-                push_port(super::RSYNC_DAEMON_PORT);
-            }
             continue;
         }
         if matches!(name, "git" | "scp" | "rsync" | "sftp")
@@ -1845,7 +1872,7 @@ pub(super) fn extract_ports(
         }
     }
 
-    (ports, transport_port_unresolved)
+    (ports, transfer_option_port)
 }
 
 pub(super) fn detect_listen(
