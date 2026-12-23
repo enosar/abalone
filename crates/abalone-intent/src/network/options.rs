@@ -616,6 +616,7 @@ pub(crate) fn short_option_takes_arg(name: &str, ch: char) -> bool {
             'p' | 'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H'
         ),
         "httpd" => matches!(ch, 'p' | 'f' | 'C' | 'e'),
+        "dnsd" => matches!(ch, 'p' | 'c' | 't' | 'i'),
         "http" | "https" | "xh" => matches!(ch, 'o' | 'a' | 'A' | 'p' | 'P' | 's'),
         "rsync" | "rclone" => matches!(ch, 'e' | 'f' | 'T' | 'B'),
         _ => false,
