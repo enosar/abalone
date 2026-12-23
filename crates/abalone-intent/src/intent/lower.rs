@@ -185,10 +185,13 @@ impl LowerCtx {
                                 ":redirect",
                                 None,
                                 false,
-                                &intents,
-                                &[],
-                                &[],
-                                &[],
+                                EffectInputs {
+                                    intents: &intents,
+                                    positional: &[],
+                                    env_keys: &[],
+                                    raw_args: &[],
+                                    unresolved_network_targets: &[],
+                                },
                             );
                             self.intents.push(CommandIntent {
                                 program: ":redirect".to_string(),
@@ -275,6 +278,12 @@ impl LowerCtx {
                 wrapper_unresolved_runner = resolved.unresolved_runner;
             }
         }
+        if matches!(
+            delegated_program.as_deref().unwrap_or(base_name.as_str()),
+            "mapfile" | "readarray"
+        ) {
+            positional_args = mapfile_operands(&raw_args);
+        }
 
         let mut variables_used = Vec::new();
         let mut variables_seen = HashSet::new();
@@ -330,7 +339,8 @@ impl LowerCtx {
             self.lower_nested_subs(&r.target, in_conditional, in_subshell, in_background);
         }
 
-        let (mut intents, mut family, flavor) = if cmd.program.is_none() {
+        let mut unresolved_network_targets = Vec::new();
+        let (mut intents, family, flavor) = if cmd.program.is_none() {
             (
                 apply_redirect_intents(vec![IntentKind::VariableAssignment], &redirects),
                 CoreutilFamily::ShellBuiltin,
@@ -353,7 +363,15 @@ impl LowerCtx {
             )
         } else {
             let name = base_name.as_str();
-            let entry = catalog::lookup_catalog_entry_with_flavor(name, self.hints.flavor);
+            let mut entry = catalog::lookup_catalog_entry_with_flavor(name, self.hints.flavor);
+            if let Some(current) = entry.as_ref() {
+                if current.family == CoreutilFamily::ShellBuiltin
+                    && (program.contains('/') || !is_builtin_for_dialect(name, self.dialect))
+                {
+                    entry =
+                        catalog::lookup_external_catalog_entry_with_flavor(name, self.hints.flavor);
+                }
+            }
             let family = entry
                 .as_ref()
                 .map(|e| e.family)
@@ -364,7 +382,18 @@ impl LowerCtx {
                 .unwrap_or(EnvironmentFlavor::Auto);
             let class_name = delegated_program.as_deref().unwrap_or(name);
             let delegated_entry = if class_name != name {
-                catalog::lookup_catalog_entry_with_flavor(class_name, self.hints.flavor)
+                let delegated =
+                    catalog::lookup_catalog_entry_with_flavor(class_name, self.hints.flavor);
+                match delegated {
+                    Some(current) if current.family == CoreutilFamily::ShellBuiltin => {
+                        // Wrappers execute an external program, never a shell builtin.
+                        catalog::lookup_external_catalog_entry_with_flavor(
+                            class_name,
+                            self.hints.flavor,
+                        )
+                    }
+                    other => other,
+                }
             } else {
                 None
             };
@@ -382,6 +411,29 @@ impl LowerCtx {
                     &redirects,
                 )
             } else {
+                let install_parse = if class_name == "install" {
+                    let parsed = parse_install_args(&raw_args);
+                    flags = parsed.flags.clone();
+                    positional_args = parsed.operands.clone();
+                    Some(parsed)
+                } else {
+                    None
+                };
+                if matches!(class_name, "pip" | "pip3" | "pipx") {
+                    flags = pip_sanitized_flags(&raw_args);
+                    positional_args = pip_file_operands(&raw_args);
+                } else if matches!(class_name, "npm" | "pnpm" | "cargo") {
+                    positional_args =
+                        strip_sensitive_operands(class_name, &raw_args, &positional_args);
+                } else if matches!(class_name, "scp" | "sftp" | "rsync") {
+                    positional_args = project_transfer_operands(class_name, &raw_args);
+                } else if class_name == "git" {
+                    if let Some(projected) = git_archive_positional_operands(&raw_args) {
+                        positional_args = projected;
+                    } else if let Some(projected) = git_grep_positional_operands(&raw_args) {
+                        positional_args = projected;
+                    }
+                }
                 classify_intents(
                     class_name,
                     &flags,
@@ -389,6 +441,11 @@ impl LowerCtx {
                     &raw_args,
                     &redirects,
                     class_entry,
+                    ClassifyOptions {
+                        install: install_parse.as_ref(),
+                        unresolved_network_targets: &mut unresolved_network_targets,
+                        dialect: self.dialect,
+                    },
                 )
             };
             (intents, family, flavor)
@@ -396,6 +453,7 @@ impl LowerCtx {
         if let Some(runner) = wrapper_unresolved_runner {
             intents =
                 apply_redirect_intents(vec![IntentKind::ArbitraryExec { runner }], &redirects);
+            unresolved_network_targets.clear();
         }
         if wrapper_env_assignments
             && !env_keys.is_empty()
@@ -405,21 +463,17 @@ impl LowerCtx {
         {
             intents.push(IntentKind::VariableAssignment);
         }
-        if cmd.program.is_some() && family == CoreutilFamily::ShellBuiltin {
-            let name = base_name.as_str();
-            if program.contains('/') || !is_builtin_for_dialect(name, self.dialect) {
-                family = CoreutilFamily::External;
-            }
-        }
-
         let effects = effects_from_intents(
             &program,
             delegated_program.as_deref(),
             wrapper_env_assignments,
-            &intents,
-            &flags,
-            &positional_args,
-            &env_keys,
+            EffectInputs {
+                intents: &intents,
+                positional: &positional_args,
+                env_keys: &env_keys,
+                raw_args: &raw_args,
+                unresolved_network_targets: &unresolved_network_targets,
+            },
         );
 
         let mut tags = CommandTagSet::EMPTY;

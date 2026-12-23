@@ -8,14 +8,20 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
         "zsh",
     ),
     entries!(40, &[CatalogIntent::ModifyFiles], None, DANGER_NONE;
-        "acpid", "adjtimex", "chpasswd", "cryptpw", "delgroup",
-        "deluser", "dpkg", "mkpasswd", "rpm",
+        "acpid", "adjtimex", "chpasswd", "delgroup",
+        "deluser", "dpkg", "rpm",
+    ),
+    entries!(40, &[CatalogIntent::TextOutput], None, DANGER_NONE;
+        "cryptpw", "mkpasswd",
     ),
     entries!(40, &[CatalogIntent::ModifyFiles, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
         "apk", "apt", "apt-get",
     ),
     entries!(40, &[CatalogIntent::NetworkListen, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
-        "fakeidentd", "tcpsvd", "udpsvd",
+        "fakeidentd",
+    ),
+    entries!(40, &[CatalogIntent::ArbitraryExec, CatalogIntent::NetworkListen, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
+        "tcpsvd", "udpsvd",
     ),
     entries!(40, &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
         "brctl", "dhcprelay", "ftpget", "ftpput", "tftpd", "udhcpc", "udhcpd", "zcip",
@@ -55,9 +61,12 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
     ),
     entries!(45, &[CatalogIntent::ProcessControl], None, DANGER_NONE;
         "at", "atq", "atrm", "batch", "bg", "chrt", "cron", "crontab",
-        "disown", "fg", "init", "inotifyd", "ionice", "jobs", "killall5", "nice", "nohup",
+        "disown", "fg", "init", "ionice", "jobs", "killall5", "nice", "nohup",
         "pgrep", "pidof", "pwait", "renice", "runlevel", "runsv", "runsvdir", "setsid",
-        "start-stop-daemon", "suspend", "sv", "svlogd", "taskset", "trap", "wait", "watchdog",
+        "suspend", "sv", "svlogd", "taskset", "trap", "wait", "watchdog",
+    ),
+    entries!(45, &[CatalogIntent::ArbitraryExec, CatalogIntent::ProcessControl], None, DANGER_NONE;
+        "inotifyd", "start-stop-daemon",
     ),
     entries!(45, &[CatalogIntent::ProcessControl], None, DANGER_SIGNAL;
         "kill", "killall", "pkill",

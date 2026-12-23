@@ -7,6 +7,15 @@ use std::collections::{HashMap, HashSet};
 use super::ports::{split_colon_fields, DOCKER_RUN_VALUE_FLAGS};
 
 const DOCKER_BASIC_VALUE_FLAGS: &[&str] = &["-p", "--publish", "-v", "--volume", "-e", "--env"];
+
+// BusyBox `httpd` option arity: `-i`, `-f` (foreground), and `-v` are
+// Boolean, while `-c`/`-h`/`-p`/`-u`/`-r`/`-e`/`-d`/`-m`/`-M`/`-K` take
+// values. `-C` (configuration directive), `-D` (macro definition), `-E`
+// (error log), and `-k` (signal) take values in the GNU/BSD Apache-family
+// spellings as well and do not conflict with the BusyBox foreground mode.
+const HTTPD_VALUE_FLAGS: &[&str] = &[
+    "-p", "-c", "-C", "-e", "-E", "-h", "-u", "-r", "-d", "-m", "-M", "-K", "-D", "-k",
+];
 const DOCKER_BUILD_VALUE_FLAGS: &[&str] = &[
     "-t",
     "--tag",
@@ -438,7 +447,8 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "-p", "-s", "-w", "-x", "-X", "-e", "-c", "-i", "-O", "-T", "-I", "-q",
         ],
         "ping" | "ping6" => &["-c", "-i", "-w", "-W", "-s", "-t", "-T", "-l", "-Q", "-p"],
-        "dig" | "host" | "nslookup" => &["-p", "-P", "-t", "-c", "-b", "-q", "-x"],
+        "dig" | "host" | "nslookup" => &["-p", "-P", "-t", "-c", "-b", "-q", "-x", "--query"],
+        "httpd" => HTTPD_VALUE_FLAGS,
         "scp" | "sftp" => &["-P", "-i", "-o", "-F", "-l", "-S", "-c", "-J", "-b"],
         "rsync" | "rclone" => &[
             "-e",
@@ -462,12 +472,63 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "-o",
             "--output",
         ],
+        "jj" => &[
+            "-R",
+            "--repository",
+            "--config",
+            "--config-toml",
+            "--config-file",
+            "--at-operation",
+            "--at-time",
+            "--color",
+        ],
+        "svn" => &[
+            "-r",
+            "--revision",
+            "-c",
+            "--change",
+            "-m",
+            "--message",
+            "-F",
+            "--file",
+            "--encoding",
+            "--editor-cmd",
+            "--targets",
+            "--depth",
+            "--set-depth",
+            "--changelist",
+            "--accept",
+            "-l",
+            "--limit",
+            "-t",
+            "--transaction",
+            "-x",
+            "--extensions",
+            "--diff-cmd",
+            "--diff3-cmd",
+            "--old",
+            "--new",
+            "--with-revprop",
+            "--strip",
+            "--native-eol",
+            "--search",
+            "--search-and",
+            "--show-item",
+            "--username",
+            "--password",
+            "--config-dir",
+            "--config-option",
+            "--trust-server-cert-failures",
+        ],
         _ => &[],
     }
 }
 
 pub(super) fn url_scheme_port(raw: &str) -> Option<u16> {
     let (scheme, _) = super::targets::split_url_scheme(raw)?;
+    if super::targets::url_port_field_is_dynamic(raw) {
+        return None;
+    }
     protocol_default_port(scheme)
 }
 
@@ -564,7 +625,10 @@ pub(crate) fn short_option_takes_arg(name: &str, ch: char) -> bool {
             ch,
             'p' | 'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H'
         ),
-        "httpd" => matches!(ch, 'p' | 'f' | 'C' | 'e'),
+        "httpd" => HTTPD_VALUE_FLAGS
+            .iter()
+            .any(|flag| flag.len() == 2 && flag.ends_with(ch)),
+        "dnsd" => matches!(ch, 'p' | 'c' | 't' | 'i'),
         "http" | "https" | "xh" => matches!(ch, 'o' | 'a' | 'A' | 'p' | 'P' | 's'),
         "rsync" | "rclone" => matches!(ch, 'e' | 'f' | 'T' | 'B'),
         _ => false,
@@ -1539,8 +1603,23 @@ pub(super) fn walk_curl_short_cluster(arg: &str, on_separator: &mut dyn FnMut())
     }
 }
 
+fn normalize_package_transport_protocol(protocol: &str) -> &str {
+    if protocol.eq_ignore_ascii_case("git+ssh") || protocol.eq_ignore_ascii_case("ssh+git") {
+        "ssh"
+    } else if protocol.eq_ignore_ascii_case("git+https") {
+        "https"
+    } else if protocol.eq_ignore_ascii_case("git+http") {
+        "http"
+    } else if protocol.eq_ignore_ascii_case("git+file") {
+        "file"
+    } else {
+        protocol
+    }
+}
+
 fn protocol_default_port(protocol: &str) -> Option<u16> {
     let protocol = protocol.trim();
+    let protocol = normalize_package_transport_protocol(protocol);
     if protocol.eq_ignore_ascii_case("http") || protocol.eq_ignore_ascii_case("ws") {
         Some(80)
     } else if protocol.eq_ignore_ascii_case("https") || protocol.eq_ignore_ascii_case("wss") {
@@ -1595,10 +1674,42 @@ fn protocol_default_port(protocol: &str) -> Option<u16> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CurlProtoDefaultState {
+    #[default]
+    Absent,
+    Port(u16),
+    Unresolved,
+}
+
+impl CurlProtoDefaultState {
+    pub(super) fn port(self) -> Option<u16> {
+        match self {
+            Self::Port(port) => Some(port),
+            Self::Absent | Self::Unresolved => None,
+        }
+    }
+
+    pub(super) fn is_unresolved(self) -> bool {
+        matches!(self, Self::Unresolved)
+    }
+}
+
+fn curl_proto_default_state(resolved: &CurlExpansion) -> CurlProtoDefaultState {
+    let value = resolved.value.trim();
+    if resolved.unresolved || curl_value_has_dynamic_marker(value) {
+        return CurlProtoDefaultState::Unresolved;
+    }
+    match protocol_default_port(value) {
+        Some(port) => CurlProtoDefaultState::Port(port),
+        None => CurlProtoDefaultState::Unresolved,
+    }
+}
+
 fn flush_curl_destinations(
     pending: &mut Vec<String>,
-    proto_default: Option<u16>,
-    out: &mut Vec<(String, Option<u16>)>,
+    proto_default: CurlProtoDefaultState,
+    out: &mut Vec<(String, CurlProtoDefaultState)>,
 ) {
     for value in pending.drain(..) {
         out.push((value, proto_default));
@@ -1608,13 +1719,15 @@ fn flush_curl_destinations(
 /// Walk all curl arguments once, carrying `--variable` state across `--next`
 /// and `-:` segment separators while resetting transfer-local `--proto-default`
 /// state per segment. Returns each `--url`/`--expand-url` destination together
-/// with the proto default port for its transfer segment.
-pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Option<u16>)> {
+/// with its transfer segment's protocol default state.
+pub(super) fn curl_destination_entries(
+    raw_args: &[String],
+) -> Vec<(String, CurlProtoDefaultState)> {
     let value_flags = value_flags_for("curl");
     let mut out = Vec::new();
     let mut pending = Vec::new();
     let mut variables = CurlVariables::default();
-    let mut proto_default: Option<u16> = None;
+    let mut proto_default = CurlProtoDefaultState::Absent;
     let mut i = 0;
     while i < raw_args.len() {
         let raw_arg = &raw_args[i];
@@ -1628,20 +1741,20 @@ pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Optio
         }
         if arg == "--next" || arg == "-:" {
             flush_curl_destinations(&mut pending, proto_default, &mut out);
-            proto_default = None;
+            proto_default = CurlProtoDefaultState::Absent;
             i += 1;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--proto-default=") {
             let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-            proto_default = protocol_default_port(resolved.value.trim());
+            proto_default = curl_proto_default_state(&resolved);
             i += 1;
             continue;
         }
         if arg == "--proto-default" {
             if let Some(value) = raw_args.get(i + 1) {
                 let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-                proto_default = protocol_default_port(resolved.value.trim());
+                proto_default = curl_proto_default_state(&resolved);
             }
             i += 2;
             continue;
@@ -1671,7 +1784,7 @@ pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Optio
         if arg.starts_with('-') && arg != "-" {
             let consumes_next = walk_curl_short_cluster(arg, &mut || {
                 flush_curl_destinations(&mut pending, proto_default, &mut out);
-                proto_default = None;
+                proto_default = CurlProtoDefaultState::Absent;
             });
             i += if consumes_next { 2 } else { 1 };
             continue;
@@ -1685,15 +1798,15 @@ pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Optio
 /// Walk curl arguments once for positional URL operands, carrying `--variable`
 /// state across `--next`/`-:` separators while resetting the transfer-local
 /// `--proto-default` per segment. Returns each positional destination with its
-/// segment's resolved protocol default port.
-pub(super) fn curl_positional_destination_values(
+/// segment's protocol default state.
+pub(super) fn curl_positional_destination_entries(
     raw_args: &[String],
-) -> Vec<(String, Option<u16>)> {
+) -> Vec<(String, CurlProtoDefaultState)> {
     let value_flags = value_flags_for("curl");
     let mut out = Vec::new();
     let mut pending = Vec::new();
     let mut variables = CurlVariables::default();
-    let mut proto_default: Option<u16> = None;
+    let mut proto_default = CurlProtoDefaultState::Absent;
     let mut i = 0;
     while i < raw_args.len() {
         let raw_arg = &raw_args[i];
@@ -1710,20 +1823,20 @@ pub(super) fn curl_positional_destination_values(
         }
         if arg == "--next" || arg == "-:" {
             flush_curl_destinations(&mut pending, proto_default, &mut out);
-            proto_default = None;
+            proto_default = CurlProtoDefaultState::Absent;
             i += 1;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--proto-default=") {
             let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-            proto_default = protocol_default_port(resolved.value.trim());
+            proto_default = curl_proto_default_state(&resolved);
             i += 1;
             continue;
         }
         if arg == "--proto-default" {
             if let Some(value) = raw_args.get(i + 1) {
                 let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-                proto_default = protocol_default_port(resolved.value.trim());
+                proto_default = curl_proto_default_state(&resolved);
             }
             i += 2;
             continue;
@@ -1745,7 +1858,7 @@ pub(super) fn curl_positional_destination_values(
         if arg.starts_with('-') && arg != "-" {
             let consumes_next = walk_curl_short_cluster(arg, &mut || {
                 flush_curl_destinations(&mut pending, proto_default, &mut out);
-                proto_default = None;
+                proto_default = CurlProtoDefaultState::Absent;
             });
             i += if consumes_next { 2 } else { 1 };
             continue;
@@ -1755,6 +1868,27 @@ pub(super) fn curl_positional_destination_values(
     }
     flush_curl_destinations(&mut pending, proto_default, &mut out);
     out
+}
+
+/// Compatibility projection used by destination-scanner unit tests that only
+/// assert resolved port defaults. Production analysis uses the richer entries
+/// to preserve unresolved protocol defaults.
+#[cfg(test)]
+pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Option<u16>)> {
+    curl_destination_entries(raw_args)
+        .into_iter()
+        .map(|(value, state)| (value, state.port()))
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn curl_positional_destination_values(
+    raw_args: &[String],
+) -> Vec<(String, Option<u16>)> {
+    curl_positional_destination_entries(raw_args)
+        .into_iter()
+        .map(|(value, state)| (value, state.port()))
+        .collect()
 }
 
 pub(super) fn curl_proto_default_port(raw_args: &[String]) -> Option<u16> {
@@ -1824,6 +1958,19 @@ pub(super) fn bare_url_port(
     }
 }
 
+/// Recognize npm/pnpm registry options, including scoped configuration keys
+/// such as `--@scope:registry`. Credentials (`--//host/:_auth`) do not match.
+fn is_npm_registry_flag(flag: &str) -> bool {
+    let Some(rest) = flag.strip_prefix("--") else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+    lower == "registry"
+        || (lower.starts_with('@')
+            && lower.len() > ":registry".len()
+            && lower.ends_with(":registry"))
+}
+
 pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> Vec<&'a str> {
     let value_flags = if name == "docker" {
         docker_value_flags(raw_args)
@@ -1847,6 +1994,27 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
             }
             break;
         }
+        if matches!(name, "npm" | "pnpm") {
+            if let Some((flag, value)) = raw_arg.split_once('=') {
+                if is_npm_registry_flag(flag) {
+                    if !value.is_empty() {
+                        out.push(value);
+                    }
+                    i += 1;
+                    continue;
+                }
+            } else if is_npm_registry_flag(raw_arg) {
+                if let Some(value) = raw_args.get(i + 1) {
+                    if !value.is_empty() && (!value.starts_with('-') || value == "-") {
+                        out.push(value.as_str());
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
         if arg.starts_with('-') && arg != "-" {
             let takes_next = if arg.starts_with("--") {
                 long_option_takes_value(name, value_flags, raw_arg)
@@ -1868,6 +2036,16 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
         out.remove(0);
     }
     out
+}
+
+/// Project positional operands for transfer clients, excluding values consumed
+/// by transport options (`-P`, `--port`, `-o`, rsync option operands, etc.) so
+/// they cannot leak into file targets or unresolved positional evidence.
+pub(crate) fn transfer_operand_args(name: &str, raw_args: &[String]) -> Vec<String> {
+    candidate_target_args(name, raw_args)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<String> {
@@ -1897,6 +2075,17 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
         if arg == "--" {
             break;
         }
+        if matches!(name, "npm" | "pnpm") && is_npm_registry_flag(arg) {
+            if let Some(value) = raw_args.get(i + 1) {
+                if !value.is_empty() && (!value.starts_with('-') || value == "-") {
+                    values.push(value.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
         if name == "curl" && observe_curl_variables(&mut variables, raw_args, &mut i, raw_arg) {
             continue;
         }
@@ -1911,6 +2100,15 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
         if arg == "--server" && name == "kubectl" {
             if let Some(value) = raw_args.get(i + 1) {
                 values.push(value.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if name == "svn" && matches!(arg, "--old" | "--new") {
+            if let Some(value) = raw_args.get(i + 1) {
+                if !value.is_empty() {
+                    values.push(value.clone());
+                }
             }
             i += 2;
             continue;
@@ -1930,7 +2128,7 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
             i += 1;
             continue;
         }
-        if matches!(name, "dig" | "host" | "nslookup") && (arg == "-q" || arg == "-x") {
+        if matches!(name, "dig" | "host" | "nslookup") && matches!(arg, "-q" | "-x" | "--query") {
             if let Some(value) = raw_args.get(i + 1) {
                 values.push(value.clone());
             }
@@ -1942,6 +2140,10 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
                 ("curl", "--url") => Some(value),
                 ("kubectl", "--server") => Some(value),
                 ("docker", "--host") => Some(value),
+                ("svn", "--old" | "--new") => Some(value),
+                ("npm" | "pnpm", flag) if is_npm_registry_flag(flag) && !value.is_empty() => {
+                    Some(value)
+                }
                 ("dig" | "host" | "nslookup", "--query") => Some(value),
                 _ => None,
             };
@@ -1950,7 +2152,7 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
                     let resolved =
                         resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
                     values.extend(curl_url_operand_targets(&resolved, value));
-                } else {
+                } else if name != "svn" || !value.is_empty() {
                     values.push(value.to_string());
                 }
                 i += 1;
@@ -2544,13 +2746,28 @@ fn split_dns_server_host_port(entry: &str) -> Option<(&str, Option<&str>)> {
 struct CurlDnsServers {
     entries: Vec<String>,
     seen: HashSet<String>,
+    default_ports: HashSet<String>,
 }
 
 impl CurlDnsServers {
-    fn push(&mut self, entry: String) {
-        if !entry.is_empty() && self.seen.insert(entry.clone()) {
+    fn push_with_default(&mut self, entry: String, default_port: bool) {
+        if entry.is_empty() {
+            return;
+        }
+        if default_port {
+            self.default_ports.insert(entry.clone());
+        }
+        if self.seen.insert(entry.clone()) {
             self.entries.push(entry);
         }
+    }
+
+    fn push(&mut self, entry: String) {
+        self.push_with_default(entry, false);
+    }
+
+    fn push_unresolved_marker(&mut self) {
+        self.push("unknown.invalid".to_string());
     }
 }
 
@@ -2559,28 +2776,28 @@ fn push_curl_dns_server_entry(servers: &mut CurlDnsServers, entry: &str, recover
     if entry.is_empty() {
         return;
     }
-    if recover_unresolved && (entry.contains("{{") || entry.contains("}}")) {
-        let Some((host_field, port_field)) = split_dns_server_host_port(entry) else {
-            return;
-        };
-        let host = static_resolve_address(host_field);
-        let port = port_field.and_then(static_connect_to_port);
-        if let Some(host) = host {
-            let mut recovered = format_connect_to_host(Some(&host));
-            if let Some(port) = port {
-                recovered.push(':');
-                recovered.push_str(&port.to_string());
+    let dynamic = recover_unresolved && curl_value_has_dynamic_marker(entry);
+    if dynamic {
+        if let Some((host_field, port_field)) = split_dns_server_host_port(entry) {
+            let host = static_resolve_address(host_field);
+            let port = port_field.and_then(static_connect_to_port);
+            if let Some(host) = host {
+                let mut recovered = format_connect_to_host(Some(&host));
+                if let Some(port) = port {
+                    recovered.push(':');
+                    recovered.push_str(&port.to_string());
+                }
+                servers.push(recovered);
+            } else if let Some(port) = port {
+                servers.push(format!("unknown.invalid:{port}"));
             }
-            servers.push(recovered);
-        } else if let Some(port) = port {
-            servers.push(format!("unknown.invalid:{port}"));
         }
         return;
     }
-    let (host, _) = super::targets::parse_host_port(entry);
+    let (host, port) = super::targets::parse_host_port(entry);
     let host = host.trim_matches(['[', ']']);
     if super::targets::classify_host(host).is_some() {
-        servers.push(entry.to_string());
+        servers.push_with_default(entry.to_string(), port.is_none());
     }
 }
 
@@ -2659,11 +2876,11 @@ fn push_curl_dns_server_expansion(
         push_curl_dns_server_entries(servers, &resolved.value, resolved.unresolved);
     }
     if resolved.unresolved {
-        push_curl_dns_server_entry(servers, "unknown.invalid", false);
+        servers.push_unresolved_marker();
     }
 }
 
-pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
+fn collect_curl_dns_servers(raw_args: &[String]) -> CurlDnsServers {
     let value_flags = value_flags_for("curl");
     let mut servers = CurlDnsServers::default();
     let mut variables = CurlVariables::default();
@@ -2679,14 +2896,22 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
             continue;
         }
         if let Some(value) = arg.strip_prefix("--dns-servers=") {
-            let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+            let resolved = mark_dynamic_unresolved(resolve_curl_value(
+                value,
+                curl_option_expanded(raw_arg),
+                &variables,
+            ));
             push_curl_dns_server_expansion(&mut servers, &resolved, value);
             i += 1;
             continue;
         }
         if arg == "--dns-servers" {
             if let Some(value) = raw_args.get(i + 1) {
-                let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+                let resolved = mark_dynamic_unresolved(resolve_curl_value(
+                    value,
+                    curl_option_expanded(raw_arg),
+                    &variables,
+                ));
                 push_curl_dns_server_expansion(&mut servers, &resolved, value);
             }
             i += 2;
@@ -2707,7 +2932,24 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
         }
         i += 1;
     }
-    servers.entries
+    servers
+}
+
+#[cfg(test)]
+pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
+    collect_curl_dns_servers(raw_args).entries
+}
+
+pub(super) fn curl_dns_server_endpoints(raw_args: &[String]) -> Vec<(String, bool)> {
+    let servers = collect_curl_dns_servers(raw_args);
+    servers
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let default_port = servers.default_ports.contains(&entry);
+            (entry, default_port)
+        })
+        .collect()
 }
 
 pub(super) fn aria2c_proxy_endpoints(raw_args: &[String]) -> Vec<String> {

@@ -56,7 +56,7 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
         "cd", "chdir", "compadd", "comparguments", "compcall", "compctl", "compdescribe", "compfiles",
         "compgen", "compgroups", "complete", "compopt", "compquote", "comptags", "comptry", "compvalues",
         "cpuset", "ctlstat", "dirs", "disable", "dmesg", "echotc", "echoti", "emulate",
-        "etdump", "fc", "free", "functions", "gcore", "genl", "getcap",
+        "etdump", "free", "functions", "gcore", "genl", "getcap",
         "gh-bc", "hash", "help", "hesinfo", "history", "iscsictl", "klogd", "limit",
         "locale", "lock", "lockf", "log", "logread", "lorder", "mkimg", "mt",
         "ncurses", "pkgconf", "popd", "posixmqcontrol", "posixshmcontrol", "protect", "pushd", "pushln",
@@ -65,6 +65,9 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
         "type", "ulimit", "umask", "unalias", "unfunction", "unhash", "unlimit", "usbhidaction",
         "usbhidctl", "vmstat", "whence", "where", "which", "zcompile", "zformat",
         "zle", "zparseopts", "zprof", "zregexparse", "zstyle",
+    ),
+    entries!(10, &[CatalogIntent::ArbitraryExec, CatalogIntent::SystemInspect], None, DANGER_NONE;
+        "fc",
     ),
     entries!(10, &[CatalogIntent::VariableAssignment], None, DANGER_NONE;
         "declare", "export", "float", "getln", "getopts", "integer", "let", "local",
@@ -87,9 +90,12 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
         "backlight", "beep", "bluetooth", "busybox", "chvt", "clear", "deallocvt", "dumpkmap",
         "dumpleases", "eject", "freeramdisk", "getty", "hdparm", "hwclock", "kbd_mode", "length",
         "libc_nss", "loadfont", "loadkmap", "lpd", "lpq", "lpr", "lsvfs",
-        "microcom", "mountpoint", "nmeter", "ofed", "openvt", "popmaildir", "raidautorun", "rctl",
+        "microcom", "mountpoint", "nmeter", "ofed", "popmaildir", "raidautorun", "rctl",
         "rdev", "reset", "resize", "resizewin", "rpm2cpio", "rtcwake", "rx", "showkey",
         "stty", "sync", "vlock", "volname", "vtfontcvt",
+    ),
+    entries!(15, &[CatalogIntent::ArbitraryExec, CatalogIntent::SystemInspect], None, DANGER_NONE;
+        "openvt",
     ),
     entries!(15, &[CatalogIntent::WriteFiles], None, DANGER_NONE;
         "fsync",
@@ -101,12 +107,15 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
         "finger", "fping", "ping", "ping6", "rup", "ruptime", "rusers", "rwall",
         "rwho", "rwhod", "talk",
     ),
+    entries!(20, &[CatalogIntent::ArbitraryExec, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive, CatalogIntent::SystemInspect], None, DANGER_NONE;
+        "proxychains", "torsocks",
+    ),
     entries!(20, &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive, CatalogIntent::SystemInspect], None, DANGER_NONE;
         "arp", "arping", "cloudflared", "ethtool", "ifconfig", "ifdown", "ifenslave", "ifmcstat",
         "ifplugd", "ifup", "ip", "ipaddr", "ipcalc", "ipfw", "iplink", "iproute",
         "iprule", "iptunnel", "iw", "mitmproxy", "nameif", "ndp", "netstat", "ngrok",
-        "nmcli", "openvpn", "pfctl", "proxychains", "pscan", "route", "ss", "sshuttle", "stunnel",
-        "tailscale", "torsocks", "wg", "wg-quick", "zftp", "zsocket", "ztcp",
+        "nmcli", "openvpn", "pfctl", "pscan", "route", "ss", "sshuttle", "stunnel",
+        "tailscale", "wg", "wg-quick", "zftp", "zsocket", "ztcp",
     ),
     entries!(10, &[CatalogIntent::WriteFiles], None, DANGER_NONE;
         "add-shell", "remove-shell",

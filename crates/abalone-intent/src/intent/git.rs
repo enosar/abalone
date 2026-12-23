@@ -50,36 +50,620 @@ fn looks_remote_source(arg: &str) -> bool {
     looks_remote_target(arg) || crate::network::split_scp_remote(arg).is_some()
 }
 
-pub(super) fn git_output_targets(args: &[String]) -> Vec<String> {
+fn git_short_output_subcommand(subcommand: &str) -> bool {
+    matches!(
+        subcommand,
+        "diff" | "show" | "log" | "format-patch" | "archive"
+    )
+}
+
+fn git_long_output_subcommand(subcommand: &str) -> bool {
+    matches!(subcommand, "diff" | "show" | "log" | "archive")
+}
+
+const GIT_ARCHIVE_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("format", true),
+    ("prefix", true),
+    ("add-file", true),
+    ("add-virtual-file", true),
+    ("output", true),
+    ("worktree-attributes", false),
+    ("verbose", false),
+    ("mtime", true),
+    ("list", false),
+    ("remote", true),
+    ("exec", true),
+    ("compression-level", true),
+    ("help", false),
+];
+
+fn git_archive_resolve_long_option(flag: &str) -> Option<(&'static str, bool)> {
+    if flag.is_empty() {
+        return None;
+    }
+    if let Some(&(name, takes_value)) = GIT_ARCHIVE_LONG_OPTIONS
+        .iter()
+        .find(|(name, _)| *name == flag)
+    {
+        return Some((name, takes_value));
+    }
+    let mut matched = None;
+    for &(name, takes_value) in GIT_ARCHIVE_LONG_OPTIONS {
+        if name.starts_with(flag) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some((name, takes_value));
+        }
+    }
+    matched
+}
+
+struct GitArchiveScan<'a> {
+    outputs: Vec<&'a str>,
+    remotes: Vec<&'a str>,
+    execs: Vec<&'a str>,
+    local_targets: Vec<&'a str>,
+    positionals: Vec<&'a str>,
+    skipped_ranges: Vec<(usize, usize)>,
+}
+
+fn scan_git_archive_args(args: &[String]) -> GitArchiveScan<'_> {
+    let mut scan = GitArchiveScan {
+        outputs: Vec::new(),
+        remotes: Vec::new(),
+        execs: Vec::new(),
+        local_targets: Vec::new(),
+        positionals: Vec::new(),
+        skipped_ranges: Vec::new(),
+    };
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            for value in &args[index + 1..] {
+                scan.local_targets.push(value.as_str());
+                scan.positionals.push(value.as_str());
+            }
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (flag, inline_value) = match long.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (long, None),
+            };
+            match git_archive_resolve_long_option(flag) {
+                Some(("output", _)) => {
+                    if let Some(value) = inline_value {
+                        scan.outputs.push(value);
+                        index += 1;
+                    } else if let Some(value) = args.get(index + 1) {
+                        scan.outputs.push(value.as_str());
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    continue;
+                }
+                Some(("remote", _)) => {
+                    if let Some(value) = inline_value {
+                        scan.remotes.push(value);
+                        scan.skipped_ranges.push((index, index + 1));
+                        index += 1;
+                    } else if let Some(value) = args.get(index + 1) {
+                        scan.remotes.push(value.as_str());
+                        scan.skipped_ranges.push((index, index + 2));
+                        index += 2;
+                    } else {
+                        scan.remotes.push("");
+                        scan.skipped_ranges.push((index, index + 1));
+                        index += 1;
+                    }
+                    continue;
+                }
+                Some(("exec", _)) => {
+                    if let Some(value) = inline_value {
+                        scan.execs.push(value);
+                        scan.skipped_ranges.push((index, index + 1));
+                        index += 1;
+                    } else if let Some(value) = args.get(index + 1) {
+                        scan.execs.push(value.as_str());
+                        scan.skipped_ranges.push((index, index + 2));
+                        index += 2;
+                    } else {
+                        scan.execs.push("");
+                        scan.skipped_ranges.push((index, index + 1));
+                        index += 1;
+                    }
+                    continue;
+                }
+                Some((_, takes_value)) => {
+                    if takes_value && inline_value.is_none() && index + 1 < args.len() {
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    continue;
+                }
+                None => {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        if arg == "-o" {
+            if let Some(value) = args.get(index + 1) {
+                scan.outputs.push(value.as_str());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("-o").filter(|value| !value.is_empty()) {
+            scan.outputs.push(value);
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        if !looks_remote_target(arg) {
+            scan.local_targets.push(arg.as_str());
+        }
+        scan.positionals.push(arg.as_str());
+        index += 1;
+    }
+    scan
+}
+
+pub(super) fn git_archive_exec_override(args: &[String]) -> bool {
+    !scan_git_archive_args(args).execs.is_empty()
+}
+
+pub(super) fn git_archive_positional_operands(raw_args: &[String]) -> Option<Vec<String>> {
+    let effective = strip_git_global_options(raw_args);
+    if effective.first().map(String::as_str) != Some("archive") {
+        return None;
+    }
+    let scan = scan_git_archive_args(&effective[1..]);
+    let mut operands = Vec::with_capacity(scan.positionals.len() + 1);
+    operands.push("archive".to_string());
+    operands.extend(scan.positionals.into_iter().map(str::to_string));
+    Some(operands)
+}
+
+pub(super) fn git_output_targets(subcommand: &str, args: &[String]) -> Vec<String> {
+    if subcommand == "archive" {
+        let scan = scan_git_archive_args(args);
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for value in scan.outputs {
+            push_unique_string(&mut targets, &mut seen, value);
+        }
+        return targets;
+    }
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
+    let short_output = git_short_output_subcommand(subcommand);
+    let long_output = git_long_output_subcommand(subcommand);
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
             break;
         }
-        if let Some(value) = arg.strip_prefix("--output=") {
-            if value != "-" {
+        if long_output {
+            if let Some(value) = arg.strip_prefix("--output=") {
                 push_unique_string(&mut targets, &mut seen, value);
+                i += 1;
+                continue;
             }
-        } else if matches!(arg.as_str(), "--output" | "-o") {
-            if let Some(value) = args.get(i + 1) {
-                if value != "-" {
+            if arg == "--output" {
+                if let Some(value) = args.get(i + 1) {
                     push_unique_string(&mut targets, &mut seen, value);
                 }
+                i += 2;
+                continue;
             }
-            i += 2;
-            continue;
+        }
+        if subcommand == "format-patch" {
+            if let Some(value) = arg.strip_prefix("--output-directory=") {
+                push_unique_string(&mut targets, &mut seen, value);
+                i += 1;
+                continue;
+            }
+            if arg == "--output-directory" {
+                if let Some(value) = args.get(i + 1) {
+                    push_unique_string(&mut targets, &mut seen, value);
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if short_output {
+            if arg == "-o" {
+                if let Some(value) = args.get(i + 1) {
+                    push_unique_string(&mut targets, &mut seen, value);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("-o").filter(|value| !value.is_empty()) {
+                push_unique_string(&mut targets, &mut seen, value);
+                i += 1;
+                continue;
+            }
         }
         i += 1;
     }
     targets
 }
 
-pub(super) fn git_local_targets(args: &[String], _clone: bool) -> Vec<String> {
+pub(super) fn git_archive_remotes(args: &[String]) -> Vec<String> {
+    scan_git_archive_args(args)
+        .remotes
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+pub(super) fn git_archive_network_args(raw_args: &[String], remotes: &[String]) -> Vec<String> {
+    let mut args = Vec::with_capacity(raw_args.len() + remotes.len() + 1);
+    let stripped = strip_git_global_options(raw_args);
+    let offset = raw_args.len().saturating_sub(stripped.len());
+    if offset < raw_args.len() {
+        args.extend(raw_args[..=offset].iter().cloned());
+        let sub_args = &raw_args[offset + 1..];
+        let scan = scan_git_archive_args(sub_args);
+        let mut skipped = scan.skipped_ranges.iter().copied().peekable();
+        for (index, arg) in sub_args.iter().enumerate() {
+            while skipped.peek().is_some_and(|(_, end)| *end <= index) {
+                skipped.next();
+            }
+            if skipped
+                .peek()
+                .is_some_and(|(start, end)| *start <= index && index < *end)
+            {
+                continue;
+            }
+            args.push(arg.clone());
+        }
+    } else {
+        args.extend(raw_args.iter().cloned());
+    }
+    args.push("--".to_string());
+    args.extend(remotes.iter().cloned());
+    args
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitGrepLongArity {
+    Flag,
+    RequiredValue,
+    OptionalInline,
+}
+
+use GitGrepLongArity::{
+    Flag as GrepFlag, OptionalInline as GrepOptional, RequiredValue as GrepRequired,
+};
+
+const GIT_GREP_LONG_OPTIONS: &[(&str, GitGrepLongArity)] = &[
+    ("cached", GrepFlag),
+    ("no-cached", GrepFlag),
+    ("no-index", GrepFlag),
+    ("index", GrepFlag),
+    ("untracked", GrepFlag),
+    ("no-untracked", GrepFlag),
+    ("exclude-standard", GrepFlag),
+    ("no-exclude-standard", GrepFlag),
+    ("recurse-submodules", GrepFlag),
+    ("no-recurse-submodules", GrepFlag),
+    ("regexp", GrepRequired),
+    ("file", GrepRequired),
+    ("invert-match", GrepFlag),
+    ("no-invert-match", GrepFlag),
+    ("ignore-case", GrepFlag),
+    ("no-ignore-case", GrepFlag),
+    ("word-regexp", GrepFlag),
+    ("no-word-regexp", GrepFlag),
+    ("text", GrepFlag),
+    ("no-text", GrepFlag),
+    ("textconv", GrepFlag),
+    ("no-textconv", GrepFlag),
+    ("recursive", GrepFlag),
+    ("no-recursive", GrepFlag),
+    ("max-depth", GrepRequired),
+    ("extended-regexp", GrepFlag),
+    ("no-extended-regexp", GrepFlag),
+    ("basic-regexp", GrepFlag),
+    ("no-basic-regexp", GrepFlag),
+    ("fixed-strings", GrepFlag),
+    ("no-fixed-strings", GrepFlag),
+    ("perl-regexp", GrepFlag),
+    ("no-perl-regexp", GrepFlag),
+    ("line-number", GrepFlag),
+    ("no-line-number", GrepFlag),
+    ("column", GrepFlag),
+    ("no-column", GrepFlag),
+    ("full-name", GrepFlag),
+    ("no-full-name", GrepFlag),
+    ("files-with-matches", GrepFlag),
+    ("no-files-with-matches", GrepFlag),
+    ("name-only", GrepFlag),
+    ("no-name-only", GrepFlag),
+    ("files-without-match", GrepFlag),
+    ("no-files-without-match", GrepFlag),
+    ("null", GrepFlag),
+    ("no-null", GrepFlag),
+    ("only-matching", GrepFlag),
+    ("no-only-matching", GrepFlag),
+    ("count", GrepFlag),
+    ("no-count", GrepFlag),
+    ("color", GrepOptional),
+    ("no-color", GrepFlag),
+    ("break", GrepFlag),
+    ("no-break", GrepFlag),
+    ("heading", GrepFlag),
+    ("no-heading", GrepFlag),
+    ("context", GrepRequired),
+    ("before-context", GrepRequired),
+    ("after-context", GrepRequired),
+    ("threads", GrepRequired),
+    ("show-function", GrepFlag),
+    ("no-show-function", GrepFlag),
+    ("function-context", GrepFlag),
+    ("no-function-context", GrepFlag),
+    ("and", GrepFlag),
+    ("or", GrepFlag),
+    ("not", GrepFlag),
+    ("quiet", GrepFlag),
+    ("no-quiet", GrepFlag),
+    ("all-match", GrepFlag),
+    ("no-all-match", GrepFlag),
+    ("open-files-in-pager", GrepOptional),
+    ("no-open-files-in-pager", GrepFlag),
+    ("ext-grep", GrepFlag),
+    ("no-ext-grep", GrepFlag),
+    ("max-count", GrepRequired),
+];
+
+fn git_grep_resolve_long_option(flag: &str) -> Option<(&'static str, GitGrepLongArity)> {
+    if flag.is_empty() {
+        return None;
+    }
+    if let Some(&(name, arity)) = GIT_GREP_LONG_OPTIONS.iter().find(|(name, _)| *name == flag) {
+        return Some((name, arity));
+    }
+    let mut matched: Option<(&'static str, GitGrepLongArity)> = None;
+    for &(name, arity) in GIT_GREP_LONG_OPTIONS {
+        if name.starts_with(flag) {
+            if let Some((previous, _)) = matched {
+                if previous != name {
+                    return None;
+                }
+            } else {
+                matched = Some((name, arity));
+            }
+        }
+    }
+    matched
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitGrepOptionValue {
+    Pattern,
+    PatternFile,
+    Numeric,
+}
+
+struct GitGrepScan<'a> {
+    operands: Vec<&'a str>,
+    positional: Vec<&'a str>,
+    pager_exec: bool,
+}
+
+fn push_grep_operand<'a>(scan: &mut GitGrepScan<'a>, value: &'a str) {
+    scan.operands.push(value);
+    scan.positional.push(value);
+}
+
+fn push_grep_option_value<'a>(
+    scan: &mut GitGrepScan<'a>,
+    kind: GitGrepOptionValue,
+    value: &'a str,
+    separated: bool,
+) {
+    if separated && value.starts_with('-') && value != "-" {
+        return;
+    }
+    match kind {
+        GitGrepOptionValue::Pattern => push_grep_operand(scan, value),
+        GitGrepOptionValue::PatternFile => scan.operands.push(value),
+        GitGrepOptionValue::Numeric => {}
+    }
+}
+
+fn scan_git_grep_args(args: &[String]) -> GitGrepScan<'_> {
+    let mut scan = GitGrepScan {
+        operands: Vec::new(),
+        positional: Vec::new(),
+        pager_exec: false,
+    };
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            for value in &args[index + 1..] {
+                push_grep_operand(&mut scan, value.as_str());
+            }
+            break;
+        }
+        if arg.starts_with("--") && arg.len() > 2 {
+            let rest = &arg[2..];
+            let (flag, inline_value) = match rest.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (rest, None),
+            };
+            if let Some((name, arity)) = git_grep_resolve_long_option(flag) {
+                if name == "open-files-in-pager" {
+                    scan.pager_exec = true;
+                }
+                match arity {
+                    GrepRequired => {
+                        // Optional pager values must be attached; only the
+                        // required options consume the following operand.
+                        let kind = match name {
+                            "file" => GitGrepOptionValue::PatternFile,
+                            "regexp" => GitGrepOptionValue::Pattern,
+                            _ => GitGrepOptionValue::Numeric,
+                        };
+                        if let Some(value) = inline_value {
+                            if !value.is_empty() {
+                                push_grep_option_value(&mut scan, kind, value, false);
+                            }
+                            index += 1;
+                        } else if let Some(value) = args.get(index + 1) {
+                            push_grep_option_value(&mut scan, kind, value.as_str(), true);
+                            index += 2;
+                        } else {
+                            index += 1;
+                        }
+                        continue;
+                    }
+                    GrepOptional => {
+                        // `--open-files-in-pager` and `--color` accept only an
+                        // attached optional value; the next operand stays a
+                        // pattern or pathspec.
+                        index += 1;
+                        continue;
+                    }
+                    GrepFlag => {
+                        index += 1;
+                        continue;
+                    }
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let body = &arg[1..];
+            let mut consumed_next = None;
+            for (offset, ch) in body.char_indices() {
+                if ch.is_ascii_digit() {
+                    // Numeric context shorthand (`-1`, `-12`) can prefix or
+                    // appear inside a short option cluster.
+                    continue;
+                }
+                let rest_start = 1 + offset + ch.len_utf8();
+                let rest = &arg[rest_start..];
+                match ch {
+                    'O' => {
+                        scan.pager_exec = true;
+                        // An attached pager value consumes the remainder;
+                        // bare `-O` leaves the next operand untouched.
+                        break;
+                    }
+                    'A' | 'B' | 'C' | 'm' => {
+                        if rest.is_empty() {
+                            consumed_next = Some(GitGrepOptionValue::Numeric);
+                        }
+                        break;
+                    }
+                    'e' => {
+                        if rest.is_empty() {
+                            consumed_next = Some(GitGrepOptionValue::Pattern);
+                        } else {
+                            push_grep_option_value(
+                                &mut scan,
+                                GitGrepOptionValue::Pattern,
+                                rest,
+                                false,
+                            );
+                        }
+                        break;
+                    }
+                    'f' => {
+                        if rest.is_empty() {
+                            consumed_next = Some(GitGrepOptionValue::PatternFile);
+                        } else {
+                            push_grep_option_value(
+                                &mut scan,
+                                GitGrepOptionValue::PatternFile,
+                                rest,
+                                false,
+                            );
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(kind) = consumed_next {
+                if let Some(value) = args.get(index + 1) {
+                    push_grep_option_value(&mut scan, kind, value.as_str(), true);
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if arg == "-" {
+            index += 1;
+            continue;
+        }
+        push_grep_operand(&mut scan, arg);
+        index += 1;
+    }
+    scan
+}
+
+pub(super) fn git_grep_exec_override(args: &[String]) -> bool {
+    scan_git_grep_args(args).pager_exec
+}
+
+pub(super) fn git_grep_positional_operands(raw_args: &[String]) -> Option<Vec<String>> {
+    let effective = strip_git_global_options(raw_args);
+    if effective.first().map(String::as_str) != Some("grep") {
+        return None;
+    }
+    let scan = scan_git_grep_args(&effective[1..]);
+    let mut operands = Vec::with_capacity(scan.positional.len() + 1);
+    operands.push("grep".to_string());
+    operands.extend(scan.positional.into_iter().map(str::to_string));
+    Some(operands)
+}
+
+pub(super) fn git_local_targets(subcommand: &str, args: &[String], _clone: bool) -> Vec<String> {
+    if subcommand == "grep" {
+        let scan = scan_git_grep_args(args);
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for value in scan.operands {
+            if !looks_remote_target(value) {
+                push_unique_string(&mut targets, &mut seen, value);
+            }
+        }
+        return targets;
+    }
+    if subcommand == "archive" {
+        let scan = scan_git_archive_args(args);
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for value in scan.local_targets {
+            push_unique_string(&mut targets, &mut seen, value);
+        }
+        return targets;
+    }
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
+    let short_output = git_short_output_subcommand(subcommand);
+    let long_output = git_long_output_subcommand(subcommand);
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -89,7 +673,15 @@ pub(super) fn git_local_targets(args: &[String], _clone: bool) -> Vec<String> {
             }
             break;
         }
-        if matches!(arg.as_str(), "--output" | "-o") {
+        if long_output && arg == "--output" {
+            i += 2;
+            continue;
+        }
+        if short_output && arg == "-o" {
+            i += 2;
+            continue;
+        }
+        if subcommand == "format-patch" && arg == "--output-directory" {
             i += 2;
             continue;
         }
@@ -589,7 +1181,7 @@ mod tests {
     #[test]
     fn git_colon_local_paths_are_not_remote_targets() {
         assert_eq!(
-            git_local_targets(&args(&["notes:2026"]), false),
+            git_local_targets("status", &args(&["notes:2026"]), false),
             vec!["notes:2026"]
         );
         assert_eq!(
@@ -786,7 +1378,7 @@ mod tests {
         for index in (0..DISTINCT).step_by(37) {
             output_args.push(format!("--output=out{index}.txt"));
         }
-        assert_eq!(git_output_targets(&output_args), expected_outputs);
+        assert_eq!(git_output_targets("diff", &output_args), expected_outputs);
 
         let mut local_args = Vec::new();
         let mut expected_local = Vec::new();
@@ -799,7 +1391,10 @@ mod tests {
             local_args.push(format!("local{index}.txt"));
         }
         local_args.push("git@remote.example:repo.git".to_string());
-        assert_eq!(git_local_targets(&local_args, false), expected_local);
+        assert_eq!(
+            git_local_targets("status", &local_args, false),
+            expected_local
+        );
 
         let mut clone_args = Vec::new();
         let mut expected_clone = vec!["project".to_string()];

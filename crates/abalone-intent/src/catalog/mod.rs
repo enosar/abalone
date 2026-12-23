@@ -194,6 +194,14 @@ fn family_for(name: &str) -> CoreutilFamily {
     }
 }
 
+fn has_external_inventory_entry(name: &str) -> bool {
+    in_list(SHARED_UTILITIES, name)
+        || in_list(GNU_COREUTILS, name)
+        || in_list(BSD_COREUTILS, name)
+        || in_list(BUSYBOX_APPLETS, name)
+        || in_list(&TOP_250_COMMANDS, name)
+}
+
 fn resolve_flavor(name: &str, hint: EnvironmentFlavor) -> EnvironmentFlavor {
     if !hint.is_auto() && flavor_available(name, hint) {
         return hint;
@@ -238,6 +246,24 @@ pub fn lookup_catalog_entry_with_flavor(
         dangerous_flags: spec.dangerous_flags,
         tags: tags::tags_for(clean, family, spec.intents),
     })
+}
+
+/// Look up external-executable metadata for a catalog shell builtin name.
+///
+/// Returns `None` when the name has no external executable catalog entry, so
+/// callers must fall back to conservative external classification instead of
+/// reusing shell-builtin-only intents.
+pub(crate) fn lookup_external_catalog_entry_with_flavor(
+    name: &str,
+    flavor: EnvironmentFlavor,
+) -> Option<CatalogEntry> {
+    let clean = name.rsplit('/').next().unwrap_or(name);
+    if !has_external_inventory_entry(clean) {
+        return None;
+    }
+    let mut entry = lookup_catalog_entry_with_flavor(clean, flavor)?;
+    entry.family = CoreutilFamily::External;
+    Some(entry)
 }
 
 /// Convenience lookup for a command's base risk score.

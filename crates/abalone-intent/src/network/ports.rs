@@ -22,11 +22,23 @@ fn push_unique_port(values: &mut Vec<u16>, seen: &mut HashSet<u16>, port: u16) {
     }
 }
 
+fn push_nonzero_port(values: &mut Vec<u16>, seen: &mut HashSet<u16>, port: u16) {
+    if port > 0 {
+        push_unique_port(values, seen, port);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DockerPublication {
     pub(super) bind: Vec<u16>,
     pub(super) remote: Vec<u16>,
     pub(super) listen: bool,
+    /// True when range expansion was compacted by the aggregate budget or the
+    /// compact endpoint limit, so omitted interior ports remain unresolved.
+    pub(super) truncated: bool,
+    /// True when a publication specification contains a dynamic field whose
+    /// ports could not be determined statically.
+    pub(super) unresolved: bool,
 }
 
 pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
@@ -139,6 +151,35 @@ pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
     "-c",
     "--cpu-shares",
 ];
+
+fn is_dynamic_target_text(value: &str) -> bool {
+    value.contains('$')
+        || value.contains('`')
+        || value.contains("{{")
+        || value.contains("}}")
+        || value.contains("<(")
+        || value.contains(">(")
+}
+
+/// Byte offset of the last dynamic marker occurrence in `value`, if any.
+/// Callers that test many suffixes of one string can compute this once to
+/// avoid rescanning each suffix.
+fn last_dynamic_marker_offset(value: &str) -> Option<usize> {
+    ["$", "`", "{{", "}}", "<(", ">("]
+        .into_iter()
+        .filter_map(|marker| value.rfind(marker))
+        .max()
+}
+
+/// Interpret a Docker Boolean option value. Dynamic shell expansions return
+/// `None` so callers can fail closed instead of treating them as false.
+fn docker_boolean_value(value: &str) -> Option<bool> {
+    if is_dynamic_target_text(value) {
+        return None;
+    }
+    let value = value.to_ascii_lowercase();
+    Some(matches!(value.as_str(), "true" | "t" | "1"))
+}
 
 /// Split a colon-separated spec into at most the four required fields,
 /// recording whether each field was terminated by a delimiter and whether the
@@ -254,6 +295,13 @@ const DOCKER_PROGRAM_EXPANDED_PORT_BUDGET: usize = 2 * (u16::MAX as usize);
 /// Maximum number of compact range endpoints retained after budget exhaustion.
 const DOCKER_COMPACT_RANGE_ENDPOINT_LIMIT: usize = 256;
 
+/// Network target marker recorded when Docker port ranges were compacted or
+/// truncated. The existing unresolved-target path turns this into a
+/// policy-visible `Effect::Unknown` while published endpoints, explicit ports,
+/// and listener evidence are preserved.
+pub(super) const DOCKER_TRUNCATED_PORT_RANGE_MARKER: &str =
+    "unknown.invalid/unresolved-docker-port-range";
+
 thread_local! {
     /// `None` means no active program guard: standalone `docker_run_publication`
     /// / `analyze_network` calls each get a fresh sufficient budget.
@@ -327,9 +375,60 @@ fn compact_port_range_endpoints(ranges: &[(u16, u16)]) -> Vec<u16> {
 
 fn short_port_flag(name: &str, ch: char) -> bool {
     match name {
-        "mosh" | "nc" | "ncat" | "netcat" | "dig" | "httpd" => ch == 'p',
+        "mosh" | "nc" | "ncat" | "netcat" | "dig" | "host" | "httpd" | "dnsd" => ch == 'p',
         "scp" | "sftp" => ch == 'P',
         _ => false,
+    }
+}
+
+struct PortExtraction {
+    ports: Vec<u16>,
+    ports_seen: HashSet<u16>,
+    transfer_flag_port: TransferTransportPortState,
+    unresolved_dns_port: bool,
+    unresolved_listener_port: bool,
+}
+
+impl PortExtraction {
+    fn new() -> Self {
+        Self {
+            ports: Vec::new(),
+            ports_seen: HashSet::new(),
+            transfer_flag_port: TransferTransportPortState::Unset,
+            unresolved_dns_port: false,
+            unresolved_listener_port: false,
+        }
+    }
+}
+
+fn record_port_option_value(
+    value: &str,
+    transfer_tool: bool,
+    dns_tool: bool,
+    listener_port: bool,
+    state: &mut PortExtraction,
+) {
+    if let Some(port) = parse_port_value(value) {
+        if transfer_tool {
+            state.transfer_flag_port = TransferTransportPortState::Port(port);
+        } else if listener_port && port == 0 {
+            // An explicit port 0 asks the OS to choose an ephemeral bind
+            // port. Keep listener evidence unresolved instead of fabricating
+            // a default or treating port 0 as a definite bind.
+            state.unresolved_listener_port = true;
+        } else {
+            push_nonzero_port(&mut state.ports, &mut state.ports_seen, port);
+        }
+    } else if is_dynamic_target_text(value) {
+        if transfer_tool {
+            state.transfer_flag_port = TransferTransportPortState::Unresolved;
+        }
+        if dns_tool {
+            state.unresolved_dns_port = true;
+        }
+        if listener_port {
+            state.unresolved_listener_port = true;
+        }
     }
 }
 
@@ -444,6 +543,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
 
     let mut specs = Vec::new();
     let mut publish_all = false;
+    let mut publish_all_unresolved = false;
     let mut saw_publish = false;
     while i < option_end {
         let arg = &raw_args[i];
@@ -451,8 +551,13 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
             break;
         }
         if let Some(value) = arg.strip_prefix("-P=") {
-            let value = value.to_ascii_lowercase();
-            publish_all = matches!(value.as_str(), "true" | "t" | "1");
+            match docker_boolean_value(value) {
+                Some(parsed) => publish_all = parsed,
+                None => {
+                    publication.unresolved = true;
+                    publish_all_unresolved = true;
+                }
+            }
             i = advance_option_cursor(i, false, option_end);
             continue;
         }
@@ -460,6 +565,20 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
             saw_publish = true;
             specs.push(value.to_string());
             i = advance_option_cursor(i, false, option_end);
+            continue;
+        }
+        if arg == "-P" {
+            if raw_args
+                .get(i + 1)
+                .is_some_and(|value| is_dynamic_target_text(value))
+            {
+                publication.unresolved = true;
+                publish_all_unresolved = true;
+                i = advance_option_cursor(i, true, option_end);
+            } else {
+                publish_all = true;
+                i = advance_option_cursor(i, false, option_end);
+            }
             continue;
         }
         if arg.starts_with("--") {
@@ -478,13 +597,27 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
                 continue;
             }
             if arg == "--publish-all" {
-                publish_all = true;
-                i = advance_option_cursor(i, false, option_end);
+                if raw_args
+                    .get(i + 1)
+                    .is_some_and(|value| is_dynamic_target_text(value))
+                {
+                    publication.unresolved = true;
+                    publish_all_unresolved = true;
+                    i = advance_option_cursor(i, true, option_end);
+                } else {
+                    publish_all = true;
+                    i = advance_option_cursor(i, false, option_end);
+                }
                 continue;
             }
             if let Some(value) = arg.strip_prefix("--publish-all=") {
-                let value = value.to_ascii_lowercase();
-                publish_all = matches!(value.as_str(), "true" | "t" | "1");
+                match docker_boolean_value(value) {
+                    Some(parsed) => publish_all = parsed,
+                    None => {
+                        publication.unresolved = true;
+                        publish_all_unresolved = true;
+                    }
+                }
                 i = advance_option_cursor(i, false, option_end);
                 continue;
             }
@@ -496,26 +629,49 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
             continue;
         }
         if arg.starts_with('-') && arg.len() > 1 {
-            let mut chars = arg[1..].chars();
+            let cluster = &arg[1..];
+            let last_dynamic = last_dynamic_marker_offset(cluster);
             let mut consumes_next = false;
-            while let Some(ch) = chars.next() {
+            for (pos, ch) in cluster.char_indices() {
+                let rest_start = pos + ch.len_utf8();
+                let rest = &cluster[rest_start..];
                 match ch {
                     'p' => {
                         saw_publish = true;
-                        let rest: String = chars.collect();
                         if rest.is_empty() {
                             if let Some(value) = raw_args.get(i + 1) {
                                 specs.push(value.clone());
                             }
                             consumes_next = true;
                         } else {
-                            specs.push(rest.strip_prefix('=').unwrap_or(&rest).to_string());
+                            specs.push(rest.strip_prefix('=').unwrap_or(rest).to_string());
                         }
                         break;
                     }
-                    'P' => publish_all = true,
+                    'P' => {
+                        if rest.is_empty() {
+                            publish_all = true;
+                            break;
+                        }
+                        if let Some(value) = rest.strip_prefix('=') {
+                            match docker_boolean_value(value) {
+                                Some(parsed) => publish_all = parsed,
+                                None => {
+                                    publication.unresolved = true;
+                                    publish_all_unresolved = true;
+                                }
+                            }
+                            break;
+                        }
+                        if last_dynamic.is_some_and(|offset| offset >= rest_start) {
+                            publication.unresolved = true;
+                            publish_all_unresolved = true;
+                            break;
+                        }
+                        // Preserve cluster parsing for attached flags after `-P`.
+                        publish_all = true;
+                    }
                     'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H' => {
-                        let rest: String = chars.collect();
                         if rest.is_empty() {
                             consumes_next = true;
                         }
@@ -537,6 +693,9 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
     let mut remote_ranges = Vec::new();
     for spec in specs {
         let spec = spec.split('/').next().unwrap_or(&spec);
+        if is_dynamic_target_text(spec) {
+            publication.unresolved = true;
+        }
         let (fields, len, has_tail) = split_colon_fields(spec);
         if has_tail {
             continue;
@@ -567,13 +726,17 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
         publication.bind = finalize(bind_explicit, &bind_ranges, true);
         publication.remote = finalize(remote_explicit, &remote_ranges, true);
     } else {
-        // Budget exhausted: explicitly specified individual ports are still
-        // retained; only range expansion degrades to bounded range endpoints
-        // while keeping listener evidence instead of silently dropping it.
+        // Budget exhausted or compact endpoint limit reached: explicitly
+        // specified individual ports are still retained; only range expansion
+        // degrades to bounded range endpoints while keeping listener evidence
+        // instead of silently dropping it. Mark the publication truncated so
+        // omitted interior ports stay policy-visible as unresolved.
+        publication.truncated = true;
         publication.bind = finalize(bind_explicit, &bind_ranges, false);
         publication.remote = finalize(remote_explicit, &remote_ranges, false);
     }
     publication.listen = publish_all
+        || publish_all_unresolved
         || saw_publish
         || !publication.remote.is_empty()
         || !publication.bind.is_empty();
@@ -723,30 +886,147 @@ pub(crate) fn ssh_log_targets(raw_args: &[String]) -> Vec<String> {
     target.into_iter().collect()
 }
 
-fn set_first_port(slot: &mut Option<u16>, port: u16) {
-    if slot.is_none() {
-        *slot = Some(port);
+fn ssh_flag_port(value: &str) -> Option<u16> {
+    value.parse::<u16>().ok().filter(|port| *port > 0)
+}
+
+fn ssh_option_port_unresolved(spec: &str) -> bool {
+    ssh_option_value(spec, "port").is_some_and(|value| is_dynamic_target_text(&value))
+}
+
+/// Record an OpenSSH `Port` configuration value from `-o` for transfer clients
+/// (`scp`/`sftp`). OpenSSH keeps the first obtained `Port` value from repeated
+/// command-line options, so a dynamic first value consumes the slot as
+/// unresolved rather than letting a later static `-o Port=...` hide it. These
+/// `-o` options are forwarded ahead of the client's own `-P`/port setting, so a
+/// configured port also takes precedence over `-P`.
+fn capture_transfer_config_port(state: &mut TransferTransportPortState, spec: &str) {
+    if !matches!(state, TransferTransportPortState::Unset) {
+        return;
+    }
+    if let Some(port) = ssh_option_port(spec) {
+        *state = TransferTransportPortState::Port(port);
+    } else if ssh_option_port_unresolved(spec) {
+        *state = TransferTransportPortState::Unresolved;
     }
 }
 
-fn ssh_flag_port(value: &str) -> Option<u16> {
-    value.parse::<u16>().ok().filter(|port| *port > 0)
+fn ssh_uri_port_field(arg: &str) -> Option<&str> {
+    let (scheme, rest) = split_url_scheme(arg)?;
+    if !scheme.eq_ignore_ascii_case("ssh") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_part = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if let Some(rest) = host_part.strip_prefix('[') {
+        let (_, after) = rest.split_once(']')?;
+        return after.strip_prefix(':');
+    }
+    let (host, port) = host_part.rsplit_once(':')?;
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    Some(port)
+}
+
+fn ssh_uri_port_unresolved(arg: &str) -> bool {
+    ssh_uri_port_field(arg).is_some_and(is_dynamic_target_text)
 }
 
 /// Resolve the SSH transport port from the single initially unset port used
 /// across `-p`, `-o Port=...`, and an `ssh://host:port` URI. The first valid
 /// value obtained in encounter order wins, matching OpenSSH's first-value
 /// semantics rather than per-class precedence or later overwrites; default 22.
-pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
+///
+/// An explicit port whose value is a dynamic shell expansion yields
+/// `Unresolved` instead of silently falling back to the default: it consumes
+/// the same first-value slot as a static port so later options cannot hide the
+/// uncertainty. Static absence still resolves to `Unset` (default 22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SshTransportPortState {
+    Unset,
+    Port(u16),
+    Unresolved,
+}
+
+impl SshTransportPortState {
+    fn set_port(&mut self, port: u16) {
+        if matches!(self, Self::Unset) {
+            *self = Self::Port(port);
+        }
+    }
+
+    fn set_unresolved(&mut self) {
+        if matches!(self, Self::Unset) {
+            *self = Self::Unresolved;
+        }
+    }
+}
+
+/// Unresolved SSH transport marker recorded when an explicit `-p`, `-o Port`,
+/// or `ssh://host:port` value could not be determined statically. The existing
+/// unresolved-target path turns it into policy-visible `Effect::Unknown` while
+/// avoiding a fabricated default port.
+pub(super) const SSH_UNRESOLVED_PORT_MARKER: &str = "unknown.invalid/unresolved-ssh-port";
+
+/// Unresolved SSH forwarding marker recorded when a `-L`/`-R`/`-D`/`-W`
+/// forwarding field contains a dynamic port or destination. The existing
+/// unresolved-target path turns it into policy-visible `Effect::Unknown` while
+/// preserving statically known bind ports, forwarding destinations, host
+/// evidence, and listener status.
+pub(super) const SSH_UNRESOLVED_FORWARD_MARKER: &str = "unknown.invalid/unresolved-ssh-forward";
+
+/// Unresolved transport marker recorded when an explicit rsync, scp, or sftp
+/// transport port option has a dynamic value that cannot be determined
+/// statically. The existing unresolved-target path turns it into
+/// policy-visible `Effect::Unknown` while avoiding a fabricated default port.
+pub(super) const TRANSFER_UNRESOLVED_PORT_MARKER: &str = "unknown.invalid/unresolved-transfer-port";
+
+/// Unresolved DNS query port marker recorded when an explicit `dig`/`host`
+/// `-p` or `nslookup` `-port=` option has a dynamic value. The existing
+/// unresolved-target path turns it into policy-visible `Effect::Unknown` while
+/// avoiding a fabricated default port 53.
+pub(super) const DNS_UNRESOLVED_PORT_MARKER: &str = "unknown.invalid/unresolved-dns-port";
+
+/// Unresolved listener-port marker recorded when an explicit server/listen
+/// port option or operand has a dynamic value that cannot be determined
+/// statically. The existing unresolved-target path turns it into
+/// policy-visible `Effect::Unknown` while avoiding a fabricated default bind
+/// port.
+pub(super) const LISTENER_UNRESOLVED_PORT_MARKER: &str = "unknown.invalid/unresolved-listener-port";
+
+/// Resolution of an explicit rsync, scp, or sftp transport port option.
+///
+/// Unlike OpenSSH `ssh`'s first-value-wins option parsing, these tools keep
+/// the last option value. A dynamic value is retained as `Unresolved` so
+/// callers suppress default ports instead of fabricating them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TransferTransportPortState {
+    Unset,
+    Port(u16),
+    Unresolved,
+}
+
+pub(super) fn ssh_transport_port_state(raw_args: &[String]) -> SshTransportPortState {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
-    let mut port = None;
+    let mut port = SshTransportPortState::Unset;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         if arg == "--" {
-            if let Some(uri_port) = raw_args.get(i + 1).and_then(|dest| ssh_uri_port(dest)) {
-                set_first_port(&mut port, uri_port);
+            if let Some(dest) = raw_args.get(i + 1) {
+                if let Some(uri_port) = ssh_uri_port(dest) {
+                    port.set_port(uri_port);
+                } else if ssh_uri_port_unresolved(dest) {
+                    port.set_unresolved();
+                }
             }
             break;
         }
@@ -762,9 +1042,12 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
             if arg.len() == 2 {
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'p' {
-                    if let Some(found) = raw_args.get(i + 1).and_then(|value| ssh_flag_port(value))
-                    {
-                        set_first_port(&mut port, found);
+                    if let Some(value) = raw_args.get(i + 1) {
+                        if let Some(found) = ssh_flag_port(value) {
+                            port.set_port(found);
+                        } else if is_dynamic_target_text(value) {
+                            port.set_unresolved();
+                        }
                     }
                     i += 2;
                     continue;
@@ -772,7 +1055,9 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                 if ch == 'o' {
                     if let Some(spec) = raw_args.get(i + 1) {
                         if let Some(found) = ssh_option_port(spec) {
-                            set_first_port(&mut port, found);
+                            port.set_port(found);
+                        } else if ssh_option_port_unresolved(spec) {
+                            port.set_unresolved();
                         }
                     }
                     i += 2;
@@ -792,13 +1077,17 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                     let rest: String = chars.collect();
                     if rest.is_empty() {
                         consumes_next = true;
-                        if let Some(found) =
-                            raw_args.get(i + 1).and_then(|value| ssh_flag_port(value))
-                        {
-                            set_first_port(&mut port, found);
+                        if let Some(value) = raw_args.get(i + 1) {
+                            if let Some(found) = ssh_flag_port(value) {
+                                port.set_port(found);
+                            } else if is_dynamic_target_text(value) {
+                                port.set_unresolved();
+                            }
                         }
                     } else if let Some(found) = ssh_flag_port(&rest) {
-                        set_first_port(&mut port, found);
+                        port.set_port(found);
+                    } else if is_dynamic_target_text(&rest) {
+                        port.set_unresolved();
                     }
                     break;
                 }
@@ -808,11 +1097,15 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
                             if let Some(found) = ssh_option_port(spec) {
-                                set_first_port(&mut port, found);
+                                port.set_port(found);
+                            } else if ssh_option_port_unresolved(spec) {
+                                port.set_unresolved();
                             }
                         }
                     } else if let Some(found) = ssh_option_port(&rest) {
-                        set_first_port(&mut port, found);
+                        port.set_port(found);
+                    } else if ssh_option_port_unresolved(&rest) {
+                        port.set_unresolved();
                     }
                     break;
                 }
@@ -826,11 +1119,21 @@ pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
             continue;
         }
         if let Some(found) = ssh_uri_port(arg) {
-            set_first_port(&mut port, found);
+            port.set_port(found);
+        } else if ssh_uri_port_unresolved(arg) {
+            port.set_unresolved();
         }
         i += 1;
     }
-    port.unwrap_or(22)
+    port
+}
+
+#[cfg(test)]
+pub(super) fn ssh_transport_port(raw_args: &[String]) -> u16 {
+    match ssh_transport_port_state(raw_args) {
+        SshTransportPortState::Port(port) => port,
+        _ => 22,
+    }
 }
 
 fn ssh_uri_port(arg: &str) -> Option<u16> {
@@ -843,9 +1146,20 @@ fn ssh_uri_port(arg: &str) -> Option<u16> {
         .filter(|port| *port > 0)
 }
 
+#[cfg(test)]
 pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
-    let raw_args = ssh_pre_command_args(raw_args);
-    let value_flags = value_flags_for("ssh");
+    ssh_config_hostnames_for("ssh", raw_args)
+}
+
+/// Extract OpenSSH `HostName` configuration overrides for `ssh` or the
+/// transfer clients that forward `-o` options to it (`scp`/`sftp`).
+pub(super) fn ssh_config_hostnames_for(name: &str, raw_args: &[String]) -> Vec<String> {
+    let raw_args = if name == "ssh" {
+        ssh_pre_command_args(raw_args)
+    } else {
+        raw_args
+    };
+    let value_flags = value_flags_for(name);
     let mut hostnames = Vec::new();
     let mut hostnames_seen = HashSet::new();
     let mut i = 0;
@@ -875,7 +1189,7 @@ pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
                     i += 2;
                     continue;
                 }
-                i += if short_option_takes_arg("ssh", ch) {
+                i += if short_option_takes_arg(name, ch) {
                     2
                 } else {
                     1
@@ -900,7 +1214,7 @@ pub(super) fn ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
                     }
                     break;
                 }
-                if short_option_takes_arg("ssh", ch) {
+                if short_option_takes_arg(name, ch) {
                     let rest: String = chars.collect();
                     consumes_next = rest.is_empty();
                     break;
@@ -924,11 +1238,13 @@ fn push_ssh_jump_spec(jumps: &mut Vec<String>, jumps_seen: &mut HashSet<String>,
     }
 }
 
-pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
-    let raw_args = ssh_pre_command_args(raw_args);
-    let value_flags = value_flags_for("ssh");
-    let mut jumps = Vec::new();
-    let mut jumps_seen = HashSet::new();
+fn collect_ssh_jump_destinations(
+    tool: &str,
+    raw_args: &[String],
+    jumps: &mut Vec<String>,
+    jumps_seen: &mut HashSet<String>,
+) {
+    let value_flags = value_flags_for(tool);
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -948,7 +1264,7 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'J' {
                     if let Some(spec) = raw_args.get(i + 1) {
-                        push_ssh_jump_spec(&mut jumps, &mut jumps_seen, spec);
+                        push_ssh_jump_spec(jumps, jumps_seen, spec);
                     }
                     i += 2;
                     continue;
@@ -956,13 +1272,13 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                 if ch == 'o' {
                     if let Some(spec) = raw_args.get(i + 1) {
                         if let Some(value) = ssh_option_value(spec, "proxyjump") {
-                            push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &value);
+                            push_ssh_jump_spec(jumps, jumps_seen, &value);
                         }
                     }
                     i += 2;
                     continue;
                 }
-                i += if short_option_takes_arg("ssh", ch) {
+                i += if short_option_takes_arg(tool, ch) {
                     2
                 } else {
                     1
@@ -977,10 +1293,10 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                     if rest.is_empty() {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
-                            push_ssh_jump_spec(&mut jumps, &mut jumps_seen, spec);
+                            push_ssh_jump_spec(jumps, jumps_seen, spec);
                         }
                     } else {
-                        push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &rest);
+                        push_ssh_jump_spec(jumps, jumps_seen, &rest);
                     }
                     break;
                 }
@@ -990,15 +1306,15 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
                             if let Some(value) = ssh_option_value(spec, "proxyjump") {
-                                push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &value);
+                                push_ssh_jump_spec(jumps, jumps_seen, &value);
                             }
                         }
                     } else if let Some(value) = ssh_option_value(&rest, "proxyjump") {
-                        push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &value);
+                        push_ssh_jump_spec(jumps, jumps_seen, &value);
                     }
                     break;
                 }
-                if short_option_takes_arg("ssh", ch) {
+                if short_option_takes_arg(tool, ch) {
                     let rest: String = chars.collect();
                     consumes_next = rest.is_empty();
                     break;
@@ -1009,12 +1325,198 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
         }
         i += 1;
     }
+}
+
+pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
+    let raw_args = ssh_pre_command_args(raw_args);
+    let mut jumps = Vec::new();
+    let mut jumps_seen = HashSet::new();
+    collect_ssh_jump_destinations("ssh", raw_args, &mut jumps, &mut jumps_seen);
     jumps
 }
 
+/// Return true when an rsync remote-shell command token names OpenSSH `ssh`,
+/// including absolute, relative, or bare command paths.
+fn is_ssh_command_token(token: &str) -> bool {
+    token.rsplit('/').next() == Some("ssh")
+}
+
+/// Tokenize an rsync remote-shell command and keep it only when it invokes
+/// OpenSSH `ssh`. Non-SSH remote shells such as `rsh` must not have their
+/// option operands interpreted as SSH jump or transport options.
+fn ssh_rsh_tokens(rsh: &str) -> Option<Vec<String>> {
+    let tokens = tokenize_ssh_config_value(rsh);
+    let (command, _) = tokens.split_first()?;
+    if !is_ssh_command_token(command) {
+        return None;
+    }
+    Some(tokens)
+}
+
+fn push_rsync_rsh_jumps(rsh: &str, jumps: &mut Vec<String>, jumps_seen: &mut HashSet<String>) {
+    let Some(tokens) = ssh_rsh_tokens(rsh) else {
+        return;
+    };
+    collect_ssh_jump_destinations("ssh", &tokens[1..], jumps, jumps_seen);
+}
+
+fn rsync_rsh_ssh_port_state(rsh: &str) -> TransferTransportPortState {
+    let Some(tokens) = ssh_rsh_tokens(rsh) else {
+        return TransferTransportPortState::Unset;
+    };
+    match ssh_transport_port_state(&tokens[1..]) {
+        SshTransportPortState::Port(port) => TransferTransportPortState::Port(port),
+        SshTransportPortState::Unresolved => TransferTransportPortState::Unresolved,
+        SshTransportPortState::Unset => TransferTransportPortState::Unset,
+    }
+}
+
+/// Extract OpenSSH `HostName` overrides carried by rsync's effective `-e`/`--rsh`
+/// command. The last remote-shell option wins, and non-SSH shells contribute no
+/// SSH configuration hosts.
+fn rsync_rsh_ssh_hostnames(rsh: &str) -> Vec<String> {
+    let Some(tokens) = ssh_rsh_tokens(rsh) else {
+        return Vec::new();
+    };
+    ssh_config_hostnames_for("ssh", &tokens[1..])
+}
+
+/// Select the effective (last) rsync `-e`/`--rsh` value in one pass over the
+/// command line. Callers parse only that final value so a large superseded
+/// remote-shell option cannot leave retained capacity that is repeatedly
+/// cleared for every later replacement.
+fn rsync_effective_rsh(raw_args: &[String]) -> Option<String> {
+    let value_flags = value_flags_for("rsync");
+    let mut effective = None;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(value) = arg.strip_prefix("--rsh=") {
+            effective = Some(value.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--rsh" {
+            if let Some(value) = raw_args.get(i + 1) {
+                effective = Some(value.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                if ch == 'e' {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        effective = Some(value.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += if short_option_takes_arg("rsync", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == 'e' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        if let Some(value) = raw_args.get(i + 1) {
+                            effective = Some(value.clone());
+                        }
+                    } else {
+                        effective = Some(rest);
+                    }
+                    break;
+                }
+                if short_option_takes_arg("rsync", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    effective
+}
+
+/// `rsync` has no `-J`/`ProxyJump` option of its own; jump hops only apply
+/// when carried by the effective (last) `-e`/`--rsh` remote shell, matching
+/// rsync's option semantics.
+fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
+    let Some(rsh) = rsync_effective_rsh(raw_args) else {
+        return Vec::new();
+    };
+    let mut jumps = Vec::new();
+    let mut jumps_seen = HashSet::new();
+    push_rsync_rsh_jumps(&rsh, &mut jumps, &mut jumps_seen);
+    jumps
+}
+
+/// Extract the SSH transport port configured by rsync's `-e`/`--rsh` shell.
+/// The last remote-shell option wins, matching rsync's option semantics; a
+/// dynamic port remains unresolved rather than falling back to 22.
+pub(super) fn rsync_ssh_transport_port_state(raw_args: &[String]) -> TransferTransportPortState {
+    rsync_effective_rsh(raw_args).map_or(TransferTransportPortState::Unset, |rsh| {
+        rsync_rsh_ssh_port_state(&rsh)
+    })
+}
+
+/// Extract OpenSSH `HostName` overrides configured by rsync's `-e`/`--rsh`
+/// shell. Only the effective (last) remote-shell command contributes, and
+/// non-SSH remote shells leave no SSH hostname evidence.
+pub(super) fn rsync_ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
+    rsync_effective_rsh(raw_args).map_or_else(Vec::new, |rsh| rsync_rsh_ssh_hostnames(&rsh))
+}
+
+/// Retain jump destinations for clients that consume OpenSSH jump options:
+/// `ssh`, `scp`, and `sftp` accept `-J`/`-o ProxyJump`; `rsync` only through
+/// its `-e`/`--rsh` command. `scp`/`sftp` have no remote-command boundary, so
+/// their own option arity is scanned across the full command line.
+pub(super) fn jump_destinations_for(name: &str, raw_args: &[String]) -> Vec<String> {
+    match name {
+        "ssh" => ssh_jump_destinations(raw_args),
+        "scp" | "sftp" => {
+            let mut jumps = Vec::new();
+            let mut jumps_seen = HashSet::new();
+            collect_ssh_jump_destinations(name, raw_args, &mut jumps, &mut jumps_seen);
+            jumps
+        }
+        "rsync" => rsync_ssh_jump_destinations(raw_args),
+        _ => Vec::new(),
+    }
+}
+
 pub(super) fn socat_listen_ports(positional: &[String]) -> Vec<u16> {
+    socat_listen_scan(positional).0
+}
+
+/// Extract static `TCP-LISTEN`/`UDP-LISTEN` bind ports from socat operands and
+/// report whether any listen endpoint has a dynamic port field.
+pub(super) fn socat_listen_scan(positional: &[String]) -> (Vec<u16>, bool) {
     let mut ports = Vec::new();
     let mut ports_seen = HashSet::new();
+    let mut unresolved = false;
     for arg in positional {
         for part in arg.split(',') {
             let lower = part.to_ascii_lowercase();
@@ -1027,15 +1529,21 @@ pub(super) fn socat_listen_ports(positional: &[String]) -> Vec<u16> {
                 "udp6-listen:",
             ] {
                 if let Some(rest) = lower.strip_prefix(prefix) {
-                    if let Some(port) = rest.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
-                    {
-                        push_unique_port(&mut ports, &mut ports_seen, port);
+                    let port_field = rest.rsplit(':').next().unwrap_or("");
+                    if let Ok(port) = port_field.parse::<u16>() {
+                        if port == 0 {
+                            unresolved = true;
+                        } else {
+                            push_unique_port(&mut ports, &mut ports_seen, port);
+                        }
+                    } else if is_dynamic_target_text(port_field) {
+                        unresolved = true;
                     }
                 }
             }
         }
     }
-    ports
+    (ports, unresolved)
 }
 
 #[derive(Default)]
@@ -1046,11 +1554,30 @@ struct SshForwardCollector {
     remote_seen: HashSet<u16>,
     hosts: Vec<String>,
     hosts_seen: HashSet<String>,
+    unresolved: bool,
+}
+
+pub(super) struct SshForwardScan {
+    pub(super) bind: Vec<u16>,
+    pub(super) remote: Vec<u16>,
+    pub(super) hosts: Vec<String>,
+    pub(super) unresolved: bool,
 }
 
 impl SshForwardCollector {
     fn push_bind(&mut self, port: u16) {
+        if port == 0 {
+            // OpenSSH allocates a dynamic remote listening port for `-R 0`
+            // and lets the OS select an ephemeral local bind for `-L 0` /
+            // `-D 0`; port zero is never a definite forwarding bind.
+            self.mark_unresolved();
+            return;
+        }
         push_unique_port(&mut self.bind, &mut self.bind_seen, port);
+    }
+
+    fn mark_unresolved(&mut self) {
+        self.unresolved = true;
     }
 
     fn push_remote(&mut self, port: u16) {
@@ -1073,7 +1600,7 @@ impl SshForwardCollector {
     }
 }
 
-pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec<String>) {
+pub(super) fn scan_ssh_forward_ports(raw_args: &[String]) -> SshForwardScan {
     let raw_args = ssh_pre_command_args(raw_args);
     let value_flags = value_flags_for("ssh");
     let mut collector = SshForwardCollector::default();
@@ -1153,7 +1680,18 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
         }
         i += 1;
     }
-    (collector.bind, collector.remote, collector.hosts)
+    SshForwardScan {
+        bind: collector.bind,
+        remote: collector.remote,
+        hosts: collector.hosts,
+        unresolved: collector.unresolved,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec<String>) {
+    let scan = scan_ssh_forward_ports(raw_args);
+    (scan.bind, scan.remote, scan.hosts)
 }
 
 /// Tokenize an OpenSSH configuration value, honoring quotes and escapes.
@@ -1278,6 +1816,24 @@ fn is_unix_socket_path(field: &str) -> bool {
     field.trim().contains('/')
 }
 
+fn ssh_forward_port(field: &str, collector: &mut SshForwardCollector) -> Option<u16> {
+    match field.trim().parse::<u16>() {
+        Ok(port) => Some(port),
+        Err(_) => {
+            if is_dynamic_target_text(field) {
+                collector.mark_unresolved();
+            }
+            None
+        }
+    }
+}
+
+fn ssh_forward_host_field(field: &str, collector: &mut SshForwardCollector) {
+    if is_dynamic_target_text(field) {
+        collector.mark_unresolved();
+    }
+}
+
 fn apply_ssh_forward(option: char, spec: &str, collector: &mut SshForwardCollector) {
     let (fields, len, has_tail) = split_colon_fields(spec);
     if has_tail {
@@ -1287,72 +1843,329 @@ fn apply_ssh_forward(option: char, spec: &str, collector: &mut SshForwardCollect
     let fields = &field_values[..len];
     if option == 'W' {
         if fields.len() >= 2 {
-            let host = fields[fields.len() - 2].trim_matches(['[', ']']);
+            let host_field = fields[fields.len() - 2];
+            ssh_forward_host_field(host_field, collector);
+            let host = host_field.trim_matches(['[', ']']);
             if !host.is_empty() {
                 collector.push_host_unique(host);
             }
-            if let Ok(port) = fields[fields.len() - 1].parse::<u16>() {
+            if let Some(port) = ssh_forward_port(fields[fields.len() - 1], collector) {
                 collector.push_remote(port);
+            }
+        } else if let Some(field) = fields.first() {
+            if is_dynamic_target_text(field) {
+                collector.mark_unresolved();
             }
         }
         return;
     }
     if option == 'D' {
-        if let Some(port) = fields.last().and_then(|p| p.parse::<u16>().ok()) {
-            collector.push_bind(port);
+        if let Some(field) = fields.last() {
+            if let Some(port) = ssh_forward_port(field, collector) {
+                collector.push_bind(port);
+            }
+        }
+        for field in &fields[..fields.len().saturating_sub(1)] {
+            ssh_forward_host_field(field, collector);
         }
     } else if fields.len() >= 2
         && fields
             .last()
             .is_some_and(|field| is_unix_socket_path(field))
     {
-        if let Some(port) = fields
-            .get(fields.len() - 2)
-            .and_then(|field| field.trim().parse::<u16>().ok())
-        {
-            collector.push_bind(port);
+        for field in &fields[..fields.len() - 2] {
+            ssh_forward_host_field(field, collector);
+        }
+        if let Some(field) = fields.get(fields.len() - 2) {
+            if let Some(port) = ssh_forward_port(field, collector) {
+                collector.push_bind(port);
+            }
+        }
+        if let Some(field) = fields.last() {
+            ssh_forward_host_field(field, collector);
         }
     } else if fields.len() >= 3 {
-        if let Ok(port) = fields[fields.len() - 3].parse::<u16>() {
+        for field in &fields[..fields.len() - 3] {
+            ssh_forward_host_field(field, collector);
+        }
+        if let Some(port) = ssh_forward_port(fields[fields.len() - 3], collector) {
             collector.push_bind(port);
         }
-        let host = fields[fields.len() - 2].trim_matches(['[', ']']);
+        let host_field = fields[fields.len() - 2];
+        ssh_forward_host_field(host_field, collector);
+        let host = host_field.trim_matches(['[', ']']);
         if !host.is_empty() {
             collector.push_host(host);
         }
-        if let Ok(port) = fields[fields.len() - 1].parse::<u16>() {
+        if let Some(port) = ssh_forward_port(fields[fields.len() - 1], collector) {
             collector.push_remote(port);
         }
     } else if fields.len() == 2 {
-        if let Ok(port) = fields[0].parse::<u16>() {
+        if let Some(port) = ssh_forward_port(fields[0], collector) {
             collector.push_bind(port);
-            if let Ok(port) = fields[1].parse::<u16>() {
+            if let Some(port) = ssh_forward_port(fields[1], collector) {
                 collector.push_remote(port);
             }
-        } else if let Ok(port) = fields[1].parse::<u16>() {
+        } else if let Some(port) = ssh_forward_port(fields[1], collector) {
             collector.push_bind(port);
         }
     } else if fields.len() == 1 {
-        if let Ok(port) = fields[0].parse::<u16>() {
+        if let Some(port) = ssh_forward_port(fields[0], collector) {
             collector.push_bind(port);
         }
     }
 }
 
+/// Extract the positional port operand of `python -m http.server`, skipping
+/// options and their values. A dynamic port operand is returned as-is so
+/// callers can retain listener uncertainty instead of fabricating the default.
+fn python_http_server_port(raw_args: &[String]) -> Option<&str> {
+    let start = raw_args.iter().position(|arg| arg == "http.server")? + 1;
+    let mut options_ended = false;
+    let mut index = start;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if !options_ended {
+            if arg == "--" {
+                options_ended = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                if arg[1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_digit() || ch == '_')
+                {
+                    // A negative-looking integer token is an explicit port
+                    // operand for `int()`, not an `http.server` option.
+                    return Some(arg);
+                }
+                if arg.contains('=') {
+                    index += 1;
+                    continue;
+                }
+                let takes_value = matches!(
+                    arg,
+                    "-b" | "--bind"
+                        | "-d"
+                        | "--directory"
+                        | "-p"
+                        | "--protocol"
+                        | "--tls-cert"
+                        | "--tls-key"
+                        | "--tls-password-file"
+                );
+                index += if takes_value { 2 } else { 1 };
+                continue;
+            }
+        }
+        return Some(arg);
+    }
+    None
+}
+
+/// Parse a Python `int()` base-10 port operand as `http.server` receives it:
+/// surrounding whitespace and single underscores between digits are accepted,
+/// while negative values, hex prefixes, malformed underscores, and out-of-range
+/// values are not definite static ports.
+fn parse_python_port_operand(value: &str) -> Option<u16> {
+    let trimmed = value.trim();
+    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if digits.is_empty() || digits.starts_with('-') {
+        return None;
+    }
+    let mut result: u32 = 0;
+    let mut saw_digit = false;
+    let mut previous_was_digit = false;
+    for ch in digits.chars() {
+        if ch == '_' {
+            if !previous_was_digit {
+                return None;
+            }
+            previous_was_digit = false;
+            continue;
+        }
+        let digit = ch.to_digit(10)?;
+        result = result.checked_mul(10)?.checked_add(digit)?;
+        if result > u32::from(u16::MAX) {
+            return None;
+        }
+        saw_digit = true;
+        previous_was_digit = true;
+    }
+    if !saw_digit || !previous_was_digit {
+        return None;
+    }
+    u16::try_from(result).ok()
+}
+
+struct TcpsvdArgs<'a> {
+    port: Option<&'a str>,
+    program: Option<&'a str>,
+    help: bool,
+}
+
+/// Parse `tcpsvd`/`udpsvd` (`IP PORT PROG`) operands, honoring clustered
+/// short options and their arguments. `-h` selects reverse hostname lookup
+/// rather than help, while BusyBox's `--help` exits without running `PROG`.
+fn parse_tcpsvd_args(raw_args: &[String]) -> TcpsvdArgs<'_> {
+    let mut parsed = TcpsvdArgs {
+        port: None,
+        program: None,
+        help: false,
+    };
+    let mut options_ended = false;
+    let mut operands = 0usize;
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if !options_ended {
+            if arg == "--" {
+                options_ended = true;
+                index += 1;
+                continue;
+            }
+            if arg == "--help" {
+                parsed.help = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                index += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                let mut chars = arg[1..].chars().peekable();
+                let mut consumes_next = false;
+                while let Some(ch) = chars.next() {
+                    if matches!(ch, 'c' | 'C' | 'b' | 'u' | 'l' | 'i' | 't' | 'T') {
+                        consumes_next = chars.peek().is_none();
+                        break;
+                    }
+                }
+                index += if consumes_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        // BusyBox `getopt` stops option parsing at the first non-option
+        // operand; later `--help`/`-` tokens belong to `PROG` or its args.
+        options_ended = true;
+        match operands {
+            0 => {}
+            1 => parsed.port = Some(arg),
+            2 => parsed.program = Some(arg),
+            _ => {}
+        }
+        operands += 1;
+        index += 1;
+    }
+    parsed
+}
+
+pub(crate) fn tcpsvd_program_operand(raw_args: &[String]) -> Option<&str> {
+    let parsed = parse_tcpsvd_args(raw_args);
+    if parsed.help {
+        None
+    } else {
+        parsed.program
+    }
+}
+
+fn record_gunicorn_bind_value(
+    value: &str,
+    ports: &mut Vec<u16>,
+    ports_seen: &mut HashSet<u16>,
+) -> bool {
+    let mut unresolved = false;
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty()
+            || entry.starts_with("unix:")
+            || entry.starts_with("fd://")
+            || entry.starts_with("abstract:")
+        {
+            continue;
+        }
+        let port_field = if entry.starts_with('[') {
+            entry.rsplit_once("]:").map(|(_, port)| port)
+        } else {
+            entry.rsplit_once(':').map(|(_, port)| port).or(Some(entry))
+        };
+        match port_field {
+            Some(field) if !field.is_empty() => {
+                if let Ok(port) = field.parse::<u16>() {
+                    if port == 0 {
+                        unresolved = true;
+                    } else {
+                        push_nonzero_port(ports, ports_seen, port);
+                    }
+                } else if is_dynamic_target_text(field) {
+                    unresolved = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    unresolved
+}
+
+/// Extract static bind ports from gunicorn `-b`/`--bind` values and report
+/// whether any bind address has a dynamic port field.
+fn gunicorn_bind_ports(raw_args: &[String]) -> (Vec<u16>, bool) {
+    let mut ports = Vec::new();
+    let mut ports_seen = HashSet::new();
+    let mut unresolved = false;
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        let value = if let Some(value) = arg.strip_prefix("--bind=") {
+            index += 1;
+            Some(value)
+        } else if arg == "--bind" || arg == "-b" {
+            let value = raw_args.get(index + 1).map(String::as_str);
+            index += if value.is_some() { 2 } else { 1 };
+            value
+        } else if let Some(value) = arg.strip_prefix("-b") {
+            if !value.is_empty() {
+                index += 1;
+                Some(value)
+            } else {
+                index += 1;
+                None
+            }
+        } else {
+            index += 1;
+            None
+        };
+        if let Some(value) = value {
+            unresolved |= record_gunicorn_bind_value(value, &mut ports, &mut ports_seen);
+        }
+    }
+    (ports, unresolved)
+}
+
 pub(super) fn extract_ports(
     _flags: &[String],
-    _positional: &[String],
+    positional: &[String],
     raw_args: &[String],
     name: &str,
     listen: bool,
-) -> Vec<u16> {
+) -> (Vec<u16>, TransferTransportPortState, bool, bool) {
     let raw_args = if name == "ssh" {
         ssh_pre_command_args(raw_args)
     } else {
         raw_args
     };
+    // `tcpsvd`/`udpsvd` stop option parsing at their first operand and own
+    // port extraction through `parse_tcpsvd_args`; never scan the delegated
+    // program's flags or arguments as supervisor ports or candidates.
+    let supervisor = matches!(name, "tcpsvd" | "udpsvd");
+    let scan_args: &[String] = if supervisor { &raw_args[..0] } else { raw_args };
     let git_operands;
-    let candidates: Vec<&str> = if name == "git" {
+    let candidates: Vec<&str> = if supervisor {
+        Vec::new()
+    } else if name == "git" {
         git_operands = super::git_remote_operands(raw_args);
         git_operands.iter().map(String::as_str).collect()
     } else {
@@ -1363,17 +2176,15 @@ pub(super) fn extract_ports(
     } else {
         value_flags_for(name)
     };
-    let mut ports = Vec::new();
-    let mut ports_seen = HashSet::new();
-    let mut push_port = |port: u16| {
-        if port > 0 {
-            push_unique_port(&mut ports, &mut ports_seen, port);
-        }
-    };
     let mut has_port_flag = false;
+    let transfer_tool = matches!(name, "rsync" | "scp" | "sftp");
+    let transfer_config_tool = matches!(name, "scp" | "sftp");
+    let dns_tool = matches!(name, "dig" | "host" | "nslookup");
+    let mut transfer_config_port = TransferTransportPortState::Unset;
+    let mut extraction = PortExtraction::new();
 
     let mut raw_index = 0;
-    while raw_index < raw_args.len() {
+    while raw_index < scan_args.len() {
         let raw_arg = &raw_args[raw_index];
         let canonical;
         let arg = if name == "curl" {
@@ -1388,9 +2199,13 @@ pub(super) fn extract_ports(
         if let Some((flag, value)) = arg.split_once('=') {
             if matches!(flag, "--port" | "--dport" | "--sport") {
                 has_port_flag = true;
-                if let Some(port) = parse_port_value(value) {
-                    push_port(port);
-                }
+                record_port_option_value(
+                    value,
+                    transfer_tool,
+                    dns_tool,
+                    listen && flag == "--port",
+                    &mut extraction,
+                );
                 raw_index += 1;
                 continue;
             }
@@ -1398,12 +2213,27 @@ pub(super) fn extract_ports(
         if matches!(arg, "--port" | "--dport" | "--sport") {
             has_port_flag = true;
             if let Some(value) = raw_args.get(raw_index + 1) {
-                if let Some(port) = parse_port_value(value) {
-                    push_port(port);
-                }
+                record_port_option_value(
+                    value,
+                    transfer_tool,
+                    dns_tool,
+                    listen && arg == "--port",
+                    &mut extraction,
+                );
             }
             raw_index += 2;
             continue;
+        }
+        if name == "nslookup" {
+            if let Some(value) = arg
+                .strip_prefix("-port=")
+                .or_else(|| arg.strip_prefix("-po="))
+            {
+                has_port_flag = true;
+                record_port_option_value(value, transfer_tool, dns_tool, false, &mut extraction);
+                raw_index += 1;
+                continue;
+            }
         }
         if arg.starts_with("--") {
             if long_option_takes_value(name, value_flags, raw_arg) {
@@ -1425,9 +2255,17 @@ pub(super) fn extract_ports(
                     if short_port_flag(name, ch) {
                         has_port_flag = true;
                         if let Some(value) = raw_args.get(raw_index + 1) {
-                            if let Some(port) = parse_port_value(value) {
-                                push_port(port);
-                            }
+                            record_port_option_value(
+                                value,
+                                transfer_tool,
+                                dns_tool,
+                                listen,
+                                &mut extraction,
+                            );
+                        }
+                    } else if transfer_config_tool && ch == 'o' {
+                        if let Some(value) = raw_args.get(raw_index + 1) {
+                            capture_transfer_config_port(&mut transfer_config_port, value);
                         }
                     }
                     raw_index += 2;
@@ -1442,6 +2280,7 @@ pub(super) fn extract_ports(
             let mut chars = arg[1..].chars().peekable();
             let mut consumes_next = false;
             let mut port_value = None;
+            let mut config_value = None;
             while let Some(ch) = chars.next() {
                 if short_option_takes_arg(name, ch) {
                     let rest: String = chars.collect();
@@ -1455,6 +2294,15 @@ pub(super) fn extract_ports(
                         } else {
                             port_value = Some(rest);
                         }
+                    } else if transfer_config_tool && ch == 'o' {
+                        if rest.is_empty() {
+                            if let Some(value) = raw_args.get(raw_index + 1) {
+                                config_value = Some(value.clone());
+                            }
+                            consumes_next = true;
+                        } else {
+                            config_value = Some(rest);
+                        }
                     } else if rest.is_empty() {
                         consumes_next = true;
                     }
@@ -1464,9 +2312,10 @@ pub(super) fn extract_ports(
                 }
             }
             if let Some(value) = port_value {
-                if let Some(port) = parse_port_value(&value) {
-                    push_port(port);
-                }
+                record_port_option_value(&value, transfer_tool, dns_tool, listen, &mut extraction);
+            }
+            if let Some(value) = config_value {
+                capture_transfer_config_port(&mut transfer_config_port, &value);
             }
             raw_index += if consumes_next { 2 } else { 1 };
             continue;
@@ -1474,20 +2323,30 @@ pub(super) fn extract_ports(
         raw_index += 1;
     }
 
-    let mut has_http_server = false;
+    let PortExtraction {
+        mut ports,
+        mut ports_seen,
+        transfer_flag_port,
+        unresolved_dns_port,
+        mut unresolved_listener_port,
+    } = extraction;
+
     for arg in &candidates {
-        if *arg == "http.server" {
-            has_http_server = true;
-        }
         if has_url_scheme(arg) {
-            if name != "ssh" {
+            if name != "ssh" && !transfer_tool {
                 if let Some((_, Some(port))) = parse_url_host_port(arg) {
-                    push_port(port);
+                    push_nonzero_port(&mut ports, &mut ports_seen, port);
                 }
             }
             continue;
         }
-        if name == "git" && super::split_scp_remote(arg).is_some() {
+        if name == "rsync" && super::split_rsync_daemon_remote(arg).is_some() {
+            continue;
+        }
+        if (name == "git" && super::split_scp_remote(arg).is_some())
+            || (matches!(name, "scp" | "rsync" | "sftp")
+                && super::split_transfer_scp_remote(arg).is_some())
+        {
             continue;
         }
         if let Some(value) = arg
@@ -1495,7 +2354,7 @@ pub(super) fn extract_ports(
             .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
         {
             if let Ok(port) = value.parse::<u16>() {
-                push_port(port);
+                push_nonzero_port(&mut ports, &mut ports_seen, port);
                 continue;
             }
         }
@@ -1504,7 +2363,7 @@ pub(super) fn extract_ports(
             let authority = &arg[..authority_end];
             let first_segment = authority.split(':').next().unwrap_or(authority);
             if let Ok(port) = first_segment.parse::<u16>() {
-                push_port(port);
+                push_nonzero_port(&mut ports, &mut ports_seen, port);
                 continue;
             }
         }
@@ -1512,7 +2371,7 @@ pub(super) fn extract_ports(
         let authority = &arg[..authority_end];
         let (_, port) = parse_host_port(authority);
         if let Some(port) = port {
-            push_port(port);
+            push_nonzero_port(&mut ports, &mut ports_seen, port);
         }
     }
 
@@ -1520,8 +2379,14 @@ pub(super) fn extract_ports(
         if let Some(last) = candidates.last() {
             if let Ok(port) = last.parse::<u16>() {
                 if has_port_flag || candidates.len() >= 2 || listen {
-                    push_port(port);
+                    if port == 0 && listen {
+                        unresolved_listener_port = true;
+                    } else {
+                        push_nonzero_port(&mut ports, &mut ports_seen, port);
+                    }
                 }
+            } else if listen && is_dynamic_target_text(last) {
+                unresolved_listener_port = true;
             }
         }
     }
@@ -1546,24 +2411,62 @@ pub(super) fn extract_ports(
                 if let Some(rest) = rest {
                     if let Some(port) = rest.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
                     {
-                        push_port(port);
+                        push_nonzero_port(&mut ports, &mut ports_seen, port);
                     }
                 }
             }
         }
     }
 
-    if matches!(name, "python" | "python3") && has_http_server {
-        if let Some(port) = candidates
-            .iter()
-            .rev()
-            .find_map(|arg| arg.parse::<u16>().ok())
-        {
-            push_port(port);
+    if name == "socat" && socat_listen_scan(positional).1 {
+        unresolved_listener_port = true;
+    }
+
+    if matches!(name, "python" | "python3") {
+        if let Some(value) = python_http_server_port(raw_args) {
+            match parse_python_port_operand(value) {
+                Some(0) | None => unresolved_listener_port = true,
+                Some(port) => push_nonzero_port(&mut ports, &mut ports_seen, port),
+            }
         }
     }
 
-    ports
+    if matches!(name, "tcpsvd" | "udpsvd") {
+        if let Some(value) = parse_tcpsvd_args(raw_args).port {
+            if let Ok(port) = value.parse::<u16>() {
+                if port == 0 {
+                    unresolved_listener_port = true;
+                } else {
+                    push_nonzero_port(&mut ports, &mut ports_seen, port);
+                }
+            } else if is_dynamic_target_text(value) {
+                unresolved_listener_port = true;
+            }
+        }
+    }
+
+    if name == "gunicorn" {
+        let (bind_ports, bind_unresolved) = gunicorn_bind_ports(raw_args);
+        for port in bind_ports {
+            push_nonzero_port(&mut ports, &mut ports_seen, port);
+        }
+        unresolved_listener_port |= bind_unresolved;
+    }
+
+    let transfer_option_port = if transfer_config_tool
+        && !matches!(transfer_config_port, TransferTransportPortState::Unset)
+    {
+        transfer_config_port
+    } else {
+        transfer_flag_port
+    };
+
+    (
+        ports,
+        transfer_option_port,
+        unresolved_dns_port,
+        unresolved_listener_port,
+    )
 }
 
 pub(super) fn detect_listen(
@@ -1579,8 +2482,11 @@ pub(super) fn detect_listen(
     {
         return true;
     }
-    if name == "socat" && !socat_listen_ports(positional).is_empty() {
-        return true;
+    if name == "socat" {
+        let (ports, unresolved) = socat_listen_scan(positional);
+        if !ports.is_empty() || unresolved {
+            return true;
+        }
     }
     if matches!(name, "python" | "python3") && positional.iter().any(|arg| arg == "http.server") {
         return true;

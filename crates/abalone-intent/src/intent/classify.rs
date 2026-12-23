@@ -56,6 +56,12 @@ pub(super) fn network_intents_for_catalog(
     intents
 }
 
+pub(super) struct ClassifyOptions<'a> {
+    pub(super) install: Option<&'a InstallParse>,
+    pub(super) unresolved_network_targets: &'a mut Vec<String>,
+    pub(super) dialect: ShellDialect,
+}
+
 pub(super) fn classify_intents(
     name: &str,
     flags: &[String],
@@ -63,6 +69,7 @@ pub(super) fn classify_intents(
     raw_args: &[String],
     redirects: &[RedirectIntent],
     entry: Option<&CatalogEntry>,
+    options: ClassifyOptions<'_>,
 ) -> Vec<IntentKind> {
     let catalog_intents = entry.map(|e| e.intents).unwrap_or(&[]);
     let default_port = entry.and_then(|e| e.default_port);
@@ -93,6 +100,16 @@ pub(super) fn classify_intents(
                 redirects,
             );
         }
+    }
+
+    // `trap` arguments are `[action] signal_spec ...` rather than simple
+    // positional operands: a command action schedules shell execution, `-` or
+    // an absent action resets, an empty action ignores, and `-p`/`-l`/`-P`/`-L`
+    // inspect existing handlers. Only the resolved shell builtin has this
+    // grammar; external `/path/trap` or wrapped `env trap` fallbacks have no
+    // catalog entry and must follow the normal external-command/unknown path.
+    if name == "trap" && entry.is_some_and(|entry| entry.family == CoreutilFamily::ShellBuiltin) {
+        return classify_trap_intents(raw_args, redirects);
     }
 
     // Command-specific dynamic intent overrides.
@@ -214,8 +231,8 @@ pub(super) fn classify_intents(
         match subcommand.as_str() {
             "status" | "log" | "diff" | "show" | "blame" | "grep" | "rev-parse" | "ls-files"
             | "describe" => {
-                let output_targets = git_output_targets(&sub_positional);
-                let read_targets = git_local_targets(&sub_positional, false);
+                let output_targets = git_output_targets(&subcommand, &sub_positional);
+                let read_targets = git_local_targets(&subcommand, &sub_positional, false);
                 if !output_targets.is_empty() {
                     intents.push(IntentKind::WriteFiles {
                         targets: output_targets,
@@ -227,7 +244,7 @@ pub(super) fn classify_intents(
                 });
             }
             "rm" => {
-                let targets = git_local_targets(&sub_positional, false);
+                let targets = git_local_targets(&subcommand, &sub_positional, false);
                 intents.push(IntentKind::DeleteFiles {
                     targets: targets.clone(),
                     recursive: true,
@@ -255,7 +272,7 @@ pub(super) fn classify_intents(
                 };
                 if matches!(action, "" | "get-url") {
                     intents.push(IntentKind::ReadFiles {
-                        targets: git_local_targets(&sub_positional, false),
+                        targets: git_local_targets(&subcommand, &sub_positional, false),
                     });
                 } else if matches!(action, "show") {
                     if has_network_ops {
@@ -274,7 +291,7 @@ pub(super) fn classify_intents(
                         ));
                     }
                     intents.push(IntentKind::ReadFiles {
-                        targets: git_local_targets(&sub_positional, false),
+                        targets: git_local_targets(&subcommand, &sub_positional, false),
                     });
                 } else if matches!(action, "update" | "prune") || has_network_ops {
                     let ops = [NetworkOperation::Send, NetworkOperation::Receive];
@@ -345,18 +362,64 @@ pub(super) fn classify_intents(
                     _ => {}
                 }
             }
+            "config" => {
+                let parsed = parse_git_config_args(&sub_positional);
+                let target = parsed
+                    .file
+                    .unwrap_or_else(|| parsed.scope.unwrap_or(".git/config").to_string());
+                let read_only = if parsed.write_mode {
+                    false
+                } else if parsed.read_mode {
+                    true
+                } else {
+                    parsed.operands.len() <= 1
+                };
+                if read_only {
+                    intents.push(IntentKind::ReadFiles {
+                        targets: vec![target],
+                    });
+                } else {
+                    intents.push(IntentKind::WriteFiles {
+                        targets: vec![target],
+                        append: false,
+                    });
+                }
+            }
             _ => {
-                if sub_positional.iter().any(|arg| looks_remote_target(arg)) {
+                let archive_remotes = if subcommand == "archive" {
+                    git_archive_remotes(&sub_positional)
+                } else {
+                    Vec::new()
+                };
+                let lfs_remote = subcommand == "lfs"
+                    && vcs_subcommand("git-lfs", &sub_positional)
+                        .is_some_and(|sub| vcs_subcommand_is_remote("git-lfs", sub));
+                if lfs_remote
+                    || !archive_remotes.is_empty()
+                    || sub_positional.iter().any(|arg| looks_remote_target(arg))
+                {
                     let ops = [NetworkOperation::Send, NetworkOperation::Receive];
-                    let analysis =
-                        analyze_network(name, flags, &sub_positional, raw_args, &ops, default_port);
+                    let archive_args = (!archive_remotes.is_empty())
+                        .then(|| git_archive_network_args(raw_args, &archive_remotes));
+                    let network_args = archive_args.as_deref().unwrap_or(raw_args);
+                    let mut analysis = analyze_network(
+                        name,
+                        flags,
+                        &sub_positional,
+                        network_args,
+                        &ops,
+                        default_port,
+                    );
+                    if !archive_remotes.is_empty() {
+                        register_git_archive_remote_evidence(&mut analysis, &archive_remotes);
+                    }
                     intents.extend(network_intents_for_catalog(
                         &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive],
                         &analysis,
                     ));
                 }
-                let output_targets = git_output_targets(&sub_positional);
-                let mut targets = git_local_targets(&sub_positional, false);
+                let output_targets = git_output_targets(&subcommand, &sub_positional);
+                let mut targets = git_local_targets(&subcommand, &sub_positional, false);
                 if targets.is_empty() {
                     targets = output_targets;
                 } else {
@@ -390,7 +453,10 @@ pub(super) fn classify_intents(
         return result;
     }
 
-    let filtered_positional = if matches!(
+    let svn_filtered_args = (name == "svn").then(|| strip_svn_sensitive_raw_args(raw_args));
+    let filtered_positional = if let Some(filtered) = svn_filtered_args.as_deref() {
+        svn_destination_and_positional_operands(filtered)
+    } else if matches!(
         name,
         "gpg"
             | "gpg2"
@@ -403,8 +469,15 @@ pub(super) fn classify_intents(
             | "npm"
             | "pnpm"
             | "cargo"
+            | "pip"
+            | "pip3"
+            | "pipx"
+            | "mapfile"
+            | "readarray"
     ) {
         strip_sensitive_operands(name, raw_args, positional)
+    } else if matches!(name, "scp" | "sftp" | "rsync") {
+        project_transfer_operands(name, raw_args)
     } else {
         positional.to_vec()
     };
@@ -419,6 +492,10 @@ pub(super) fn classify_intents(
                 operation,
             );
         }
+    }
+    if vcs_network_is_conditional(name) && !vcs_network_requested(name, flags, raw_args, positional)
+    {
+        network_operations.clear();
     }
     let openssl_s_client = name == "openssl" && openssl_subcommand(raw_args) == Some("s_client");
     if openssl_s_client {
@@ -452,12 +529,15 @@ pub(super) fn classify_intents(
         Some(strip_vault_sensitive_raw_args(raw_args))
     } else if name == "cargo" {
         Some(strip_cargo_sensitive_raw_args(raw_args))
+    } else if matches!(name, "pip" | "pip3" | "pipx") {
+        Some(pip_network_raw_args(raw_args))
     } else {
         None
     };
     let network_raw_args = openssl_s_client_endpoint_args
         .as_deref()
         .or(sensitive_network_args.as_deref())
+        .or(svn_filtered_args.as_deref())
         .unwrap_or(raw_args);
     let mut analysis = analyze_network(
         name,
@@ -470,12 +550,49 @@ pub(super) fn classify_intents(
     if let Some(endpoints) = openssl_s_client_endpoint_args.as_deref() {
         register_openssl_s_client_endpoints(&mut analysis, endpoints);
     }
+    if matches!(name, "pip" | "pip3" | "pipx") {
+        let mut targets_seen: HashSet<String> = analysis.targets.iter().cloned().collect();
+        for value in pip_index_values(raw_args) {
+            let value = pip_sanitized_url(&value);
+            if is_dynamic_value(&value) && targets_seen.insert(value.clone()) {
+                analysis.targets.push(value);
+            }
+        }
+    }
+    options.unresolved_network_targets.clear();
+    options
+        .unresolved_network_targets
+        .extend(super::effects::collect_unresolved_network_targets(
+            &analysis.targets,
+        ));
 
     let transfer_like = matches!(
         name,
-        "cp" | "mv" | "ln" | "link" | "install" | "scp" | "sftp" | "rsync" | "rclone"
+        "cp" | "mv" | "ln" | "link" | "scp" | "sftp" | "rsync" | "rclone"
     );
-    let (read_targets, write_targets) = if transfer_like && positional.len() >= 2 {
+    let mut install_directory = false;
+    let (read_targets, write_targets) = if let Some(parsed) = options.install {
+        if parsed.directory {
+            install_directory = true;
+            let mut writes = parsed.operands.clone();
+            if let Some(target) = &parsed.target_directory {
+                if !writes.contains(target) {
+                    writes.push(target.clone());
+                }
+            }
+            (Vec::new(), writes)
+        } else if let Some(target) = &parsed.target_directory {
+            (parsed.operands.clone(), vec![target.clone()])
+        } else if parsed.operands.len() >= 2 {
+            let split = parsed.operands.len() - 1;
+            (
+                parsed.operands[..split].to_vec(),
+                vec![parsed.operands[split].clone()],
+            )
+        } else {
+            (parsed.operands.clone(), parsed.operands.clone())
+        }
+    } else if transfer_like && positional.len() >= 2 {
         (
             positional[..positional.len() - 1].to_vec(),
             vec![positional[positional.len() - 1].clone()],
@@ -488,12 +605,14 @@ pub(super) fn classify_intents(
     for catalog_intent in catalog_intents {
         match catalog_intent {
             CatalogIntent::ReadFiles => {
-                push_unique(
-                    &mut intents,
-                    IntentKind::ReadFiles {
-                        targets: read_targets.clone(),
-                    },
-                );
+                if !install_directory {
+                    push_unique(
+                        &mut intents,
+                        IntentKind::ReadFiles {
+                            targets: read_targets.clone(),
+                        },
+                    );
+                }
             }
             CatalogIntent::WriteFiles => {
                 push_unique(
@@ -569,6 +688,43 @@ pub(super) fn classify_intents(
                 push_unique(&mut intents, IntentKind::ExternalCommand);
             }
         }
+    }
+
+    if matches!(name, "tcpsvd" | "udpsvd")
+        && crate::network::tcpsvd_program_operand(raw_args).is_none()
+    {
+        // Service supervisors run the supplied PROG operand only when it is
+        // present; help and no-program forms keep their listener and network
+        // evidence without reporting arbitrary execution.
+        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+    }
+
+    // BusyBox program launchers expose operand-dependent execution: keep the
+    // non-execution inspection/control intent for help, usage-error, and
+    // non-launching modes without claiming that a program ran.
+    if name == "openvt" && !openvt_launches_program(raw_args) {
+        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+    }
+    if name == "inotifyd" && !inotifyd_launches_program(raw_args) {
+        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+    }
+    if name == "start-stop-daemon" && !start_stop_daemon_launches_program(raw_args) {
+        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+    }
+    if name == "fc" {
+        let bash_builtin = options.dialect == ShellDialect::Bash
+            && entry.is_some_and(|entry| entry.family == CoreutilFamily::ShellBuiltin);
+        if !bash_builtin || !fc_launches_command(raw_args) {
+            intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+        }
+    }
+
+    if matches!(name, "proxychains" | "torsocks") && !proxy_launcher_command_present(name, raw_args)
+    {
+        // No delegated command (bare invocation, help, or torsocks library
+        // management) keeps the launcher's network/inspection evidence without
+        // reporting arbitrary execution.
+        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
     }
 
     if name == "curl" {
@@ -667,15 +823,42 @@ pub(super) fn classify_intents(
     let execution_runner = match name {
         "nc" | "ncat" | "netcat" => nc_exec_runner(name, raw_args),
         "socat" => socat_exec_runner(raw_args),
-        "nice" | "nohup" | "setsid" if launcher_command_present(name, raw_args) => {
+        "nice" | "nohup" | "setsid" | "taskset" | "ssh-agent" | "ionice" | "chrt"
+            if launcher_command_present(name, raw_args) =>
+        {
             Some(format!("{name} delegated command"))
         }
+        "mapfile" | "readarray" if mapfile_callback(raw_args) => Some(format!("{name} callback")),
         "pylint" if pylint_init_hook(raw_args) => Some("pylint --init-hook".to_string()),
         _ => None,
     };
     let mut intents = apply_redirect_intents(intents, redirects);
+    if let Some(parsed) = options.install {
+        if parsed.stripping && !parsed.strip_programs.is_empty() {
+            let mut runner_seen: HashSet<String> = intents
+                .iter()
+                .filter_map(|intent| match intent {
+                    IntentKind::ArbitraryExec { runner } => Some(runner.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut strip_intents =
+                Vec::with_capacity(parsed.strip_programs.len().saturating_add(intents.len()));
+            for program in &parsed.strip_programs {
+                let runner = format!("install --strip-program {program}");
+                if runner_seen.insert(runner.clone()) {
+                    strip_intents.push(IntentKind::ArbitraryExec { runner });
+                }
+            }
+            strip_intents.extend(intents);
+            intents = strip_intents;
+        }
+    }
     if let Some(runner) = execution_runner {
-        if matches!(name, "nice" | "nohup" | "setsid") {
+        if matches!(
+            name,
+            "nice" | "nohup" | "setsid" | "taskset" | "ssh-agent" | "ionice" | "chrt"
+        ) {
             intents.retain(|intent| {
                 !matches!(
                     intent,
@@ -688,6 +871,553 @@ pub(super) fn classify_intents(
         intents.insert(0, IntentKind::ArbitraryExec { runner });
     }
     intents
+}
+
+struct GitConfigParse {
+    operands: Vec<String>,
+    file: Option<String>,
+    scope: Option<&'static str>,
+    read_mode: bool,
+    write_mode: bool,
+}
+
+/// Classify the modern `git config <subcommand>` action grammar.
+/// Returns `Some(true)` for read actions and `Some(false)` for write actions.
+fn git_config_subcommand_action(arg: &str) -> Option<bool> {
+    match arg {
+        "get" | "list" => Some(true),
+        "set" | "unset" | "rename-section" | "remove-section" | "edit" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_git_config_args(args: &[String]) -> GitConfigParse {
+    let mut parsed = GitConfigParse {
+        operands: Vec::new(),
+        file: None,
+        scope: None,
+        read_mode: false,
+        write_mode: false,
+    };
+    let mut index = 0usize;
+    let mut end_options = false;
+    let mut operands_started = false;
+    let mut action_checked = false;
+    while index < args.len() {
+        let arg = &args[index];
+        if end_options || operands_started {
+            parsed.operands.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_options = true;
+            index += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--global" => {
+                parsed.scope = Some("~/.gitconfig");
+                index += 1;
+                continue;
+            }
+            "--local" => {
+                parsed.scope = Some(".git/config");
+                index += 1;
+                continue;
+            }
+            "--system" => {
+                parsed.scope = Some("/etc/gitconfig");
+                index += 1;
+                continue;
+            }
+            "--worktree" => {
+                parsed.scope = Some(".git/config.worktree");
+                index += 1;
+                continue;
+            }
+            "--file" | "-f" => {
+                if let Some(value) = args.get(index + 1) {
+                    if !value.is_empty() {
+                        parsed.file = Some(value.clone());
+                    }
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+                continue;
+            }
+            "--blob" | "--type" | "--default" | "--comment" | "--value" | "--url" => {
+                index += if args.get(index + 1).is_some() { 2 } else { 1 };
+                continue;
+            }
+            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--get-color"
+            | "--get-colorbool" | "--list" | "-l" => {
+                parsed.read_mode = true;
+                index += 1;
+                continue;
+            }
+            "--add" | "--replace-all" | "--unset" | "--unset-all" | "--unset-value"
+            | "--rename-section" | "--remove-section" | "--edit" | "-e" => {
+                parsed.write_mode = true;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(value) = arg.strip_prefix("--file=") {
+            if !value.is_empty() {
+                parsed.file = Some(value.to_string());
+            }
+            index += 1;
+            continue;
+        }
+        if arg.starts_with("-f") && arg.len() > 2 && !arg.starts_with("--") {
+            let value = &arg[2..];
+            if !value.is_empty() {
+                parsed.file = Some(value.to_string());
+            }
+            index += 1;
+            continue;
+        }
+        if arg.starts_with("--blob=")
+            || arg.starts_with("--type=")
+            || arg.starts_with("--default=")
+            || arg.starts_with("--comment=")
+            || arg.starts_with("--value=")
+            || arg.starts_with("--url=")
+        {
+            index += 1;
+            continue;
+        }
+        // Other flags (scope/display/type modifiers, `--fixed-value`, etc.)
+        // are not config key/value operands.
+        if arg.starts_with('-') && arg != "-" {
+            index += 1;
+            continue;
+        }
+        if !action_checked {
+            action_checked = true;
+            // Modern `git config <subcommand>` syntax is recognized before
+            // the legacy operand-count heuristic so action names and their
+            // operands are never mistaken for legacy keys or values.
+            if let Some(read_action) = git_config_subcommand_action(arg) {
+                if read_action {
+                    parsed.read_mode = true;
+                } else {
+                    parsed.write_mode = true;
+                }
+                index += 1;
+                continue;
+            }
+        }
+        parsed.operands.push(arg.clone());
+        operands_started = true;
+        index += 1;
+    }
+    parsed
+}
+
+fn trap_inspection_option(arg: &str) -> bool {
+    let Some(short) = arg.strip_prefix('-') else {
+        return false;
+    };
+    !short.is_empty() && short.chars().all(|ch| matches!(ch, 'p' | 'P' | 'l' | 'L'))
+}
+
+fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> Vec<IntentKind> {
+    let mut index = 0;
+    let mut inspection = false;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if trap_inspection_option(arg) {
+                inspection = true;
+                index += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if inspection {
+        return apply_redirect_intents(vec![IntentKind::SystemInspect], redirects);
+    }
+    let args = &raw_args[index..];
+    if args.is_empty() {
+        return apply_redirect_intents(vec![IntentKind::SystemInspect], redirects);
+    }
+    let action = args[0].as_str();
+    // POSIX/Bash treat an unsigned decimal first operand as a list of signal
+    // conditions to reset, so `trap 2 15` resets both signals rather than
+    // installing "2" as a handler. The shell IR strips quoting, and a static
+    // decimal literal such as `trap '2' SIG` is still a signal number under
+    // shell semantics; command-bearing handlers contain non-digit text such as
+    // `'echo 2'` and remain executable actions.
+    if !action.is_empty() && action.bytes().all(|byte| byte.is_ascii_digit()) {
+        return apply_redirect_intents(
+            vec![IntentKind::ProcessControl {
+                targets: args.to_vec(),
+                signal: None,
+            }],
+            redirects,
+        );
+    }
+    if action == "-" || action.is_empty() {
+        return apply_redirect_intents(
+            vec![IntentKind::ProcessControl {
+                targets: args[1..].to_vec(),
+                signal: None,
+            }],
+            redirects,
+        );
+    }
+    if args.len() == 1 {
+        // A lone operand without an action is a signal reset, not a handler.
+        return apply_redirect_intents(
+            vec![IntentKind::ProcessControl {
+                targets: args.to_vec(),
+                signal: None,
+            }],
+            redirects,
+        );
+    }
+    let mut intents = vec![IntentKind::ArbitraryExec {
+        runner: "trap".to_string(),
+    }];
+    let signals = args[1..].to_vec();
+    if !signals.is_empty() {
+        intents.push(IntentKind::ProcessControl {
+            targets: signals,
+            signal: None,
+        });
+    }
+    apply_redirect_intents(intents, redirects)
+}
+
+// BusyBox `openvt` validates its leading options and then always launches a
+// program: the explicit PROG operand or, when absent, the default shell.
+fn openvt_launches_program(raw_args: &[String]) -> bool {
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            return true;
+        }
+        if arg.starts_with("--") {
+            // `--help` is informational; unknown long options are rejected
+            // before any VT is opened or program is spawned.
+            return false;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let mut chars = arg[1..].chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'w' | 's' | 'l' | 'f' | 'v' => {}
+                    'c' => {
+                        let value = if chars.peek().is_some() {
+                            chars.collect::<String>()
+                        } else {
+                            index += 1;
+                            let Some(value) = raw_args.get(index) else {
+                                return false;
+                            };
+                            value.clone()
+                        };
+                        let Ok(vtno) = value.parse::<u32>() else {
+                            return false;
+                        };
+                        if !(1..=63).contains(&vtno) {
+                            return false;
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            index += 1;
+            continue;
+        }
+        // The first non-option token is the program; its own trailing flags
+        // are not openvt options.
+        return true;
+    }
+    // With no PROG operand BusyBox falls back to launching the login shell.
+    true
+}
+
+// BusyBox `inotifyd PROG FILE[:MASK]...` requires a program operand and at
+// least one watch operand; PROG `-` reports events on stdout instead of
+// spawning a program.
+fn inotifyd_launches_program(raw_args: &[String]) -> bool {
+    let Some(program) = raw_args.first() else {
+        return false;
+    };
+    if program == "--help" || program == "-" {
+        return false;
+    }
+    if raw_args.len() < 2 {
+        return false;
+    }
+    // Every watch needs a non-empty path; BusyBox adds all watches before
+    // entering its event loop, and an empty path dies during setup.
+    raw_args[1..].iter().all(|watch| {
+        let path = watch.split(':').next().unwrap_or(watch);
+        !path.is_empty()
+    })
+}
+
+// BusyBox `start-stop-daemon` runs a program only in start mode (`-S` /
+// `--start`) when an executable is supplied by `-x`/`--exec`, `-a`/`--startas`,
+// or the first positional operand. Stop mode (`-K` / `--stop`) only signals
+// matching processes, and `-x` there is only a process match criterion.
+fn start_stop_daemon_launches_program(raw_args: &[String]) -> bool {
+    let mut index = 0usize;
+    let mut end_options = false;
+    let mut start = false;
+    let mut stop = false;
+    let mut has_exec = false;
+    let mut has_startas = false;
+    let mut operands = 0usize;
+
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if !end_options && arg == "--" {
+            end_options = true;
+            index += 1;
+            continue;
+        }
+        if !end_options && arg.starts_with("--") {
+            let long = &arg[2..];
+            let (name, inline) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            match name {
+                "start" | "stop" | "background" | "quiet" | "test" | "make-pidfile" | "oknodo"
+                | "verbose" => {
+                    if inline.is_some() {
+                        return false;
+                    }
+                    match name {
+                        "start" => start = true,
+                        "stop" => stop = true,
+                        _ => {}
+                    }
+                    index += 1;
+                }
+                "exec" | "startas" | "user" | "name" | "signal" | "chuid" | "pidfile"
+                | "nicelevel" | "retry" => {
+                    if inline.is_some() {
+                        index += 1;
+                    } else if raw_args.get(index + 1).is_some() {
+                        index += 2;
+                    } else {
+                        return false;
+                    }
+                    match name {
+                        "exec" => has_exec = true,
+                        "startas" => has_startas = true,
+                        _ => {}
+                    }
+                }
+                _ => return false,
+            }
+            continue;
+        }
+        if !end_options && arg.starts_with('-') && arg != "-" {
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumed_next = false;
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'S' => start = true,
+                    'K' => stop = true,
+                    'b' | 'q' | 't' | 'm' | 'o' | 'v' => {}
+                    'x' | 'a' | 'u' | 'n' | 's' | 'c' | 'p' | 'N' | 'R' => {
+                        if chars.peek().is_none() {
+                            if raw_args.get(index + 1).is_none() {
+                                return false;
+                            }
+                            consumed_next = true;
+                        }
+                        match ch {
+                            'x' => has_exec = true,
+                            'a' => has_startas = true,
+                            _ => {}
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        operands += 1;
+        index += 1;
+    }
+
+    if start && stop {
+        return false;
+    }
+    if stop || !start {
+        return false;
+    }
+    has_exec || has_startas || operands > 0
+}
+
+// Bash `fc` lists history only for `-l` without `-s`; `-s` re-executes an
+// entry (taking precedence over `-l`), while default and `-e` edit modes open
+// an editor and then re-execute the edited entry. Help and option errors do
+// not launch anything.
+fn fc_launches_command(raw_args: &[String]) -> bool {
+    if raw_args.first().is_some_and(|arg| arg == "--help") {
+        return false;
+    }
+    let mut list = false;
+    let mut reexec = false;
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" || !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        if arg.starts_with("--") {
+            return false;
+        }
+        let mut chars = arg[1..].chars().peekable();
+        let mut consumed_next = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                'l' => list = true,
+                'n' | 'r' => {}
+                's' => reexec = true,
+                'e' => {
+                    if chars.peek().is_none() {
+                        if raw_args.get(index + 1).is_some() {
+                            consumed_next = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        index += if consumed_next { 2 } else { 1 };
+    }
+    reexec || !list
+}
+
+struct MapfileParse {
+    operands: Vec<String>,
+    callback: bool,
+}
+
+fn parse_mapfile_args(raw_args: &[String]) -> MapfileParse {
+    let mut parsed = MapfileParse {
+        operands: Vec::new(),
+        callback: false,
+    };
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with("--") && arg.len() > 2 {
+                let long = &arg[2..];
+                let (name, inline) = long
+                    .split_once('=')
+                    .map_or((long, None), |(name, value)| (name, Some(value)));
+                if name == "callback" {
+                    if let Some(value) = inline {
+                        if !value.is_empty() {
+                            parsed.callback = true;
+                        }
+                        index += 1;
+                    } else if let Some(value) = raw_args.get(index + 1) {
+                        if !value.is_empty() {
+                            parsed.callback = true;
+                        }
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    continue;
+                }
+                if matches!(
+                    name,
+                    "delim" | "count" | "origin" | "skip" | "fd" | "quantum"
+                ) {
+                    index += if inline.is_some() {
+                        1
+                    } else if raw_args.get(index + 1).is_some() {
+                        2
+                    } else {
+                        1
+                    };
+                    continue;
+                }
+                index += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                let short = &arg[1..];
+                let mut consumed_next = false;
+                for (offset, ch) in short.char_indices() {
+                    let rest = &short[offset + ch.len_utf8()..];
+                    match ch {
+                        // `-t` is a boolean flag; its following token is still
+                        // a positional array name, not an option value.
+                        't' => continue,
+                        'C' => {
+                            if rest.is_empty() {
+                                if let Some(value) = raw_args.get(index + 1) {
+                                    if !value.is_empty() {
+                                        parsed.callback = true;
+                                    }
+                                    consumed_next = true;
+                                }
+                            } else {
+                                parsed.callback = true;
+                            }
+                            break;
+                        }
+                        'd' | 'n' | 'O' | 's' | 'u' | 'c' => {
+                            if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                index += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        parsed.operands.push(arg.clone());
+        index += 1;
+    }
+    parsed
+}
+
+pub(super) fn mapfile_operands(raw_args: &[String]) -> Vec<String> {
+    parse_mapfile_args(raw_args).operands
+}
+
+fn mapfile_callback(raw_args: &[String]) -> bool {
+    parse_mapfile_args(raw_args).callback
 }
 
 fn sed_option_flags(raw_args: &[String]) -> (bool, bool) {
@@ -911,6 +1641,12 @@ fn git_execution_override(raw_args: &[String]) -> bool {
     let Some(subcommand) = subcommand else {
         return false;
     };
+    if subcommand == "archive" {
+        return git_archive_exec_override(&raw_args[i..]);
+    }
+    if subcommand == "grep" {
+        return git_grep_exec_override(&raw_args[i..]);
+    }
     if !matches!(
         subcommand,
         "clone" | "fetch" | "ls-remote" | "pull" | "push"
@@ -972,6 +1708,65 @@ fn git_remote_add_long_option(flag: &str) -> Option<&'static str> {
     matched
 }
 
+fn register_git_archive_remote_evidence(analysis: &mut NetworkAnalysis, remotes: &[String]) {
+    const UNRESOLVED_ARCHIVE_REMOTE: &str = "unknown.invalid/unresolved";
+    let mut targets_seen: HashSet<String> = analysis.targets.iter().cloned().collect();
+    let mut domains_seen: HashSet<String> = analysis.domains.iter().cloned().collect();
+    let mut ip_addresses_seen: HashSet<String> = analysis.ip_addresses.iter().cloned().collect();
+    let mut ports_seen: HashSet<u16> = analysis.ports.iter().copied().collect();
+    let push_unresolved = |analysis: &mut NetworkAnalysis, targets_seen: &mut HashSet<String>| {
+        if targets_seen.insert(UNRESOLVED_ARCHIVE_REMOTE.to_string()) {
+            analysis.targets.push(UNRESOLVED_ARCHIVE_REMOTE.to_string());
+        }
+    };
+    for remote in remotes {
+        if remote.is_empty() {
+            push_unresolved(analysis, &mut targets_seen);
+            continue;
+        }
+        let has_scheme = crate::network::has_url_scheme(remote);
+        let scp_host = if has_scheme {
+            None
+        } else {
+            crate::network::split_scp_remote(remote).map(|(host, _)| host)
+        };
+        if has_scheme {
+            if targets_seen.insert(remote.clone()) {
+                analysis.targets.push(remote.clone());
+                push_unresolved(analysis, &mut targets_seen);
+            }
+            continue;
+        }
+        if let Some(host) = scp_host {
+            if targets_seen.insert(remote.clone()) {
+                analysis.targets.push(remote.clone());
+            }
+            let clean = host.trim_matches(['[', ']']).trim_end_matches('.');
+            if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+                let ip = ip.to_string();
+                if ip_addresses_seen.insert(ip.clone()) {
+                    analysis.ip_addresses.push(ip);
+                }
+            } else if !clean.is_empty() {
+                let domain = clean.to_ascii_lowercase();
+                if domains_seen.insert(domain.clone()) {
+                    analysis.domains.push(domain);
+                }
+            }
+            if ports_seen.insert(22) {
+                analysis.ports.push(22);
+            }
+            continue;
+        }
+        if targets_seen.insert(remote.clone()) {
+            analysis.targets.push(remote.clone());
+        }
+        if !is_dynamic_value(remote) {
+            push_unresolved(analysis, &mut targets_seen);
+        }
+    }
+}
+
 fn git_remote_add_requests_fetch(args: &[String]) -> bool {
     let mut i = 0;
     while i < args.len() {
@@ -1014,7 +1809,388 @@ fn git_remote_add_requests_fetch(args: &[String]) -> bool {
     false
 }
 
+fn vcs_network_is_conditional(name: &str) -> bool {
+    matches!(
+        name,
+        "cvs" | "fossil" | "git-lfs" | "hg" | "hub" | "jj" | "svn" | "tea"
+    )
+}
+
+fn vcs_remote_operand(arg: &str) -> bool {
+    if let Some((scheme, _)) = crate::network::split_url_scheme(arg) {
+        return !scheme.eq_ignore_ascii_case("file");
+    }
+    is_cvs_remote_root(arg) || crate::network::split_scp_remote(arg).is_some()
+}
+
+fn is_cvs_remote_root(arg: &str) -> bool {
+    const REMOTE_PREFIXES: &[&str] = &[
+        ":pserver:",
+        ":ext:",
+        ":extssh:",
+        ":gserver:",
+        ":kserver:",
+        ":ssh:",
+    ];
+    let bytes = arg.as_bytes();
+    REMOTE_PREFIXES.iter().any(|prefix| {
+        bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    })
+}
+
+fn vcs_network_requested(
+    name: &str,
+    flags: &[String],
+    raw_args: &[String],
+    positional: &[String],
+) -> bool {
+    if positional.iter().any(|arg| vcs_remote_operand(arg)) {
+        return true;
+    }
+    if name == "cvs" && raw_args.iter().any(|arg| is_cvs_remote_root(arg)) {
+        return true;
+    }
+    if name == "svn"
+        && flags
+            .iter()
+            .any(|flag| matches!(flag.as_str(), "-u" | "--show-updates"))
+    {
+        return true;
+    }
+    if name == "jj" && jj_git_network_requested(raw_args) {
+        return true;
+    }
+    vcs_subcommand(name, raw_args)
+        .is_some_and(|subcommand| vcs_subcommand_is_remote(name, subcommand))
+}
+
+fn jj_git_network_requested(raw_args: &[String]) -> bool {
+    let mut operands: Vec<&str> = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if arg == "--" {
+            operands.extend(raw_args[index + 1..].iter().map(String::as_str));
+            break;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            index += if vcs_global_option_takes_value("jj", arg) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        operands.push(arg);
+        if operands.len() == 2 {
+            break;
+        }
+        index += 1;
+    }
+    matches!(
+        operands.as_slice(),
+        ["git", subcommand] if matches!(*subcommand, "fetch" | "push" | "pull" | "sync")
+    )
+}
+
+fn vcs_subcommand<'a>(name: &str, raw_args: &'a [String]) -> Option<&'a str> {
+    let mut index = 0;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if arg == "--" {
+            return raw_args.get(index + 1).map(String::as_str);
+        }
+        if arg.starts_with('-') && arg != "-" {
+            index += if vcs_global_option_takes_value(name, arg) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+fn vcs_global_option_takes_value(name: &str, arg: &str) -> bool {
+    if arg.contains('=') {
+        return false;
+    }
+    if crate::network::value_flags_for(name).contains(&arg) {
+        return true;
+    }
+    let options: &[&str] = match name {
+        "hg" => &[
+            "-R",
+            "--repository",
+            "--cwd",
+            "--config",
+            "--encoding",
+            "--encodingmode",
+        ],
+        "cvs" => &["-d"],
+        "fossil" => &["-R", "--repository", "--user", "--admin-user"],
+        "git-lfs" | "hub" | "tea" => &["-c", "--config"],
+        _ => &[],
+    };
+    options.contains(&arg)
+}
+
+fn vcs_subcommand_is_remote(name: &str, subcommand: &str) -> bool {
+    match name {
+        "hg" => matches!(
+            subcommand,
+            "pull" | "push" | "fetch" | "incoming" | "in" | "outgoing" | "out"
+        ),
+        "svn" => matches!(
+            subcommand,
+            "update" | "up" | "commit" | "ci" | "switch" | "sw" | "import"
+        ),
+        "cvs" => matches!(
+            subcommand,
+            "checkout"
+                | "co"
+                | "update"
+                | "up"
+                | "commit"
+                | "ci"
+                | "status"
+                | "st"
+                | "diff"
+                | "di"
+                | "log"
+                | "tag"
+                | "rtag"
+                | "export"
+                | "import"
+                | "login"
+                | "logout"
+                | "annotate"
+                | "ann"
+                | "rannotate"
+                | "rdiff"
+                | "rlog"
+                | "rls"
+                | "history"
+                | "passwd"
+                | "admin"
+        ),
+        "fossil" => matches!(subcommand, "sync" | "pull" | "push"),
+        "git-lfs" => matches!(
+            subcommand,
+            "fetch"
+                | "pull"
+                | "push"
+                | "locks"
+                | "lock"
+                | "unlock"
+                | "pre-push"
+                | "post-checkout"
+                | "post-commit"
+                | "post-merge"
+        ),
+        "hub" => matches!(
+            subcommand,
+            "clone"
+                | "fetch"
+                | "pull"
+                | "push"
+                | "api"
+                | "browse"
+                | "issue"
+                | "issues"
+                | "pr"
+                | "pull-request"
+                | "ci"
+                | "ci-status"
+                | "release"
+                | "compare"
+                | "fork"
+                | "create"
+                | "delete"
+                | "remote"
+                | "sync"
+        ),
+        "tea" => matches!(
+            subcommand,
+            "clone"
+                | "fetch"
+                | "pull"
+                | "push"
+                | "api"
+                | "open"
+                | "login"
+                | "logout"
+                | "whoami"
+                | "issue"
+                | "issues"
+                | "pr"
+                | "prs"
+                | "pulls"
+                | "release"
+                | "releases"
+                | "milestone"
+                | "milestones"
+                | "label"
+                | "labels"
+                | "notification"
+                | "notifications"
+                | "repo"
+                | "repos"
+                | "org"
+                | "orgs"
+                | "hook"
+                | "hooks"
+                | "wiki"
+                | "comment"
+                | "edit"
+                | "close"
+                | "reopen"
+                | "merge"
+                | "checkout"
+                | "co"
+        ),
+        _ => false,
+    }
+}
+
+fn proxy_launcher_command_present(name: &str, raw_args: &[String]) -> bool {
+    match name {
+        "proxychains" => proxychains_command_present(raw_args),
+        "torsocks" => torsocks_command_present(raw_args),
+        _ => false,
+    }
+}
+
+fn proxychains_command_present(raw_args: &[String]) -> bool {
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if arg == "--" {
+            return raw_args.get(index + 1).is_some();
+        }
+        if arg == "-" {
+            return true;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (flag, inline) = rest
+                .split_once('=')
+                .map_or((rest, false), |(flag, _)| (flag, true));
+            match flag {
+                "help" | "version" => return false,
+                "config" => {
+                    index += if inline || raw_args.get(index + 1).is_none() {
+                        1
+                    } else {
+                        2
+                    };
+                    continue;
+                }
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(body) = arg.strip_prefix('-') {
+            let mut consumed_next = false;
+            for (offset, ch) in body.char_indices() {
+                let rest = &body[offset + ch.len_utf8()..];
+                match ch {
+                    'h' | 'V' => return false,
+                    'f' => {
+                        if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn torsocks_library_token(arg: &str) -> bool {
+    matches!(arg, "on" | "off" | "show" | "sh")
+}
+
+fn torsocks_command_present(raw_args: &[String]) -> bool {
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if arg == "--" {
+            return raw_args
+                .get(index + 1)
+                .is_some_and(|value| !torsocks_library_token(value));
+        }
+        if arg == "-" {
+            return true;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (flag, inline) = rest
+                .split_once('=')
+                .map_or((rest, false), |(flag, _)| (flag, true));
+            match flag {
+                "help" | "version" => return false,
+                "shell" => return true,
+                "user" | "pass" | "address" | "port" => {
+                    if !inline && raw_args.get(index + 1).is_none() {
+                        return false;
+                    }
+                    index += if inline { 1 } else { 2 };
+                    continue;
+                }
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(body) = arg.strip_prefix('-') {
+            let mut consumed_next = false;
+            for (offset, ch) in body.char_indices() {
+                let rest = &body[offset + ch.len_utf8()..];
+                match ch {
+                    'h' => return false,
+                    'u' | 'p' | 'a' | 'P' => {
+                        if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        if torsocks_library_token(arg) {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
 fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
+    if name == "taskset" {
+        return taskset_command_present(raw_args);
+    }
+    if name == "ssh-agent" {
+        return ssh_agent_command_present(raw_args);
+    }
+    if name == "ionice" {
+        return ionice_command_present(raw_args);
+    }
+    if name == "chrt" {
+        return chrt_command_present(raw_args);
+    }
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -1044,6 +2220,246 @@ fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {
         }
     }
     false
+}
+
+fn taskset_command_present(raw_args: &[String]) -> bool {
+    let mut pid_mode = false;
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+                if name == "--pid" {
+                    pid_mode = true;
+                }
+                index += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                for ch in arg[1..].chars() {
+                    if ch == 'p' {
+                        pid_mode = true;
+                    }
+                }
+                index += 1;
+                continue;
+            }
+        }
+        // First non-option operand is the mask (or PID with `-p`). Stop
+        // option parsing here so flags belonging to the delegated command
+        // (`taskset 1 mkdir -p work`) are never treated as taskset options.
+        break;
+    }
+    if pid_mode {
+        return false;
+    }
+    // `taskset mask command...` requires a command after the mask operand.
+    index < raw_args.len() && raw_args.get(index + 1).is_some()
+}
+
+fn ssh_agent_command_present(raw_args: &[String]) -> bool {
+    let mut control = false;
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            return !control && raw_args.get(index + 1).is_some();
+        }
+        if arg.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let short = &arg[1..];
+            let mut consumed_next = false;
+            for (offset, ch) in short.char_indices() {
+                let rest = &short[offset + ch.len_utf8()..];
+                match ch {
+                    'a' | 'A' | 'E' | 'O' | 'P' | 't' => {
+                        if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'k' | 'l' => control = true,
+                    'c' | 's' | 'D' | 'd' | 'T' | 'u' | 'V' => {}
+                    _ => {}
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        // First non-option operand is the delegated command. Its own flags
+        // (for example `sh -lc ...`) are not ssh-agent options.
+        return !control;
+    }
+    false
+}
+
+fn ionice_command_present(raw_args: &[String]) -> bool {
+    let mut control = false;
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                let (name, inline) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), false), |(name, _)| (name, true));
+                match name {
+                    "--class" | "--classdata" => {
+                        index += if inline {
+                            1
+                        } else if raw_args.get(index + 1).is_some() {
+                            2
+                        } else {
+                            1
+                        };
+                        continue;
+                    }
+                    "--pid" | "--pgid" | "--uid" => {
+                        control = true;
+                        index += if inline {
+                            1
+                        } else if raw_args.get(index + 1).is_some() {
+                            2
+                        } else {
+                            1
+                        };
+                        continue;
+                    }
+                    "--ignore" => {
+                        index += 1;
+                        continue;
+                    }
+                    "--help" | "--version" => {
+                        control = true;
+                        index += 1;
+                        continue;
+                    }
+                    _ => {
+                        index += 1;
+                        continue;
+                    }
+                }
+            }
+            if arg.starts_with('-') && arg != "-" {
+                let short = &arg[1..];
+                let mut consumed_next = false;
+                for (offset, ch) in short.char_indices() {
+                    let rest = &short[offset + ch.len_utf8()..];
+                    match ch {
+                        'c' | 'n' => {
+                            if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'p' | 'P' | 'u' => {
+                            control = true;
+                            if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'h' | 'V' => control = true,
+                        _ => {}
+                    }
+                }
+                index += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        return !control;
+    }
+    false
+}
+
+fn chrt_priority_operand(arg: &str) -> bool {
+    arg.parse::<i32>().is_ok()
+}
+
+fn chrt_command_present(raw_args: &[String]) -> bool {
+    let mut pid_or_inspect = false;
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                let (name, inline) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), false), |(name, _)| (name, true));
+                match name {
+                    "--sched-runtime" | "--sched-period" | "--sched-deadline" => {
+                        index += if inline {
+                            1
+                        } else if raw_args.get(index + 1).is_some() {
+                            2
+                        } else {
+                            1
+                        };
+                        continue;
+                    }
+                    "--pid" | "--max" | "--help" | "--version" => {
+                        pid_or_inspect = true;
+                        index += 1;
+                        continue;
+                    }
+                    _ => {
+                        index += 1;
+                        continue;
+                    }
+                }
+            }
+            if arg.starts_with('-') && arg != "-" {
+                let short = &arg[1..];
+                let mut consumed_next = false;
+                for (offset, ch) in short.char_indices() {
+                    let rest = &short[offset + ch.len_utf8()..];
+                    match ch {
+                        'T' | 'P' | 'D' => {
+                            if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'p' | 'm' | 'h' | 'V' => pid_or_inspect = true,
+                        _ => {}
+                    }
+                }
+                index += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        break;
+    }
+    if pid_or_inspect {
+        return false;
+    }
+    match raw_args.len().saturating_sub(index) {
+        0 => false,
+        1 => !chrt_priority_operand(&raw_args[index]),
+        _ => true,
+    }
 }
 
 fn non_option_operands(raw_args: &[String]) -> Vec<String> {
@@ -1466,6 +2882,384 @@ fn cargo_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
     None
 }
 
+fn cargo_config_key_leaf_is_sensitive(leaf: &str) -> bool {
+    let leaf = leaf
+        .trim()
+        .trim_matches(|ch| matches!(ch, '"' | '\'' | '[' | ']'));
+    let lower = leaf.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("credential")
+        || lower == "auth"
+        || lower.ends_with("_auth")
+        || lower.ends_with("-auth")
+}
+
+fn cargo_config_segments_have_sensitive_leaf(segments: &[String]) -> bool {
+    segments
+        .last()
+        .is_some_and(|leaf| cargo_config_key_leaf_is_sensitive(leaf))
+}
+
+/// Match credential-bearing environment variable names and values, including
+/// underscore/dash-separated names such as `CARGO_REGISTRY_TOKEN` or
+/// `AWS_SECRET_ACCESS_KEY`, without matching benign words like `keyring`.
+fn cargo_env_text_is_sensitive(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("passphrase")
+        || lower.contains("secret")
+        || lower.contains("credential")
+        || lower.contains("apikey")
+        || lower.contains("accesskey")
+        || lower.contains("privatekey")
+    {
+        return true;
+    }
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "key" | "keys" | "auth" | "authorization" | "pwd" | "cred" | "creds"
+            )
+        })
+}
+
+/// Cargo supports both `env.NAME = "value"` and the extended
+/// `env.NAME.value = "value"` table form. Inspect the environment variable
+/// name for both forms and the assigned value even when the final TOML key is
+/// `value`.
+fn cargo_config_env_assignment_is_sensitive(segments: &[String], assigned: &str) -> bool {
+    let Some(table) = segments.first() else {
+        return false;
+    };
+    if !table.eq_ignore_ascii_case("env") {
+        return false;
+    }
+    let Some(name) = segments.get(1) else {
+        return false;
+    };
+    if cargo_env_text_is_sensitive(name) {
+        return true;
+    }
+    let is_value = segments
+        .get(2)
+        .is_none_or(|field| field.eq_ignore_ascii_case("value"));
+    if !is_value {
+        return false;
+    }
+    let Some(decoded) = cargo_toml_decode(assigned) else {
+        return true;
+    };
+    cargo_env_text_is_sensitive(&decoded)
+}
+
+fn cargo_config_key_is_sensitive(key: &str) -> bool {
+    let Some(segments) = cargo_toml_key_segments(key) else {
+        return true;
+    };
+    cargo_config_segments_have_sensitive_leaf(&segments)
+}
+
+fn cargo_toml_escape(value: &str, start: usize) -> Option<(char, usize)> {
+    let bytes = value.as_bytes();
+    if bytes.get(start) != Some(&b'\\') {
+        return None;
+    }
+    let marker = *bytes.get(start + 1)?;
+    let simple = match marker {
+        b'b' => Some('\u{0008}'),
+        b't' => Some('\t'),
+        b'n' => Some('\n'),
+        b'f' => Some('\u{000c}'),
+        b'r' => Some('\r'),
+        b'"' => Some('"'),
+        b'\\' => Some('\\'),
+        b'/' => Some('/'),
+        _ => None,
+    };
+    if let Some(ch) = simple {
+        return Some((ch, start + 2));
+    }
+    let digits = match marker {
+        b'u' => 4usize,
+        b'U' => 8usize,
+        b'x' => 2usize,
+        _ => return None,
+    };
+    let begin = start + 2;
+    let end = begin.checked_add(digits)?;
+    let slice = value.get(begin..end)?;
+    let mut code = 0u32;
+    for byte in slice.bytes() {
+        let digit = match byte {
+            b'0'..=b'9' => u32::from(byte - b'0'),
+            b'a'..=b'f' => u32::from(byte - b'a') + 10,
+            b'A'..=b'F' => u32::from(byte - b'A') + 10,
+            _ => return None,
+        };
+        code = code.checked_mul(16)?.checked_add(digit)?;
+    }
+    Some((char::from_u32(code)?, end))
+}
+
+/// Return true when `value` contains a URL with non-empty userinfo.
+///
+/// The authority runs from the scheme separator to the first `/`, `?`, `#`, or
+/// whitespace per RFC 3986, recognizing one-slash and multi-slash separators
+/// across multi-URL arguments.
+fn url_value_has_userinfo(value: &str) -> bool {
+    if value.starts_with('-') {
+        if let Some((_key, operand)) = value.split_once('=') {
+            return super::effects::network_target_has_userinfo(operand);
+        }
+    }
+    super::effects::network_target_has_userinfo(value)
+}
+
+/// Sanitize every credential-bearing URL/authority in `arg` while preserving
+/// surrounding option/key text and any non-URL separators.
+///
+/// The shared linear scanner handles whitespace-, comma-, and nested-URL
+/// arguments in one pass, so multi-URL arguments cannot leak a later
+/// credential after the first one is sanitized.
+fn sanitize_url_userinfo_arg(arg: &str) -> Option<String> {
+    if arg.starts_with('-') {
+        if let Some((key, operand)) = arg.split_once('=') {
+            if !super::effects::network_target_has_userinfo(operand) {
+                return None;
+            }
+            let sanitized = super::effects::sanitize_network_operand(operand);
+            return (sanitized != operand).then(|| format!("{key}={sanitized}"));
+        }
+    }
+    if !url_value_has_userinfo(arg) {
+        return None;
+    }
+    let sanitized = super::effects::sanitize_network_operand(arg);
+    (sanitized != arg).then_some(sanitized)
+}
+
+fn cargo_toml_decode(value: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(value.len());
+    let mut position = 0usize;
+    while position < value.len() {
+        let ch = value[position..].chars().next()?;
+        if ch == '\\' {
+            let (decoded_ch, next) = cargo_toml_escape(value, position)?;
+            decoded.push(decoded_ch);
+            position = next;
+        } else {
+            decoded.push(ch);
+            position += ch.len_utf8();
+        }
+    }
+    Some(decoded)
+}
+
+fn cargo_toml_key_segments(key: &str) -> Option<Vec<String>> {
+    let bytes = key.as_bytes();
+    let mut segments = Vec::new();
+    let mut position = 0usize;
+    let mut first = true;
+    loop {
+        while position < bytes.len() && bytes[position].is_ascii_whitespace() {
+            position += 1;
+        }
+        if position >= bytes.len() {
+            return Some(segments);
+        }
+        if !first {
+            if bytes[position] != b'.' {
+                return None;
+            }
+            position += 1;
+            while position < bytes.len() && bytes[position].is_ascii_whitespace() {
+                position += 1;
+            }
+            if position >= bytes.len() {
+                return None;
+            }
+        }
+        let mut decoded = String::new();
+        match bytes[position] {
+            b'"' => {
+                position += 1;
+                let mut closed = false;
+                while position < bytes.len() {
+                    let ch = key[position..].chars().next()?;
+                    if ch == '"' {
+                        position += 1;
+                        closed = true;
+                        break;
+                    }
+                    if ch == '\\' {
+                        let (decoded_ch, next) = cargo_toml_escape(key, position)?;
+                        decoded.push(decoded_ch);
+                        position = next;
+                    } else {
+                        decoded.push(ch);
+                        position += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'\'' => {
+                position += 1;
+                let relative = key[position..].find('\'')?;
+                decoded.push_str(&key[position..position + relative]);
+                position += relative + 1;
+            }
+            _ => {
+                let start = position;
+                while position < bytes.len()
+                    && !bytes[position].is_ascii_whitespace()
+                    && bytes[position] != b'.'
+                {
+                    if matches!(bytes[position], b'"' | b'\'') {
+                        return None;
+                    }
+                    position += 1;
+                }
+                if position == start {
+                    return None;
+                }
+                let segment = &key[start..position];
+                if segment.contains('\\') {
+                    decoded.push_str(&cargo_toml_decode(segment)?);
+                } else {
+                    decoded.push_str(segment);
+                }
+            }
+        }
+        segments.push(decoded);
+        first = false;
+    }
+}
+
+fn cargo_toml_assignment_split(value: &str) -> Option<(&str, &str)> {
+    let bytes = value.as_bytes();
+    let mut position = 0usize;
+    let mut in_basic = false;
+    let mut in_literal = false;
+    while position < bytes.len() {
+        let byte = bytes[position];
+        if in_basic {
+            if byte == b'\\' {
+                let ch = value[position..].chars().next()?;
+                position += ch.len_utf8();
+                if position < bytes.len() {
+                    let next = value[position..].chars().next()?;
+                    position += next.len_utf8();
+                }
+                continue;
+            }
+            if byte == b'"' {
+                in_basic = false;
+            }
+            position += 1;
+            continue;
+        }
+        if in_literal {
+            if byte == b'\'' {
+                in_literal = false;
+            }
+            position += 1;
+            continue;
+        }
+        match byte {
+            b'"' => in_basic = true,
+            b'\'' => in_literal = true,
+            b'=' => return Some((&value[..position], &value[position + 1..])),
+            _ => {}
+        }
+        position += 1;
+    }
+    None
+}
+
+fn cargo_config_decoded_value_has_credentials(decoded: &str) -> bool {
+    if url_value_has_userinfo(decoded) {
+        return true;
+    }
+    // Also catch credential-bearing query parameters or inline assignments
+    // such as `?token=...`, `password=...`, or `secret=...` in a value.
+    let mut segment = String::new();
+    for ch in decoded.chars() {
+        if matches!(
+            ch,
+            '?' | '&' | ';' | ' ' | '\t' | '"' | '\'' | ',' | '{' | '}' | '[' | ']'
+        ) {
+            if cargo_config_segment_is_sensitive(&segment) {
+                return true;
+            }
+            segment.clear();
+        } else {
+            segment.push(ch);
+        }
+    }
+    cargo_config_segment_is_sensitive(&segment)
+}
+
+fn cargo_config_value_has_credentials(value: &str) -> bool {
+    let Some(decoded) = cargo_toml_decode(value) else {
+        return true;
+    };
+    cargo_config_decoded_value_has_credentials(&decoded)
+}
+
+fn cargo_config_segment_is_sensitive(segment: &str) -> bool {
+    let Some((name, setting)) = segment.split_once('=') else {
+        return false;
+    };
+    !setting.trim().is_empty() && cargo_config_key_is_sensitive(name)
+}
+
+fn cargo_config_assignment_is_sensitive(value: &str) -> bool {
+    let trimmed = value.trim();
+    let Some((key, assigned)) = cargo_toml_assignment_split(trimmed) else {
+        return trimmed.contains('=');
+    };
+    let key = key.trim();
+    let Some(segments) = cargo_toml_key_segments(key) else {
+        return true;
+    };
+    let decoded_key = segments.join(".");
+    if cargo_config_decoded_value_has_credentials(&decoded_key)
+        || cargo_config_env_assignment_is_sensitive(&segments, assigned)
+    {
+        return true;
+    }
+    // Always inspect the assigned value before any path-key exemption so
+    // credential-bearing assignments cannot bypass filtering because the key
+    // contains a slash.
+    if cargo_config_value_has_credentials(assigned) {
+        return true;
+    }
+    // Quoted slash segments in a dotted TOML key (for example
+    // `registries."mirror/team".token`) are not filesystem paths. Check the
+    // sensitive leaf before exempting slash-bearing path keys.
+    if cargo_config_segments_have_sensitive_leaf(&segments) {
+        return true;
+    }
+    if decoded_key.is_empty()
+        || decoded_key.starts_with('/')
+        || decoded_key.starts_with("./")
+        || decoded_key.starts_with("~/")
+        || decoded_key.contains('/')
+    {
+        return false;
+    }
+    false
+}
+
 fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
     let login_index = cargo_subcommand_index(raw_args)
         .filter(|(_, name)| *name == "login")
@@ -1490,6 +3284,30 @@ fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
             }
             filtered.extend(raw_args[index + 1..].iter().cloned());
             break;
+        }
+        if arg == "--config" {
+            let sensitive = raw_args
+                .get(index + 1)
+                .is_some_and(|value| cargo_config_assignment_is_sensitive(value));
+            if sensitive {
+                index += 2;
+                continue;
+            }
+            filtered.push(arg.clone());
+            if let Some(value) = raw_args.get(index + 1) {
+                filtered.push(value.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--config=") {
+            if !cargo_config_assignment_is_sensitive(value) && !value.is_empty() {
+                filtered.push(value.to_string());
+            }
+            index += 1;
+            continue;
         }
         if matches!(arg.as_str(), "--token" | "--registry-token") {
             index += 2;
@@ -1545,19 +3363,603 @@ fn strip_cargo_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     non_option_operands(&filtered)
 }
 
+fn npm_sensitive_key_name(name: &str) -> bool {
+    matches!(name, "_auth" | "_password" | "_authtoken")
+}
+
+fn npm_sensitive_option_name(name: &str) -> bool {
+    matches!(
+        name,
+        "otp"
+            | "password"
+            | "username"
+            | "email"
+            | "auth"
+            | "auth-type"
+            | "token"
+            | "auth-token"
+            | "access-token"
+            | "refresh-token"
+    )
+}
+
+fn npm_long_option_takes_value(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name.starts_with("//") || name.starts_with('@') {
+        return true;
+    }
+    matches!(
+        name.as_str(),
+        "registry"
+            | "userconfig"
+            | "globalconfig"
+            | "cache"
+            | "prefix"
+            | "cwd"
+            | "log"
+            | "loglevel"
+            | "logs-dir"
+            | "logs-max"
+            | "maxsockets"
+            | "fetch-retries"
+            | "fetch-retry-mintimeout"
+            | "fetch-retry-maxtimeout"
+            | "fetch-retry-factor"
+            | "fetch-timeout"
+            | "timeout"
+            | "proxy"
+            | "https-proxy"
+            | "http-proxy"
+            | "noproxy"
+            | "user-agent"
+            | "ca"
+            | "cafile"
+            | "cert"
+            | "key"
+            | "local-address"
+            | "otp"
+            | "auth"
+            | "auth-type"
+            | "username"
+            | "password"
+            | "email"
+            | "token"
+            | "auth-token"
+            | "access-token"
+            | "refresh-token"
+            | "access"
+            | "tag"
+            | "dist-tag"
+            | "scope"
+            | "workspace"
+            | "omit"
+            | "include"
+            | "only"
+            | "location"
+            | "depth"
+            | "before"
+            | "since"
+            | "os"
+            | "cpu"
+            | "libc"
+            | "cidr"
+            | "node-options"
+            | "script-shell"
+            | "shell"
+            | "save-prefix"
+            | "audit-level"
+            | "filter"
+            | "dir"
+            | "store-dir"
+            | "virtual-store-dir"
+            | "lockfile-dir"
+            | "reporter"
+            | "workspace-concurrency"
+            | "network-concurrency"
+            | "resolution-mode"
+            | "config"
+            | "package-import-method"
+            | "_auth"
+            | "allow-directory"
+            | "allow-file"
+            | "allow-git"
+            | "allow-remote"
+            | "allow-scripts"
+            | "also"
+            | "cache-max"
+            | "cache-min"
+            | "call"
+            | "diff"
+            | "diff-dst-prefix"
+            | "diff-src-prefix"
+            | "diff-unified"
+            | "editor"
+            | "expect-result-count"
+            | "expires"
+            | "git"
+            | "heading"
+            | "init-author-email"
+            | "init-author-name"
+            | "init-author-url"
+            | "init-license"
+            | "init-module"
+            | "init-type"
+            | "init-version"
+            | "init.author.email"
+            | "init.author.name"
+            | "init.author.url"
+            | "init.license"
+            | "init.module"
+            | "init.version"
+            | "install-strategy"
+            | "lockfile-version"
+            | "message"
+            | "min-release-age"
+            | "min-release-age-exclude"
+            | "name"
+            | "node-gyp"
+            | "orgs"
+            | "pack-destination"
+            | "packages"
+            | "preid"
+            | "provenance-file"
+            | "replace-registry-host"
+            | "sbom-format"
+            | "sbom-type"
+            | "scopes"
+            | "packages-and-scopes-permission"
+            | "orgs-permission"
+            | "token-description"
+            | "searchexclude"
+            | "searchlimit"
+            | "searchopts"
+            | "searchstaleness"
+            | "umask"
+            | "viewer"
+            | "which"
+    )
+}
+
+const NPM_BOOLEAN_LONG_OPTIONS: &[&str] = &[
+    "all",
+    "allow-same-version",
+    "audit",
+    "bin-links",
+    "browser",
+    "bypass-2fa",
+    "color",
+    "commit-hooks",
+    "dangerously-allow-all-scripts",
+    "description",
+    "dev",
+    "diff-ignore-all-space",
+    "diff-name-only",
+    "diff-no-prefix",
+    "diff-text",
+    "dry-run",
+    "engine-strict",
+    "expect-results",
+    "force",
+    "foreground-scripts",
+    "format-package-lock",
+    "fund",
+    "git-tag-version",
+    "global",
+    "global-style",
+    "if-present",
+    "ignore-scripts",
+    "include-attestations",
+    "include-staged",
+    "include-workspace-root",
+    "json",
+    "legacy-bundling",
+    "legacy-peer-deps",
+    "link",
+    "long",
+    "offline",
+    "omit-lockfile-registry-resolved",
+    "optional",
+    "package-lock",
+    "package-lock-only",
+    "packages-all",
+    "parseable",
+    "allow-scripts-pending",
+    "allow-scripts-pin",
+    "prefer-dedupe",
+    "prefer-offline",
+    "prefer-online",
+    "production",
+    "progress",
+    "provenance",
+    "read-only",
+    "rebuild-bundle",
+    "save",
+    "save-bundle",
+    "save-dev",
+    "save-exact",
+    "save-optional",
+    "save-peer",
+    "save-prod",
+    "shrinkwrap",
+    "sign-git-commit",
+    "sign-git-tag",
+    "strict-allow-scripts",
+    "strict-peer-deps",
+    "strict-ssl",
+    "timing",
+    "unicode",
+    "update-notifier",
+    "usage",
+    "version",
+    "versions",
+    "workspaces",
+    "workspaces-update",
+    "yes",
+];
+
+fn npm_long_option_is_boolean(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if let Some(base) = lower.strip_prefix("no-") {
+        return NPM_BOOLEAN_LONG_OPTIONS.contains(&base);
+    }
+    NPM_BOOLEAN_LONG_OPTIONS.contains(&lower.as_str())
+}
+
+const NPM_KNOWN_COMMANDS: &[&str] = &[
+    "access",
+    "add-user",
+    "adduser",
+    "audit",
+    "bugs",
+    "cache",
+    "ci",
+    "completion",
+    "config",
+    "dedupe",
+    "deprecate",
+    "diff",
+    "dist-tag",
+    "docs",
+    "doctor",
+    "edit",
+    "exec",
+    "explain",
+    "explore",
+    "find-dupes",
+    "fund",
+    "get",
+    "help",
+    "hook",
+    "init",
+    "install",
+    "install-ci-test",
+    "install-test",
+    "link",
+    "list",
+    "ll",
+    "login",
+    "logout",
+    "ls",
+    "org",
+    "outdated",
+    "owner",
+    "pack",
+    "ping",
+    "prefix",
+    "profile",
+    "prune",
+    "publish",
+    "query",
+    "rebuild",
+    "repo",
+    "restart",
+    "root",
+    "run",
+    "run-script",
+    "sbom",
+    "search",
+    "set",
+    "set-script",
+    "shrinkwrap",
+    "star",
+    "stars",
+    "start",
+    "stop",
+    "team",
+    "test",
+    "token",
+    "uninstall",
+    "unpublish",
+    "unstar",
+    "update",
+    "upgrade",
+    "version",
+    "view",
+    "whoami",
+    "why",
+    "workspace",
+];
+
+fn npm_known_command(value: &str) -> bool {
+    NPM_KNOWN_COMMANDS
+        .iter()
+        .any(|command| value.eq_ignore_ascii_case(command))
+}
+
+fn npm_option_takes_value(arg: &str) -> bool {
+    if !arg.starts_with('-') || arg == "-" || arg == "--" || arg.contains('=') {
+        return false;
+    }
+    if let Some(long) = arg.strip_prefix("--") {
+        return npm_long_option_takes_value(long);
+    }
+    let short = &arg[1..];
+    short
+        .chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, 'w' | 'F' | 'C'))
+}
+
+/// Boolean npm options accept a separated `true`/`false` value (`--json true`,
+/// `--color false`, `--no-audit true`, `-g false`), so option discovery consumes
+/// it. Options with optional enum values such as `--color always` are handled
+/// separately; unknown long options are also treated conservatively as boolean
+/// unless a later known npm command shows that the next token is a value.
+fn npm_option_takes_boolean_value(args: &[String], index: usize) -> bool {
+    let arg = &args[index];
+    let next = args.get(index + 1).map(String::as_str);
+    if let Some(long) = arg.strip_prefix("--") {
+        if long.is_empty() || long.contains('=') || npm_long_option_takes_value(long) {
+            return false;
+        }
+        let lower = long.to_ascii_lowercase();
+        return next.is_some_and(|value| {
+            matches!(value, "true" | "false") || (lower == "color" && value == "always")
+        });
+    }
+    if arg.starts_with('-') && arg != "-" && !npm_option_takes_value(arg) {
+        let option = &arg[1..];
+        if matches!(option, "g" | "y" | "D" | "P" | "S" | "O" | "E" | "B" | "f") {
+            return next.is_some_and(|value| matches!(value, "true" | "false"));
+        }
+    }
+    false
+}
+
+fn npm_unknown_option_takes_value(
+    args: &[String],
+    index: usize,
+    last_known_command: Option<usize>,
+) -> bool {
+    let arg = &args[index];
+    let Some(long) = arg.strip_prefix("--") else {
+        return false;
+    };
+    if long.is_empty() || long.contains('=') {
+        return false;
+    }
+    let lower = long.to_ascii_lowercase();
+    if npm_long_option_takes_value(&lower)
+        || npm_long_option_is_boolean(&lower)
+        || lower.starts_with("no-")
+    {
+        return false;
+    }
+    let Some(next) = args.get(index + 1) else {
+        return false;
+    };
+    if next == "--" || (next.starts_with('-') && next != "-") || npm_known_command(next) {
+        return false;
+    }
+    last_known_command.is_some_and(|known| known >= index.saturating_add(2))
+}
+
+fn npm_operand_indices(args: &[String]) -> Vec<usize> {
+    let last_known_command = args.iter().enumerate().rev().find_map(|(index, token)| {
+        (!token.starts_with('-') && npm_known_command(token)).then_some(index)
+    });
+    let mut operands = Vec::new();
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < args.len() {
+        let arg = &args[index];
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                let takes_next = npm_option_takes_value(arg)
+                    || npm_option_takes_boolean_value(args, index)
+                    || npm_unknown_option_takes_value(args, index, last_known_command);
+                index += if takes_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        operands.push(index);
+        index += 1;
+    }
+    operands
+}
+
 fn npm_is_token_key(arg: &str) -> bool {
     let key = arg.split_once('=').map_or(arg, |(key, _)| key);
     let lower = key.to_ascii_lowercase();
-    lower.starts_with("//") && lower.contains(":_authtoken")
-        || lower.starts_with("_authtoken")
-        || lower.starts_with("npm_config__authtoken")
+    let key = lower.strip_prefix("--").unwrap_or(lower.as_str());
+    if let Some(rest) = key.strip_prefix("//") {
+        return rest
+            .rsplit_once(':')
+            .is_some_and(|(_, suffix)| npm_sensitive_key_name(suffix));
+    }
+    if let Some(rest) = key.strip_prefix("npm_config_") {
+        return npm_sensitive_key_name(rest) || npm_sensitive_option_name(rest);
+    }
+    if arg.starts_with('-') {
+        return npm_sensitive_key_name(key) || npm_sensitive_option_name(key);
+    }
+    npm_sensitive_key_name(key)
 }
 
-fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+fn strip_npm_token_revoke_operands(args: Vec<String>) -> Vec<String> {
+    let operands = npm_operand_indices(&args);
+    let Some(&command_index) = operands.first() else {
+        return args;
+    };
+    if args[command_index] != "token" {
+        return args;
+    }
+    let Some(&action_index) = operands.get(1) else {
+        return args;
+    };
+    if !matches!(
+        args[action_index].as_str(),
+        "revoke" | "rm" | "delete" | "remove"
+    ) {
+        return args;
+    }
+    let remove_indices: HashSet<usize> = operands.iter().skip(2).copied().collect();
+    if remove_indices.is_empty() {
+        return args;
+    }
+    args.into_iter()
+        .enumerate()
+        .filter_map(|(index, arg)| (!remove_indices.contains(&index)).then_some(arg))
+        .collect()
+}
+
+fn strip_npm_config_url_credentials(
+    raw_args: &[String],
+    preserve_url_operands: bool,
+) -> Vec<String> {
+    let operands = npm_operand_indices(raw_args);
+    if operands.is_empty() {
+        return raw_args.to_vec();
+    }
+    let mut remove: HashSet<usize> = HashSet::new();
+    let operand_values: Vec<(usize, &str)> = operands
+        .iter()
+        .map(|&index| (index, raw_args[index].as_str()))
+        .collect();
+    for &(index, value) in &operand_values {
+        if npm_config_url_assignment_is_sensitive(value)
+            || (!preserve_url_operands && url_value_has_userinfo(value))
+        {
+            remove.insert(index);
+        }
+    }
+    if operand_values.len() >= 2 && operand_values[0].1 == "config" && operand_values[1].1 == "set"
+    {
+        let mut cursor = 2usize;
+        while cursor + 1 < operand_values.len() {
+            let (key_index, key) = operand_values[cursor];
+            let (value_index, value) = operand_values[cursor + 1];
+            if !key.contains('=') && npm_config_url_key(key) && url_value_has_userinfo(value) {
+                remove.insert(key_index);
+                remove.insert(value_index);
+                cursor += 2;
+                continue;
+            }
+            cursor += 1;
+        }
+    }
+    if remove.is_empty() {
+        return raw_args.to_vec();
+    }
+    raw_args
+        .iter()
+        .enumerate()
+        .filter_map(|(index, arg)| (!remove.contains(&index)).then_some(arg.clone()))
+        .collect()
+}
+
+fn npm_package_name_segment_valid(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.starts_with('.')
+        && !segment.starts_with('/')
+        && !segment.starts_with('~')
+        && !segment.starts_with('@')
+        && !segment.contains('@')
+        && !segment.contains('/')
+        && !segment.contains('=')
+        && !segment.contains(char::is_whitespace)
+}
+
+/// Split an npm package spec `name@URL` or `@scope/name@URL` into its package
+/// name and URL portion. Plain URLs, file/local specs, and ordinary
+/// `name@version` specs are left untouched.
+///
+/// The package-name grammar identifies the separator `@` once, so malformed
+/// specs with many `@` characters are scanned in linear time.
+fn npm_named_package_url(arg: &str) -> Option<(&str, &str)> {
+    if arg.starts_with('-')
+        || arg.starts_with('/')
+        || arg.starts_with("./")
+        || arg.starts_with("../")
+        || arg.starts_with("~/")
+        || arg.starts_with("file:")
+        || crate::network::split_url_scheme(arg).is_some()
+    {
+        return None;
+    }
+    let (name, rest) = if let Some(after_at) = arg.strip_prefix('@') {
+        let slash = after_at.find('/')?;
+        let scope = &after_at[..slash];
+        let after_slash = &after_at[slash + 1..];
+        let separator = after_slash.find('@')?;
+        let package_name = &after_slash[..separator];
+        if !npm_package_name_segment_valid(scope) || !npm_package_name_segment_valid(package_name) {
+            return None;
+        }
+        let name_end = 1 + slash + 1 + separator;
+        (&arg[..name_end], &arg[name_end + 1..])
+    } else {
+        let separator = arg.find('@')?;
+        let name = &arg[..separator];
+        if !npm_package_name_segment_valid(name) {
+            return None;
+        }
+        (name, &arg[separator + 1..])
+    };
+    let (scheme, _) = crate::network::split_url_scheme(rest)?;
+    if scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    Some((name, rest))
+}
+
+fn project_npm_named_package_operands(
+    raw_args: &[String],
+    preserve_url_operands: bool,
+) -> Vec<String> {
+    let operands: HashSet<usize> = npm_operand_indices(raw_args).into_iter().collect();
+    if operands.is_empty() {
+        return raw_args.to_vec();
+    }
+    let mut projected = raw_args.to_vec();
+    for index in operands {
+        let Some((name, url)) = npm_named_package_url(&raw_args[index]) else {
+            continue;
+        };
+        projected[index] = if preserve_url_operands {
+            url.to_string()
+        } else {
+            name.to_string()
+        };
+    }
+    projected
+}
+
+fn strip_npm_sensitive_raw_args_with_mode(
+    raw_args: &[String],
+    preserve_url_operands: bool,
+) -> Vec<String> {
+    let projected = project_npm_named_package_operands(raw_args, preserve_url_operands);
+    let prefiltered = strip_npm_config_url_credentials(&projected, preserve_url_operands);
     let mut filtered = Vec::new();
     let mut index = 0usize;
-    while index < raw_args.len() {
-        let arg = &raw_args[index];
+    while index < prefiltered.len() {
+        let arg = &prefiltered[index];
         if npm_is_token_key(arg) {
             if arg.contains('=') {
                 index += 1;
@@ -1566,14 +3968,38 @@ fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
             }
             continue;
         }
+        if url_value_has_userinfo(arg) {
+            if let Some(sanitized) = sanitize_url_userinfo_arg(arg) {
+                filtered.push(sanitized);
+            }
+            index += 1;
+            continue;
+        }
         filtered.push(arg.clone());
         index += 1;
     }
-    filtered
+    strip_npm_token_revoke_operands(filtered)
+}
+
+fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+    strip_npm_sensitive_raw_args_with_mode(raw_args, true)
+}
+
+fn npm_config_url_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit(['.', ':']).next().unwrap_or(lower.as_str());
+    matches!(leaf, "proxy" | "http-proxy" | "https-proxy" | "registry")
+}
+
+fn npm_config_url_assignment_is_sensitive(arg: &str) -> bool {
+    let Some((key, value)) = arg.split_once('=') else {
+        return false;
+    };
+    npm_config_url_key(key) && url_value_has_userinfo(value)
 }
 
 fn strip_npm_sensitive_operands(raw_args: &[String]) -> Vec<String> {
-    let filtered = strip_npm_sensitive_raw_args(raw_args);
+    let filtered = strip_npm_sensitive_raw_args_with_mode(raw_args, false);
     non_option_operands(&filtered)
 }
 fn pylint_init_hook(raw_args: &[String]) -> bool {
@@ -1649,7 +4075,460 @@ fn strip_ssh_keygen_sensitive_operands(raw_args: &[String]) -> Vec<String> {
     filtered
 }
 
-fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[String]) -> Vec<String> {
+const SVN_SENSITIVE_VALUE_OPTIONS: &[&str] = &["--username", "--password", "--config-option"];
+const SVN_DESTINATION_VALUE_OPTIONS: &[&str] = &["--old", "--new"];
+
+/// Return whether `arg` is an SVN option that takes a value (`Some(true)` when
+/// the value is attached inline, `Some(false)` when the next argument is the
+/// value). Both sensitive credential options and non-sensitive value-taking
+/// options are recognized so option-like values are consumed as values instead
+/// of being mistaken for credential flags.
+fn svn_option_takes_value(arg: &str) -> Option<bool> {
+    if !arg.starts_with('-') || arg == "-" || arg == "--" {
+        return None;
+    }
+    let value_flags = crate::network::value_flags_for("svn");
+    if arg.starts_with("--") {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, false), |(flag, _)| (flag, true));
+        return (SVN_SENSITIVE_VALUE_OPTIONS.contains(&flag) || value_flags.contains(&flag))
+            .then_some(inline);
+    }
+    let short = &arg[1..];
+    for (offset, ch) in short.char_indices() {
+        let takes_value = value_flags
+            .iter()
+            .any(|flag| flag.len() == 2 && flag.starts_with('-') && flag[1..].starts_with(ch));
+        if takes_value {
+            let rest = &short[offset + ch.len_utf8()..];
+            return Some(!rest.is_empty());
+        }
+    }
+    None
+}
+
+/// Return whether `arg` is an SVN option whose value identifies a remote
+/// repository destination (`Some(true)` when the value is attached inline,
+/// `Some(false)` when the next argument is the value).
+fn svn_destination_option_takes_value(arg: &str) -> Option<bool> {
+    if !arg.starts_with("--") || arg == "--" {
+        return None;
+    }
+    let (flag, inline) = arg
+        .split_once('=')
+        .map_or((arg, false), |(flag, _)| (flag, true));
+    SVN_DESTINATION_VALUE_OPTIONS
+        .contains(&flag)
+        .then_some(inline)
+}
+
+fn strip_svn_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+    let mut filtered = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            filtered.push(arg.clone());
+            filtered.extend(raw_args[index + 1..].iter().cloned());
+            break;
+        }
+        if let Some(inline) = svn_destination_option_takes_value(arg) {
+            filtered.push(arg.clone());
+            if !inline {
+                if let Some(value) = raw_args.get(index + 1) {
+                    filtered.push(value.clone());
+                    index += 2;
+                    continue;
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(inline) = svn_option_takes_value(arg) {
+            index += if inline { 1 } else { 2 };
+            continue;
+        }
+        filtered.push(arg.clone());
+        index += 1;
+    }
+    filtered
+}
+
+fn svn_destination_and_positional_operands(filtered: &[String]) -> Vec<String> {
+    let mut operands = Vec::new();
+    let mut index = 0usize;
+    while index < filtered.len() {
+        let arg = &filtered[index];
+        if arg == "--" {
+            operands.extend(filtered[index + 1..].iter().cloned());
+            break;
+        }
+        if let Some(inline) = svn_destination_option_takes_value(arg) {
+            if inline {
+                if let Some((_, value)) = arg.split_once('=') {
+                    if !value.is_empty() {
+                        operands.push(value.to_string());
+                    }
+                }
+                index += 1;
+            } else {
+                if let Some(value) = filtered.get(index + 1) {
+                    if !value.is_empty() {
+                        operands.push(value.clone());
+                    }
+                }
+                index += 2;
+            }
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            operands.push(arg.clone());
+        }
+        index += 1;
+    }
+    operands
+}
+
+/// Short pip options that consume an operand (attached remainder or the next
+/// argument). Used to stop short-option cluster scans before a later `i` byte
+/// inside another option's value.
+fn pip_short_option_takes_value(ch: char) -> bool {
+    matches!(
+        ch,
+        'b' | 'c' | 'C' | 'd' | 'e' | 'f' | 'i' | 'r' | 't' | 'w'
+    )
+}
+
+/// Return the prefix flags before `-i` and any attached value when `arg` is a
+/// pip short-option cluster carrying the `-i` index URL option. Both forms of
+/// the cluster grammar are recognized: flags then `i` with an attached value
+/// (`-viURL`), and flags then `i` at the end of the cluster consuming the next
+/// argument (`-vi URL`).
+fn pip_short_cluster_index(arg: &str) -> Option<(&str, Option<&str>)> {
+    if !arg.starts_with('-') || arg.starts_with("--") || arg.len() <= 1 {
+        return None;
+    }
+    let short = &arg[1..];
+    for (offset, ch) in short.char_indices() {
+        if ch == 'i' {
+            let prefix = &short[..offset];
+            let rest = &short[offset + ch.len_utf8()..];
+            return Some((prefix, (!rest.is_empty()).then_some(rest)));
+        }
+        if pip_short_option_takes_value(ch) {
+            return None;
+        }
+    }
+    None
+}
+
+fn pip_index_option_at(args: &[String], index: usize) -> Option<(usize, Option<&str>)> {
+    let arg = &args[index];
+    if let Some(value) = arg
+        .strip_prefix("--index-url=")
+        .or_else(|| arg.strip_prefix("--extra-index-url="))
+    {
+        return Some((1, Some(value)));
+    }
+    if matches!(arg.as_str(), "--index-url" | "--extra-index-url") {
+        return match args.get(index + 1) {
+            Some(value) => Some((2, Some(value.as_str()))),
+            None => Some((1, None)),
+        };
+    }
+    if let Some((_prefix, attached)) = pip_short_cluster_index(arg) {
+        if let Some(value) = attached {
+            let value = value.strip_prefix('=').unwrap_or(value);
+            return Some((1, Some(value)));
+        }
+        return match args.get(index + 1) {
+            Some(value) => Some((2, Some(value.as_str()))),
+            None => Some((1, None)),
+        };
+    }
+    None
+}
+
+fn pip_scan_operands(raw_args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut operands = Vec::new();
+    let mut index_values = Vec::new();
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if end_options {
+            operands.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_options = true;
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if let Some((consumed, value)) = pip_index_option_at(raw_args, index) {
+                if let Some(value) = value.filter(|value| !value.is_empty()) {
+                    index_values.push(value.to_string());
+                }
+                index += consumed;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        operands.push(arg.clone());
+        index += 1;
+    }
+    (operands, index_values)
+}
+
+fn pip_index_values(raw_args: &[String]) -> Vec<String> {
+    pip_scan_operands(raw_args).1
+}
+
+fn pip_direct_reference_url(arg: &str) -> Option<String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if crate::network::split_url_scheme(trimmed).is_some() {
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let candidate = &trimmed[..end];
+        if crate::network::split_url_scheme(candidate).is_some() {
+            return Some(candidate.to_string());
+        }
+    }
+    let bytes = trimmed.as_bytes();
+    let mut index = 0usize;
+    let first = *bytes.first()?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    index += 1;
+    while index < bytes.len()
+        && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'.' | b'_' | b'-'))
+    {
+        index += 1;
+    }
+    if !trimmed[..index]
+        .bytes()
+        .last()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if bytes.get(index) == Some(&b'[') {
+        index += 1;
+        let mut closed = false;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b']' {
+                index += 1;
+                closed = true;
+                break;
+            }
+            if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'_' | b'-' | b',' | b' ' | b'\t')
+            {
+                index += 1;
+            } else {
+                return None;
+            }
+        }
+        if !closed {
+            return None;
+        }
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+    }
+    if bytes.get(index) != Some(&b'@') {
+        return None;
+    }
+    index += 1;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let rest = &trimmed[index..];
+    if rest.is_empty() {
+        return None;
+    }
+    let url_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let url = &rest[..url_end];
+    crate::network::split_url_scheme(url)?;
+    let trailing = rest[url_end..].trim_start();
+    if !trailing.is_empty() && !trailing.starts_with(';') {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+fn pip_url_is_file(url: &str) -> bool {
+    crate::network::split_url_scheme(url)
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+}
+
+fn pip_sanitized_url(url: &str) -> String {
+    super::effects::sanitize_network_operand(url)
+}
+
+/// Extract pip flags while normalizing attached index-URL options, including
+/// index options embedded in short-option clusters. The raw attached value is
+/// never published; option semantics and a sanitized URL form are preserved
+/// instead.
+pub(super) fn pip_sanitized_flags(raw_args: &[String]) -> Vec<String> {
+    let mut flags = Vec::new();
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if end_options {
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_options = true;
+            index += 1;
+            continue;
+        }
+        let long_index_option = if arg.starts_with("--index-url=") || arg == "--index-url" {
+            Some("--index-url")
+        } else if arg.starts_with("--extra-index-url=") || arg == "--extra-index-url" {
+            Some("--extra-index-url")
+        } else {
+            None
+        };
+        if let Some(option) = long_index_option {
+            flags.push(option.to_string());
+            if let Some((consumed, _value)) = pip_index_option_at(raw_args, index) {
+                index += consumed;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some((prefix, attached)) = pip_short_cluster_index(arg) {
+            for ch in prefix.chars() {
+                flags.push(format!("-{ch}"));
+            }
+            flags.push("-i".to_string());
+            if let Some(raw_value) = attached {
+                let (equals, value) = match raw_value.strip_prefix('=') {
+                    Some(rest) => ("=", rest),
+                    None => ("", raw_value),
+                };
+                let mut normalized = String::from("-");
+                normalized.push_str(prefix);
+                normalized.push('i');
+                normalized.push_str(equals);
+                normalized.push_str(&pip_sanitized_url(value));
+                flags.push(normalized);
+                index += 1;
+            } else if let Some((consumed, _value)) = pip_index_option_at(raw_args, index) {
+                index += consumed;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("--") && arg.len() > 2 {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            flags.push(name.to_string());
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            let safe_arg = if url_value_has_userinfo(arg) {
+                sanitize_url_userinfo_arg(arg).unwrap_or_default()
+            } else {
+                arg.clone()
+            };
+            if !safe_arg.is_empty() {
+                flags.push(safe_arg.clone());
+                if safe_arg.len() > 2 {
+                    for ch in safe_arg[1..].chars() {
+                        flags.push(format!("-{ch}"));
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    flags
+}
+
+fn pip_network_raw_args(raw_args: &[String]) -> Vec<String> {
+    let mut rewritten = Vec::with_capacity(raw_args.len());
+    for arg in raw_args {
+        if let Some(value) = arg
+            .strip_prefix("--index-url=")
+            .or_else(|| arg.strip_prefix("--extra-index-url="))
+        {
+            if let Some(url) = pip_direct_reference_url(value) {
+                rewritten.push(pip_sanitized_url(&url));
+            } else {
+                rewritten.push(arg.clone());
+            }
+            continue;
+        }
+        if let Some((_prefix, attached)) = pip_short_cluster_index(arg) {
+            if let Some(raw_value) = attached {
+                let value = raw_value.strip_prefix('=').unwrap_or(raw_value);
+                if let Some(url) = pip_direct_reference_url(value) {
+                    rewritten.push(pip_sanitized_url(&url));
+                    continue;
+                }
+            }
+            rewritten.push(arg.clone());
+            continue;
+        }
+        if let Some(url) = pip_direct_reference_url(arg) {
+            rewritten.push(pip_sanitized_url(&url));
+            continue;
+        }
+        if arg.starts_with('-') {
+            if let Some((_, value)) = arg.split_once('=') {
+                if let Some(url) = pip_direct_reference_url(value) {
+                    rewritten.push(pip_sanitized_url(&url));
+                    continue;
+                }
+            }
+        }
+        rewritten.push(arg.clone());
+    }
+    rewritten
+}
+
+pub(super) fn pip_file_operands(raw_args: &[String]) -> Vec<String> {
+    pip_scan_operands(raw_args)
+        .0
+        .into_iter()
+        .filter_map(|arg| {
+            if url_value_has_userinfo(&arg) {
+                return None;
+            }
+            match pip_direct_reference_url(&arg) {
+                Some(url) if pip_url_is_file(&url) => Some(pip_sanitized_url(&url)),
+                Some(_) => None,
+                None => Some(arg),
+            }
+        })
+        .collect()
+}
+
+pub(super) fn strip_sensitive_operands(
+    name: &str,
+    raw_args: &[String],
+    positional: &[String],
+) -> Vec<String> {
+    if name == "mapfile" || name == "readarray" {
+        return mapfile_operands(raw_args);
+    }
+    if matches!(name, "pip" | "pip3" | "pipx") {
+        return pip_file_operands(raw_args);
+    }
     if name == "openssl" {
         return strip_openssl_sensitive_operands(raw_args);
     }

@@ -75,6 +75,48 @@ pub(super) fn is_domain_name(raw: &str) -> bool {
     has_alpha
 }
 
+/// DNS owner names (the query targets of `dig`/`host`/`nslookup`) allow
+/// underscore labels such as `_dmarc.example.org` or `_sip._tcp.example.org`,
+/// unlike hostnames. Keep this validation separate from `is_domain_name` so
+/// hostname consumers stay conservative.
+pub(super) fn is_dns_owner_name(raw: &str) -> bool {
+    let name = raw.trim().trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 || name.starts_with('-') || name.ends_with('-') {
+        return false;
+    }
+    let mut has_alpha = false;
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        for ch in label.chars() {
+            if ch.is_ascii_alphabetic() {
+                has_alpha = true;
+            } else if !(ch.is_ascii_digit() || ch == '-' || ch == '_') {
+                return false;
+            }
+        }
+    }
+    has_alpha
+}
+
+/// Classify a DNS query target, accepting underscore owner labels as domains
+/// while preserving IP-literal classification and rejecting dynamic or
+/// malformed values.
+pub(super) fn classify_dns_query(raw: &str) -> Option<(NetworkTargetKind, String)> {
+    if let Some(classified) = classify_host(raw) {
+        return Some(classified);
+    }
+    let name = raw.trim();
+    if is_dns_owner_name(name) {
+        return Some((
+            NetworkTargetKind::Domain,
+            name.trim_end_matches('.').to_ascii_lowercase(),
+        ));
+    }
+    None
+}
+
 pub(super) fn parse_host_port(raw: &str) -> (String, Option<u16>) {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
@@ -168,6 +210,125 @@ pub(super) fn parse_url_host_port(raw: &str) -> Option<(String, Option<u16>)> {
     Some(parse_host_port(host_part))
 }
 
+/// Split a raw authority into its host text and optional explicit port field
+/// while honoring bracketed IPv6 literals and unresolved `{{...}}`
+/// placeholders.
+fn authority_host_port_field(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.is_empty() {
+        return None;
+    }
+    let host_part = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if parse_ip_literal(host_part).is_some() {
+        return Some((host_part, None));
+    }
+    if let Some(rest) = host_part.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?;
+        return Some((host, Some(port)));
+    }
+    let bytes = host_part.as_bytes();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                depth += 1;
+                index += 2;
+                continue;
+            }
+            b'}' if bytes.get(index + 1) == Some(&b'}') && depth > 0 => {
+                depth -= 1;
+                index += 2;
+                continue;
+            }
+            b':' if depth == 0 => {
+                return Some((&host_part[..index], Some(&host_part[index + 1..])));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    Some((host_part, None))
+}
+
+/// Split a URL authority's host text from its explicit port field while
+/// honoring bracketed IPv6 literals and unresolved `{{...}}` placeholders.
+pub(super) fn url_authority_host_port_field(raw: &str) -> Option<(&str, &str)> {
+    let (_, rest) = split_url_scheme(raw)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = authority_host_port_field(authority)?;
+    port.map(|port| (host, port))
+}
+
+/// Explicit port evidence for a scheme-less destination authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthorityPortState {
+    Absent,
+    Static(u16),
+    Unresolved,
+    Invalid,
+}
+
+fn authority_host_port_state(authority: &str) -> Option<(String, AuthorityPortState)> {
+    let (host, port_field) = authority_host_port_field(authority)?;
+    let port = match port_field {
+        None | Some("") => AuthorityPortState::Absent,
+        Some(field) if url_component_is_dynamic(field) => AuthorityPortState::Unresolved,
+        Some(field) if field.chars().all(|ch| ch.is_ascii_digit()) => match field.parse::<u16>() {
+            Ok(port) => AuthorityPortState::Static(port),
+            Err(_) => AuthorityPortState::Invalid,
+        },
+        Some(_) => AuthorityPortState::Invalid,
+    };
+    Some((host.to_string(), port))
+}
+
+/// Inspect a URL's authority for its host text and explicit port state using
+/// the same component-aware splitting as scheme-less destinations. Userinfo
+/// is stripped and the host is returned without validating it so callers can
+/// retain known hosts independently from unresolved ports or dynamic hosts.
+pub(super) fn parse_url_host_port_state(raw: &str) -> Option<(String, AuthorityPortState)> {
+    let (_, rest) = split_url_scheme(raw)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority_host_port_state(authority)
+}
+
+/// Inspect a scheme-less destination authority (the portion before `/`, `?`,
+/// or `#`) for its host text and explicit port state. Userinfo is stripped;
+/// the host is returned without validating it so callers can keep malformed or
+/// dynamic hosts conservative while still preserving static port evidence.
+pub(super) fn schemeless_authority_host_port_state(
+    raw: &str,
+) -> Option<(String, AuthorityPortState)> {
+    let end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
+    authority_host_port_state(&raw[..end])
+}
+
+/// Return a URL's explicit port field, including empty or dynamic fields, so
+/// callers can distinguish an absent port from an unresolved one.
+pub(super) fn url_port_field(raw: &str) -> Option<&str> {
+    url_authority_host_port_field(raw).map(|(_, port)| port)
+}
+
+pub(super) fn url_port_field_is_dynamic(raw: &str) -> bool {
+    url_port_field(raw).is_some_and(|field| !field.is_empty() && url_component_is_dynamic(field))
+}
+
+fn url_component_is_dynamic(value: &str) -> bool {
+    value.contains('$')
+        || value.contains('`')
+        || value.contains("{{")
+        || value.contains("}}")
+        || value.contains("<(")
+        || value.contains(">(")
+}
+
 pub(super) fn classify_host(host: &str) -> Option<(NetworkTargetKind, String)> {
     let clean = host.trim_matches(['[', ']']);
     if let Some(ip) = parse_ip_literal(clean) {
@@ -234,6 +395,7 @@ pub(super) struct TargetCollector {
     pub(super) domains: Vec<String>,
     pub(super) ip_addresses: Vec<String>,
     pub(super) ports: Vec<u16>,
+    pub(super) unresolved_default_port: bool,
     targets_seen: HashSet<String>,
     domains_seen: HashSet<String>,
     ip_addresses_seen: HashSet<String>,
@@ -247,11 +409,16 @@ impl TargetCollector {
             domains: Vec::new(),
             ip_addresses: Vec::new(),
             ports: Vec::new(),
+            unresolved_default_port: false,
             targets_seen: HashSet::new(),
             domains_seen: HashSet::new(),
             ip_addresses_seen: HashSet::new(),
             ports_seen: HashSet::new(),
         }
+    }
+
+    pub(super) fn mark_unresolved_default_port(&mut self) {
+        self.unresolved_default_port = true;
     }
 
     pub(super) fn add_port(&mut self, port: u16) {
@@ -297,6 +464,14 @@ impl TargetCollector {
     }
 
     pub(super) fn add_url_with_parsed(&mut self, raw: &str, parsed: &str) {
+        if url_port_field_is_dynamic(parsed) {
+            self.mark_unresolved_default_port();
+            if let Some((host, _)) = url_authority_host_port_field(parsed) {
+                self.add_target(raw);
+                self.add_host(host);
+            }
+            return;
+        }
         if let Some((host, port)) = parse_url_host_port(parsed) {
             self.add_target(raw);
             self.add_host(&host);

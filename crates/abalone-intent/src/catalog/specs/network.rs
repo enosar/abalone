@@ -68,9 +68,11 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
     entries!(30, &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], Some(80), DANGER_NONE;
         "fetch",
     ),
+    entries!(30, &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive, CatalogIntent::ModifyFiles], None, DANGER_FORCE;
+        "cvs", "fossil", "git", "git-lfs", "hg", "hub", "jj", "svn", "tea",
+    ),
     entries!(30, &[CatalogIntent::ModifyFiles], None, DANGER_FORCE;
-        "cvs", "delta", "diff-so-fancy", "fossil", "git", "git-lfs", "gitleaks", "hg",
-        "hub", "jj", "lazygit", "pre-commit", "svn", "tea", "tig",
+        "delta", "diff-so-fancy", "gitleaks", "lazygit", "pre-commit", "tig",
     ),
     entries!(30, &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
         "iperf", "iperf3",

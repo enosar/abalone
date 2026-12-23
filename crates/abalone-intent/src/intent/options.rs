@@ -4,6 +4,204 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 
+pub(super) struct InstallParse {
+    pub(super) flags: Vec<String>,
+    pub(super) operands: Vec<String>,
+    pub(super) directory: bool,
+    pub(super) target_directory: Option<String>,
+    pub(super) stripping: bool,
+    pub(super) strip_programs: Vec<String>,
+}
+
+fn looks_like_install_mode(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if value.chars().all(|ch| ('0'..='7').contains(&ch)) {
+        return true;
+    }
+    value.split(',').all(|clause| {
+        let mut chars = clause.chars().peekable();
+        if chars.peek().is_none() {
+            return false;
+        }
+        while matches!(chars.peek(), Some('u' | 'g' | 'o' | 'a')) {
+            chars.next();
+        }
+        match chars.next() {
+            Some('-' | '+' | '=') => {}
+            _ => return false,
+        }
+        chars.all(|ch| matches!(ch, 'r' | 'w' | 'x' | 'X' | 's' | 't' | 'u' | 'g' | 'o'))
+    })
+}
+
+/// Project positional operands for transfer clients (`scp`, `sftp`, `rsync`),
+/// excluding values consumed by transport options so they are not reported as
+/// file or network targets or unresolved positional evidence.
+pub(super) fn project_transfer_operands(name: &str, raw_args: &[String]) -> Vec<String> {
+    crate::network::transfer_operand_args(name, raw_args)
+}
+
+/// Operand-aware parsing for GNU `install` options and operands.
+///
+/// Value-taking options are consumed without exposing their values as
+/// positional operands or synthesizing short flags from attached values.
+pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
+    let mut flags = Vec::new();
+    let mut operands = Vec::new();
+    let mut directory = false;
+    let mut target_directory = None;
+    let mut stripping = false;
+    let mut strip_programs = Vec::new();
+    let mut strip_programs_seen = HashSet::new();
+    let mut end_options = false;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if end_options {
+            operands.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_options = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-" || !arg.starts_with('-') {
+            operands.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline_value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            flags.push(format!("--{name}"));
+            if name == "directory" {
+                directory = true;
+                i += 1;
+                continue;
+            }
+            if name == "strip" {
+                stripping = true;
+                i += 1;
+                continue;
+            }
+            let takes_value = matches!(
+                name,
+                "group" | "mode" | "owner" | "suffix" | "target-directory" | "strip-program"
+            );
+            if takes_value {
+                let value = if let Some(value) = inline_value {
+                    Some(value.to_string())
+                } else if let Some(value) = raw_args.get(i + 1) {
+                    i += 1;
+                    Some(value.clone())
+                } else {
+                    None
+                };
+                if name == "target-directory" {
+                    if let Some(value) = value {
+                        target_directory = Some(value);
+                    }
+                } else if name == "strip-program" {
+                    if let Some(value) = value {
+                        if !value.is_empty() && !strip_programs_seen.contains(&value) {
+                            strip_programs_seen.insert(value.clone());
+                            strip_programs.push(value);
+                        }
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        flags.push(arg.clone());
+        let cluster = &arg[1..];
+        let mut consumes_next = false;
+        let mut offset = 0usize;
+        while offset < cluster.len() {
+            let ch = cluster[offset..].chars().next().unwrap_or_default();
+            let ch_len = ch.len_utf8();
+            offset += ch_len;
+            flags.push(format!("-{ch}"));
+            if ch == 's' {
+                stripping = true;
+            }
+            if ch == 'd' {
+                directory = true;
+                continue;
+            }
+            if matches!(ch, 'g' | 'm' | 'o' | 'S' | 't') {
+                let rest = &cluster[offset..];
+                if !rest.is_empty() {
+                    if ch == 't' {
+                        target_directory = Some(rest.to_string());
+                    }
+                } else {
+                    let mut take_next = true;
+                    if ch == 'm' && offset > ch_len && directory {
+                        if let Some(next) = raw_args.get(i + 1) {
+                            if !looks_like_install_mode(next) {
+                                take_next = false;
+                            }
+                        }
+                    }
+                    if take_next {
+                        if let Some(next) = raw_args.get(i + 1) {
+                            if ch == 't' {
+                                target_directory = Some(next.clone());
+                            }
+                            consumes_next = true;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        i += if consumes_next { 2 } else { 1 };
+    }
+    InstallParse {
+        flags,
+        operands,
+        directory,
+        target_directory,
+        stripping,
+        strip_programs,
+    }
+}
+
+fn sort_short_option_takes_value(name: &str, ch: char) -> bool {
+    match name {
+        "sort" => matches!(ch, 'k' | 't' | 'S' | 'T' | 'y'),
+        "shuf" => matches!(ch, 'i' | 'n'),
+        _ => false,
+    }
+}
+
+fn sort_long_option_takes_value(name: &str, flag: &str) -> bool {
+    match name {
+        "sort" => matches!(
+            flag,
+            "key"
+                | "field-separator"
+                | "buffer-size"
+                | "temporary-directory"
+                | "batch-size"
+                | "files0-from"
+                | "compress-program"
+                | "random-source"
+                | "parallel"
+                | "sort"
+        ),
+        "shuf" => matches!(flag, "input-range" | "head-count" | "random-source"),
+        _ => false,
+    }
+}
+
 pub(super) fn rewrite_output_targets(
     name: &str,
     raw_args: &[String],
@@ -19,59 +217,60 @@ pub(super) fn rewrite_output_targets(
                 if arg == "--" {
                     break;
                 }
-                if arg == "-o" || arg == "--output" {
-                    if let Some(value) = raw_args.get(i + 1) {
-                        if value != "-" {
+                if let Some(long) = arg.strip_prefix("--") {
+                    let (flag, inline) = match long.split_once('=') {
+                        Some((flag, value)) => (flag, Some(value)),
+                        None => (long, None),
+                    };
+                    if flag == "output" {
+                        if let Some(value) = inline {
                             push_unique_string(&mut targets, &mut targets_seen, value);
-                        }
-                    }
-                    i += 2;
-                    continue;
-                }
-                if let Some(value) = arg.strip_prefix("--output=") {
-                    if value != "-" {
-                        push_unique_string(&mut targets, &mut targets_seen, value);
-                    }
-                } else if arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--") {
-                    let value = &arg[2..];
-                    if value != "-" {
-                        push_unique_string(&mut targets, &mut targets_seen, value);
-                    }
-                } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
-                    let mut chars = arg[1..].chars();
-                    let mut consumes_next = false;
-                    while let Some(ch) = chars.next() {
-                        if ch == 'o' {
-                            let rest: String = chars.collect();
-                            let value = if rest.is_empty() {
-                                consumes_next = true;
-                                raw_args.get(i + 1).cloned()
-                            } else {
-                                Some(rest)
-                            };
-                            if let Some(value) = value {
-                                if value != "-" {
-                                    push_unique_string(&mut targets, &mut targets_seen, &value);
-                                }
+                            i += 1;
+                        } else {
+                            if let Some(value) = raw_args.get(i + 1) {
+                                push_unique_string(&mut targets, &mut targets_seen, value);
                             }
-                            break;
+                            i += 2;
                         }
-                        let takes_arg = match name {
-                            "sort" => matches!(ch, 'k' | 't' | 'S' | 'T' | 'y'),
-                            "shuf" => matches!(ch, 'i' | 'n'),
-                            _ => false,
-                        };
-                        if takes_arg {
-                            let rest: String = chars.collect();
-                            if rest.is_empty() {
-                                consumes_next = true;
-                            }
-                            break;
-                        }
+                        continue;
                     }
-                    if consumes_next {
+                    if inline.is_none() && sort_long_option_takes_value(name, flag) {
+                        i += 2;
+                    } else {
                         i += 1;
                     }
+                    continue;
+                }
+                if arg.starts_with('-') && arg != "-" {
+                    let cluster = &arg[1..];
+                    let mut offset = 0usize;
+                    let mut consumes_next = false;
+                    while offset < cluster.len() {
+                        let ch = cluster[offset..].chars().next().unwrap_or_default();
+                        let next_offset = offset + ch.len_utf8();
+                        if ch == 'o' {
+                            let rest = &cluster[next_offset..];
+                            if rest.is_empty() {
+                                if let Some(value) = raw_args.get(i + 1) {
+                                    push_unique_string(&mut targets, &mut targets_seen, value);
+                                    consumes_next = true;
+                                }
+                            } else {
+                                push_unique_string(&mut targets, &mut targets_seen, rest);
+                            }
+                            break;
+                        }
+                        if sort_short_option_takes_value(name, ch) {
+                            let rest = &cluster[next_offset..];
+                            if rest.is_empty() && raw_args.get(i + 1).is_some() {
+                                consumes_next = true;
+                            }
+                            break;
+                        }
+                        offset = next_offset;
+                    }
+                    i += if consumes_next { 2 } else { 1 };
+                    continue;
                 }
                 i += 1;
             }
@@ -282,16 +481,50 @@ fn derive_url_scheme_unresolved(candidate: &str) -> bool {
         // it as a path or derive a filename from its userinfo.
         return true;
     }
-    let Some(colon) = candidate.find(':') else {
+    let bytes = candidate.as_bytes();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    let mut colon = None;
+    while index < bytes.len() {
+        if bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{') {
+            depth += 1;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b'}' && bytes.get(index + 1) == Some(&b'}') && depth > 0 {
+            depth -= 1;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b':' && depth == 0 {
+            colon = Some(index);
+            break;
+        }
+        index += 1;
+    }
+    let Some(colon) = colon else {
         return false;
     };
     let prefix = &candidate[..colon];
     if prefix.contains("{{") {
         return true;
     }
-    !prefix.contains(['/', '?', '#'])
-        && candidate[colon..].starts_with("://")
-        && crate::network::split_url_scheme(candidate).is_none()
+    if prefix.contains(['/', '?', '#']) {
+        return false;
+    }
+    let after_colon = &candidate[colon + 1..];
+    let url_separator =
+        after_colon.starts_with("//") || (after_colon.starts_with('/') && after_colon.len() > 1);
+    if !url_separator {
+        return false;
+    }
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    let valid_scheme = first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'));
+    !valid_scheme
 }
 
 fn derive_download_target_name(candidate: &str) -> String {
@@ -7876,9 +8109,14 @@ mod tests {
         raw_args.push("-o-".to_string());
         raw_args.push("--output=-".to_string());
 
+        let mut expected_with_dash = expected.clone();
+        expected_with_dash.push("-".to_string());
         let rewrite = rewrite_output_targets("sort", &raw_args, &[]);
-        assert_eq!(rewrite, expected);
-        assert_eq!(rewrite_output_targets("shuf", &raw_args, &[]), expected);
+        assert_eq!(rewrite, expected_with_dash);
+        assert_eq!(
+            rewrite_output_targets("shuf", &raw_args, &[]),
+            expected_with_dash
+        );
         assert_eq!(
             rewrite_output_targets("uniq", &raw_args, &args(&["input", "result"])),
             vec!["result".to_string()]

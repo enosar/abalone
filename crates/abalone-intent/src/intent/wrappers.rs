@@ -161,26 +161,75 @@ pub(super) fn parse_env_raw(raw_args: &[String]) -> EnvParse {
     }
 }
 
-pub(super) fn busybox_install_targets(raw_args: &[String]) -> Option<Vec<String>> {
-    let index = raw_args
-        .iter()
-        .position(|arg| arg == "--install" || arg.starts_with("--install="))?;
-    if let Some(directory) = raw_args[index].strip_prefix("--install=") {
-        if !directory.is_empty() {
-            return Some(vec![directory.to_string()]);
-        }
-    }
-    let mut i = index + 1;
-    if raw_args.get(i).is_some_and(|arg| arg == "-s") {
-        i += 1;
-    }
-    if let Some(directory) = raw_args.get(i) {
-        return Some(vec![directory.clone()]);
-    }
-    Some(vec![".".to_string()])
+pub(super) enum BusyboxParse {
+    Applet { name: String, next: usize },
+    Dynamic,
+    Standalone,
+    Install { targets: Vec<String> },
 }
 
-pub(super) fn parse_busybox_raw(raw_args: &[String]) -> Option<(String, usize)> {
+fn busybox_install_targets(destination: Option<String>, uncertain: bool) -> Vec<String> {
+    let mut targets = vec![destination.unwrap_or_else(|| ".".to_string())];
+    if uncertain && !targets.iter().any(|target| target == ".") {
+        targets.push(".".to_string());
+    }
+    targets
+}
+
+fn parse_busybox_install_operands(args: &[String]) -> (Option<String>, bool) {
+    let mut destination = None;
+    let mut uncertain = false;
+    let mut end_options = false;
+    for arg in args {
+        if !end_options && arg == "--" {
+            end_options = true;
+            continue;
+        }
+        if !end_options && arg == "-s" {
+            continue;
+        }
+        if !end_options && arg.starts_with("--") && arg.len() > 2 {
+            // Unknown installer long option: keep the modeled destination when
+            // present, but mark the result as conservative.
+            uncertain = true;
+            continue;
+        }
+        if destination.is_none() {
+            destination = Some(if arg.is_empty() {
+                ".".to_string()
+            } else {
+                arg.clone()
+            });
+        } else {
+            // BusyBox accepts at most one destination directory. Extra
+            // operands are unmodeled; report conservative write evidence.
+            uncertain = true;
+        }
+    }
+    if destination.is_none() {
+        // The implicit `.` destination is conservative evidence.
+        uncertain = true;
+    }
+    (destination, uncertain)
+}
+
+fn parse_busybox_install_equals(value: &str, rest: &[String]) -> Vec<String> {
+    let destination = if value.is_empty() {
+        ".".to_string()
+    } else {
+        value.to_string()
+    };
+    let mut uncertain = value.is_empty();
+    for arg in rest {
+        if arg == "-s" || arg == "--" {
+            continue;
+        }
+        uncertain = true;
+    }
+    busybox_install_targets(Some(destination), uncertain)
+}
+
+pub(super) fn parse_busybox_raw(raw_args: &[String]) -> BusyboxParse {
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -188,10 +237,16 @@ pub(super) fn parse_busybox_raw(raw_args: &[String]) -> Option<(String, usize)> 
             i += 1;
             break;
         }
-        if arg == "--install" || arg.starts_with("--install=") {
-            // Installer mode uses the remaining argument as an installation
-            // directory, not as an applet name; preserve the original invocation.
-            return None;
+        if arg == "--install" {
+            let (destination, uncertain) = parse_busybox_install_operands(&raw_args[i + 1..]);
+            return BusyboxParse::Install {
+                targets: busybox_install_targets(destination, uncertain),
+            };
+        }
+        if let Some(value) = arg.strip_prefix("--install=") {
+            return BusyboxParse::Install {
+                targets: parse_busybox_install_equals(value, &raw_args[i + 1..]),
+            };
         }
         if arg.starts_with('-') {
             i += 1;
@@ -199,14 +254,26 @@ pub(super) fn parse_busybox_raw(raw_args: &[String]) -> Option<(String, usize)> 
         }
         break;
     }
-    let applet = raw_args.get(i)?;
-    let base = applet.rsplit('/').next()?;
+    let Some(applet) = raw_args.get(i) else {
+        return BusyboxParse::Standalone;
+    };
+    let dynamic = applet.contains('$')
+        || applet.contains('`')
+        || applet.contains("<(")
+        || applet.contains(">(");
+    let base = applet.rsplit('/').next().unwrap_or(applet);
+    if dynamic {
+        return BusyboxParse::Dynamic;
+    }
     if base.is_empty() {
-        return None;
+        return BusyboxParse::Standalone;
     }
     // Repeated `busybox` operands are consumed iteratively and unknown applets
     // are reported separately by resolve_wrappers for conservative treatment.
-    Some((base.to_string(), i + 1))
+    BusyboxParse::Applet {
+        name: base.to_string(),
+        next: i + 1,
+    }
 }
 
 pub(super) struct WrapperResolution {
@@ -236,31 +303,39 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     let mut installer_targets = None;
     loop {
         if current_name == "busybox" {
-            if let Some((applet, next)) = parse_busybox_raw(current) {
-                if applet == "busybox" {
+            match parse_busybox_raw(current) {
+                BusyboxParse::Applet { name, next } => {
+                    if name == "busybox" {
+                        current = &current[next..];
+                        resolved = true;
+                        continue;
+                    }
+                    if !catalog::BUSYBOX_APPLETS.contains(&name.as_str()) {
+                        unknown_applet = Some(name);
+                        // Retain the unrecognized applet as an operand for Cedar
+                        // args/positional context without importing catalog behavior.
+                        current = &current[next - 1..];
+                        resolved = true;
+                        break;
+                    }
+                    current_name = name;
+                    programs.push(current_name.clone());
                     current = &current[next..];
                     resolved = true;
                     continue;
                 }
-                if !catalog::BUSYBOX_APPLETS.contains(&applet.as_str()) {
-                    unknown_applet = Some(applet);
-                    // Retain the unrecognized applet as an operand for Cedar
-                    // args/positional context without importing catalog behavior.
-                    current = &current[next - 1..];
+                BusyboxParse::Dynamic => {
+                    unresolved_runner = Some("busybox".to_string());
                     resolved = true;
                     break;
                 }
-                current_name = applet;
-                programs.push(current_name.clone());
-                current = &current[next..];
-                resolved = true;
-                continue;
+                BusyboxParse::Install { targets } => {
+                    installer_targets = Some(targets);
+                    resolved = true;
+                    break;
+                }
+                BusyboxParse::Standalone => break,
             }
-            if let Some(targets) = busybox_install_targets(current) {
-                installer_targets = Some(targets);
-                resolved = true;
-            }
-            break;
         }
         if current_name == "env" {
             let parsed = parse_env_raw(current);
