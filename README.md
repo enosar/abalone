@@ -103,7 +103,12 @@ printf '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}' | \
   --policy examples/policies/01-deny-dangerous-and-unknown.cedar
 ```
 
-- Exit `0` allows the command; exit `1` blocks it or reports an error.
+- For Claude Code `PreToolUse` hook JSON, exit `0` allows the command (normal
+  permission flow continues) and exit `2` blocks the tool call with the reason
+  on stderr, which Claude Code passes back to the model. Claude Code treats
+  exit `1` as a non-blocking hook error, so blocked commands and Claude-hook
+  errors exit `2`.
+- For raw command input, exit `0` allows and exit `1` blocks or reports errors.
 - Blocking reasons (including matching `@id`/`@reason` annotations) and
   execution/policy errors go to stderr.
 - Non-Bash JSON input exits `0` without analyzing a command.
@@ -111,6 +116,26 @@ printf '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}' | \
   `--flavor` (`ABALONE_FLAVOR`), `--max-risk`
   (`ABALONE_MAX_RISK_SCORE`), `--command`, and `--verbose` (show acceptance
   explanations).
+
+Example Claude Code settings hook:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/abalone-hook --policy /path/to/policy.cedar"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
 ## Development
 
@@ -126,9 +151,18 @@ If Lean 4 is installed, run the formal models:
 cd lean && lake build
 ```
 
-The workspace is split into `abalone-syntax`, `abalone-intent`,
-`abalone-scorer`, `abalone-policy`, and the root `abalone` facade. The 250
-test policies live under `tests/fixtures/policies/`, including a `hostile/` set.
+Workspace crates:
+
+- `abalone` — public facade and `abalone-hook` binary; runs the pipeline and
+  exposes the checking/evaluation API.
+- `abalone-syntax` — shell parser and Syntax IR, including shell dialect
+  handling.
+- `abalone-intent` — lowers Syntax IR into semantic intents/effects, command
+  catalogs, tags, and network target analysis.
+- `abalone-scorer` — deterministic `0..=99` risk scoring.
+- `abalone-policy` — Cedar policy compilation, evaluation, and violation
+  reporting.
+
 Design notes and decisions are in [`docs/`](docs/), with the index in
 [`docs/decisions/README.md`](docs/decisions/README.md).
 
