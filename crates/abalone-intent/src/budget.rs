@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
-/// Aggregate synthesis budget shared by curl expansion and joined-path
-/// accounting across one lowered program.
+/// Aggregate synthesis budget shared by curl expansion, joined-path
+/// accounting, and trap prefix evidence expansion across one lowered program.
 const PROGRAM_SYNTHESIS_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
 thread_local! {

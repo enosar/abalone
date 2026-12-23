@@ -113,7 +113,9 @@ enum Token {
     PipeBoth,
     AndIf,
     OrIf,
-    Semi,
+    Semi {
+        explicit: bool,
+    },
     DoubleSemi,
     Amp,
     LParen,
@@ -275,52 +277,103 @@ impl WordSourceMap {
 /// - Arithmetic (`(( ... ))`, `$(( ... ))`)
 /// - Subshells (`(...)`) and brace groups (`{ ...; }`)
 /// - Coprocesses (`coproc [NAME] command` in bash/zsh/ksh/mksh) and `trap` signal handlers
-///   (recursive static handlers, including valid whitespace/comment-only no-op handlers; dynamic
-///   handlers and `$-`/special-parameter operands lower conservatively)
+///   (recursive static handlers; whitespace/comment/newline-only no-op handlers are accepted,
+///   malformed semicolon-only handlers are rejected, and Bash single-operand named signal
+///   resets are recognized; dynamic handlers and `$-`/special-parameter operands lower
+///   conservatively)
 /// - Variables (`$VAR`, `${VAR:-default}`, `$?`, etc.), command substitutions (`$(...)`, `` `...` ``),
 ///   process substitutions (`<(...)`, `>(...)`), and ANSI-C quotes (`$'...'`)
 /// - Redirections (`<`, `>`, `>>`, `2>`, `2>&1`, `&>`, `&>>`, `<<<`, `<<`, `<<-`)
 pub fn parse_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, ParseError> {
-    parse_script_with_options(input, dialect, false)
+    parse_script_inner(input, dialect)
 }
 
-// Parse a statically decoded trap handler program. Valid no-op handlers
-// (whitespace or comments only) parse to an empty program, while ordinary
-// script endpoints still reject empty input.
+// Parse a statically decoded trap handler program. Genuine no-op handlers
+// (whitespace, comments, or newlines only) parse to an empty program, while
+// explicit semicolon separators cannot masquerade as empty programs.
 fn parse_trap_handler_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, ParseError> {
-    parse_script_with_options(input, dialect, true)
-}
-
-fn parse_script_with_options(
-    input: &str,
-    dialect: ShellDialect,
-    allow_empty: bool,
-) -> Result<IrProgram, ParseError> {
     let _scope = enter_parse_scope()?;
     if dialect == ShellDialect::Fish {
-        return parse_fish_script(input, allow_empty);
+        return parse_fish_script(input);
     }
-    let tokens = tokenize(input, dialect).map_err(|mut e| {
+    let tokens = tokenize_script(input, dialect)?;
+    if tokens
+        .iter()
+        .all(|token| matches!(token, Token::Semi { explicit: false }))
+    {
+        return Ok(IrProgram {
+            statements: Vec::new(),
+        });
+    }
+    if !tokens
+        .iter()
+        .all(|token| matches!(token, Token::Semi { .. }))
+    {
+        validate_trap_handler_semicolons(&tokens)?;
+    }
+    parse_tokenized_script(input, dialect, &tokens)
+}
+
+// Reject leading or consecutive explicit `;` separators in a static trap
+// handler. Newlines remain ordinary statement separators; a single trailing
+// `;` after a command is valid shell syntax and stays accepted.
+fn validate_trap_handler_semicolons(tokens: &[Token]) -> Result<(), ParseError> {
+    let mut at_statement_start = true;
+    for token in tokens {
+        match token {
+            Token::Semi { explicit: false } => {
+                at_statement_start = true;
+            }
+            Token::Semi { explicit: true } => {
+                if at_statement_start {
+                    return Err(ParseError::new(
+                        "unexpected `;` separator in empty trap handler statement",
+                        None,
+                    ));
+                }
+                at_statement_start = true;
+            }
+            _ => {
+                at_statement_start = false;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tokenize_script(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError> {
+    tokenize(input, dialect).map_err(|mut e| {
         if e.span.is_none() {
             if let Some(pos) = e.position {
                 e.span = Some(crate::ir::SourceSpan::from_offsets(input, pos, pos));
             }
         }
         e
-    })?;
+    })
+}
+
+fn parse_script_inner(input: &str, dialect: ShellDialect) -> Result<IrProgram, ParseError> {
+    let _scope = enter_parse_scope()?;
+    if dialect == ShellDialect::Fish {
+        return parse_fish_script(input);
+    }
+    let tokens = tokenize_script(input, dialect)?;
     if tokens.is_empty() {
-        if allow_empty {
-            return Ok(IrProgram {
-                statements: Vec::new(),
-            });
-        }
         return Err(ParseError::with_span(
             "empty shell script",
             crate::ir::SourceSpan::from_offsets(input, 0, 0),
         ));
     }
+    parse_tokenized_script(input, dialect, &tokens)
+}
+
+fn parse_tokenized_script(
+    input: &str,
+    dialect: ShellDialect,
+    tokens: &[Token],
+) -> Result<IrProgram, ParseError> {
     let mut parser = Parser {
-        tokens: &tokens,
+        tokens,
         pos: 0,
         dialect,
         input,
@@ -332,7 +385,7 @@ fn parse_script_with_options(
             None,
         ));
     }
-    if prog.statements.is_empty() && !allow_empty {
+    if prog.statements.is_empty() {
         return Err(ParseError::with_span(
             "no executable statements found",
             crate::ir::SourceSpan::from_offsets(input, 0, input.len()),
@@ -388,7 +441,7 @@ impl<'a> Parser<'a> {
 
     // Skip consecutive `;` or newline statement separators.
     fn skip_semis(&mut self) {
-        while matches!(self.peek(), Some(Token::Semi)) {
+        while matches!(self.peek(), Some(Token::Semi { .. })) {
             self.pos += 1;
         }
     }
@@ -521,7 +574,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let mut words = Vec::new();
             while let Some(tok) = self.peek().cloned() {
-                if matches!(tok, Token::Semi) {
+                if matches!(tok, Token::Semi { .. }) {
                     break;
                 }
                 match tok {
@@ -571,7 +624,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let mut words = Vec::new();
             while let Some(tok) = self.peek().cloned() {
-                if matches!(tok, Token::Semi) {
+                if matches!(tok, Token::Semi { .. }) {
                     break;
                 }
                 match tok {
@@ -929,6 +982,24 @@ impl<'a> Parser<'a> {
             }));
         }
 
+        // Bash also treats a single static operand naming a signal as a reset
+        // form (`trap INT`, `trap SIGINT`, `trap -- INT`). Quote removal has
+        // already happened in `display_text`, matching Bash's operand parsing;
+        // two operands such as `trap 'INT' EXIT` remain a handler for EXIT.
+        if self.dialect == ShellDialect::Bash
+            && cmd.len() == idx + 1
+            && action_word.is_fully_static()
+            && is_bash_trap_signal_name(&action_text)
+        {
+            let signals = self.static_trap_signals(&cmd[idx..])?;
+            return Ok(IrStatement::Trap(IrTrap {
+                action: TrapAction::Reset,
+                signals,
+                redirects,
+                env_assignments: leading_env_assignments,
+            }));
+        }
+
         let signals = self.static_trap_signals(&cmd[idx + 1..])?;
         let action = if action_word.parts.is_empty()
             || (action_word.is_fully_static() && action_word.display_text().is_empty())
@@ -995,7 +1066,7 @@ impl<'a> Parser<'a> {
                 | Token::PipeBoth
                 | Token::AndIf
                 | Token::OrIf
-                | Token::Semi
+                | Token::Semi { .. }
                 | Token::DoubleSemi
                 | Token::Amp
                 | Token::RParen => break,
@@ -1160,7 +1231,7 @@ impl<'a> Parser<'a> {
                     if self.pos >= self.tokens.len()
                         || matches!(
                             self.peek(),
-                            Some(Token::Semi | Token::RParen | Token::DoubleSemi)
+                            Some(Token::Semi { .. } | Token::RParen | Token::DoubleSemi)
                         )
                     {
                         rest.push((
@@ -1375,7 +1446,7 @@ impl<'a> Parser<'a> {
             return true;
         }
         let mut idx = self.pos + 2;
-        while matches!(self.tokens.get(idx), Some(Token::Semi)) {
+        while matches!(self.tokens.get(idx), Some(Token::Semi { .. })) {
             idx += 1;
         }
         self.keyword_at(idx) == Some("do")
@@ -1395,7 +1466,7 @@ impl<'a> Parser<'a> {
             return true;
         }
         let mut idx = after_count;
-        while matches!(self.tokens.get(idx), Some(Token::Semi)) {
+        while matches!(self.tokens.get(idx), Some(Token::Semi { .. })) {
             idx += 1;
         }
         self.keyword_at(idx) == Some("do")
@@ -1445,7 +1516,7 @@ impl<'a> Parser<'a> {
                 | Token::PipeBoth
                 | Token::AndIf
                 | Token::OrIf
-                | Token::Semi
+                | Token::Semi { .. }
                 | Token::DoubleSemi
                 | Token::Amp
                 | Token::RParen => break,
@@ -1661,6 +1732,71 @@ fn is_valid_env_key(key: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+// Return true when a quote-removed trap operand names a signal accepted by
+// Bash's `trap` builtin. Bash matches signal names case-insensitively with an
+// optional `SIG` prefix, accepts the common aliases and real-time spellings,
+// and accepts `EXIT`/`ERR`/`DEBUG`/`RETURN` pseudo-signals without `SIG`.
+fn is_bash_trap_signal_name(name: &str) -> bool {
+    if name.is_empty() || !name.is_ascii() {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    if matches!(upper.as_str(), "EXIT" | "ERR" | "DEBUG" | "RETURN") {
+        return true;
+    }
+    let signal = upper.strip_prefix("SIG").unwrap_or(&upper);
+    if matches!(
+        signal,
+        "HUP"
+            | "INT"
+            | "QUIT"
+            | "ILL"
+            | "TRAP"
+            | "ABRT"
+            | "IOT"
+            | "BUS"
+            | "FPE"
+            | "KILL"
+            | "USR1"
+            | "SEGV"
+            | "USR2"
+            | "PIPE"
+            | "ALRM"
+            | "TERM"
+            | "STKFLT"
+            | "CHLD"
+            | "CLD"
+            | "CONT"
+            | "STOP"
+            | "TSTP"
+            | "TTIN"
+            | "TTOU"
+            | "URG"
+            | "XCPU"
+            | "XFSZ"
+            | "VTALRM"
+            | "PROF"
+            | "WINCH"
+            | "IO"
+            | "POLL"
+            | "PWR"
+            | "SYS"
+            | "RTMIN"
+            | "RTMAX"
+    ) {
+        return true;
+    }
+    match signal.split_once('+') {
+        Some(("RTMIN", offset)) => !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit()),
+        _ => match signal.split_once('-') {
+            Some(("RTMAX", offset)) => {
+                !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        },
+    }
+}
+
 // Tokenizer state for pipeline-leading detection across words and separators.
 struct TokenizeState {
     pipeline_leading: bool,
@@ -1716,7 +1852,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
             }
             b' ' | b'\t' => i += 1,
             b'\n' => {
-                tokens.push(Token::Semi);
+                tokens.push(Token::Semi { explicit: false });
                 state.pipeline_leading = true;
                 reset_coproc_state(&mut state);
                 i += 1;
@@ -1749,7 +1885,7 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     tokens.push(Token::DoubleSemi);
                     i += 2;
                 } else {
-                    tokens.push(Token::Semi);
+                    tokens.push(Token::Semi { explicit: true });
                     i += 1;
                 }
                 state.pipeline_leading = true;
@@ -4179,7 +4315,7 @@ fn read_backtick(
 /// redirections (`<`, `>`, `>>`), single/double quotes, and `$VAR` expansions.
 /// Rejects POSIX/Bash-only syntax (`&&`, `||`, `$(...)`, backticks, `(( ... ))`,
 /// `[[ ... ]]`, here-docs) with actionable diagnostics.
-fn parse_fish_script(input: &str, allow_empty: bool) -> Result<IrProgram, ParseError> {
+fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
     if input.contains('\0') {
         return Err(ParseError::with_span(
             "NUL byte is not allowed",
@@ -4220,11 +4356,6 @@ fn parse_fish_script(input: &str, allow_empty: bool) -> Result<IrProgram, ParseE
     // Reuse the POSIX tokenizer in strict mode for basic words, pipes, `;`, and `<`/`>`/`>>`.
     let tokens = tokenize(input, ShellDialect::Sh)?;
     if tokens.is_empty() {
-        if allow_empty {
-            return Ok(IrProgram {
-                statements: Vec::new(),
-            });
-        }
         return Err(ParseError::with_span(
             "empty fish script",
             crate::ir::SourceSpan::from_offsets(input, 0, 0),

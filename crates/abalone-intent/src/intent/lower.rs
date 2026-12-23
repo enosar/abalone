@@ -4,6 +4,158 @@ use super::*;
 use crate::catalog::CommandTagSet;
 use crate::vocab::CommandTag;
 
+// Leading trap prefix assignments are copied into policy-visible intent
+// evidence once. Bound both entry count and expanded bytes (charged against
+// the program synthesis budget); over-budget evidence is truncated and fails
+// closed with a static `Effect::Unknown` reason instead of growing without
+// bound or multiplying keys across handler command intents.
+const TRAP_EVIDENCE_MAX_ENTRIES: usize = 65_536;
+const TRAP_EVIDENCE_MAX_BYTES: usize = 1024 * 1024;
+const TRAP_EVIDENCE_OVERFLOW_REASON: &str =
+    "trap prefix assignment evidence exceeded the bounded synthesis budget";
+
+struct TrapEnvEvidence {
+    env_keys: Vec<String>,
+    variables_used: Vec<String>,
+    has_command_sub: bool,
+    overflow: bool,
+}
+
+impl TrapEnvEvidence {
+    fn empty() -> Self {
+        Self {
+            env_keys: Vec::new(),
+            variables_used: Vec::new(),
+            has_command_sub: false,
+            overflow: false,
+        }
+    }
+}
+
+struct TrapEvidenceLimits {
+    bytes: usize,
+    entries: usize,
+    overflow: bool,
+}
+
+impl TrapEvidenceLimits {
+    fn new() -> Self {
+        Self {
+            bytes: 0,
+            entries: 0,
+            overflow: false,
+        }
+    }
+
+    fn charge(&mut self, len: usize) -> bool {
+        if self.overflow {
+            return false;
+        }
+        // Evidence is copied into both intent fields and mutation effects.
+        let Some(copy_bytes) = len.checked_mul(2) else {
+            self.overflow = true;
+            return false;
+        };
+        let Some(next_bytes) = self.bytes.checked_add(copy_bytes) else {
+            self.overflow = true;
+            return false;
+        };
+        let Some(next_entries) = self.entries.checked_add(1) else {
+            self.overflow = true;
+            return false;
+        };
+        if next_entries > TRAP_EVIDENCE_MAX_ENTRIES
+            || next_bytes > TRAP_EVIDENCE_MAX_BYTES
+            || !crate::budget::consume_synthesis_budget(copy_bytes)
+        {
+            self.overflow = true;
+            return false;
+        }
+        self.bytes = next_bytes;
+        self.entries = next_entries;
+        true
+    }
+}
+
+fn collect_trap_word_evidence<'a>(
+    word: &'a IrWord,
+    evidence: &mut TrapEnvEvidence,
+    limits: &mut TrapEvidenceLimits,
+    vars_seen: &mut HashSet<&'a str>,
+) {
+    if limits.overflow {
+        return;
+    }
+    for part in &word.parts {
+        if limits.overflow {
+            break;
+        }
+        collect_trap_part_evidence(part, evidence, limits, vars_seen);
+    }
+}
+
+fn collect_trap_part_evidence<'a>(
+    part: &'a IrWordPart,
+    evidence: &mut TrapEnvEvidence,
+    limits: &mut TrapEvidenceLimits,
+    vars_seen: &mut HashSet<&'a str>,
+) {
+    match part {
+        IrWordPart::Variable(variable) => {
+            if !limits.overflow
+                && vars_seen.insert(variable.name.as_str())
+                && limits.charge(variable.name.len())
+            {
+                evidence.variables_used.push(variable.name.clone());
+            }
+            if let Some(modifier) = &variable.modifier {
+                for inner in modifier.parts() {
+                    if limits.overflow {
+                        break;
+                    }
+                    collect_trap_part_evidence(inner, evidence, limits, vars_seen);
+                }
+            }
+        }
+        IrWordPart::CommandSub(_) | IrWordPart::ProcessSub { .. } => {
+            evidence.has_command_sub = true;
+        }
+        IrWordPart::DoubleQuoted(parts) => {
+            for inner in parts {
+                if limits.overflow {
+                    break;
+                }
+                collect_trap_part_evidence(inner, evidence, limits, vars_seen);
+            }
+        }
+        IrWordPart::Literal(_)
+        | IrWordPart::SingleQuoted(_)
+        | IrWordPart::AnsiCQuoted(_)
+        | IrWordPart::Arithmetic(_) => {}
+    }
+}
+
+// Append values to `target` in first-seen order using a hash-backed membership
+// set, avoiding the quadratic scan of input-sized evidence lists.
+fn merge_unique_strings(target: &mut Vec<String>, additions: &[String]) {
+    if additions.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        target.extend(additions.iter().cloned());
+        return;
+    }
+    let mut seen: HashSet<&str> = target.iter().map(String::as_str).collect();
+    let mut missing: Vec<&String> = Vec::new();
+    for value in additions {
+        if seen.insert(value.as_str()) {
+            missing.push(value);
+        }
+    }
+    drop(seen);
+    target.extend(missing.into_iter().cloned());
+}
+
 pub fn lower_to_intent(program: &IrProgram, dialect: ShellDialect) -> IntentProgram {
     lower_to_intent_with_hints(program, dialect, IntentHints::default())
 }
@@ -319,57 +471,82 @@ impl LowerCtx {
     // substitution presence. Scalar values themselves are not synthesized.
     fn trap_env_assignment_evidence(
         env_assignments: &[abalone_syntax::ir::EnvAssignment],
-    ) -> (Vec<String>, Vec<String>, bool) {
-        let mut env_keys = Vec::with_capacity(env_assignments.len());
-        let mut variables_used = Vec::new();
-        let mut variables_seen = HashSet::new();
-        let mut has_command_sub = false;
+    ) -> TrapEnvEvidence {
+        let mut evidence = TrapEnvEvidence::empty();
+        let mut limits = TrapEvidenceLimits::new();
+        let mut keys_seen: HashSet<&str> = HashSet::new();
+        let mut vars_seen: HashSet<&str> = HashSet::new();
         for assignment in env_assignments {
-            env_keys.push(assignment.key.clone());
-            collect_word_effects(
+            if limits.overflow {
+                break;
+            }
+            if keys_seen.insert(assignment.key.as_str()) && limits.charge(assignment.key.len()) {
+                evidence.env_keys.push(assignment.key.clone());
+            }
+            if limits.overflow {
+                break;
+            }
+            collect_trap_word_evidence(
                 &assignment.value,
-                &mut variables_used,
-                &mut variables_seen,
-                &mut has_command_sub,
+                &mut evidence,
+                &mut limits,
+                &mut vars_seen,
             );
         }
-        (env_keys, variables_used, has_command_sub)
+        evidence.overflow = limits.overflow;
+        evidence
     }
 
-    // Attach leading trap prefix assignments to handler command intents so
-    // Cedar sees the environment mutation on every handler invocation intent.
+    // Attach leading trap prefix assignments once, to the first handler
+    // command intent, merging input-sized key lists through hash-backed
+    // membership. Other handler intents receive only a key-free env_mutation
+    // marker so Cedar env_mutation policies still see the inherited mutation
+    // without multiplying prefix keys across every command.
     fn attach_trap_env_assignment_evidence(
         &mut self,
         start: usize,
         env_assignments: &[abalone_syntax::ir::EnvAssignment],
     ) {
-        let (env_keys, variables_used, has_command_sub) =
-            Self::trap_env_assignment_evidence(env_assignments);
-        for intent in &mut self.intents[start..] {
-            for key in &env_keys {
-                if !intent.env_keys.contains(key) {
-                    intent.env_keys.push(key.clone());
-                }
-            }
+        if start >= self.intents.len() {
+            return;
+        }
+        let TrapEnvEvidence {
+            env_keys,
+            variables_used,
+            has_command_sub,
+            overflow,
+        } = Self::trap_env_assignment_evidence(env_assignments);
+        {
+            let intent = &mut self.intents[start];
+            merge_unique_strings(&mut intent.env_keys, &env_keys);
+            merge_unique_strings(&mut intent.variables_used, &variables_used);
             if let Some(Effect::EnvMutation { keys }) = intent
                 .effects
                 .iter_mut()
                 .find(|effect| matches!(effect, Effect::EnvMutation { .. }))
             {
-                for key in &env_keys {
-                    if !keys.contains(key) {
-                        keys.push(key.clone());
-                    }
-                }
-            } else if !env_keys.is_empty() {
+                merge_unique_strings(keys, &env_keys);
+            } else {
                 intent.effects.push(Effect::EnvMutation {
                     keys: env_keys.clone(),
                 });
             }
-            for variable in &variables_used {
-                if !intent.variables_used.contains(variable) {
-                    intent.variables_used.push(variable.clone());
-                }
+            if overflow {
+                intent.effects.push(Effect::Unknown {
+                    reason: TRAP_EVIDENCE_OVERFLOW_REASON.to_string(),
+                });
+            }
+            intent.has_command_sub |= has_command_sub;
+        }
+        for intent in &mut self.intents[start + 1..] {
+            if !intent
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnvMutation { .. }))
+            {
+                intent
+                    .effects
+                    .push(Effect::EnvMutation { keys: Vec::new() });
             }
             intent.has_command_sub |= has_command_sub;
         }
@@ -389,10 +566,36 @@ impl LowerCtx {
         if env_assignments.is_empty() {
             return;
         }
-        let (env_keys, variables_used, has_command_sub) =
-            Self::trap_env_assignment_evidence(env_assignments);
+        let evidence = Self::trap_env_assignment_evidence(env_assignments);
+        self.push_trap_env_assignment_intent(evidence, in_pipeline, in_sub, in_bg);
+    }
+
+    fn push_trap_env_assignment_intent(
+        &mut self,
+        evidence: TrapEnvEvidence,
+        in_pipeline: bool,
+        in_sub: bool,
+        in_bg: bool,
+    ) {
+        let TrapEnvEvidence {
+            env_keys,
+            variables_used,
+            has_command_sub,
+            overflow,
+        } = evidence;
         let intents = vec![IntentKind::VariableAssignment];
-        let effects = effects_from_intents("trap", None, false, &intents, &[], &[], &env_keys);
+        let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &env_keys);
+        if !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::EnvMutation { .. }))
+        {
+            effects.push(Effect::EnvMutation { keys: Vec::new() });
+        }
+        if overflow {
+            effects.push(Effect::Unknown {
+                reason: TRAP_EVIDENCE_OVERFLOW_REASON.to_string(),
+            });
+        }
         let entry = catalog::lookup_catalog_entry_with_flavor("trap", self.hints.flavor);
         let family = entry
             .as_ref()
@@ -437,19 +640,13 @@ impl LowerCtx {
         in_bg: bool,
         in_pipeline: bool,
     ) {
-        let mut variables_used = Vec::new();
-        let mut variables_seen = HashSet::new();
-        let mut has_command_sub = false;
-        let mut env_keys = Vec::new();
-        for assignment in env_assignments {
-            env_keys.push(assignment.key.clone());
-            collect_word_effects(
-                &assignment.value,
-                &mut variables_used,
-                &mut variables_seen,
-                &mut has_command_sub,
-            );
-        }
+        let TrapEnvEvidence {
+            env_keys,
+            mut variables_used,
+            mut has_command_sub,
+            overflow,
+        } = Self::trap_env_assignment_evidence(env_assignments);
+        let mut variables_seen: HashSet<String> = variables_used.iter().cloned().collect();
         collect_word_effects(
             word,
             &mut variables_used,
@@ -462,9 +659,21 @@ impl LowerCtx {
             runner: "dynamic trap handler".to_string(),
         }];
         let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &env_keys);
+        if !env_assignments.is_empty()
+            && !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnvMutation { .. }))
+        {
+            effects.push(Effect::EnvMutation { keys: Vec::new() });
+        }
         effects.push(Effect::Unknown {
             reason: "dynamic trap handler is not statically resolvable".to_string(),
         });
+        if overflow {
+            effects.push(Effect::Unknown {
+                reason: TRAP_EVIDENCE_OVERFLOW_REASON.to_string(),
+            });
+        }
         let entry = catalog::lookup_catalog_entry_with_flavor("trap", self.hints.flavor);
         let family = entry
             .as_ref()

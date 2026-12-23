@@ -777,6 +777,74 @@ fn numeric_trap_reset_form_parses_as_reset_signals() {
 }
 
 #[test]
+fn bash_single_signal_trap_reset_forms_are_recognized() {
+    for (script, expected_signals) in [
+        ("trap INT", vec!["INT".to_string()]),
+        ("trap SIGINT", vec!["SIGINT".to_string()]),
+        ("trap int", vec!["int".to_string()]),
+        ("trap sigterm", vec!["sigterm".to_string()]),
+        ("trap -- INT", vec!["INT".to_string()]),
+        ("trap 'INT'", vec!["INT".to_string()]),
+        ("trap \"INT\"", vec!["INT".to_string()]),
+        (r"trap \INT", vec!["INT".to_string()]),
+        ("trap EXIT", vec!["EXIT".to_string()]),
+        ("trap err", vec!["err".to_string()]),
+        ("trap DEBUG", vec!["DEBUG".to_string()]),
+        ("trap RETURN", vec!["RETURN".to_string()]),
+        ("trap SIGRTMIN+1", vec!["SIGRTMIN+1".to_string()]),
+        ("trap 2", vec!["2".to_string()]),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        let (action, signals) = trap_parts(&program);
+        assert!(
+            matches!(action, TrapAction::Reset),
+            "{script:?} should parse as reset, got {action:?}"
+        );
+        assert_eq!(signals, expected_signals, "{script:?}");
+        round_trip(&program, ShellDialect::Bash);
+    }
+
+    // Two operands remain an action + signal list even when the action word
+    // looks like a signal name.
+    let (action, signals) =
+        trap_parts(&parse_script("trap 'INT' EXIT", ShellDialect::Bash).unwrap());
+    assert_eq!(signals, vec!["EXIT".to_string()]);
+    match action {
+        TrapAction::Handler(handler) => assert!(!handler.statements.is_empty()),
+        other => panic!("expected handler for `trap 'INT' EXIT`, got {other:?}"),
+    }
+
+    // Unknown single words keep the existing conservative handler lowering.
+    let (action, signals) =
+        trap_parts(&parse_script("trap not_a_signal", ShellDialect::Bash).unwrap());
+    assert!(signals.is_empty());
+    match action {
+        TrapAction::Handler(handler) => assert!(!handler.statements.is_empty()),
+        other => panic!("expected handler for unknown word, got {other:?}"),
+    }
+
+    // Non-Bash dialects keep their previous handler interpretation.
+    for dialect in [
+        ShellDialect::Sh,
+        ShellDialect::Dash,
+        ShellDialect::Ash,
+        ShellDialect::Zsh,
+        ShellDialect::Ksh,
+        ShellDialect::Mksh,
+    ] {
+        let program = parse_script("trap INT", dialect)
+            .unwrap_or_else(|err| panic!("{dialect} `trap INT` should parse: {err}"));
+        let (action, signals) = trap_parts(&program);
+        assert!(
+            matches!(action, TrapAction::Handler(_)),
+            "{dialect}: expected handler interpretation, got {action:?}"
+        );
+        assert!(signals.is_empty(), "{dialect}: {signals:?}");
+    }
+}
+
+#[test]
 fn functions_named_trap_parse_as_functions() {
     for (script, dialect) in [
         ("trap() { echo hi; }", ShellDialect::Sh),
@@ -2089,6 +2157,7 @@ fn noop_static_trap_handlers_parse_without_empty_acceptance_regression() {
         ("trap '\t\n' INT", "INT"),
         ("trap '# cleanup' EXIT", "EXIT"),
         ("trap '  # first\n# second' EXIT", "EXIT"),
+        ("trap '\n\t # comment\n\n' INT", "INT"),
         ("trap $' \t' INT", "INT"),
     ] {
         let program = parse_script(script, ShellDialect::Sh)
@@ -2112,6 +2181,36 @@ fn noop_static_trap_handlers_parse_without_empty_acceptance_regression() {
             lowered.intents
         );
         round_trip(&program, ShellDialect::Sh);
+    }
+
+    // Explicit semicolon separators are not genuine no-op text, including
+    // semicolon-only handlers with surrounding whitespace/comments and
+    // leading/consecutive/trailing malformed separators around commands.
+    for script in [
+        "trap ';' EXIT",
+        "trap ';;' EXIT",
+        "trap ' ; ' EXIT",
+        "trap '; ;' EXIT",
+        "trap '; # comment' EXIT",
+        "trap '; echo ok' EXIT",
+        "trap 'echo ok; ;' EXIT",
+        "trap 'echo ok;;' EXIT",
+        "trap $'\\n;' EXIT",
+    ] {
+        let err = parse_script(script, ShellDialect::Sh)
+            .expect_err("malformed semicolon-only trap handler must reject");
+        assert!(
+            !err.message.is_empty(),
+            "{script:?}: malformed handler should report a diagnostic"
+        );
+    }
+
+    // A single trailing semicolon after a command remains valid shell syntax.
+    let trailing = parse_script("trap 'echo ok;' EXIT", ShellDialect::Sh)
+        .expect("trailing semicolon after a handler command should parse");
+    match trap_parts(&trailing).0 {
+        TrapAction::Handler(handler) => assert!(!handler.statements.is_empty()),
+        other => panic!("expected handler, got {other:?}"),
     }
 
     for script in ["trap '' INT", "trap \"\" INT", "trap $'' INT"] {
@@ -2299,6 +2398,156 @@ fn trap_prefix_assignments_are_policy_visible_for_all_actions() {
         !control_allow.allowed,
         "control without prefix assignment must fail env_mutation allow policy"
     );
+}
+
+#[test]
+fn trap_prefix_evidence_expansion_is_bounded_and_policy_visible() {
+    // A large key and many handler commands must not multiply prefix keys
+    // across every handler intent.
+    let long_key = format!("K{}", "x".repeat(50_000));
+    let handler: String = std::iter::repeat_n(":;", 20_000).collect();
+    let script = format!("{long_key}=one trap '{handler}' EXIT");
+    let program = parse_script(&script, ShellDialect::Sh).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Sh);
+    assert_eq!(lowered.intents.len(), 20_000);
+    let key_holders: Vec<usize> = lowered
+        .intents
+        .iter()
+        .enumerate()
+        .filter_map(|(index, intent)| {
+            let in_keys = intent.env_keys.iter().any(|key| key == &long_key);
+            let in_effects = intent.effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::EnvMutation { keys } if keys.iter().any(|key| key == &long_key)
+                )
+            });
+            (in_keys || in_effects).then_some(index)
+        })
+        .collect();
+    assert_eq!(
+        key_holders,
+        vec![0],
+        "prefix evidence must attach to only one handler intent"
+    );
+    let retained_key_bytes: usize = lowered
+        .intents
+        .iter()
+        .map(|intent| {
+            let key_bytes: usize = intent
+                .env_keys
+                .iter()
+                .filter(|key| *key == &long_key)
+                .map(String::len)
+                .sum();
+            let effect_bytes: usize = intent
+                .effects
+                .iter()
+                .map(|effect| match effect {
+                    Effect::EnvMutation { keys } => keys
+                        .iter()
+                        .filter(|key| *key == &long_key)
+                        .map(String::len)
+                        .sum(),
+                    _ => 0,
+                })
+                .sum();
+            key_bytes + effect_bytes
+        })
+        .sum();
+    assert_eq!(retained_key_bytes, long_key.len() * 2);
+    assert!(lowered.intents.iter().all(|intent| intent
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::EnvMutation { .. }))));
+
+    // Cedar env_mutation policies still see the prefix assignment across a
+    // multi-command handler (including the key-free inherited markers).
+    let policy_script = format!("{long_key}=one trap ':; echo cleanup' EXIT");
+    let deny_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.effects.contains("env_mutation")
+        };
+    "#;
+    let allow_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.effects.contains("env_mutation")
+        };
+    "#;
+    let deny_engine = Abalone::new(ValidationSpec::from_policy(deny_policy)).unwrap();
+    let allow_engine = Abalone::new(ValidationSpec::from_policy(allow_policy)).unwrap();
+    assert!(
+        !deny_engine
+            .check(&policy_script, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        allow_engine
+            .check(&policy_script, ShellDialect::Sh)
+            .unwrap()
+            .allowed,
+        "allow env_mutation policy must see the prefix assignment"
+    );
+
+    // Many distinct prefix keys are merged once in order using hash-backed
+    // membership, with duplicate keys deduplicated.
+    let mut prefix = String::new();
+    let mut expected_keys = Vec::new();
+    for index in 0..5_000 {
+        let key = format!("K{index}");
+        prefix.push_str(&format!("{key}=value{index} "));
+        expected_keys.push(key);
+    }
+    prefix.push_str("K0=again ");
+    let many_script = format!("{prefix}trap ':; echo cleanup' EXIT");
+    let many_program = parse_script(&many_script, ShellDialect::Sh).unwrap();
+    let many_lowered = lower_to_intent(&many_program, ShellDialect::Sh);
+    let first = &many_lowered.intents[0];
+    assert_eq!(first.env_keys, expected_keys);
+    let first_effect_keys = first
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::EnvMutation { keys } => Some(keys),
+            _ => None,
+        })
+        .expect("first handler intent must carry EnvMutation");
+    assert_eq!(first_effect_keys, &expected_keys);
+    let second = &many_lowered.intents[1];
+    assert!(
+        second.env_keys.is_empty(),
+        "later handler intents must not clone prefix keys: {}",
+        second.env_keys.len()
+    );
+    assert!(second
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::EnvMutation { keys } if keys.is_empty())));
+
+    // Over-budget evidence fails closed with a bounded Unknown reason and does
+    // not retain the oversized key.
+    let huge_key = format!("K{}", "y".repeat(600_000));
+    let huge_script = format!("{huge_key}=one trap 'echo cleanup' EXIT");
+    let huge_program = parse_script(&huge_script, ShellDialect::Sh).unwrap();
+    let huge_lowered = lower_to_intent(&huge_program, ShellDialect::Sh);
+    let echo = huge_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("echo handler intent must lower");
+    assert!(echo.has_unknown(), "over-budget evidence must fail closed");
+    assert!(echo.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Unknown { reason } if reason.contains("trap prefix assignment evidence")
+    )));
+    assert!(echo.env_keys.is_empty());
+    assert!(echo
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::EnvMutation { keys } if keys.is_empty())));
 }
 
 #[test]
