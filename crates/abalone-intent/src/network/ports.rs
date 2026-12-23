@@ -1385,11 +1385,14 @@ fn visit_rsync_rsh_values(raw_args: &[String], mut visit: impl FnMut(&str)) {
 }
 
 /// `rsync` has no `-J`/`ProxyJump` option of its own; jump hops only apply
-/// when carried by the remote shell given to `-e` or `--rsh`.
+/// when carried by the effective (last) `-e`/`--rsh` remote shell, matching
+/// rsync's option semantics.
 fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
     let mut jumps = Vec::new();
     let mut jumps_seen = HashSet::new();
     visit_rsync_rsh_values(raw_args, |rsh| {
+        jumps.clear();
+        jumps_seen.clear();
         push_rsync_rsh_jumps(rsh, &mut jumps, &mut jumps_seen);
     });
     jumps

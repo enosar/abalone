@@ -209,6 +209,27 @@ fn scheme_looks_like_host(scheme: &str) -> bool {
         || scheme.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// Find the end of a URL authority, treating comma and semicolon as list
+/// separators only after userinfo. RFC 3986 allows both characters inside
+/// userinfo, before the final `@`.
+fn network_authority_end(raw: &str, start: usize) -> usize {
+    let bytes = raw.as_bytes();
+    let mut base_end = start;
+    while base_end < bytes.len() {
+        let byte = bytes[base_end];
+        if matches!(byte, b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n') {
+            break;
+        }
+        base_end += 1;
+    }
+    let authority = &raw[start..base_end];
+    let host_start = authority.rfind('@').map_or(0, |at| at + 1);
+    if let Some(offset) = authority[host_start..].find([',', ';']) {
+        return start + host_start + offset;
+    }
+    base_end
+}
+
 /// Split a network URL into its scheme and the authority/path remainder,
 /// normalizing curl's accepted one- and three-slash separators to the
 /// canonical `scheme://` form. Returns `None` for non-URL inputs.
@@ -328,8 +349,186 @@ fn sanitize_network_target_single(raw: &str) -> String {
     without_query.to_string()
 }
 
+fn strip_network_query_fragment(value: &str) -> &str {
+    let end = value.find(['?', '#']).unwrap_or(value.len());
+    &value[..end]
+}
+
+fn schemeless_host_looks_like_url(host: &str, path: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host.starts_with('[') {
+        return host.ends_with(']') && host.len() > 2;
+    }
+    let (hostname, has_port) = match host.rsplit_once(':') {
+        Some((name, port)) => {
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+            (name, true)
+        }
+        None => (host, false),
+    };
+    if hostname.is_empty() || hostname.starts_with('.') || hostname.contains("..") {
+        return false;
+    }
+    let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
+    if hostname.is_empty() {
+        return false;
+    }
+    hostname.contains('.')
+        || has_port
+        || hostname.eq_ignore_ascii_case("localhost")
+        || !path.is_empty()
+}
+
+fn redact_schemeless_authority(head: &str) -> Option<String> {
+    if head.is_empty() || head.starts_with('@') {
+        return None;
+    }
+    let authority_end = head.find('/').unwrap_or(head.len());
+    let authority = &head[..authority_end];
+    let (userinfo, host) = authority.rsplit_once('@')?;
+    if userinfo.is_empty() || host.is_empty() {
+        return None;
+    }
+    let raw_path = &head[authority_end..];
+    let path = raw_path.split('@').next().unwrap_or(raw_path);
+    if !schemeless_host_looks_like_url(host, path) {
+        return None;
+    }
+    let mut redacted = String::with_capacity(host.len() + path.len());
+    redacted.push_str(host);
+    redacted.push_str(path);
+    Some(redacted)
+}
+
+fn schemeless_piece_redacts(raw: &str, start: usize) -> bool {
+    let Some(piece) = raw.get(start..) else {
+        return false;
+    };
+    let mut end = 0usize;
+    for (offset, ch) in piece.char_indices() {
+        if ch.is_whitespace() || matches!(ch, ',' | ';' | '?' | '#') {
+            break;
+        }
+        end = offset + ch.len_utf8();
+    }
+    let head = &piece[..end];
+    !head.is_empty() && redact_schemeless_authority(head).is_some()
+}
+
+fn sanitize_schemeless_text(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut output = String::with_capacity(raw.len());
+    let mut index = 0usize;
+    let mut in_query = false;
+    while index < len {
+        let byte = bytes[index];
+        if in_query {
+            if byte.is_ascii_whitespace() {
+                output.push(char::from(byte));
+                index += 1;
+                in_query = false;
+            } else if matches!(byte, b',' | b';') && schemeless_piece_redacts(raw, index + 1) {
+                in_query = false;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if byte.is_ascii_whitespace() || matches!(byte, b',' | b';') {
+            output.push(char::from(byte));
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let mut end = index;
+        let mut query_at = None;
+        while end < len {
+            let current = bytes[end];
+            if current == b'?' || current == b'#' {
+                query_at = Some(end);
+                break;
+            }
+            if current.is_ascii_whitespace() || matches!(current, b',' | b';') {
+                break;
+            }
+            end += 1;
+        }
+        let head_end = query_at.unwrap_or(end);
+        let head = &raw[start..head_end];
+        if let Some(redacted) = redact_schemeless_authority(head) {
+            output.push_str(&redacted);
+        } else {
+            output.push_str(head);
+        }
+        if let Some(marker) = query_at {
+            index = marker;
+            in_query = true;
+        } else {
+            index = end;
+        }
+    }
+    output
+}
+
+fn sanitize_url_slice(slice: &str) -> String {
+    let cut = slice.find(['?', '#']).unwrap_or(slice.len());
+    let prefix = &slice[..cut];
+    let query = &slice[cut..];
+    let mut output = String::with_capacity(slice.len());
+    let prefix_bytes = prefix.as_bytes();
+    let mut split_at = None;
+    let mut index = 0usize;
+    while index < prefix_bytes.len() {
+        if matches!(prefix_bytes[index], b',' | b';') && schemeless_piece_redacts(prefix, index + 1)
+        {
+            split_at = Some(index);
+            break;
+        }
+        index += 1;
+    }
+    if let Some(position) = split_at {
+        output.push_str(&sanitize_network_target_single(&prefix[..position]));
+        output.push_str(&sanitize_schemeless_text(&prefix[position..]));
+    } else {
+        output.push_str(&sanitize_network_target_single(prefix));
+    }
+    if !query.is_empty() {
+        let query_bytes = query.as_bytes();
+        let mut boundary = None;
+        let mut index = 1usize;
+        while index < query_bytes.len() {
+            if matches!(query_bytes[index], b',' | b';')
+                && schemeless_piece_redacts(query, index + 1)
+            {
+                boundary = Some(index);
+                break;
+            }
+            index += 1;
+        }
+        if let Some(position) = boundary {
+            output.push_str(&sanitize_schemeless_text(&query[position..]));
+        }
+    }
+    output
+}
+
 fn is_scheme_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
+}
+
+#[derive(Clone, Copy)]
+struct NetworkUrlStart {
+    start: usize,
+    colon: usize,
+    rest_start: usize,
 }
 
 /// Count the slash separator following a scheme colon, treating one slash with
@@ -351,7 +550,7 @@ fn network_scheme_slashes(raw: &str, colon: usize) -> Option<usize> {
 /// Find scheme starts for ordinary URL forms (`scheme://`, `scheme:///`, and
 /// curl's `scheme:/`) in one forward pass. Backward scans over contiguous
 /// scheme-character runs are disjoint, keeping the scan linear.
-fn ordinary_network_url_starts(raw: &str, unresolved: &mut bool) -> Vec<usize> {
+fn ordinary_network_url_starts(raw: &str, unresolved: &mut bool) -> Vec<NetworkUrlStart> {
     let bytes = raw.as_bytes();
     let mut starts = Vec::new();
     let mut index = 0usize;
@@ -370,8 +569,16 @@ fn ordinary_network_url_starts(raw: &str, unresolved: &mut bool) -> Vec<usize> {
                     let scheme = &raw[start..index];
                     let skip = scheme.eq_ignore_ascii_case("file")
                         || (slashes == 1 && scheme_looks_like_host(scheme));
-                    if !skip && starts.last().copied() != Some(start) {
-                        starts.push(start);
+                    if !skip
+                        && starts
+                            .last()
+                            .is_none_or(|last: &NetworkUrlStart| last.start != start)
+                    {
+                        starts.push(NetworkUrlStart {
+                            start,
+                            colon: index,
+                            rest_start: index + 1 + slashes,
+                        });
                     }
                 } else {
                     *unresolved = true;
@@ -386,7 +593,7 @@ fn ordinary_network_url_starts(raw: &str, unresolved: &mut bool) -> Vec<usize> {
 /// Find URL starts that depend on `{{...}}`, shell variable, or backtick
 /// scheme templates. Called only when an unresolved colon-slash candidate was
 /// seen, so ordinary multi-URL arguments avoid this extra pass.
-fn dynamic_network_url_starts(raw: &str) -> Vec<usize> {
+fn dynamic_network_url_starts(raw: &str) -> Vec<NetworkUrlStart> {
     let bytes = raw.as_bytes();
     let ends = placeholder_end_map(raw);
     let prefix = if ends.iter().any(Option::is_some) {
@@ -395,6 +602,7 @@ fn dynamic_network_url_starts(raw: &str) -> Vec<usize> {
         Vec::new()
     };
     let dynamic = DynamicTokenTable::new(raw);
+    let embedded = EmbeddedSchemeTable::new(raw, &ends, &prefix, &dynamic);
     let mut starts = Vec::new();
     let mut index = 0usize;
     while index < bytes.len() {
@@ -403,16 +611,20 @@ fn dynamic_network_url_starts(raw: &str) -> Vec<usize> {
             || bytes[index] == b'`'
             || (bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{'));
         if index == 0 || !previous_scheme || starter {
-            if let Some((colon, rest_start)) =
-                embedded_url_start(raw, index, &ends, &prefix, &dynamic)
-            {
+            if let Some((colon, rest_start)) = embedded.get(index) {
                 let slashes = rest_start - colon - 1;
                 let scheme = &raw[index..colon];
                 if !scheme.eq_ignore_ascii_case("file")
                     && !(slashes == 1 && scheme_looks_like_host(scheme))
-                    && starts.last().copied() != Some(index)
+                    && starts
+                        .last()
+                        .is_none_or(|last: &NetworkUrlStart| last.start != index)
                 {
-                    starts.push(index);
+                    starts.push(NetworkUrlStart {
+                        start: index,
+                        colon,
+                        rest_start,
+                    });
                 }
             }
         }
@@ -421,34 +633,40 @@ fn dynamic_network_url_starts(raw: &str) -> Vec<usize> {
     starts
 }
 
-fn merge_sorted_starts(left: &[usize], right: &[usize]) -> Vec<usize> {
+fn merge_sorted_starts(
+    left: &[NetworkUrlStart],
+    right: &[NetworkUrlStart],
+) -> Vec<NetworkUrlStart> {
     let mut merged = Vec::with_capacity(left.len() + right.len());
     let mut left_index = 0usize;
     let mut right_index = 0usize;
     while left_index < left.len() || right_index < right.len() {
         let next = match (left.get(left_index), right.get(right_index)) {
-            (Some(&left_start), Some(&right_start)) if left_start <= right_start => {
+            (Some(left_start), Some(right_start)) if left_start.start <= right_start.start => {
                 left_index += 1;
-                left_start
+                *left_start
             }
-            (Some(&left_start), None) => {
+            (Some(left_start), None) => {
                 left_index += 1;
-                left_start
+                *left_start
             }
-            (_, Some(&right_start)) => {
+            (_, Some(right_start)) => {
                 right_index += 1;
-                right_start
+                *right_start
             }
             (None, None) => break,
         };
-        if merged.last().copied() != Some(next) {
+        if merged
+            .last()
+            .is_none_or(|last: &NetworkUrlStart| last.start != next.start)
+        {
             merged.push(next);
         }
     }
     merged
 }
 
-fn network_url_starts(raw: &str) -> Vec<usize> {
+fn network_url_starts(raw: &str) -> Vec<NetworkUrlStart> {
     let mut unresolved = false;
     let mut starts = ordinary_network_url_starts(raw, &mut unresolved);
     if unresolved && raw.bytes().any(|byte| matches!(byte, b'$' | b'`' | b'{')) {
@@ -468,25 +686,44 @@ fn target_authority_has_userinfo(authority: &str) -> bool {
 
 /// Return `true` when any URL-like component carries non-empty userinfo,
 /// recognizing one-, two-, and multi-slash separators as well as multi-URL
-/// arguments.
+/// arguments and scheme-less authorities.
 pub(super) fn network_target_has_userinfo(raw: &str) -> bool {
-    for start in network_url_starts(raw) {
-        let component = &raw[start..];
-        let Some(colon) = url_scheme_colon(component) else {
-            continue;
-        };
-        let after = &component[colon + 1..];
-        let slashes = after.bytes().take_while(|&byte| byte == b'/').count();
-        if slashes == 0 {
+    if !raw.contains('@') {
+        return false;
+    }
+    let mut last_authority = None;
+    for entry in network_url_starts(raw) {
+        if last_authority == Some((entry.colon, entry.rest_start)) {
             continue;
         }
-        let rest = &after[slashes..];
-        let authority_end = rest
-            .find(|ch: char| matches!(ch, '/' | '?' | '#') || ch.is_whitespace())
-            .unwrap_or(rest.len());
-        if target_authority_has_userinfo(&rest[..authority_end]) {
+        last_authority = Some((entry.colon, entry.rest_start));
+        let authority_end = network_authority_end(raw, entry.rest_start);
+        let authority = &raw[entry.rest_start..authority_end];
+        if target_authority_has_userinfo(authority) {
             return true;
         }
+    }
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let mut end = start;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if byte.is_ascii_whitespace() || matches!(byte, b',' | b';') {
+                break;
+            }
+            end += 1;
+        }
+        if end > start {
+            let head = strip_network_query_fragment(&raw[start..end]);
+            if redact_schemeless_authority(head).is_some() {
+                return true;
+            }
+        }
+        if end >= bytes.len() {
+            break;
+        }
+        start = end + 1;
     }
     false
 }
@@ -494,21 +731,23 @@ pub(super) fn network_target_has_userinfo(raw: &str) -> bool {
 /// Sanitize a raw network target for human-readable action descriptions.
 ///
 /// Raw targets remain available for policy evaluation, but action strings must
-/// not leak URL userinfo or query/fragment data. Every credential-bearing URL
-/// or authority in a multi-URL argument is processed in one linear pass.
+/// not leak URL userinfo or query/fragment data. Every credential-bearing URL,
+/// scheme-less authority, or nested destination in a multi-URL argument is
+/// processed in one linear pass.
 pub(super) fn sanitize_network_target(raw: &str) -> String {
     let starts = network_url_starts(raw);
     if starts.is_empty() {
-        return sanitize_network_target_single(raw);
+        return sanitize_schemeless_text(raw);
     }
     let bytes = raw.as_bytes();
     let mut output = String::with_capacity(raw.len());
     let mut cursor = 0usize;
-    for (index, &start) in starts.iter().enumerate() {
+    for (index, entry) in starts.iter().enumerate() {
+        let start = entry.start;
         if start < cursor {
             continue;
         }
-        let next_start = starts.get(index + 1).copied().unwrap_or(raw.len());
+        let next_start = starts.get(index + 1).map_or(raw.len(), |next| next.start);
         let has_next = index + 1 < starts.len();
         // Bound the whitespace search to the current URL interval so repeated
         // URLs separated by commas stay linear rather than rescanning the
@@ -523,14 +762,14 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
                 content_end -= 1;
             }
         }
-        output.push_str(&raw[cursor..start]);
-        output.push_str(&sanitize_network_target_single(&raw[start..content_end]));
+        output.push_str(&sanitize_schemeless_text(&raw[cursor..start]));
+        output.push_str(&sanitize_url_slice(&raw[start..content_end]));
         if has_next {
             output.push_str(&raw[content_end..original_end]);
         }
         cursor = original_end;
     }
-    output.push_str(&raw[cursor..]);
+    output.push_str(&sanitize_schemeless_text(&raw[cursor..]));
     output
 }
 
@@ -764,87 +1003,106 @@ impl DynamicTokenTable {
     }
 }
 
-/// Recognize a URL-like scheme at `start`, returning the scheme colon index and
-/// the first authority byte after one-to-three slash separators. `file` schemes
-/// and one-character ordinary schemes (Windows drive prefixes) are excluded.
-fn embedded_url_start(
-    raw: &str,
-    start: usize,
-    ends: &[Option<usize>],
-    prefix: &[usize],
-    dynamic: &DynamicTokenTable,
-) -> Option<(usize, usize)> {
-    let bytes = raw.as_bytes();
-    if start >= bytes.len() {
-        return None;
-    }
-    let mut index = start;
-    let mut has_placeholder = false;
-    let mut seen_alpha = false;
-    let mut ordinary_len = 0usize;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == b'{' && bytes.get(index + 1) == Some(&b'{') {
-            index = valid_placeholder_end(raw, ends, prefix, index)?;
-            has_placeholder = true;
-            seen_alpha = true;
-            continue;
-        }
-        if byte == b'$' {
-            index = dynamic.shell_variable_end(raw, index)?;
-            has_placeholder = true;
-            seen_alpha = true;
-            continue;
-        }
-        if byte == b'`' {
-            index = dynamic.backtick_scheme_end(raw, index)?;
-            has_placeholder = true;
-            seen_alpha = true;
-            continue;
-        }
-        if byte == b':' {
-            break;
-        }
-        if byte == b'_' {
-            if !seen_alpha {
-                return None;
+#[derive(Clone, Copy)]
+struct EmbeddedSchemeCont {
+    colon: usize,
+    has_placeholder: bool,
+    ordinary_len: u8,
+}
+
+/// Precomputed embedded URL start table. A single backward dynamic-programming
+/// pass resolves every scheme continuation, so repeated probes at adjacent
+/// bytes (for example thousands of `${x}` tokens) no longer rescan the
+/// remaining suffix.
+struct EmbeddedSchemeTable {
+    starts: Vec<Option<(usize, usize)>>,
+}
+
+impl EmbeddedSchemeTable {
+    fn new(
+        raw: &str,
+        ends: &[Option<usize>],
+        prefix: &[usize],
+        dynamic: &DynamicTokenTable,
+    ) -> Self {
+        let bytes = raw.as_bytes();
+        let len = bytes.len();
+        let mut cont: Vec<Option<EmbeddedSchemeCont>> = vec![None; len];
+        for index in (0..len).rev() {
+            let byte = bytes[index];
+            if byte == b':' {
+                cont[index] = Some(EmbeddedSchemeCont {
+                    colon: index,
+                    has_placeholder: false,
+                    ordinary_len: 0,
+                });
+                continue;
             }
-            ordinary_len += 1;
-            index += 1;
-            continue;
-        }
-        if !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
-            return None;
-        }
-        if !seen_alpha {
-            if !byte.is_ascii_alphabetic() {
-                return None;
+            if matches!(byte, b'{' | b'$' | b'`') {
+                let next_index = if byte == b'{' && bytes.get(index + 1) == Some(&b'{') {
+                    valid_placeholder_end(raw, ends, prefix, index)
+                } else if byte == b'$' {
+                    dynamic.shell_variable_end(raw, index)
+                } else if byte == b'`' {
+                    dynamic.backtick_scheme_end(raw, index)
+                } else {
+                    None
+                };
+                if let Some(end) = next_index {
+                    if let Some(mut entry) = cont.get(end).copied().flatten() {
+                        entry.has_placeholder = true;
+                        cont[index] = Some(entry);
+                    }
+                }
+                continue;
             }
-            seen_alpha = true;
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_') {
+                if let Some(mut entry) = cont.get(index + 1).copied().flatten() {
+                    entry.ordinary_len = entry.ordinary_len.saturating_add(1).min(2);
+                    cont[index] = Some(entry);
+                }
+            }
         }
-        ordinary_len += 1;
-        index += 1;
+        let mut starts = vec![None; len];
+        for index in 0..len {
+            let byte = bytes[index];
+            let can_start = byte.is_ascii_alphabetic()
+                || byte == b'$'
+                || byte == b'`'
+                || (byte == b'{' && bytes.get(index + 1) == Some(&b'{'));
+            if !can_start {
+                continue;
+            }
+            let Some(entry) = cont[index] else {
+                continue;
+            };
+            if !entry.has_placeholder && entry.ordinary_len == 1 {
+                continue;
+            }
+            let colon = entry.colon;
+            if colon <= index {
+                continue;
+            }
+            if !entry.has_placeholder && raw[index..colon].eq_ignore_ascii_case("file") {
+                continue;
+            }
+            let mut rest_start = colon + 1;
+            let mut slashes = 0usize;
+            while rest_start < len && bytes[rest_start] == b'/' && slashes < 4 {
+                slashes += 1;
+                rest_start += 1;
+            }
+            if !(1..=3).contains(&slashes) || rest_start >= len {
+                continue;
+            }
+            starts[index] = Some((colon, rest_start));
+        }
+        Self { starts }
     }
-    if index >= bytes.len() || index == start {
-        return None;
+
+    fn get(&self, start: usize) -> Option<(usize, usize)> {
+        self.starts.get(start).copied().flatten()
     }
-    let scheme = &raw[start..index];
-    if !has_placeholder && ordinary_len == 1 {
-        return None;
-    }
-    if !has_placeholder && scheme.eq_ignore_ascii_case("file") {
-        return None;
-    }
-    let mut rest_start = index + 1;
-    let mut slashes = 0usize;
-    while rest_start < bytes.len() && bytes[rest_start] == b'/' && slashes < 4 {
-        slashes += 1;
-        rest_start += 1;
-    }
-    if !(1..=3).contains(&slashes) || rest_start >= bytes.len() {
-        return None;
-    }
-    Some((index, rest_start))
 }
 
 /// Sanitize URL-like components in a human-readable file target in one linear
@@ -858,6 +1116,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
         Vec::new()
     };
     let dynamic = DynamicTokenTable::new(raw);
+    let embedded = EmbeddedSchemeTable::new(raw, &ends, &prefix, &dynamic);
     let mut output: Option<String> = None;
     let mut last_copy = 0usize;
     let mut index = 0usize;
@@ -869,15 +1128,31 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
             if let Some(buffer) = output.as_mut() {
                 buffer.push_str(&raw[last_copy..index]);
             }
-            return output.unwrap_or_else(|| raw[..index].to_string());
+            let mut end = index + 1;
+            while end < bytes.len() {
+                let current = bytes[end];
+                if current.is_ascii_whitespace() {
+                    break;
+                }
+                if matches!(current, b',' | b';') && embedded.get(end + 1).is_some() {
+                    break;
+                }
+                if embedded.get(end).is_some() {
+                    break;
+                }
+                end += 1;
+            }
+            if embedded.get(end).is_some() {
+                at_boundary = true;
+            }
+            last_copy = end;
+            index = end;
+            saw_url = false;
+            continue;
         }
         if at_boundary {
-            if let Some((colon, rest_start)) =
-                embedded_url_start(raw, index, &ends, &prefix, &dynamic)
-            {
-                if let Some((nested_colon, nested_rest)) =
-                    embedded_url_start(raw, rest_start, &ends, &prefix, &dynamic)
-                {
+            if let Some((colon, rest_start)) = embedded.get(index) {
+                if let Some((nested_colon, nested_rest)) = embedded.get(rest_start) {
                     let nested_scheme = &raw[rest_start..nested_colon];
                     let nested_slashes = nested_rest - nested_colon - 1;
                     if !(scheme_looks_like_host(nested_scheme) && nested_slashes == 1) {
@@ -889,15 +1164,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
                 buffer.push_str(&raw[last_copy..index]);
                 let scheme = &raw[index..colon];
-                let mut authority_end = rest_start;
-                while authority_end < bytes.len()
-                    && !matches!(
-                        bytes[authority_end],
-                        b'/' | b'?' | b'#' | b' ' | b'\t' | b'\n' | b'\r'
-                    )
-                {
-                    authority_end += 1;
-                }
+                let authority_end = network_authority_end(raw, rest_start);
                 let authority = &raw[rest_start..authority_end];
                 let host = authority
                     .rsplit_once('@')
@@ -919,7 +1186,12 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 continue;
             }
         }
-        at_boundary = matches!(byte, b'/' | b' ' | b'\t' | b'\n' | b'\r');
+        at_boundary = matches!(byte, b'/' | b',' | b';' | b' ' | b'\t' | b'\n' | b'\r');
+        if byte.is_ascii_whitespace()
+            || (matches!(byte, b',' | b';') && embedded.get(index + 1).is_some())
+        {
+            saw_url = false;
+        }
         index += 1;
     }
     if let Some(mut buffer) = output {

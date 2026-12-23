@@ -1376,26 +1376,51 @@ pub(crate) fn analyze_network(
             if is_dynamic_target_text(&endpoint.value) {
                 collector.add_target(&endpoint.value);
             }
-            let (host, explicit_port) = if let Some(host) = curl_schemeless_empty_port_host(parsed)
-            {
-                (Some(host), None)
+            let (host, port_state) = if let Some(host) = curl_schemeless_empty_port_host(parsed) {
+                (Some(host), AuthorityPortState::Absent)
             } else if has_url_scheme(parsed) {
-                parse_url_host_port(parsed).map_or((None, None), |(host, port)| (Some(host), port))
-            } else if has_userinfo_prefix(parsed) {
-                userinfo_authority(parsed)
-                    .map(parse_user_host)
-                    .map_or((None, None), |(host, port)| (Some(host), port))
+                if url_port_field_is_dynamic(parsed) {
+                    (
+                        url_authority_host_port_field(parsed).map(|(host, _)| host.to_string()),
+                        AuthorityPortState::Unresolved,
+                    )
+                } else {
+                    parse_url_host_port(parsed).map_or(
+                        (None, AuthorityPortState::Absent),
+                        |(host, port)| {
+                            (
+                                Some(host),
+                                port.map_or(AuthorityPortState::Absent, AuthorityPortState::Static),
+                            )
+                        },
+                    )
+                }
             } else {
-                let end = parsed.find(['/', '?', '#']).unwrap_or(parsed.len());
-                let (host, port) = parse_host_port(&parsed[..end]);
-                (Some(host), port)
+                schemeless_authority_host_port_state(parsed)
+                    .map_or((None, AuthorityPortState::Absent), |(host, state)| {
+                        (Some(host), state)
+                    })
+            };
+            let host = if matches!(port_state, AuthorityPortState::Invalid) {
+                None
+            } else {
+                host
             };
             if let Some(host) = host.as_deref().filter(|host| classify_host(host).is_some()) {
                 collector.add_target(&endpoint.value);
                 collector.add_host(host);
-                if let Some(port) = explicit_port.or(endpoint.default_port) {
-                    collector.add_port(port);
+                match port_state {
+                    AuthorityPortState::Absent => {
+                        if let Some(port) = endpoint.default_port {
+                            collector.add_port(port);
+                        }
+                    }
+                    AuthorityPortState::Static(port) => collector.add_port(port),
+                    AuthorityPortState::Unresolved => collector.mark_unresolved_default_port(),
+                    AuthorityPortState::Invalid => {}
                 }
+            } else if matches!(port_state, AuthorityPortState::Unresolved) {
+                collector.mark_unresolved_default_port();
             }
         }
         for server in curl_dns_servers(raw_args) {
@@ -1422,6 +1447,15 @@ pub(crate) fn analyze_network(
             .collect()
     };
     for (value, proto_default) in destination_values {
+        if is_dns {
+            if let Some((kind, value)) = classify_dns_query(&value) {
+                collector.add_target(&value);
+                collector.add_normalized_host(kind, value);
+            } else if is_dynamic_target_text(&value) {
+                collector.add_target(&value);
+            }
+            continue;
+        }
         let scheme_less_host = if name == "curl" {
             curl_schemeless_empty_port_host(&value)
         } else {
@@ -1432,6 +1466,16 @@ pub(crate) fn analyze_network(
         } else {
             None
         };
+        let scheme_less_authority =
+            if normalized.is_none() && !has_url_scheme(&value) && scheme_less_host.is_none() {
+                schemeless_authority_host_port_state(&value)
+            } else {
+                None
+            };
+        let scheme_less_port_unresolved = matches!(
+            scheme_less_authority,
+            Some((_, AuthorityPortState::Unresolved))
+        );
         if let Some(normalized) = normalized.as_deref() {
             collector.add_url_with_parsed(&value, normalized);
         } else if let Some(host) = scheme_less_host {
@@ -1442,18 +1486,22 @@ pub(crate) fn analyze_network(
                 collector.add_target(&value);
             }
             collector.add_argument(&value);
+            if let Some((host, AuthorityPortState::Unresolved)) = &scheme_less_authority {
+                collector.add_target(&value);
+                collector.add_host(host);
+                collector.mark_unresolved_default_port();
+            }
         }
-        if URL_TOOLS.contains(&name)
-            && normalized.is_none()
-            && !has_url_scheme(&value)
-            && !apply_unresolved_proto_default(&mut collector, proto_default)
-        {
-            let end = value.find(['/', '?', '#']).unwrap_or(value.len());
-            let authority = &value[..end];
-            let (_, port) = parse_host_port(authority);
-            if port.is_none() {
-                if let Some(port) = bare_url_port(name, default_port, proto_default.port()) {
-                    collector.add_port(port);
+        if URL_TOOLS.contains(&name) && normalized.is_none() && !has_url_scheme(&value) {
+            let unresolved_proto = apply_unresolved_proto_default(&mut collector, proto_default);
+            if !scheme_less_port_unresolved && !unresolved_proto {
+                let end = value.find(['/', '?', '#']).unwrap_or(value.len());
+                let authority = &value[..end];
+                let (_, port) = parse_host_port(authority);
+                if port.is_none() {
+                    if let Some(port) = bare_url_port(name, default_port, proto_default.port()) {
+                        collector.add_port(port);
+                    }
                 }
             }
         }
@@ -1614,7 +1662,14 @@ pub(crate) fn analyze_network(
                         let (_, port) = parse_user_host(authority);
                         let unresolved_proto =
                             apply_unresolved_proto_default(&mut collector, proto_default);
-                        if port.is_none() && !unresolved_proto {
+                        let port_unresolved = schemeless_authority_host_port_state(authority)
+                            .is_some_and(|(_, state)| {
+                                matches!(state, AuthorityPortState::Unresolved)
+                            });
+                        if port_unresolved {
+                            collector.mark_unresolved_default_port();
+                        }
+                        if port.is_none() && !unresolved_proto && !port_unresolved {
                             if let Some(port) =
                                 bare_url_port(name, default_port, proto_default.port())
                             {
@@ -1672,7 +1727,7 @@ pub(crate) fn analyze_network(
                 }
                 continue;
             }
-            if let Some((kind, value)) = classify_host(arg) {
+            if let Some((kind, value)) = classify_dns_query(arg) {
                 collector.add_target(arg);
                 collector.add_normalized_host(kind, value);
             }
@@ -1728,6 +1783,14 @@ pub(crate) fn analyze_network(
                         }
                         continue;
                     }
+                }
+                if let Some((host, AuthorityPortState::Unresolved)) =
+                    schemeless_authority_host_port_state(arg)
+                {
+                    collector.add_target(arg);
+                    collector.add_host(&host);
+                    collector.mark_unresolved_default_port();
+                    continue;
                 }
                 let end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
                 let authority = &arg[..end];
