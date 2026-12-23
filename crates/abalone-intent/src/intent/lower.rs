@@ -426,6 +426,7 @@ impl LowerCtx {
                     ClassifyOptions {
                         install: install_parse.as_ref(),
                         unresolved_network_targets: &mut unresolved_network_targets,
+                        dialect: self.dialect,
                     },
                 )
             };

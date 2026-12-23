@@ -2048,6 +2048,9 @@ fn parse_tcpsvd_args(raw_args: &[String]) -> TcpsvdArgs<'_> {
                 continue;
             }
         }
+        // BusyBox `getopt` stops option parsing at the first non-option
+        // operand; later `--help`/`-` tokens belong to `PROG` or its args.
+        options_ended = true;
         match operands {
             0 => {}
             1 => parsed.port = Some(arg),
@@ -2154,8 +2157,15 @@ pub(super) fn extract_ports(
     } else {
         raw_args
     };
+    // `tcpsvd`/`udpsvd` stop option parsing at their first operand and own
+    // port extraction through `parse_tcpsvd_args`; never scan the delegated
+    // program's flags or arguments as supervisor ports or candidates.
+    let supervisor = matches!(name, "tcpsvd" | "udpsvd");
+    let scan_args: &[String] = if supervisor { &raw_args[..0] } else { raw_args };
     let git_operands;
-    let candidates: Vec<&str> = if name == "git" {
+    let candidates: Vec<&str> = if supervisor {
+        Vec::new()
+    } else if name == "git" {
         git_operands = super::git_remote_operands(raw_args);
         git_operands.iter().map(String::as_str).collect()
     } else {
@@ -2174,7 +2184,7 @@ pub(super) fn extract_ports(
     let mut extraction = PortExtraction::new();
 
     let mut raw_index = 0;
-    while raw_index < raw_args.len() {
+    while raw_index < scan_args.len() {
         let raw_arg = &raw_args[raw_index];
         let canonical;
         let arg = if name == "curl" {

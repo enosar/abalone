@@ -238,15 +238,14 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
         base_end += 1;
     }
     let last_at = raw[start..base_end].rfind('@');
-    let final_host_like = last_at.is_some_and(|at| {
-        let host_start = start + at + 1;
-        let host = &raw[host_start..base_end];
-        host.contains('.')
-            || host.contains(':')
-            || matches!(bytes.get(base_end), Some(b'/' | b'?' | b'#'))
+    let last_eq_before_at = last_at.and_then(|at| {
+        raw[start..start + at]
+            .rfind('=')
+            .map(|offset| start + offset)
     });
     let mut host_len = 0usize;
     let mut colon_seen = false;
+    let mut host_prefix_host_like = false;
     let mut port_all_digits = true;
     let mut port_dynamic = false;
     let mut in_brackets = false;
@@ -258,6 +257,7 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
         if byte == b'@' {
             host_len = 0;
             colon_seen = false;
+            host_prefix_host_like = false;
             port_all_digits = true;
             port_dynamic = false;
             in_brackets = false;
@@ -267,7 +267,16 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
             continue;
         }
         let before_final_at = last_at.is_some_and(|at| index - start < at);
-        let later_same_userinfo = before_final_at && !at_seen && (userinfo_like || final_host_like);
+        // A separator before the final `@` belongs to userinfo only when the
+        // authority already carries credential evidence. A dotted suffix after
+        // an outer parameter's `@` must not turn `&token=user@secret.example`
+        // into credentials for the nested destination.
+        let outer_assignment_after_separator = last_eq_before_at.is_some_and(|eq| eq > index);
+        let port_like_host = port_all_digits && host_prefix_host_like;
+        let later_same_userinfo = before_final_at
+            && !at_seen
+            && (userinfo_like
+                || (colon_seen && !outer_assignment_after_separator && !port_like_host));
         if matches!(byte, b'&' | b';')
             && host_len > 0
             && (!colon_seen || port_all_digits || port_dynamic)
@@ -294,6 +303,10 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
             continue;
         }
         if byte == b':' {
+            if !colon_seen {
+                host_prefix_host_like =
+                    bytes.get(start) == Some(&b'[') || raw[start..index].contains('.');
+            }
             if colon_seen {
                 userinfo_like = true;
             }
@@ -770,7 +783,8 @@ impl<'a> SchemelessScan<'a> {
         if at == usize::MAX || at <= start || at >= auth_end {
             return false;
         }
-        if self.raw.as_bytes()[start..at].contains(&b':') {
+        let colon = self.prev_colon[at];
+        if colon != usize::MAX && colon >= start {
             return true;
         }
         let colon = self.prev_colon[auth_end];
@@ -2253,6 +2267,17 @@ pub(super) fn effects_from_intents(
                     push_unique_str(&mut keys, &mut keys_seen, destination);
                 }
             }
+        } else if effective_name == "read" {
+            let read_args = if raw_args.is_empty() {
+                positional
+            } else {
+                raw_args
+            };
+            for destination in read_destination_variables(read_args) {
+                if is_shell_identifier(destination) {
+                    push_unique_str(&mut keys, &mut keys_seen, destination);
+                }
+            }
         } else {
             let set_positional_prefix = if effective_name == "set" && !raw_args.is_empty() {
                 let mut count = 0usize;
@@ -2281,10 +2306,10 @@ pub(super) fn effects_from_intents(
                 if !arg.contains('=') && !declaration_builtin {
                     continue;
                 }
-                let key = arg.split('=').next().unwrap_or(arg);
-                if is_shell_identifier(key) {
-                    push_unique_str(&mut keys, &mut keys_seen, key);
-                }
+                let Some(key) = declared_variable_name(arg, declaration_builtin) else {
+                    continue;
+                };
+                push_unique_str(&mut keys, &mut keys_seen, key);
             }
         }
     }
@@ -2364,23 +2389,77 @@ fn is_shell_identifier(value: &str) -> bool {
 }
 
 /// Resolve the destination variable operand of `getopts optstring name ...`.
-/// Shell builtins may accept a leading `--` (or `-`) terminator; the option
-/// specification and parsed option operands are not environment destinations.
+/// A lone `-` is a valid optstring in Bash; only a leading `--` acts as the
+/// builtin option terminator. Parsed option operands are not destinations.
 fn getopts_destination_variable(args: &[String]) -> Option<&str> {
+    let index = usize::from(args.first().is_some_and(|arg| arg == "--"));
+    args.get(index)?;
+    args.get(index + 1).map(String::as_str)
+}
+
+/// Recognize `NAME=value` and `NAME+=value` assignment operands, stripping a
+/// single append operator before validating the variable identifier.
+fn declared_variable_name(arg: &str, declaration_builtin: bool) -> Option<&str> {
+    if let Some((key, _)) = arg.split_once('=') {
+        let key = key.strip_suffix('+').unwrap_or(key);
+        return is_shell_identifier(key).then_some(key);
+    }
+    (declaration_builtin && is_shell_identifier(arg)).then_some(arg)
+}
+
+/// Collect the destination variables of Bash `read`, skipping value-taking
+/// option arguments (`-i`, `-d`, `-n`, `-N`, `-t`, `-u`, `-p`) while keeping
+/// the array destination of `-a` and all ordinary NAME operands.
+fn read_destination_variables(args: &[String]) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut array_name: Option<&str> = None;
+    let mut parse_options = true;
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
-        if arg == "--" || arg == "-" {
-            index += 1;
-            break;
-        }
-        if arg.starts_with('-') {
+        if parse_options && arg == "--" {
+            parse_options = false;
             index += 1;
             continue;
         }
-        break;
+        if parse_options && arg.starts_with('-') && arg.len() > 1 {
+            let mut consumed_next = false;
+            let rest = &arg[1..];
+            for (offset, ch) in rest.char_indices() {
+                match ch {
+                    'e' | 'E' | 'r' | 's' => {}
+                    'a' => {
+                        let attached = &rest[offset + ch.len_utf8()..];
+                        if attached.is_empty() {
+                            consumed_next = true;
+                            if let Some(value) = args.get(index + 1) {
+                                array_name = Some(value.as_str());
+                            }
+                        } else {
+                            array_name = Some(attached);
+                        }
+                        break;
+                    }
+                    'd' | 'i' | 'n' | 'N' | 'p' | 't' | 'u' => {
+                        let attached = &rest[offset + ch.len_utf8()..];
+                        if attached.is_empty() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        names.push(arg);
+        index += 1;
     }
-    args.get(index.checked_add(1)?).map(String::as_str)
+    if let Some(array) = array_name {
+        return vec![array];
+    }
+    names
 }
 
 fn target_text_is_dynamic(value: &str) -> bool {

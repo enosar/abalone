@@ -61,9 +61,12 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
     ),
     entries!(45, &[CatalogIntent::ProcessControl], None, DANGER_NONE;
         "at", "atq", "atrm", "batch", "bg", "chrt", "cron", "crontab",
-        "disown", "fg", "init", "inotifyd", "ionice", "jobs", "killall5", "nice", "nohup",
+        "disown", "fg", "init", "ionice", "jobs", "killall5", "nice", "nohup",
         "pgrep", "pidof", "pwait", "renice", "runlevel", "runsv", "runsvdir", "setsid",
-        "start-stop-daemon", "suspend", "sv", "svlogd", "taskset", "trap", "wait", "watchdog",
+        "suspend", "sv", "svlogd", "taskset", "trap", "wait", "watchdog",
+    ),
+    entries!(45, &[CatalogIntent::ArbitraryExec, CatalogIntent::ProcessControl], None, DANGER_NONE;
+        "inotifyd", "start-stop-daemon",
     ),
     entries!(45, &[CatalogIntent::ProcessControl], None, DANGER_SIGNAL;
         "kill", "killall", "pkill",

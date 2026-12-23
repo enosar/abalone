@@ -59,6 +59,7 @@ pub(super) fn network_intents_for_catalog(
 pub(super) struct ClassifyOptions<'a> {
     pub(super) install: Option<&'a InstallParse>,
     pub(super) unresolved_network_targets: &'a mut Vec<String>,
+    pub(super) dialect: ShellDialect,
 }
 
 pub(super) fn classify_intents(
@@ -698,6 +699,34 @@ pub(super) fn classify_intents(
         intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
     }
 
+    // BusyBox program launchers expose operand-dependent execution: keep the
+    // non-execution inspection/control intent for help, usage-error, and
+    // non-launching modes without claiming that a program ran.
+    if name == "openvt" && !openvt_launches_program(raw_args) {
+        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+    }
+    if name == "inotifyd" && !inotifyd_launches_program(raw_args) {
+        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+    }
+    if name == "start-stop-daemon" && !start_stop_daemon_launches_program(raw_args) {
+        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+    }
+    if name == "fc" {
+        let bash_builtin = options.dialect == ShellDialect::Bash
+            && entry.is_some_and(|entry| entry.family == CoreutilFamily::ShellBuiltin);
+        if !bash_builtin || !fc_launches_command(raw_args) {
+            intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+        }
+    }
+
+    if matches!(name, "proxychains" | "torsocks") && !proxy_launcher_command_present(name, raw_args)
+    {
+        // No delegated command (bare invocation, help, or torsocks library
+        // management) keeps the launcher's network/inspection evidence without
+        // reporting arbitrary execution.
+        intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+    }
+
     if name == "curl" {
         let url_list_read_targets = curl_url_list_read_paths(raw_args);
         if !url_list_read_targets.is_empty() {
@@ -1069,6 +1098,220 @@ fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> V
         });
     }
     apply_redirect_intents(intents, redirects)
+}
+
+// BusyBox `openvt` validates its leading options and then always launches a
+// program: the explicit PROG operand or, when absent, the default shell.
+fn openvt_launches_program(raw_args: &[String]) -> bool {
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" {
+            return true;
+        }
+        if arg.starts_with("--") {
+            // `--help` is informational; unknown long options are rejected
+            // before any VT is opened or program is spawned.
+            return false;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let mut chars = arg[1..].chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'w' | 's' | 'l' | 'f' | 'v' => {}
+                    'c' => {
+                        let value = if chars.peek().is_some() {
+                            chars.collect::<String>()
+                        } else {
+                            index += 1;
+                            let Some(value) = raw_args.get(index) else {
+                                return false;
+                            };
+                            value.clone()
+                        };
+                        let Ok(vtno) = value.parse::<u32>() else {
+                            return false;
+                        };
+                        if !(1..=63).contains(&vtno) {
+                            return false;
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            index += 1;
+            continue;
+        }
+        // The first non-option token is the program; its own trailing flags
+        // are not openvt options.
+        return true;
+    }
+    // With no PROG operand BusyBox falls back to launching the login shell.
+    true
+}
+
+// BusyBox `inotifyd PROG FILE[:MASK]...` requires a program operand and at
+// least one watch operand; PROG `-` reports events on stdout instead of
+// spawning a program.
+fn inotifyd_launches_program(raw_args: &[String]) -> bool {
+    let Some(program) = raw_args.first() else {
+        return false;
+    };
+    if program == "--help" || program == "-" {
+        return false;
+    }
+    if raw_args.len() < 2 {
+        return false;
+    }
+    // Every watch needs a non-empty path; BusyBox adds all watches before
+    // entering its event loop, and an empty path dies during setup.
+    raw_args[1..].iter().all(|watch| {
+        let path = watch.split(':').next().unwrap_or(watch);
+        !path.is_empty()
+    })
+}
+
+// BusyBox `start-stop-daemon` runs a program only in start mode (`-S` /
+// `--start`) when an executable is supplied by `-x`/`--exec`, `-a`/`--startas`,
+// or the first positional operand. Stop mode (`-K` / `--stop`) only signals
+// matching processes, and `-x` there is only a process match criterion.
+fn start_stop_daemon_launches_program(raw_args: &[String]) -> bool {
+    let mut index = 0usize;
+    let mut end_options = false;
+    let mut start = false;
+    let mut stop = false;
+    let mut has_exec = false;
+    let mut has_startas = false;
+    let mut operands = 0usize;
+
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if !end_options && arg == "--" {
+            end_options = true;
+            index += 1;
+            continue;
+        }
+        if !end_options && arg.starts_with("--") {
+            let long = &arg[2..];
+            let (name, inline) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            match name {
+                "start" | "stop" | "background" | "quiet" | "test" | "make-pidfile" | "oknodo"
+                | "verbose" => {
+                    if inline.is_some() {
+                        return false;
+                    }
+                    match name {
+                        "start" => start = true,
+                        "stop" => stop = true,
+                        _ => {}
+                    }
+                    index += 1;
+                }
+                "exec" | "startas" | "user" | "name" | "signal" | "chuid" | "pidfile"
+                | "nicelevel" | "retry" => {
+                    if inline.is_some() {
+                        index += 1;
+                    } else if raw_args.get(index + 1).is_some() {
+                        index += 2;
+                    } else {
+                        return false;
+                    }
+                    match name {
+                        "exec" => has_exec = true,
+                        "startas" => has_startas = true,
+                        _ => {}
+                    }
+                }
+                _ => return false,
+            }
+            continue;
+        }
+        if !end_options && arg.starts_with('-') && arg != "-" {
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumed_next = false;
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'S' => start = true,
+                    'K' => stop = true,
+                    'b' | 'q' | 't' | 'm' | 'o' | 'v' => {}
+                    'x' | 'a' | 'u' | 'n' | 's' | 'c' | 'p' | 'N' | 'R' => {
+                        if chars.peek().is_none() {
+                            if raw_args.get(index + 1).is_none() {
+                                return false;
+                            }
+                            consumed_next = true;
+                        }
+                        match ch {
+                            'x' => has_exec = true,
+                            'a' => has_startas = true,
+                            _ => {}
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        operands += 1;
+        index += 1;
+    }
+
+    if start && stop {
+        return false;
+    }
+    if stop || !start {
+        return false;
+    }
+    has_exec || has_startas || operands > 0
+}
+
+// Bash `fc` lists history only for `-l` without `-s`; `-s` re-executes an
+// entry (taking precedence over `-l`), while default and `-e` edit modes open
+// an editor and then re-execute the edited entry. Help and option errors do
+// not launch anything.
+fn fc_launches_command(raw_args: &[String]) -> bool {
+    if raw_args.first().is_some_and(|arg| arg == "--help") {
+        return false;
+    }
+    let mut list = false;
+    let mut reexec = false;
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if arg == "--" || !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        if arg.starts_with("--") {
+            return false;
+        }
+        let mut chars = arg[1..].chars().peekable();
+        let mut consumed_next = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                'l' => list = true,
+                'n' | 'r' => {}
+                's' => reexec = true,
+                'e' => {
+                    if chars.peek().is_none() {
+                        if raw_args.get(index + 1).is_some() {
+                            consumed_next = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        index += if consumed_next { 2 } else { 1 };
+    }
+    reexec || !list
 }
 
 struct MapfileParse {
@@ -1810,6 +2053,129 @@ fn vcs_subcommand_is_remote(name: &str, subcommand: &str) -> bool {
         ),
         _ => false,
     }
+}
+
+fn proxy_launcher_command_present(name: &str, raw_args: &[String]) -> bool {
+    match name {
+        "proxychains" => proxychains_command_present(raw_args),
+        "torsocks" => torsocks_command_present(raw_args),
+        _ => false,
+    }
+}
+
+fn proxychains_command_present(raw_args: &[String]) -> bool {
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if arg == "--" {
+            return raw_args.get(index + 1).is_some();
+        }
+        if arg == "-" {
+            return true;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (flag, inline) = rest
+                .split_once('=')
+                .map_or((rest, false), |(flag, _)| (flag, true));
+            match flag {
+                "help" | "version" => return false,
+                "config" => {
+                    index += if inline || raw_args.get(index + 1).is_none() {
+                        1
+                    } else {
+                        2
+                    };
+                    continue;
+                }
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(body) = arg.strip_prefix('-') {
+            let mut consumed_next = false;
+            for (offset, ch) in body.char_indices() {
+                let rest = &body[offset + ch.len_utf8()..];
+                match ch {
+                    'h' | 'V' => return false,
+                    'f' => {
+                        if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn torsocks_library_token(arg: &str) -> bool {
+    matches!(arg, "on" | "off" | "show" | "sh")
+}
+
+fn torsocks_command_present(raw_args: &[String]) -> bool {
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if arg == "--" {
+            return raw_args
+                .get(index + 1)
+                .is_some_and(|value| !torsocks_library_token(value));
+        }
+        if arg == "-" {
+            return true;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (flag, inline) = rest
+                .split_once('=')
+                .map_or((rest, false), |(flag, _)| (flag, true));
+            match flag {
+                "help" | "version" => return false,
+                "shell" => return true,
+                "user" | "pass" | "address" | "port" => {
+                    if !inline && raw_args.get(index + 1).is_none() {
+                        return false;
+                    }
+                    index += if inline { 1 } else { 2 };
+                    continue;
+                }
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(body) = arg.strip_prefix('-') {
+            let mut consumed_next = false;
+            for (offset, ch) in body.char_indices() {
+                let rest = &body[offset + ch.len_utf8()..];
+                match ch {
+                    'h' => return false,
+                    'u' | 'p' | 'a' | 'P' => {
+                        if rest.is_empty() && raw_args.get(index + 1).is_some() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        if torsocks_library_token(arg) {
+            return false;
+        }
+        return true;
+    }
+    false
 }
 
 fn launcher_command_present(name: &str, raw_args: &[String]) -> bool {

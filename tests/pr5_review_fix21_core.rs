@@ -408,13 +408,17 @@ fn git_grep_pager_variants_request_execution_and_keep_read_intents() {
                 "{script}: grep path read intent was lost: {targets:?}"
             );
         }
-        if script.contains("less") || script.contains("$PAGER") {
+        let attached_pager = script.contains("--open-files-in-pager=less")
+            || script.contains("--open-files-in-pager=$PAGER")
+            || script.contains("-Oless")
+            || script.contains("-O$PAGER");
+        if attached_pager {
             assert!(
                 command
                     .affected_paths()
                     .iter()
                     .all(|path| path != "less" && !path.contains("$PAGER")),
-                "{script}: pager operand leaked into affected paths: {:?}",
+                "{script}: attached pager value leaked into affected paths: {:?}",
                 command.affected_paths()
             );
         }
@@ -423,9 +427,9 @@ fn git_grep_pager_variants_request_execution_and_keep_read_intents() {
 
     for script in [
         "git grep --open-files-in-pager=less -- pattern README.md".to_string(),
-        format!("git grep --open-files-in-pager 'https://alice:{secret}@proxy.example/pager' pattern README.md"),
-        format!("git grep --open-files-in-pager 'https://alice:{secret}@proxy.example/pager' pattern"),
-        format!("git grep -O 'https://alice:{secret}@proxy.example/pager' pattern README.md"),
+        format!("git grep --open-files-in-pager=https://alice:{secret}@proxy.example/pager pattern README.md"),
+        format!("git grep --open-files-in-pager=https://alice:{secret}@proxy.example/pager pattern"),
+        format!("git grep -Ohttps://alice:{secret}@proxy.example/pager pattern README.md"),
     ] {
         let command = lower(&script);
         assert!(

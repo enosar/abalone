@@ -360,6 +360,8 @@ const GIT_GREP_LONG_OPTIONS: &[(&str, GitGrepLongArity)] = &[
     ("no-exclude-standard", GrepFlag),
     ("recurse-submodules", GrepFlag),
     ("no-recurse-submodules", GrepFlag),
+    ("regexp", GrepRequired),
+    ("file", GrepRequired),
     ("invert-match", GrepFlag),
     ("no-invert-match", GrepFlag),
     ("ignore-case", GrepFlag),
@@ -449,68 +451,53 @@ fn git_grep_resolve_long_option(flag: &str) -> Option<(&'static str, GitGrepLong
     matched
 }
 
-fn looks_like_grep_pager_value(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    value.starts_with('/')
-        || value.starts_with('.')
-        || value.contains([
-            '$', '`', '{', '}', '(', ')', ' ', '\t', '\n', '\\', '|', '&', ';', '<', '>', '/',
-        ])
-        || matches!(
-            lower.as_str(),
-            "less"
-                | "more"
-                | "most"
-                | "cat"
-                | "pg"
-                | "bat"
-                | "delta"
-                | "view"
-                | "vi"
-                | "vim"
-                | "nvim"
-                | "nano"
-                | "emacs"
-                | "code"
-        )
-}
-
-fn git_grep_separated_pager_index(args: &[String], next: usize) -> Option<usize> {
-    let candidate = args.get(next)?;
-    if candidate == "--" || candidate.starts_with('-') {
-        return None;
-    }
-    if looks_like_grep_pager_value(candidate) {
-        return Some(next);
-    }
-    let later_operand = args[next + 1..].iter().find(|value| {
-        value.as_str() != "--" && (!value.starts_with('-') || value.as_str() == "-")
-    })?;
-    let looks_like_path =
-        later_operand.contains('/') || later_operand.contains('.') || later_operand == "-";
-    if looks_like_path {
-        None
-    } else {
-        Some(next)
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitGrepOptionValue {
+    Pattern,
+    PatternFile,
+    Numeric,
 }
 
 struct GitGrepScan<'a> {
     operands: Vec<&'a str>,
+    positional: Vec<&'a str>,
     pager_exec: bool,
+}
+
+fn push_grep_operand<'a>(scan: &mut GitGrepScan<'a>, value: &'a str) {
+    scan.operands.push(value);
+    scan.positional.push(value);
+}
+
+fn push_grep_option_value<'a>(
+    scan: &mut GitGrepScan<'a>,
+    kind: GitGrepOptionValue,
+    value: &'a str,
+    separated: bool,
+) {
+    if separated && value.starts_with('-') && value != "-" {
+        return;
+    }
+    match kind {
+        GitGrepOptionValue::Pattern => push_grep_operand(scan, value),
+        GitGrepOptionValue::PatternFile => scan.operands.push(value),
+        GitGrepOptionValue::Numeric => {}
+    }
 }
 
 fn scan_git_grep_args(args: &[String]) -> GitGrepScan<'_> {
     let mut scan = GitGrepScan {
         operands: Vec::new(),
+        positional: Vec::new(),
         pager_exec: false,
     };
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
         if arg == "--" {
-            scan.operands
-                .extend(args[index + 1..].iter().map(String::as_str));
+            for value in &args[index + 1..] {
+                push_grep_operand(&mut scan, value.as_str());
+            }
             break;
         }
         if arg.starts_with("--") && arg.len() > 2 {
@@ -520,32 +507,35 @@ fn scan_git_grep_args(args: &[String]) -> GitGrepScan<'_> {
                 None => (rest, None),
             };
             if let Some((name, arity)) = git_grep_resolve_long_option(flag) {
-                if name == "open-files-in-pager" && !flag.starts_with("no-") {
+                if name == "open-files-in-pager" {
                     scan.pager_exec = true;
                 }
                 match arity {
                     GrepRequired => {
-                        if inline_value.is_none() {
-                            if let Some(value) = args.get(index + 1) {
-                                if !value.starts_with('-') || value == "-" {
-                                    scan.operands.push(value.as_str());
-                                }
-                                index += 2;
-                                continue;
+                        // Optional pager values must be attached; only the
+                        // required options consume the following operand.
+                        let kind = match name {
+                            "file" => GitGrepOptionValue::PatternFile,
+                            "regexp" => GitGrepOptionValue::Pattern,
+                            _ => GitGrepOptionValue::Numeric,
+                        };
+                        if let Some(value) = inline_value {
+                            if !value.is_empty() {
+                                push_grep_option_value(&mut scan, kind, value, false);
                             }
+                            index += 1;
+                        } else if let Some(value) = args.get(index + 1) {
+                            push_grep_option_value(&mut scan, kind, value.as_str(), true);
+                            index += 2;
+                        } else {
+                            index += 1;
                         }
-                        index += 1;
                         continue;
                     }
                     GrepOptional => {
-                        if name == "open-files-in-pager" && inline_value.is_none() {
-                            if let Some(value_index) =
-                                git_grep_separated_pager_index(args, index + 1)
-                            {
-                                index = value_index + 1;
-                                continue;
-                            }
-                        }
+                        // `--open-files-in-pager` and `--color` accept only an
+                        // attached optional value; the next operand stays a
+                        // pattern or pathspec.
                         index += 1;
                         continue;
                     }
@@ -560,48 +550,74 @@ fn scan_git_grep_args(args: &[String]) -> GitGrepScan<'_> {
         }
         if arg.starts_with('-') && arg.len() > 1 {
             let body = &arg[1..];
-            let mut consumed_value = false;
-            let mut pager_separated = None;
+            let mut consumed_next = None;
             for (offset, ch) in body.char_indices() {
-                if offset == 0 && ch.is_ascii_digit() {
-                    break;
+                if ch.is_ascii_digit() {
+                    // Numeric context shorthand (`-1`, `-12`) can prefix or
+                    // appear inside a short option cluster.
+                    continue;
                 }
+                let rest_start = 1 + offset + ch.len_utf8();
+                let rest = &arg[rest_start..];
                 match ch {
                     'O' => {
                         scan.pager_exec = true;
-                        let rest_start = 1 + offset + ch.len_utf8();
-                        if rest_start >= arg.len() {
-                            pager_separated = git_grep_separated_pager_index(args, index + 1);
+                        // An attached pager value consumes the remainder;
+                        // bare `-O` leaves the next operand untouched.
+                        break;
+                    }
+                    'A' | 'B' | 'C' | 'm' => {
+                        if rest.is_empty() {
+                            consumed_next = Some(GitGrepOptionValue::Numeric);
                         }
                         break;
                     }
-                    'C' | 'B' | 'A' | 'f' | 'e' | 'm' => {
-                        let rest_start = 1 + offset + ch.len_utf8();
-                        if rest_start >= arg.len() {
-                            if let Some(value) = args.get(index + 1) {
-                                if !value.starts_with('-') || value == "-" {
-                                    scan.operands.push(value.as_str());
-                                }
-                                consumed_value = true;
-                            }
+                    'e' => {
+                        if rest.is_empty() {
+                            consumed_next = Some(GitGrepOptionValue::Pattern);
+                        } else {
+                            push_grep_option_value(
+                                &mut scan,
+                                GitGrepOptionValue::Pattern,
+                                rest,
+                                false,
+                            );
+                        }
+                        break;
+                    }
+                    'f' => {
+                        if rest.is_empty() {
+                            consumed_next = Some(GitGrepOptionValue::PatternFile);
+                        } else {
+                            push_grep_option_value(
+                                &mut scan,
+                                GitGrepOptionValue::PatternFile,
+                                rest,
+                                false,
+                            );
                         }
                         break;
                     }
                     _ => {}
                 }
             }
-            if let Some(value_index) = pager_separated {
-                index = value_index + 1;
-                continue;
+            if let Some(kind) = consumed_next {
+                if let Some(value) = args.get(index + 1) {
+                    push_grep_option_value(&mut scan, kind, value.as_str(), true);
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            } else {
+                index += 1;
             }
-            index += if consumed_value { 2 } else { 1 };
             continue;
         }
         if arg == "-" {
             index += 1;
             continue;
         }
-        scan.operands.push(arg);
+        push_grep_operand(&mut scan, arg);
         index += 1;
     }
     scan
@@ -617,9 +633,9 @@ pub(super) fn git_grep_positional_operands(raw_args: &[String]) -> Option<Vec<St
         return None;
     }
     let scan = scan_git_grep_args(&effective[1..]);
-    let mut operands = Vec::with_capacity(scan.operands.len() + 1);
+    let mut operands = Vec::with_capacity(scan.positional.len() + 1);
     operands.push("grep".to_string());
-    operands.extend(scan.operands.into_iter().map(str::to_string));
+    operands.extend(scan.positional.into_iter().map(str::to_string));
     Some(operands)
 }
 
