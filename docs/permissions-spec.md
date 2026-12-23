@@ -143,8 +143,8 @@ explanations. `abalone` reads:
 
 - `@id("...")`: human-friendly policy ID (falls back to Cedar's generated
   `policyN` id when absent).
-- `@reason("...")`, then `@explanation("...")`, then `@advice("...")`: author
-  text attached to matched policies (the first nonempty annotation wins).
+- `@reason("...")`, `@explanation("...")`, and `@advice("...")`: author text
+  attached to matched policies, collected in that order.
 
 ```cedar
 @id("deny-dangerous-or-unknown")
@@ -167,6 +167,69 @@ only enrich it. If no policy matches a permit for an execute check, the denial
 remains `denied (no matching permit policy)` with no policy annotations.
 `ValidationViolation` also provides `with_policy_feedback` for constructing
 violations with annotations attached.
+
+Structured reasons retain per-policy author annotations in
+`DecisionReason.annotations`, separately from generated fields and
+`DecisionReason.matched_policy_ids`. Generated codes, facts, summaries, and
+policy IDs are never replaced by author text.
+
+## Structured decision reasons
+
+Actual failed checks produce structured `DecisionReason` values exposed on
+`CheckResult.reasons`, `ScriptEvaluation.reasons`,
+`CommandEvaluation.reasons`, and
+`ValidationViolation.reason: Option<Box<DecisionReason>>`. Allowed decisions
+have empty reasons and never include denial reasons. Reasons are
+deterministically ordered by generated-code rank and deduplicated; overall
+results aggregate syntax reasons, per-command reasons in script order, and
+risk-threshold reasons. `Unknown` analysis evidence is a supporting fact, not a
+reason code by itself, unless a policy separately denies it.
+
+| Reason code | Category | Violation rule | Rank | Meaning |
+| --- | --- | --- | --- | --- |
+| `cedar_syntax_deny` | `syntax_policy_violation` | `cedar_syntax_deny` | 0 | Syntax denied by a matching Cedar `forbid`; matched policy IDs/annotations attached. |
+| `cedar_syntax_no_matching_permit` | `syntax_policy_violation` | `cedar_syntax_deny` | 1 | `require_syntax_permit` enabled and no syntax `permit` matched. |
+| `cedar_syntax_evaluation` | `cedar_evaluation_diagnostic` | `cedar_syntax_evaluation` | 2 | Syntax Cedar evaluation diagnostic (fail-closed). |
+| `cedar_deny` | `cedar_forbid` | `cedar_deny` | 3 | Execute denied by a matching Cedar `forbid`; matched policy IDs/annotations attached. |
+| `cedar_no_matching_permit` | `no_matching_permit` | `cedar_deny` | 4 | Execute default-denied with no matching `permit`. |
+| `cedar_evaluation` | `cedar_evaluation_diagnostic` | `cedar_evaluation` | 5 | Execute Cedar evaluation diagnostic (fail-closed). |
+| `risk_threshold` | `risk_threshold_exceeded` | `risk_threshold` | 6 | Risk score exceeded `ValidationSpec::max_risk_score`. |
+
+`ValidationViolation.rule` and `detail` retain the existing compatibility
+surface (`cedar_deny` covers both execute forbid and missing permit, and
+missing syntax permit remains under `cedar_syntax_deny`), while structured
+reason codes distinguish the actual failing check. Each reason carries:
+
+- `code` and derived `category` (`ReasonCode`, `ReasonCategory`).
+- Structured `DecisionFacts`: `program`, `delegated_program`, `intents`, `tags`,
+  `effects` (categories), `affected_paths`, classified `targets` (kind/value),
+  `affected_ports`, `domains`, `unknown_evidence`, optional `risk_score` and
+  `risk_threshold`, optional `evaluation_diagnostic`, and optional `syntax`
+  (`SyntaxFacts`: dialect, statement count, and `has_*` syntax feature flags,
+  populated for syntax-policy and syntax-evaluation reasons). `canonical_edges`
+  and `provenance` are reserved `Option` extension fields for issue #7 and are
+  currently absent (`None`).
+- A `summary` derived only from the generated code and facts.
+  Executable/program labels are sanitized for URL and credential display and
+  bounded; raw target, path, port, domain, unknown-evidence, and Cedar
+  evaluation diagnostic text are omitted from summaries (raw values remain in
+  structured facts). Author annotations never replace the generated code,
+  facts, summary, or matched policy IDs.
+- Deterministically determined `matched_policy_ids` (matched forbid policy IDs
+  for forbid reasons; empty for missing-permit, diagnostic, and risk reasons) and
+  separate author `annotations` (`@reason`, `@explanation`, `@advice`).
+
+Raw structured facts retain the same policy-visible target/path/detail values
+exposed by existing IR/Cedar contracts (including raw network targets that may
+contain userinfo/query data and raw Cedar diagnostic text). Generated summaries
+omit those raw details and sanitize program labels; they are human-facing and
+must not be treated as a sanitized copy of `ValidationViolation.detail` or raw
+structured evidence. Legacy `ValidationViolation.detail` remains compatibility
+display text and is not a sanitized rendering contract. Parser failures
+(`AbaloneError::Parse`), Cedar specification/schema/entities/principal failures
+(`AbaloneError::CedarSpec`), and pre-decision Cedar request/context failures are
+reported as errors rather than policy reasons. `abalone` does not generate
+replacement commands or runtime execution feedback.
 
 ## Cedar request model
 

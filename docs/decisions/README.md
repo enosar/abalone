@@ -14,3 +14,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0008](0008-pr3-syntax-features.md) | 2026-12-22 | Accepted | Port PR #3 static-checker syntax features |
 | [0009](0009-license-apache.md) | 2026-12-23 | Accepted | Apache-2.0 license and contribution policy |
 | [0010](0010-ssh-remote-command-policy.md) | 2026-12-23 | Accepted | SSH inline remote-command policy visibility and `remote_hosts` |
+| [0011](0011-structured-decision-reasons.md) | 2026-12-23 | Accepted | Structured decision reasons and author-defined Cedar explanations |

@@ -293,6 +293,23 @@ score (the hints affect lowering and scoring only) and do not apply Cedar
 policies or the configured threshold. Use `Abalone::check` or
 `Abalone::evaluate` for the merged decision.
 
+### Decision reasons and author annotations are reporting metadata
+
+Structured `DecisionReason` codes, categories, facts (including `SyntaxFacts`
+for syntax checks), and generated summaries describe failed checks for callers
+and LLMs; they do not change Cedar matching semantics or add enforcement.
+Author `@id`/`@reason`/`@explanation`/`@advice` annotations are separate from
+generated codes/facts/summaries and matched policy IDs and must not be trusted
+as generated evidence. Generated summaries sanitize executable/program labels
+and omit raw target/path/port/domain details and raw Cedar diagnostic text,
+while raw structured facts may retain policy-visible sensitive target details
+and diagnostics under existing contracts; legacy `ValidationViolation.detail`
+is compatibility display text, not a sanitized rendering contract. Reasons are
+emitted only for actual failed checks; `Unknown` evidence is supporting context
+unless a policy denies it; parser/Cedar specification/pre-decision errors stay
+`AbaloneError` variants. See
+[Structured decision reasons](permissions-spec.md#structured-decision-reasons).
+
 ### No OS sandboxing
 
 `abalone` only validates command strings; it does not isolate processes,

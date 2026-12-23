@@ -36,8 +36,10 @@ or reject anything the analyzer cannot confidently classify.
    analysis is uncertain.
 3. **Scores** the result from `0` to `99` using deterministic risk factors.
 4. **Checks** the syntax and lowered intents against Cedar policies, optionally
-   with a maximum risk score. Policy results include matched policy IDs and
-   author-written `@reason` annotations for human-readable feedback.
+   with a maximum risk score. Policy results include matched policy IDs,
+   author-written `@reason`/`@explanation`/`@advice` annotations, and structured
+   decision reasons (generated codes/categories, structured facts, and generated
+   summaries) for denied checks.
 
 See [Permissions & Cedar Policy](docs/permissions-spec.md),
 [Command Tags](docs/command-tags.md), and
@@ -75,6 +77,17 @@ assert!(!denied.allowed);
 if let Some(violation) = denied.violations.first() {
     println!("{}: {}", violation.rule, violation.detail);
 }
+for reason in &denied.reasons {
+    println!(
+        "{} ({}): {}",
+        reason.code.as_str(),
+        reason.category().as_str(),
+        reason.summary
+    );
+    if !reason.matched_policy_ids.is_empty() {
+        println!("  matched policies: {}", reason.matched_policy_ids.join(", "));
+    }
+}
 # Ok::<(), abalone::AbaloneError>(())
 ```
 
@@ -90,7 +103,23 @@ assert_eq!(result.intent_ir.intents[0].flavor, EnvironmentFlavor::Bsd);
 ```
 
 `engine.evaluate(...)` returns per-command actions, effects, paths, ports,
-network targets, policy IDs, and explanations.
+network targets, policy IDs, explanations, and per-command/overall structured
+reasons.
+
+Each denial also carries a structured decision reason on `CheckResult.reasons`,
+`ScriptEvaluation.reasons`, `CommandEvaluation.reasons`, and
+`ValidationViolation.reason`. A `DecisionReason` contains a generated
+`code`/`category` (Cedar forbid, missing permit, Cedar evaluation diagnostic,
+syntax policy violation, or risk threshold exceeded), structured `facts` for the
+failing check, a generated `summary`, deterministically matched
+`matched_policy_ids`, and separate author `annotations`. Reasons are produced
+only for actual failed checks: allowed decisions have no denial reasons; reasons
+are deterministically ordered and deduplicated; and `Unknown` analysis evidence
+is a supporting fact unless a policy separately denies it. Generated summaries avoid
+embedding raw target credentials; raw structured facts retain policy-visible
+values where existing contracts allow. Parser and Cedar specification errors
+remain `AbaloneError` variants rather than reasons, and `abalone` does not
+suggest replacement commands or execute commands.
 
 For a selection of runnable policies, from simple denylists to layered
 sandboxes, see [`examples/policies/`](examples/policies/README.md).

@@ -20,9 +20,12 @@
 //! stable facade and [`Abalone`] API.
 
 pub mod cedar_engine {
-    //! Cedar policy validation types.
+    //! Cedar policy validation types and structured decision reasons.
 
-    pub use abalone_policy::ValidationSpec;
+    pub use abalone_policy::{
+        normalize_reasons, AuthorAnnotations, CanonicalEdgeFact, DecisionFacts, DecisionReason,
+        NetworkTarget, ProvenanceFact, ReasonCategory, ReasonCode, ValidationSpec,
+    };
 }
 pub mod error;
 
@@ -52,7 +55,10 @@ pub use ir::{
 pub use parser::parse_script;
 pub use scorer::{score_intent_program, RiskFactor, RiskLevel, RiskScore};
 
-pub use cedar_engine::ValidationSpec;
+pub use cedar_engine::{
+    normalize_reasons, AuthorAnnotations, CanonicalEdgeFact, DecisionFacts, DecisionReason,
+    NetworkTarget, ProvenanceFact, ReasonCategory, ReasonCode, ValidationSpec,
+};
 
 /// Result of checking a shell command against an [`Abalone`] instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +67,9 @@ pub struct CheckResult {
     pub risk: RiskScore,
     pub intent_ir: IntentProgram,
     pub violations: Vec<ValidationViolation>,
+    /// Structured generated reasons for actual failed checks, deterministically
+    /// ordered and deduplicated. Empty when `allowed` is true.
+    pub reasons: Vec<DecisionReason>,
     /// Human-friendly IDs of matched Cedar policies (`@id` annotation or
     /// generated Cedar policy id).
     pub policy_ids: Vec<String>,
@@ -85,6 +94,9 @@ pub struct CommandEvaluation {
     pub network_targets: Vec<String>,
     pub allowed: bool,
     pub violation: Option<ValidationViolation>,
+    /// Structured generated reasons for this command's failed check. Empty
+    /// when the command is allowed.
+    pub reasons: Vec<DecisionReason>,
     /// Matched policy IDs for this command's Cedar decision.
     pub policy_ids: Vec<String>,
     /// Author-supplied explanations for this command's Cedar decision.
@@ -102,6 +114,10 @@ pub struct ScriptEvaluation {
     pub commands: Vec<CommandEvaluation>,
     pub all_actions: Vec<String>,
     pub syntax_violations: Vec<ValidationViolation>,
+    /// Structured generated reasons aggregated across syntax, command, and
+    /// risk-threshold checks, deterministically ordered and deduplicated.
+    /// Empty when `allowed` is true.
+    pub reasons: Vec<DecisionReason>,
     pub intent_ir: IntentProgram,
     /// Matched policy IDs aggregated across syntax and command decisions.
     pub policy_ids: Vec<String>,
@@ -157,25 +173,26 @@ impl Abalone {
         let (mut violations, policy_ids, explanations) = self
             .validator
             .evaluate_with_feedback(&syntax_ir, &intent_ir, &risk);
+        reject_predecision_violation(&violations)?;
 
         if let Some(max) = self.validator.max_risk_score() {
             if risk.score() > max {
-                violations.push(ValidationViolation::new(
-                    "risk_threshold",
-                    format!(
-                        "risk score {} exceeds maximum allowed {}",
-                        risk.score(),
-                        max
-                    ),
-                ));
+                violations.push(risk_threshold_violation(&risk, max));
             }
         }
+        let reasons = normalize_reasons(
+            violations
+                .iter()
+                .filter_map(|violation| violation.reason.as_deref().cloned())
+                .collect(),
+        );
 
         Ok(CheckResult {
             allowed: violations.is_empty(),
             risk,
             intent_ir,
             violations,
+            reasons,
             policy_ids,
             explanations,
         })
@@ -222,9 +239,14 @@ impl Abalone {
 
         let (syntax_violations, mut policy_ids, mut explanations) =
             self.validator.evaluate_syntax_feedback(&syntax_ir, dialect);
+        reject_predecision_violation(&syntax_violations)?;
         let mut commands = Vec::with_capacity(intent_ir.intents.len());
         let mut all_actions = Vec::new();
         let mut any_cmd_denied = false;
+        let mut reasons: Vec<DecisionReason> = syntax_violations
+            .iter()
+            .filter_map(|violation| violation.reason.as_deref().cloned())
+            .collect();
 
         for intent in &intent_ir.intents {
             let actions = intent.describe_actions();
@@ -232,15 +254,19 @@ impl Abalone {
             for a in &actions {
                 all_actions.push(format!("{program_label}: {a}"));
             }
-            let (violation, cmd_policy_ids, cmd_explanations) = match self
+            let (violation, cmd_policy_ids, cmd_explanations, cmd_reasons) = match self
                 .validator
                 .evaluate_single_command_feedback(intent, &intent_ir, &risk)
             {
-                Ok((ids, exps)) => (None, ids, exps),
+                Ok((ids, exps)) => (None, ids, exps, Vec::new()),
                 Err(violation) => {
+                    reject_predecision_violation(std::slice::from_ref(&violation))?;
                     let ids = violation.policy_ids.clone();
                     let exps = violation.explanations.clone();
-                    (Some(violation), ids, exps)
+                    let cmd_reasons = normalize_reasons(
+                        violation.reason.as_deref().cloned().into_iter().collect(),
+                    );
+                    (Some(violation), ids, exps, cmd_reasons)
                 }
             };
             let cmd_allowed = violation.is_none();
@@ -249,6 +275,7 @@ impl Abalone {
             if !cmd_allowed {
                 any_cmd_denied = true;
             }
+            reasons.extend(cmd_reasons.iter().cloned());
             commands.push(CommandEvaluation {
                 program: intent.program.clone(),
                 family: intent.family,
@@ -262,6 +289,7 @@ impl Abalone {
                 network_targets: intent.network_targets(),
                 allowed: cmd_allowed,
                 violation,
+                reasons: cmd_reasons,
                 policy_ids: cmd_policy_ids,
                 explanations: cmd_explanations,
             });
@@ -272,10 +300,14 @@ impl Abalone {
             extend_unique(&mut explanations, &violation.explanations);
         }
 
-        let risk_ok = self
-            .validator
-            .max_risk_score()
-            .is_none_or(|max| risk.score() <= max);
+        let mut risk_ok = true;
+        if let Some(max) = self.validator.max_risk_score() {
+            if risk.score() > max {
+                risk_ok = false;
+                reasons.push(risk_threshold_reason(&risk, max));
+            }
+        }
+        let reasons = normalize_reasons(reasons);
 
         Ok(ScriptEvaluation {
             allowed: syntax_violations.is_empty() && !any_cmd_denied && risk_ok,
@@ -285,11 +317,43 @@ impl Abalone {
             commands,
             all_actions,
             syntax_violations,
+            reasons,
             intent_ir,
             policy_ids,
             explanations,
         })
     }
+}
+
+// Pre-decision Cedar request/context/resource failures are API or
+// specification errors rather than policy decision reasons.
+fn reject_predecision_violation(violations: &[ValidationViolation]) -> Result<(), AbaloneError> {
+    if let Some(violation) = violations.iter().find(|v| v.reason.is_none()) {
+        return Err(AbaloneError::CedarSpec(format!(
+            "{}: {}",
+            violation.rule, violation.detail
+        )));
+    }
+    Ok(())
+}
+
+fn risk_threshold_reason(risk: &RiskScore, max: u8) -> DecisionReason {
+    let facts = DecisionFacts {
+        risk_score: Some(risk.score()),
+        risk_threshold: Some(max),
+        ..DecisionFacts::default()
+    };
+    DecisionReason::new(
+        ReasonCode::RiskThresholdExceeded,
+        facts,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+fn risk_threshold_violation(risk: &RiskScore, max: u8) -> ValidationViolation {
+    let reason = risk_threshold_reason(risk, max);
+    ValidationViolation::new("risk_threshold", reason.summary.clone()).with_reason(reason)
 }
 
 fn extend_unique(target: &mut Vec<String>, values: &[String]) {

@@ -13,6 +13,7 @@ use abalone_syntax::ir::{
 };
 
 use crate::error::{PolicyError, ValidationViolation};
+use crate::reason::{AuthorAnnotations, DecisionFacts, DecisionReason, ReasonCode};
 
 /// Cedar-based validation specification for an `abalone` `Abalone` instance.
 #[derive(Debug, Clone)]
@@ -100,6 +101,28 @@ pub struct CedarValidator {
     require_syntax_permit: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+struct PolicyFeedback {
+    policy_ids: Vec<String>,
+    annotations: Vec<AuthorAnnotations>,
+}
+
+impl PolicyFeedback {
+    /// Flatten author annotation texts in `@reason`, `@explanation`, `@advice`
+    /// order, preserving first-seen order across matched policies.
+    fn explanations(&self) -> Vec<String> {
+        let mut explanations = Vec::new();
+        for annotations in &self.annotations {
+            for text in annotations.texts() {
+                if !explanations.contains(&text) {
+                    explanations.push(text);
+                }
+            }
+        }
+        explanations
+    }
+}
+
 impl CedarValidator {
     /// Compile a [`ValidationSpec`] into a Cedar policy set, schema, and entity store.
     pub fn new(spec: &ValidationSpec) -> Result<Self, PolicyError> {
@@ -141,19 +164,20 @@ impl CedarValidator {
         self.max_risk_score
     }
 
-    /// Extract human-friendly matched policy IDs and author annotations.
+    /// Extract human-friendly matched policy IDs and structured author
+    /// annotations.
     ///
     /// Policy IDs prefer `@id("...")` and fall back to Cedar's generated
-    /// `policyN` ID. Explanations read `@reason("...")`, then
-    /// `@explanation("...")`, then `@advice("...")`.
-    fn policy_feedback(&self, response: &Response) -> (Vec<String>, Vec<String>) {
+    /// `policyN` ID. Author annotations are kept separate and collect
+    /// `@reason`, `@explanation`, then `@advice` in that order.
+    fn policy_feedback(&self, response: &Response) -> PolicyFeedback {
         let reason_ids: HashSet<String> = response
             .diagnostics()
             .reason()
             .map(ToString::to_string)
             .collect();
         let mut policy_ids = Vec::new();
-        let mut explanations = Vec::new();
+        let mut annotations = Vec::new();
         let mut seen_raw = HashSet::new();
 
         for policy in self.policy_set.policies() {
@@ -169,16 +193,22 @@ impl CedarValidator {
             if !policy_ids.contains(&label) {
                 policy_ids.push(label);
             }
-            let explanation = policy
-                .annotation("reason")
-                .or_else(|| policy.annotation("explanation"))
-                .or_else(|| policy.annotation("advice"))
-                .filter(|text| !text.is_empty());
-            if let Some(text) = explanation {
-                let text = text.to_string();
-                if !explanations.contains(&text) {
-                    explanations.push(text);
-                }
+            let annotation = AuthorAnnotations {
+                reason: policy
+                    .annotation("reason")
+                    .filter(|text| !text.is_empty())
+                    .map(ToString::to_string),
+                explanation: policy
+                    .annotation("explanation")
+                    .filter(|text| !text.is_empty())
+                    .map(ToString::to_string),
+                advice: policy
+                    .annotation("advice")
+                    .filter(|text| !text.is_empty())
+                    .map(ToString::to_string),
+            };
+            if annotation.has_text() && !annotations.contains(&annotation) {
+                annotations.push(annotation);
             }
         }
 
@@ -193,7 +223,10 @@ impl CedarValidator {
             }
         }
 
-        (policy_ids, explanations)
+        PolicyFeedback {
+            policy_ids,
+            annotations,
+        }
     }
 
     /// Evaluate Cedar `Action::"execute"` for a single lowered [`CommandIntent`].
@@ -254,20 +287,47 @@ impl CedarValidator {
             .map(|e| e.to_string())
             .collect();
         if !errors.is_empty() {
+            let diagnostic = errors.join("; ");
+            let mut facts = DecisionFacts::for_command(intent);
+            facts.evaluation_diagnostic = Some(diagnostic.clone());
+            let reason = DecisionReason::new(
+                ReasonCode::ExecuteEvaluationDiagnostic,
+                facts,
+                Vec::new(),
+                Vec::new(),
+            );
             return Err(ValidationViolation::new(
                 "cedar_evaluation",
                 format!(
-                    "command `{}` (intent: {}) had Cedar policy evaluation errors: {}",
+                    "command `{}` (intent: {}) had Cedar policy evaluation errors: {diagnostic}",
                     intent.program,
                     intent.primary_intent_name(),
-                    errors.join("; ")
                 ),
-            ));
+            )
+            .with_reason(reason));
         }
 
-        let (policy_ids, explanations) = self.policy_feedback(&response);
+        let feedback = self.policy_feedback(&response);
+        let policy_ids = feedback.policy_ids.clone();
+        let explanations = feedback.explanations();
 
         if response.decision() != Decision::Allow {
+            let facts = DecisionFacts::for_command(intent);
+            let reason = if !policy_ids.is_empty() {
+                DecisionReason::new(
+                    ReasonCode::ExecuteForbid,
+                    facts,
+                    policy_ids.clone(),
+                    feedback.annotations.clone(),
+                )
+            } else {
+                DecisionReason::new(
+                    ReasonCode::ExecuteNoMatchingPermit,
+                    facts,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            };
             let detail = if !policy_ids.is_empty() {
                 let mut detail = format!(
                     "command `{}` (intent: {}) denied by Cedar policy {}",
@@ -289,7 +349,8 @@ impl CedarValidator {
             };
 
             return Err(ValidationViolation::new("cedar_deny", detail)
-                .with_policy_feedback(policy_ids, explanations));
+                .with_policy_feedback(policy_ids, explanations)
+                .with_reason(reason));
         }
 
         Ok((policy_ids, explanations))
@@ -1025,21 +1086,49 @@ impl CedarValidator {
             .map(|e| e.to_string())
             .collect();
         if !errors.is_empty() {
-            violations.push(ValidationViolation::new(
-                "cedar_syntax_evaluation",
-                format!(
-                    "Cedar syntax policy evaluation errors: {}",
-                    errors.join("; ")
-                ),
-            ));
+            let diagnostic = errors.join("; ");
+            let facts = DecisionFacts {
+                evaluation_diagnostic: Some(diagnostic.clone()),
+                ..DecisionFacts::default()
+            };
+            let reason = DecisionReason::new(
+                ReasonCode::SyntaxEvaluationDiagnostic,
+                facts,
+                Vec::new(),
+                Vec::new(),
+            );
+            violations.push(
+                ValidationViolation::new(
+                    "cedar_syntax_evaluation",
+                    format!("Cedar syntax policy evaluation errors: {diagnostic}"),
+                )
+                .with_reason(reason),
+            );
             return (Vec::new(), Vec::new());
         }
 
-        let (policy_ids, explanations) = self.policy_feedback(&response);
+        let feedback = self.policy_feedback(&response);
+        let policy_ids = feedback.policy_ids.clone();
+        let explanations = feedback.explanations();
 
         if response.decision() != Decision::Allow {
             // Always fail if an explicit forbid policy matched, or if require_syntax_permit is true.
             if !policy_ids.is_empty() || self.require_syntax_permit {
+                let reason = if !policy_ids.is_empty() {
+                    DecisionReason::new(
+                        ReasonCode::SyntaxForbid,
+                        DecisionFacts::default(),
+                        policy_ids.clone(),
+                        feedback.annotations.clone(),
+                    )
+                } else {
+                    DecisionReason::new(
+                        ReasonCode::SyntaxNoMatchingPermit,
+                        DecisionFacts::default(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
                 let detail = if !policy_ids.is_empty() {
                     let mut detail = format!(
                         "shell syntax blocked by Cedar policy {}",
@@ -1056,7 +1145,8 @@ impl CedarValidator {
                 };
                 violations.push(
                     ValidationViolation::new("cedar_syntax_deny", detail)
-                        .with_policy_feedback(policy_ids.clone(), explanations.clone()),
+                        .with_policy_feedback(policy_ids.clone(), explanations.clone())
+                        .with_reason(reason),
                 );
             }
             return (policy_ids, explanations);

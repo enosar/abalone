@@ -77,6 +77,22 @@ target, it emits policy-visible `Effect::Unknown { reason }` (category
   runtime invocation would be benign. False positives are acceptable when they
   preserve deny-by-default safety.
 
+- **Structured decision reasons are static analysis facts:** Generated reason
+  codes, categories, facts, and summaries describe the same heuristic syntax,
+  intent, tag, effect, and Cedar decisions as the rest of the checker; they add
+  no runtime verification. `DecisionFacts.affected_paths`, `targets`,
+  `affected_ports`, `domains`, and `unknown_evidence` can be incomplete or
+  conservatively over-approximated. Syntax reasons carry `DecisionFacts.syntax`
+  feature facts rather than per-command program/effect facts, and risk reasons
+  carry score/threshold facts. `canonical_edges` and `provenance` are reserved
+  extension fields for issue #7 and are currently `None`. Raw structured facts
+  may retain sensitive target/path details and raw Cedar diagnostic text where
+  existing IR/Cedar contracts allow, including raw network userinfo/query data;
+  generated summaries sanitize executable/program labels and omit raw
+  target/path/port/domain/unknown/diagnostic details. Reasons are emitted only
+  for actual failed checks; `Unknown` evidence is supporting context unless a
+  policy separately denies it.
+
 - **Performance budgets:** Parser and analysis work budgets fail closed
   conservatively when exceeded; extremely large or deeply nested inputs may be
   denied or retain bounded conservative evidence rather than complete

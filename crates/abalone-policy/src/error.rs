@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::reason::DecisionReason;
+
 /// Error produced while compiling a Cedar [`crate::ValidationSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyError {
@@ -35,6 +37,9 @@ pub struct ValidationViolation {
     /// Author-supplied Cedar `@reason`/`@explanation`/`@advice` annotations on
     /// matching policies.
     pub explanations: Vec<String>,
+    /// Generated structured reason for the failed check, when this violation
+    /// comes from a policy or risk-threshold decision.
+    pub reason: Option<Box<DecisionReason>>,
 }
 
 impl ValidationViolation {
@@ -45,6 +50,7 @@ impl ValidationViolation {
             detail: detail.into(),
             policy_ids: Vec::new(),
             explanations: Vec::new(),
+            reason: None,
         }
     }
 
@@ -57,6 +63,13 @@ impl ValidationViolation {
     ) -> Self {
         self.policy_ids = policy_ids;
         self.explanations = explanations;
+        self
+    }
+
+    /// Attach the generated structured reason for this failed check.
+    #[must_use]
+    pub fn with_reason(mut self, reason: DecisionReason) -> Self {
+        self.reason = Some(Box::new(reason));
         self
     }
 }
