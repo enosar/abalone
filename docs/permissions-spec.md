@@ -4,6 +4,11 @@
 
 The Cedar check plus the optional maximum risk threshold is the library's combined safety decision: `Abalone::check` and `Abalone::evaluate` return `allowed = true` only when no syntax, execute, or risk-threshold violations are present. `Abalone::check_with_hints` and `Abalone::evaluate_with_hints` accept `IntentHints` and expose the environment flavor hint to Cedar; `Abalone::score_with_hints` accepts `IntentHints` only to lower intents for risk scoring and does not evaluate Cedar or apply the risk threshold. `abalone` does not generate or execute commands.
 
+**Defense in depth:** these policies are one layer of protection and are not
+sufficient on their own. An `allowed` decision does not replace firewall rules,
+OS/container sandboxing, least-privilege permissions, secrets isolation, egress
+controls, monitoring, or human review.
+
 ## Configuration Notes
 
 - `ValidationSpec` defaults to no Cedar schema and empty entities; `with_schema` and `with_entities_json` opt in. The schema is used for entity loading and request construction, not policy-set type validation; policy/schema consistency is the caller's responsibility.

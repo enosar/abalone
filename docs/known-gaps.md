@@ -2,6 +2,8 @@
 
 `abalone` is a static safety checker for the first pass targeting **~90% of common command/CLI use-cases**, not exhaustive coverage of every shell feature, tool, option, or dynamic behavior. This is an evolving known-gaps list for that first-pass scope: LLMs can generate alternatives, and gaps are refined incrementally as they are encountered.
 
+`abalone` is only one layer of defense in depth and is not sufficient on its own; combine it with firewall rules, sandboxing, least-privilege permissions, secrets isolation, egress controls, and monitoring.
+
 When analysis cannot confidently classify a command, file target, or network target, it emits the policy-visible `Effect::Unknown { reason }` (category `"unknown"`) alongside conservative structured evidence. Cedar execute context exposes `context.has_unknown` and includes `"unknown"` in `context.effects`; `Effect::describe` and `evaluate().all_actions` render `unknown/unsupported analysis: ...`. This is the explicit extension point for allowing or rejecting cases analysis cannot confidently classify, including future CLI/tool changes. Parser and unsupported-syntax errors still fail closed and deny authorization rather than becoming `Unknown`.
 
 ## Known gaps

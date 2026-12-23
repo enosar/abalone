@@ -1,6 +1,10 @@
 # Abalone Documentation
 
 > **Status:** Early Alpha — **cannot be relied upon for security yet**.
+>
+> `abalone` is one layer of defense in depth and is not sufficient on its own.
+> Combine it with firewall rules, sandboxing, least-privilege permissions,
+> secrets isolation, egress controls, and monitoring.
 
 This directory stores specifications, design decisions, and requirements for `abalone`.
 

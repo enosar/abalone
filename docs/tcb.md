@@ -2,6 +2,14 @@
 
 `abalone` establishes static safety decisions over clearly defined analysis boundaries rather than claiming universal command safety.
 
+`abalone` is one layer of defense in depth and is not sufficient on its own.
+Its guarantees cover static parsing, lowering, scoring, and Cedar evaluation of
+the supplied command text; they do not provide isolation, execution control, or
+policy completeness. Combine `abalone` with firewall rules, OS/container
+sandboxing, least-privilege permissions, secrets isolation, egress controls, and
+monitoring so a missed analysis or policy mistake does not become a host or
+network compromise.
+
 ## Trusted Computing Base (TCB)
 
 The TCB consists of:

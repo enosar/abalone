@@ -39,3 +39,6 @@ arbitrary key/value metadata; `abalone` recognizes `@id`, `@reason`,
   authorization.
 - These policies express static analysis facts, not runtime guarantees. See
   `docs/security-model.md` and `docs/known-gaps.md` for limits.
+- `abalone` is one layer of defense in depth and is not sufficient on its own.
+  Combine policies with firewall rules, sandboxing, least-privilege permissions,
+  secrets isolation, egress controls, and monitoring.

@@ -1,6 +1,12 @@
 # abalone
 
 > **Experimental:** `abalone` is early-stage and **should not be relied on for security yet**.
+>
+> **Defense in depth required:** `abalone` is one layer of a layered security
+> strategy, not a complete security boundary or a substitute for firewall
+> rules, OS/container sandboxing, least-privilege permissions, secrets
+> isolation, egress controls, monitoring, or human review. Never rely on
+> `abalone` alone to protect a host, credentials, or network.
 
 `abalone` is a Rust library for checking shell commands before a coding
 harness runs them. It parses a command or script, works out what it would do
@@ -8,6 +14,8 @@ harness runs them. It parses a command or script, works out what it would do
 [Cedar](https://www.cedarpolicy.com/) policy whether the result is allowed.
 
 It is a static checker: it does not generate, sandbox, or execute commands.
+Use it alongside—not instead of—firewall rules, sandboxing, and other security
+controls.
 
 ## Why
 
