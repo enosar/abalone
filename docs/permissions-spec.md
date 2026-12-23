@@ -23,7 +23,7 @@ For each `CommandIntent` in `IntentProgram`:
 - **Action**: `Abalone::Action::"execute"`.
 - **Resource**: `Abalone::Command::"<program>"`.
 - **Context**:
-  - `dialect`: shell flavor string `"sh" | "dash" | "ash" | "bash" | "zsh" | "fish"`
+  - `dialect`: shell flavor string `"sh" | "dash" | "ash" | "bash" | "zsh" | "ksh" | "mksh" | "fish"`
   - `program`: command name (wrapper identity for `busybox`/`env`)
   - `delegated_program`: delegated target command name exposed by wrappers, or `""` when the command is not delegated; policies can distinguish `program == "env"` from `delegated_program == "rm"`
   - `intent`: primary standardized intent name (defaults to `"external_command"`): `"read_files"`, `"write_files"`, `"modify_files"`, `"delete_files"`, `"network_send"`, `"network_receive"`, `"dns_resolve"`, `"network_listen"`, `"process_control"`, `"privilege_escalation"`, `"arbitrary_exec"`, `"system_inspect"`, `"text_output"`, `"control_flow_check"`, `"variable_assignment"`, `"external_command"`

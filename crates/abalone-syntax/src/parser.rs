@@ -86,15 +86,16 @@ enum Token {
 /// Parse a shell script or command string for `dialect` into Layer 1 syntax IR ([`IrProgram`]).
 ///
 /// The shell dialect is the Layer 1 flavor hint (`sh` plain POSIX,
-/// `bash`, `zsh`, `ash`, `dash`, or the limited `fish` frontend). Supported constructs:
+/// `bash`, `zsh`, `ash`, `dash`, `ksh`, `mksh`, or the limited `fish` frontend). Supported constructs:
 /// - Simple commands with any flags and arguments (GNU/BSD coreutils & external)
 /// - Environment variable assignments (`KEY=VAL cmd`, standalone `KEY=VAL`)
 /// - Pipelines (`|`, `|&`, `!`)
 /// - Conditionals (`if/elif/else/fi`, `case/in/esac`, `&&`, `||`, `[ ... ]`, `[[ ... ]]`)
-/// - Loops (`for/in/do/done`, `while/do/done`, `until/do/done`, `select` in bash/zsh, `repeat` in zsh)
-/// - Functions (`name() { ... }` in POSIX flavors and `function name { ... }` in bash/zsh)
+/// - Loops (`for/in/do/done`, `while/do/done`, `until/do/done`, arithmetic `for ((...))`, `select` in bash/zsh/ksh/mksh, `repeat` in zsh)
+/// - Functions (`name() { ... }` in POSIX flavors and `function name { ... }` in bash/zsh/ksh/mksh)
 /// - Arithmetic (`(( ... ))`, `$(( ... ))`)
 /// - Subshells (`(...)`) and brace groups (`{ ...; }`)
+/// - Coprocesses (`coproc [NAME] command` in bash/zsh/ksh/mksh) and `trap` signal handlers
 /// - Variables (`$VAR`, `${VAR:-default}`, `$?`, etc.), command substitutions (`$(...)`, `` `...` ``),
 ///   process substitutions (`<(...)`, `>(...)`), and ANSI-C quotes (`$'...'`)
 /// - Redirections (`<`, `>`, `>>`, `2>`, `2>&1`, `&>`, `&>>`, `<<<`, `<<`, `<<-`)
@@ -244,9 +245,47 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // Parse a `for <var> [in <items...>] do <body> done` loop.
+    // Parse a `for <var> [in <items...>] do <body> done` or
+    // `for (( init; cond; step )); do <body> done` loop.
     fn parse_for(&mut self) -> Result<IrStatement, ParseError> {
         self.pos += 1; // consume `for`
+        if self.dialect.supports_bash_extensions() {
+            if let Some(Token::ArithCmd(expr)) = self.peek().cloned() {
+                self.pos += 1;
+                let parts: Vec<&str> = expr.splitn(3, ';').collect();
+                if parts.len() != 3 {
+                    return Err(ParseError::new(
+                        "expected `for (( init; cond; step ))` with 3 semicolon-separated clauses",
+                        None,
+                    ));
+                }
+                let init = parts[0].trim().to_string();
+                let cond = parts[1].trim().to_string();
+                let step = parts[2].trim().to_string();
+                self.skip_semis();
+                if self.peek_keyword().as_deref() != Some("do") {
+                    return Err(ParseError::new(
+                        "expected `do` in arithmetic `for` loop",
+                        None,
+                    ));
+                }
+                self.pos += 1;
+                let body = self.parse_program(&["done"])?;
+                if self.peek_keyword().as_deref() != Some("done") {
+                    return Err(ParseError::new(
+                        "expected `done` to close arithmetic `for` loop",
+                        None,
+                    ));
+                }
+                self.pos += 1;
+                return Ok(IrStatement::ArithmeticFor {
+                    init,
+                    cond,
+                    step,
+                    body,
+                });
+            }
+        }
         let var = match self.peek_keyword() {
             Some(v) if is_valid_env_key(&v) => {
                 self.pos += 1;
@@ -288,7 +327,7 @@ impl<'a> Parser<'a> {
         Ok(IrStatement::For(IrFor { var, items, body }))
     }
 
-    // Parse a `select <var> [in <items...>] do <body> done` loop (bash/zsh).
+    // Parse a `select <var> [in <items...>] do <body> done` loop (bash/zsh/ksh/mksh).
     fn parse_select(&mut self) -> Result<IrStatement, ParseError> {
         if !self.dialect.supports_select() {
             return Err(ParseError::new(
@@ -462,7 +501,7 @@ impl<'a> Parser<'a> {
         Ok(IrStatement::Case(IrCase { word, arms }))
     }
 
-    // Parse a `function <name> [()] { ... }` declaration (bash/zsh).
+    // Parse a `function <name> [()] { ... }` declaration (bash/zsh/ksh/mksh).
     fn parse_function_keyword(&mut self) -> Result<IrStatement, ParseError> {
         if !self.dialect.supports_bash_extensions() {
             return Err(ParseError::new(
@@ -494,6 +533,137 @@ impl<'a> Parser<'a> {
         self.skip_semis();
         let body = Box::new(self.parse_compound_body()?);
         Ok(IrStatement::Function(IrFunction { name, body }))
+    }
+
+    // Parse a `trap [action] [signals...]` signal-handler builtin.
+    fn parse_trap(&mut self) -> Result<IrStatement, ParseError> {
+        use crate::ir::{IrTrap, TrapAction};
+
+        self.pos += 1; // consume `trap`
+        let cmd = self.parse_command_tail_words()?;
+        if cmd.is_empty() {
+            return Ok(IrStatement::Trap(IrTrap {
+                action: TrapAction::List,
+                signals: Vec::new(),
+            }));
+        }
+
+        // Handle `trap -p ...` or `trap -l ...`
+        let first_text = cmd[0].display_text();
+        if first_text == "-p" || first_text == "-l" {
+            let signals = cmd[1..].iter().map(|w| w.display_text()).collect();
+            return Ok(IrStatement::Trap(IrTrap {
+                action: TrapAction::List,
+                signals,
+            }));
+        }
+
+        let idx = if first_text == "--" { 1 } else { 0 };
+        let Some(action_word) = cmd.get(idx) else {
+            return Ok(IrStatement::Trap(IrTrap {
+                action: TrapAction::List,
+                signals: Vec::new(),
+            }));
+        };
+
+        let signals: Vec<String> = cmd[idx + 1..].iter().map(|w| w.display_text()).collect();
+        let action = if action_word.parts.is_empty()
+            || (action_word.is_fully_static() && action_word.display_text().is_empty())
+        {
+            TrapAction::Ignore
+        } else if action_word.is_fully_static() {
+            let text = action_word.display_text();
+            if text == "-" {
+                TrapAction::Reset
+            } else {
+                let prog = parse_script(&text, self.dialect)?;
+                TrapAction::Handler(prog)
+            }
+        } else {
+            TrapAction::Dynamic(action_word.clone())
+        };
+
+        Ok(IrStatement::Trap(IrTrap { action, signals }))
+    }
+
+    // Parse raw words following a builtin-style keyword (`trap`) until a
+    // command terminator or redirect token.
+    fn parse_command_tail_words(&mut self) -> Result<Vec<IrWord>, ParseError> {
+        let mut words = Vec::new();
+        while let Some(tok) = self.peek().cloned() {
+            match tok {
+                Token::Pipe
+                | Token::PipeBoth
+                | Token::AndIf
+                | Token::OrIf
+                | Token::Semi
+                | Token::DoubleSemi
+                | Token::Amp
+                | Token::RParen
+                | Token::Redirect { .. } => break,
+                Token::HereDocBody(_) => self.pos += 1,
+                Token::Word(w) => {
+                    words.push(w);
+                    self.pos += 1;
+                }
+                _ => {
+                    return Err(ParseError::new("unexpected token in `trap`", None));
+                }
+            }
+        }
+        Ok(words)
+    }
+
+    // Parse a `coproc [NAME] <command|compound>` coprocess.
+    fn parse_coproc(&mut self) -> Result<IrStatement, ParseError> {
+        if !self.dialect.supports_bash_extensions() {
+            return Err(ParseError::new(
+                format!("`coproc` is not supported in {}", self.dialect),
+                None,
+            ));
+        }
+        self.pos += 1; // consume `coproc`
+        let name = if let Some(cand) = self.peek_keyword() {
+            let is_compound_start = matches!(
+                cand.as_str(),
+                "{" | "if" | "for" | "select" | "while" | "until" | "case" | "function"
+            );
+            if !is_compound_start && is_valid_env_key(&cand) {
+                // `coproc NAME { ... }` or `coproc NAME ( ... )`
+                let next_is_compound = self
+                    .tokens
+                    .get(self.pos + 1)
+                    .map(|t| {
+                        matches!(t, Token::LParen)
+                            || matches!(
+                                t,
+                                Token::Word(w)
+                                    if matches!(
+                                        w.display_text().as_str(),
+                                        "{" | "if" | "for" | "select" | "while" | "until" | "case"
+                                    )
+                            )
+                    })
+                    .unwrap_or(false);
+                if next_is_compound {
+                    self.pos += 1;
+                    Some(cand)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let body = Box::new(self.parse_pipeline().map(|pl| {
+            IrStatement::List(IrList {
+                first: pl,
+                rest: Vec::new(),
+            })
+        })?);
+        Ok(IrStatement::Coproc { name, body })
     }
 
     // Parse the compound body of a shell function (`{ ... }`, `( ... )`, or a
@@ -672,6 +842,22 @@ impl<'a> Parser<'a> {
                         let stmt = Box::new(self.parse_case()?);
                         let redirects = self.parse_trailing_redirects()?;
                         IrPipelineElement::Compound { stmt, redirects }
+                    }
+                    "coproc" if self.dialect.supports_bash_extensions() => {
+                        let stmt = Box::new(self.parse_coproc()?);
+                        let redirects = self.parse_trailing_redirects()?;
+                        IrPipelineElement::Compound { stmt, redirects }
+                    }
+                    "trap" => {
+                        let stmt = Box::new(self.parse_trap()?);
+                        let redirects = self.parse_trailing_redirects()?;
+                        IrPipelineElement::Compound { stmt, redirects }
+                    }
+                    "then" | "elif" | "else" | "fi" | "do" | "done" | "esac" | "}" => {
+                        return Err(ParseError::new(
+                            format!("unexpected reserved keyword `{kw}`"),
+                            None,
+                        ));
                     }
                     "function" => {
                         let stmt = Box::new(self.parse_function_keyword()?);

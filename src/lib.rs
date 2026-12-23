@@ -4,7 +4,7 @@
 //! security yet**.
 //!
 //! `abalone` is a multi-instance Rust library for coding harnesses that:
-//! 1. Parses `sh`, `bash`, `zsh`, and `ash` scripts (with an environment/generic dialect
+//! 1. Parses `sh`, `bash`, `zsh`, `ash`, `ksh`, `mksh`, and `dash` scripts (with an environment/generic dialect
 //!    hint) into **Layer 1 Syntax IR** ([`IrProgram`]).
 //! 2. Lowers Syntax IR into **Layer 2 Intent IR** ([`IntentProgram`]), resolving built-ins,
 //!    GNU/BSD coreutils, BusyBox applets, and external tools into standardized intents,
@@ -46,8 +46,8 @@ pub use intent::{
 pub use ir::{
     DynamicExpression, DynamicKind, EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction,
     IrIf, IrList, IrListOp, IrLoop, IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrRepeat,
-    IrStatement, IrWord, IrWordPart, RedirectKind, ShellDialect, SourceSpan, VarExpansion,
-    VarModifier, IR_VERSION,
+    IrStatement, IrTrap, IrWord, IrWordPart, RedirectKind, ShellDialect, SourceSpan, TrapAction,
+    VarExpansion, VarModifier, IR_VERSION,
 };
 pub use parser::parse_script;
 pub use scorer::{score_intent_program, RiskFactor, RiskLevel, RiskScore};

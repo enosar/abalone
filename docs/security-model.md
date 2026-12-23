@@ -5,7 +5,7 @@
 ## Intended Use
 
 `abalone` is being built for a coding harness to decide whether shell commands are safe to execute before the harness runs them. It:
-- Converts raw shell input into a constrained two-layer IR for the caller-supplied shell flavor (`sh`, `dash`, `ash`, `bash`, or `zsh`).
+- Converts raw shell input into a constrained two-layer IR for the caller-supplied shell flavor (`sh`, `dash`, `ash`, `bash`, `zsh`, `ksh`, or `mksh`).
 - Resolves commands through source-inventory catalogs using an optional environment flavor hint (`Auto`, `Gnu`, `Bsd`, `BusyBox`), attaches standardized intents, network targets (domains, IP addresses, ports), and effects, and scores risk (`0..=99`).
 - Enforces explicit Cedar policies against syntax and intent IR.
 

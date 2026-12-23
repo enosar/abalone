@@ -79,6 +79,10 @@ impl LowerCtx {
                 }
                 self.lower_program(&ir_for.body, true, in_sub, in_bg);
             }
+            IrStatement::ArithmeticFor { body, .. } => {
+                self.has_conditionals = true;
+                self.lower_program(body, true, in_sub, in_bg);
+            }
             IrStatement::While(lp) | IrStatement::Until(lp) => {
                 self.has_conditionals = true;
                 self.lower_program(&lp.condition, true, in_sub, in_bg);
@@ -101,6 +105,24 @@ impl LowerCtx {
             }
             IrStatement::Function(func) => {
                 self.lower_statement(&func.body, in_cond, in_sub, in_bg);
+            }
+            IrStatement::Coproc { body, .. } => {
+                self.has_background = true;
+                self.lower_statement(body, in_cond, true, true);
+            }
+            IrStatement::Trap(trap) => {
+                self.has_conditionals = true;
+                match &trap.action {
+                    abalone_syntax::ir::TrapAction::Handler(prog) => {
+                        self.lower_program(prog, true, in_sub, in_bg);
+                    }
+                    abalone_syntax::ir::TrapAction::Dynamic(w) => {
+                        self.lower_nested_subs(w, true, in_sub, in_bg);
+                    }
+                    abalone_syntax::ir::TrapAction::Reset
+                    | abalone_syntax::ir::TrapAction::Ignore
+                    | abalone_syntax::ir::TrapAction::List => {}
+                }
             }
             IrStatement::Arithmetic(_) => {
                 self.has_conditionals = true;

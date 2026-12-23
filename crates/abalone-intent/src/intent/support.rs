@@ -219,7 +219,9 @@ pub(super) fn append_flag(name: &str, flags: &[String]) -> bool {
 
 pub(super) fn is_builtin_for_dialect(name: &str, dialect: ShellDialect) -> bool {
     let builtins: &[&str] = match dialect {
-        ShellDialect::Sh | ShellDialect::Dash => catalog::SHELL_SH_BUILTINS,
+        ShellDialect::Sh | ShellDialect::Dash | ShellDialect::Ksh | ShellDialect::Mksh => {
+            catalog::SHELL_SH_BUILTINS
+        }
         ShellDialect::Bash => catalog::SHELL_BASH_BUILTINS,
         ShellDialect::Zsh => catalog::SHELL_ZSH_BUILTINS,
         ShellDialect::Ash => catalog::SHELL_ASH_BUILTINS,
@@ -230,6 +232,10 @@ pub(super) fn is_builtin_for_dialect(name: &str, dialect: ShellDialect) -> bool 
     }
     matches!(
         dialect,
-        ShellDialect::Sh | ShellDialect::Dash | ShellDialect::Ash
+        ShellDialect::Sh
+            | ShellDialect::Dash
+            | ShellDialect::Ash
+            | ShellDialect::Ksh
+            | ShellDialect::Mksh
     ) && matches!(name, "echo" | "printf")
 }

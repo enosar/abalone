@@ -8,9 +8,9 @@ The formal models in `lean/AbaloneProofs/Invariants.lean` and `lean/AbaloneProof
 
 ### Shell flavor (`ShellDialect`)
 
-`parse_script(script, dialect)` takes the shell flavor explicitly. `ShellDialect` variants are `Sh`, `Dash`, `Ash`, `Bash`, `Zsh`, and the retained legacy `Fish` variant. Capability methods gate syntax features per flavor:
+`parse_script(script, dialect)` takes the shell flavor explicitly. `ShellDialect` variants are `Sh`, `Dash`, `Ash`, `Bash`, `Zsh`, `Ksh`, `Mksh`, and the retained legacy `Fish` variant. Canonical names are `sh`, `dash`, `ash`, `bash`, `zsh`, `ksh`, `mksh`, and `fish`; `FromStr` also accepts `ksh93` for `Ksh`. Capability methods gate syntax features per flavor:
 
-| Feature | `Sh` / `Dash` / `Ash` | `Bash` / `Zsh` | `Zsh` only | `Fish` |
+| Feature | `Sh` / `Dash` / `Ash` | `Bash` / `Zsh` / `Ksh` / `Mksh` | `Zsh` only | `Fish` |
 | --- | --- | --- | --- | --- |
 | POSIX functions (`name() { ... }`) | yes | yes | — | no |
 | Variables, assignments, expansions | yes | yes | — | no |
@@ -19,12 +19,14 @@ The formal models in `lean/AbaloneProofs/Invariants.lean` and `lean/AbaloneProof
 | `function` keyword | rejected | yes | — | rejected |
 | Extended test `[[ ... ]]` | rejected | yes | — | rejected |
 | Arithmetic command `(( ... ))` | rejected (parses as nested subshells if valid POSIX) | yes | — | rejected |
+| Arithmetic `for (( ... ))` | rejected | yes | — | rejected |
 | Process substitution `<(...)` / `>(...)` | rejected | yes | — | rejected |
 | Here-string `<<<` | rejected | yes | — | rejected |
 | `select` loop | rejected | yes | — | rejected |
+| `coproc` | rejected | yes | — | rejected |
 | `repeat` loop | rejected | rejected | yes | rejected |
 
-All POSIX-compatible flavors parse the full syntax tree, including function definitions, variables and `KEY=VALUE` assignments, parameter expansions, conditionals, loops, pipelines, lists, subshells, brace groups, command substitutions, arithmetic expansion `$(( ... ))`, and redirections. Unsupported extensions return `ParseError`; this includes newline-terminated here-strings and `;;&` in POSIX flavors. In non-supporting dialects, `select`/`repeat` remain available as ordinary command or function identifiers unless used in loop syntax (`select var in ...`, `repeat count do ...`/`repeat count { ... }`). Zsh `repeat` supports both `do ... done` and the alternate sublist form (`repeat 3 { echo hi; }`).
+All POSIX-compatible flavors parse the full syntax tree, including function definitions, variables and `KEY=VALUE` assignments, parameter expansions, conditionals, loops, pipelines, lists, subshells, brace groups, command substitutions, arithmetic expansion `$(( ... ))`, `trap` signal handlers (with statically parsed handler programs in any dialect), and redirections. Unsupported extensions return `ParseError`; this includes newline-terminated here-strings and `;;&` in POSIX flavors. In non-supporting dialects, `select`/`repeat` remain available as ordinary command or function identifiers unless used in loop syntax (`select var in ...`, `repeat count do ...`/`repeat count { ... }`). Zsh `repeat` supports both `do ... done` and the alternate sublist form (`repeat 3 { echo hi; }`). Stray control reserved words (`then`, `elif`, `else`, `fi`, `do`, `done`, `esac`, `}`) are rejected at command position.
 
 ### Parser limits and diagnostics
 
@@ -37,13 +39,16 @@ Nested command/process/backtick substitutions, parameter-expansion modifiers, an
   - `List(IrList)` — pipelines connected by `;`, `&&`, `||`, or `&` (`IrListOp`).
   - `If(IrIf)` — `if/elif/else/fi` branches and optional else.
   - `For(IrFor)` — `for var in words...; do body; done` (`items: Option<Vec<IrWord>>`).
-  - `Select(IrFor)` — bash/zsh `select var in words...; do body; done`.
+  - `Select(IrFor)` — bash/zsh/ksh/mksh `select var in words...; do body; done`.
+  - `ArithmeticFor { init, cond, step, body }` — bash/zsh/ksh/mksh C-style `for (( init; cond; step )); do body; done`; nonempty clauses are tracked as `arith_for_init`/`arith_for_cond`/`arith_for_step` dynamic arithmetic expressions and the body is recursively visited.
   - `While(IrLoop)` / `Until(IrLoop)` — condition and body programs.
   - `Repeat(IrRepeat)` — zsh `repeat count do body done` (`count: IrWord`, `body: IrProgram`).
   - `Case(IrCase)` — word, patterns, and arm bodies (`IrCaseArm`).
   - `Function(IrFunction)` — name and boxed body statement.
-  - `Arithmetic(String)` — bash/zsh `(( ... ))`.
-  - `ExtendedTest(Vec<IrWord>)` — bash/zsh `[[ ... ]]`.
+  - `Coproc { name: Option<String>, body: Box<IrStatement> }` — bash/zsh/ksh/mksh `coproc [NAME] command`; lowering marks background/subshell context for the body.
+  - `Trap(IrTrap)` — `trap [action] [signals...]` (`IrTrap { action: TrapAction, signals: Vec<String> }`); `TrapAction` is `Handler(IrProgram)` for recursively parsed handler scripts, `Dynamic(IrWord)` for unresolved handler words (collected under `trap_handler` and lowered through nested substitutions), `Reset` (`trap -`), `Ignore` (`trap ''`), or `List` (`trap`, `-p`, `-l`).
+  - `Arithmetic(String)` — bash/zsh/ksh/mksh `(( ... ))`.
+  - `ExtendedTest(Vec<IrWord>)` — bash/zsh/ksh/mksh `[[ ... ]]`.
   - `Subshell(IrProgram)` / `BraceGroup(IrProgram)`.
 - `IrPipeline { negated, elements: Vec<IrPipelineElement> }`; an element is either `Command(IrCommand)` or `Compound { stmt, redirects }`.
 - `IrCommand { env_assignments, program: Option<IrWord>, args: Vec<IrWord>, redirects }`; `IrCommand::extract_flags` normalizes GNU/BSD flags.

@@ -22,6 +22,8 @@ fn shell_dialect_and_ir_dynamic_analysis_cover_all_constructs() {
         ("zsh", ShellDialect::Zsh),
         ("dash", ShellDialect::Dash),
         ("ash", ShellDialect::Ash),
+        ("ksh", ShellDialect::Ksh),
+        ("mksh", ShellDialect::Mksh),
         ("fish", ShellDialect::Fish),
     ] {
         assert_eq!(dialect.as_str(), text);
@@ -31,7 +33,7 @@ fn shell_dialect_and_ir_dynamic_analysis_cover_all_constructs() {
             dialect
         );
     }
-    assert!("ksh".parse::<ShellDialect>().is_err());
+    assert_eq!("ksh93".parse::<ShellDialect>().unwrap(), ShellDialect::Ksh);
 
     let invalid = IrProgram::from_canonical_json("{not json").unwrap_err();
     assert!(invalid.to_string().contains("invalid canonical IR JSON"));

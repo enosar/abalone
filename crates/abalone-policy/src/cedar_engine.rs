@@ -646,6 +646,11 @@ impl SyntaxFeatures {
                 }
                 self.visit_program(&ir_for.body);
             }
+            IrStatement::ArithmeticFor { body, .. } => {
+                self.has_loop = true;
+                self.has_arithmetic = true;
+                self.visit_program(body);
+            }
             IrStatement::Repeat(rep) => {
                 self.has_loop = true;
                 self.visit_word(&rep.count);
@@ -670,6 +675,17 @@ impl SyntaxFeatures {
                 self.has_function = true;
                 self.visit_statement(&func.body);
             }
+            IrStatement::Coproc { body, .. } => {
+                self.has_background = true;
+                self.visit_statement(body);
+            }
+            IrStatement::Trap(trap) => match &trap.action {
+                abalone_syntax::ir::TrapAction::Handler(prog) => self.visit_program(prog),
+                abalone_syntax::ir::TrapAction::Dynamic(w) => self.visit_word(w),
+                abalone_syntax::ir::TrapAction::Reset
+                | abalone_syntax::ir::TrapAction::Ignore
+                | abalone_syntax::ir::TrapAction::List => {}
+            },
             IrStatement::Arithmetic(_) => {
                 self.has_arithmetic = true;
             }

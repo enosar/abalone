@@ -48,6 +48,8 @@ pub enum ShellDialect {
     Zsh,
     Dash,
     Ash,
+    Ksh,
+    Mksh,
     Fish,
 }
 
@@ -61,6 +63,8 @@ impl ShellDialect {
             ShellDialect::Zsh => "zsh",
             ShellDialect::Dash => "dash",
             ShellDialect::Ash => "ash",
+            ShellDialect::Ksh => "ksh",
+            ShellDialect::Mksh => "mksh",
             ShellDialect::Fish => "fish",
         }
     }
@@ -71,7 +75,7 @@ impl ShellDialect {
         !matches!(self, ShellDialect::Fish)
     }
 
-    /// Returns `true` if this dialect supports Bash/Zsh extensions
+    /// Returns `true` if this dialect supports Bash/Zsh/Ksh/Mksh extensions
     /// (`[[ ... ]]`, `(( ... ))`, `<<<`, `&>`, `|&`, `<(...)`, `function` keyword).
     #[must_use]
     pub fn supports_bash_extensions(&self) -> bool {
@@ -105,37 +109,55 @@ impl ShellDialect {
     /// Returns `true` if the `function` keyword is supported.
     #[must_use]
     pub fn supports_function_keyword(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if `[[ ... ]]` extended test expressions are supported.
     #[must_use]
     pub fn supports_extended_test(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if `(( ... ))` arithmetic commands are supported.
     #[must_use]
     pub fn supports_arithmetic_commands(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if process substitutions (`<(...)`, `>(...)`) are supported.
     #[must_use]
     pub fn supports_process_substitution(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if here-strings (`<<<`) are supported.
     #[must_use]
     pub fn supports_here_strings(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if `select` loops are supported.
     #[must_use]
     pub fn supports_select(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if Zsh `repeat` loops are supported.
@@ -163,6 +185,8 @@ impl FromStr for ShellDialect {
             "zsh" => Ok(ShellDialect::Zsh),
             "dash" => Ok(ShellDialect::Dash),
             "ash" => Ok(ShellDialect::Ash),
+            "ksh" | "ksh93" => Ok(ShellDialect::Ksh),
+            "mksh" => Ok(ShellDialect::Mksh),
             "fish" => Ok(ShellDialect::Fish),
             _ => Err(format!("unsupported shell dialect: `{s}`")),
         }
@@ -226,8 +250,15 @@ pub enum IrStatement {
     If(IrIf),
     /// A `for <var> [in <words...>] do ... done` loop.
     For(IrFor),
-    /// A `select <var> [in <words...>] do ... done` loop (bash/zsh).
+    /// A `select <var> [in <words...>] do ... done` loop (bash/zsh/ksh/mksh).
     Select(IrFor),
+    /// A C-style arithmetic `for (( init; cond; step )); do ... done` loop (bash/zsh/ksh/mksh).
+    ArithmeticFor {
+        init: String,
+        cond: String,
+        step: String,
+        body: IrProgram,
+    },
     /// A `while <cond> do ... done` loop.
     While(IrLoop),
     /// An `until <cond> do ... done` loop.
@@ -238,9 +269,16 @@ pub enum IrStatement {
     Case(IrCase),
     /// A shell function definition (`name() ...` or `function name ...`).
     Function(IrFunction),
-    /// An arithmetic command `(( ... ))` (bash/zsh).
+    /// A coprocess (`coproc [NAME] command`) (bash/zsh/ksh/mksh).
+    Coproc {
+        name: Option<String>,
+        body: Box<IrStatement>,
+    },
+    /// A signal handler (`trap [action] [signals...]`).
+    Trap(IrTrap),
+    /// An arithmetic command `(( ... ))` (bash/zsh/ksh/mksh).
     Arithmetic(String),
-    /// An extended test expression `[[ ... ]]` (bash/zsh).
+    /// An extended test expression `[[ ... ]]` (bash/zsh/ksh/mksh).
     ExtendedTest(Vec<IrWord>),
     /// A subshell `( ... )`.
     Subshell(IrProgram),
@@ -288,6 +326,28 @@ pub struct IrCaseArm {
 pub struct IrFunction {
     pub name: String,
     pub body: Box<IrStatement>,
+}
+
+/// Action associated with a `trap` signal handler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrapAction {
+    /// Statically parsed handler program (`trap 'cmd' SIG...`).
+    Handler(IrProgram),
+    /// Dynamically constructed handler word (`trap "$CMD" SIG...`), tracked for fail-closed analysis.
+    Dynamic(IrWord),
+    /// Reset signal disposition to default (`trap - SIG...`).
+    Reset,
+    /// Ignore the specified signals (`trap '' SIG...`).
+    Ignore,
+    /// List active traps (`trap` or `trap -p` / `trap -l`).
+    List,
+}
+
+/// A `trap` signal-handler statement (`trap [action] [signals...]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrTrap {
+    pub action: TrapAction,
+    pub signals: Vec<String>,
 }
 
 /// A list of pipelines connected by list operators (`&&`, `||`, `;`, `&`).
@@ -589,6 +649,29 @@ impl IrStatement {
                     s.collect_dynamic(out);
                 }
             }
+            IrStatement::ArithmeticFor {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                for (role, expr) in [
+                    ("arith_for_init", init),
+                    ("arith_for_cond", cond),
+                    ("arith_for_step", step),
+                ] {
+                    if !expr.trim().is_empty() {
+                        out.push(DynamicExpression {
+                            kind: DynamicKind::ArithmeticExpansion { expr: expr.clone() },
+                            role: role.to_string(),
+                            quoted: false,
+                        });
+                    }
+                }
+                for s in &body.statements {
+                    s.collect_dynamic(out);
+                }
+            }
             IrStatement::Repeat(rep) => {
                 rep.count.collect_dynamic("repeat_count", out);
                 for s in &rep.body.statements {
@@ -615,6 +698,16 @@ impl IrStatement {
                 }
             }
             IrStatement::Function(f) => f.body.collect_dynamic(out),
+            IrStatement::Coproc { body, .. } => body.collect_dynamic(out),
+            IrStatement::Trap(t) => match &t.action {
+                TrapAction::Handler(prog) => {
+                    for s in &prog.statements {
+                        s.collect_dynamic(out);
+                    }
+                }
+                TrapAction::Dynamic(w) => w.collect_dynamic("trap_handler", out),
+                TrapAction::Reset | TrapAction::Ignore | TrapAction::List => {}
+            },
             IrStatement::Arithmetic(expr) => out.push(DynamicExpression {
                 kind: DynamicKind::ArithmeticExpansion { expr: expr.clone() },
                 role: "arithmetic_cmd".to_string(),

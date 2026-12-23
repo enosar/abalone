@@ -735,6 +735,7 @@ fn statement_contains_single(stmt: &IrStatement, predicate: &dyn Fn(&IrStatement
         IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
             statement_contains(&ir_for.body, predicate)
         }
+        IrStatement::ArithmeticFor { body, .. } => statement_contains(body, predicate),
         IrStatement::While(lp) | IrStatement::Until(lp) => {
             statement_contains(&lp.condition, predicate) || statement_contains(&lp.body, predicate)
         }
@@ -744,6 +745,14 @@ fn statement_contains_single(stmt: &IrStatement, predicate: &dyn Fn(&IrStatement
             .iter()
             .any(|arm| statement_contains(&arm.body, predicate)),
         IrStatement::Function(func) => statement_contains_single(&func.body, predicate),
+        IrStatement::Coproc { body, .. } => statement_contains_single(body, predicate),
+        IrStatement::Trap(trap) => match &trap.action {
+            abalone::TrapAction::Handler(prog) => statement_contains(prog, predicate),
+            abalone::TrapAction::Dynamic(_)
+            | abalone::TrapAction::Reset
+            | abalone::TrapAction::Ignore
+            | abalone::TrapAction::List => false,
+        },
         IrStatement::Subshell(prog) | IrStatement::BraceGroup(prog) => {
             statement_contains(prog, predicate)
         }
