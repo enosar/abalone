@@ -222,11 +222,12 @@ fn static_one_slash_hostlike_scheme(scheme: &str, slashes: usize) -> bool {
 }
 
 /// Find the end of a URL authority. Query/list separators terminate the
-/// authority before any userinfo/`@` parsing unless the prefix is still an
-/// incomplete userinfo field (RFC 3986 punctuation). This keeps a trailing
-/// outer query value such as `&token=user@host` from turning the value after
-/// `@` into an apparent hostname.
-fn network_authority_end(raw: &str, start: usize) -> usize {
+/// authority only outside RFC 3986 userinfo, unless the scan is inside an
+/// enclosing query/fragment where outer `&` and `;` separators also end a
+/// nested destination. This keeps trailing outer query values such as
+/// `&token=user@host` from turning the value after `@` into an apparent
+/// hostname while preserving punctuation inside URL credentials.
+fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: bool) -> usize {
     let bytes = raw.as_bytes();
     let mut base_end = start;
     while base_end < bytes.len() {
@@ -236,6 +237,7 @@ fn network_authority_end(raw: &str, start: usize) -> usize {
         }
         base_end += 1;
     }
+    let last_at = raw[start..base_end].rfind('@');
     let mut host_len = 0usize;
     let mut colon_seen = false;
     let mut port_all_digits = true;
@@ -253,9 +255,11 @@ fn network_authority_end(raw: &str, start: usize) -> usize {
             index += 1;
             continue;
         }
+        let before_final_at = last_at.is_some_and(|at| index - start < at);
         if matches!(byte, b'&' | b';')
             && host_len > 0
             && (!colon_seen || port_all_digits || port_dynamic)
+            && (stop_at_enclosing_separators || !before_final_at)
         {
             return index;
         }
@@ -652,7 +656,31 @@ impl<'a> SchemelessScan<'a> {
             }
             let port_start = colon + 1;
             if port_start == auth_end {
-                return !bytes[auth_end..].starts_with(b"//");
+                if !bytes[auth_end..].starts_with(b"//") {
+                    return true;
+                }
+                // An empty-port host followed by `//` is authority/path content
+                // after userinfo (`alice:secret@proxy://report`). Keep local
+                // `name@file:///...` package specs intact when no credential
+                // separator is present.
+                let host = &self.raw[host_start..colon];
+                if host.eq_ignore_ascii_case("file") {
+                    let mut index = host_start.saturating_sub(1);
+                    let mut has_colon = false;
+                    while index > 0 {
+                        let byte = bytes[index - 1];
+                        if matches!(byte, b'/' | b'?' | b'#') || byte.is_ascii_whitespace() {
+                            break;
+                        }
+                        if byte == b':' {
+                            has_colon = true;
+                            break;
+                        }
+                        index -= 1;
+                    }
+                    return has_colon;
+                }
+                return true;
             }
             self.range_all_digits(port_start, auth_end)
                 || self.range_port_dynamic(port_start, auth_end)
@@ -699,6 +727,30 @@ impl<'a> SchemelessScan<'a> {
         let host_start = at + 1;
         let colon = self.prev_colon[auth_end];
         colon != usize::MAX && colon >= host_start
+    }
+
+    /// Whether a scheme-less path component should have its userinfo redacted
+    /// in a file target. Relocated output paths can place a credential-bearing
+    /// component after directory slashes (`downloads/alice:secret@proxy:/report`),
+    /// while ordinary local paths (`downloads/alice@file`,
+    /// `downloads/alice@files.example/report`) remain intact.
+    fn redacts_file_component(&self, start: usize) -> bool {
+        if !self.redacts_url_like(start) {
+            return false;
+        }
+        if start == 0 {
+            return true;
+        }
+        let auth_end = self.authority_end(start);
+        let at = self.prev_at[auth_end];
+        if at == usize::MAX || at <= start || at >= auth_end {
+            return false;
+        }
+        if self.raw.as_bytes()[start..at].contains(&b':') {
+            return true;
+        }
+        let colon = self.prev_colon[auth_end];
+        colon != usize::MAX && colon > at && colon < auth_end
     }
 
     fn redacted_head(&self, start: usize, head_end: usize) -> Option<String> {
@@ -822,7 +874,7 @@ fn sanitize_url_interval(
         return (sanitize_schemeless_text(slice), false);
     };
     let rest_offset = slice.len() - rest.len();
-    let authority_len = network_authority_end(rest, 0);
+    let authority_len = network_authority_end(rest, 0, inside_enclosing_query);
     let authority = &rest[..authority_len];
     let hostport = authority
         .rsplit_once('@')
@@ -858,21 +910,108 @@ fn is_scheme_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
 }
 
-/// True when a candidate scheme starts after an `@` in the same userinfo or
-/// authority segment, as in `alice:secret@proxy:/report`. Such a colon is an
-/// empty host port, not a nested URL scheme.
-fn scheme_start_inside_authority(raw: &str, start: usize) -> bool {
+fn is_common_url_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http"
+            | "https"
+            | "ws"
+            | "wss"
+            | "ftp"
+            | "ftps"
+            | "sftp"
+            | "ssh"
+            | "scp"
+            | "git"
+            | "git+http"
+            | "git+https"
+            | "git+ssh"
+            | "git+file"
+            | "ssh+git"
+            | "file"
+            | "data"
+            | "ldap"
+            | "ldaps"
+            | "smtp"
+            | "smtps"
+            | "imap"
+            | "imaps"
+            | "mqtt"
+            | "mqtts"
+            | "telnet"
+            | "rtsp"
+            | "smb"
+            | "nfs"
+            | "gopher"
+            | "dict"
+            | "tftp"
+    )
+}
+
+/// True when a candidate scheme starts inside or immediately after URL
+/// authority userinfo, as in `alice:secret@proxy:/report` or
+/// `alice:secret@proxy://report`. Such a scheme-looking suffix is host/path
+/// content, not a nested URL. Multi-slash suffixes after an `@` require an
+/// explicit userinfo credential colon so package specs such as
+/// `demo@https://host` remain recognized nested URLs.
+fn scheme_start_inside_authority(
+    raw: &str,
+    start: usize,
+    rest_start: usize,
+    slashes: usize,
+) -> bool {
     let bytes = raw.as_bytes();
+    let mut saw_colon = false;
+    let mut at_position = None;
     let mut index = start;
     while index > 0 {
         let byte = bytes[index - 1];
-        if byte == b'@' {
-            return true;
-        }
         if matches!(byte, b'/' | b'?' | b'#' | b',' | b';' | b'&') || byte.is_ascii_whitespace() {
-            return false;
+            break;
         }
         index -= 1;
+        if byte == b'@' {
+            if slashes == 1 {
+                return true;
+            }
+            at_position = Some(index);
+            break;
+        }
+        if byte == b':' {
+            saw_colon = true;
+        }
+    }
+    if let Some(at) = at_position {
+        let mut before = at;
+        while before > 0 {
+            let byte = bytes[before - 1];
+            if matches!(byte, b'/' | b'?' | b'#' | b',' | b';' | b'&') || byte.is_ascii_whitespace()
+            {
+                break;
+            }
+            before -= 1;
+            if byte == b':' {
+                return true;
+            }
+        }
+        let colon = rest_start.saturating_sub(slashes + 1);
+        return !is_common_url_scheme(&raw[start..colon]);
+    }
+    if saw_colon {
+        // A `://` fragment inside userinfo before its terminating `@` is not
+        // a nested scheme start.
+        let mut ahead = rest_start;
+        while ahead < bytes.len() {
+            let byte = bytes[ahead];
+            if matches!(byte, b'/' | b'?' | b'#' | b',' | b';' | b'&') || byte.is_ascii_whitespace()
+            {
+                break;
+            }
+            if byte == b'@' {
+                return true;
+            }
+            ahead += 1;
+        }
     }
     false
 }
@@ -920,9 +1059,10 @@ fn ordinary_network_url_starts(raw: &str, unresolved: &mut bool) -> Vec<NetworkU
                 {
                     let start = run_start + offset;
                     let scheme = &raw[start..index];
+                    let rest_start = index + 1 + slashes;
                     let skip = scheme.eq_ignore_ascii_case("file")
                         || static_one_slash_hostlike_scheme(scheme, slashes)
-                        || (slashes == 1 && scheme_start_inside_authority(raw, start));
+                        || scheme_start_inside_authority(raw, start, rest_start, slashes);
                     if !skip
                         && starts
                             .last()
@@ -931,7 +1071,7 @@ fn ordinary_network_url_starts(raw: &str, unresolved: &mut bool) -> Vec<NetworkU
                         starts.push(NetworkUrlStart {
                             start,
                             colon: index,
-                            rest_start: index + 1 + slashes,
+                            rest_start,
                         });
                     }
                 } else {
@@ -978,7 +1118,7 @@ fn dynamic_network_url_starts(raw: &str) -> Vec<NetworkUrlStart> {
                 let scheme = &raw[index..colon];
                 if !scheme.eq_ignore_ascii_case("file")
                     && !static_one_slash_hostlike_scheme(scheme, slashes)
-                    && !(slashes == 1 && scheme_start_inside_authority(raw, index))
+                    && !scheme_start_inside_authority(raw, index, rest_start, slashes)
                     && starts
                         .last()
                         .is_none_or(|last: &NetworkUrlStart| last.start != index)
@@ -1060,7 +1200,7 @@ pub(super) fn network_target_has_userinfo(raw: &str) -> bool {
             continue;
         }
         last_authority = Some((entry.colon, entry.rest_start));
-        let authority_end = network_authority_end(raw, entry.rest_start);
+        let authority_end = network_authority_end(raw, entry.rest_start, false);
         let authority = &raw[entry.rest_start..authority_end];
         if target_authority_has_userinfo(authority) {
             return true;
@@ -1534,11 +1674,9 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
             let at_nested_delimiter = end < bytes.len()
                 && matches!(bytes[end], b',' | b';')
                 && embedded.get(end + 1).is_some();
-            if at_embedded {
+            if at_embedded || at_nested_delimiter {
                 at_boundary = true;
                 inside_enclosing_query = true;
-            } else if at_nested_delimiter {
-                at_boundary = true;
             } else {
                 inside_enclosing_query = false;
             }
@@ -1572,11 +1710,9 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
             let at_nested_delimiter = end < bytes.len()
                 && matches!(bytes[end], b',' | b';')
                 && embedded.get(end + 1).is_some();
-            if at_embedded {
+            if at_embedded || at_nested_delimiter {
                 at_boundary = true;
                 inside_enclosing_query = true;
-            } else if at_nested_delimiter {
-                at_boundary = true;
             } else {
                 inside_enclosing_query = false;
             }
@@ -1599,7 +1735,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
                 buffer.push_str(&raw[last_copy..index]);
                 let scheme = &raw[index..colon];
-                let authority_end = network_authority_end(raw, rest_start);
+                let authority_end = network_authority_end(raw, rest_start, inside_enclosing_query);
                 let authority = &raw[rest_start..authority_end];
                 let host = authority
                     .rsplit_once('@')
@@ -1614,7 +1750,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 continue;
             }
             if let Some(scan) = schemeless.as_ref() {
-                if index == 0 && scan.redacts_url_like(index) {
+                if scan.redacts_file_component(index) {
                     let piece = scan.piece(index);
                     if let Some(redacted) = scan.redacted_head(index, piece.head_end) {
                         let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
@@ -1866,15 +2002,27 @@ pub(super) fn apply_redirect_intents(
     intents
 }
 
+pub(super) struct EffectInputs<'a> {
+    pub(super) intents: &'a [IntentKind],
+    pub(super) positional: &'a [String],
+    pub(super) env_keys: &'a [String],
+    pub(super) raw_args: &'a [String],
+    pub(super) unresolved_network_targets: &'a [String],
+}
+
 pub(super) fn effects_from_intents(
     program: &str,
     delegated_program: Option<&str>,
     env_wrapper_assignments: bool,
-    intents: &[IntentKind],
-    positional: &[String],
-    env_keys: &[String],
-    unresolved_network_targets: &[String],
+    inputs: EffectInputs<'_>,
 ) -> Vec<Effect> {
+    let EffectInputs {
+        intents,
+        positional,
+        env_keys,
+        raw_args,
+        unresolved_network_targets,
+    } = inputs;
     let name = program.rsplit('/').next().unwrap_or(program);
     let effective_name = delegated_program
         .map(|delegated| delegated.rsplit('/').next().unwrap_or(delegated))
@@ -2070,8 +2218,30 @@ pub(super) fn effects_from_intents(
                     .iter()
                     .any(|intent| matches!(intent, IntentKind::VariableAssignment))))
     {
-        for arg in positional {
-            if arg.starts_with('-') || (!arg.contains('=') && !declaration_builtin) {
+        let set_positional_prefix = if effective_name == "set" && !raw_args.is_empty() {
+            let mut count = 0usize;
+            for arg in raw_args {
+                if arg == "--" {
+                    break;
+                }
+                if arg == "-" || !arg.starts_with('-') {
+                    count += 1;
+                }
+            }
+            count.min(positional.len())
+        } else {
+            positional.len()
+        };
+        for (index, arg) in positional.iter().enumerate() {
+            if arg.starts_with('-') {
+                continue;
+            }
+            if effective_name == "set" && (index >= set_positional_prefix || !arg.contains('=')) {
+                // `set -- args` assigns positional parameters, not named
+                // environment variables; preserve `set VAR=...` assignments.
+                continue;
+            }
+            if !arg.contains('=') && !declaration_builtin {
                 continue;
             }
             let key = arg.split('=').next().unwrap_or(arg);
@@ -2367,7 +2537,18 @@ mod tests {
             ports: vec![8443, 8443],
         });
 
-        let effects = effects_from_intents("curl", None, false, &intents, &[], &[], &[]);
+        let effects = effects_from_intents(
+            "curl",
+            None,
+            false,
+            EffectInputs {
+                intents: &intents,
+                positional: &[],
+                env_keys: &[],
+                raw_args: &[],
+                unresolved_network_targets: &[],
+            },
+        );
         let Effect::Network {
             targets,
             domains,

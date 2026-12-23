@@ -2636,6 +2636,11 @@ fn cargo_toml_escape(value: &str, start: usize) -> Option<(char, usize)> {
 /// whitespace per RFC 3986, recognizing one-slash and multi-slash separators
 /// across multi-URL arguments.
 fn url_value_has_userinfo(value: &str) -> bool {
+    if value.starts_with('-') {
+        if let Some((_key, operand)) = value.split_once('=') {
+            return super::effects::network_target_has_userinfo(operand);
+        }
+    }
     super::effects::network_target_has_userinfo(value)
 }
 
@@ -2646,6 +2651,15 @@ fn url_value_has_userinfo(value: &str) -> bool {
 /// arguments in one pass, so multi-URL arguments cannot leak a later
 /// credential after the first one is sanitized.
 fn sanitize_url_userinfo_arg(arg: &str) -> Option<String> {
+    if arg.starts_with('-') {
+        if let Some((key, operand)) = arg.split_once('=') {
+            if !super::effects::network_target_has_userinfo(operand) {
+                return None;
+            }
+            let sanitized = super::effects::sanitize_network_operand(operand);
+            return (sanitized != operand).then(|| format!("{key}={sanitized}"));
+        }
+    }
     if !url_value_has_userinfo(arg) {
         return None;
     }

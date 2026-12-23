@@ -183,10 +183,13 @@ impl LowerCtx {
                                 ":redirect",
                                 None,
                                 false,
-                                &intents,
-                                &[],
-                                &[],
-                                &[],
+                                EffectInputs {
+                                    intents: &intents,
+                                    positional: &[],
+                                    env_keys: &[],
+                                    raw_args: &[],
+                                    unresolved_network_targets: &[],
+                                },
                             );
                             self.intents.push(CommandIntent {
                                 program: ":redirect".to_string(),
@@ -443,10 +446,13 @@ impl LowerCtx {
             &program,
             delegated_program.as_deref(),
             wrapper_env_assignments,
-            &intents,
-            &positional_args,
-            &env_keys,
-            &unresolved_network_targets,
+            EffectInputs {
+                intents: &intents,
+                positional: &positional_args,
+                env_keys: &env_keys,
+                raw_args: &raw_args,
+                unresolved_network_targets: &unresolved_network_targets,
+            },
         );
 
         CommandIntent {

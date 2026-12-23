@@ -21,6 +21,7 @@ mod wrappers;
 use classify::*;
 use effects::{
     apply_redirect_intents, effects_from_intents, lower_redirect, redirect_intents_only,
+    EffectInputs,
 };
 use git::*;
 use options::*;

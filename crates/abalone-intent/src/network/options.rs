@@ -7,6 +7,15 @@ use std::collections::{HashMap, HashSet};
 use super::ports::{split_colon_fields, DOCKER_RUN_VALUE_FLAGS};
 
 const DOCKER_BASIC_VALUE_FLAGS: &[&str] = &["-p", "--publish", "-v", "--volume", "-e", "--env"];
+
+// BusyBox `httpd` option arity: `-i`, `-f` (foreground), and `-v` are
+// Boolean, while `-c`/`-h`/`-p`/`-u`/`-r`/`-e`/`-d`/`-m`/`-M`/`-K` take
+// values. `-C` (configuration directive), `-D` (macro definition), `-E`
+// (error log), and `-k` (signal) take values in the GNU/BSD Apache-family
+// spellings as well and do not conflict with the BusyBox foreground mode.
+const HTTPD_VALUE_FLAGS: &[&str] = &[
+    "-p", "-c", "-C", "-e", "-E", "-h", "-u", "-r", "-d", "-m", "-M", "-K", "-D", "-k",
+];
 const DOCKER_BUILD_VALUE_FLAGS: &[&str] = &[
     "-t",
     "--tag",
@@ -439,6 +448,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
         ],
         "ping" | "ping6" => &["-c", "-i", "-w", "-W", "-s", "-t", "-T", "-l", "-Q", "-p"],
         "dig" | "host" | "nslookup" => &["-p", "-P", "-t", "-c", "-b", "-q", "-x", "--query"],
+        "httpd" => HTTPD_VALUE_FLAGS,
         "scp" | "sftp" => &["-P", "-i", "-o", "-F", "-l", "-S", "-c", "-J", "-b"],
         "rsync" | "rclone" => &[
             "-e",
@@ -615,7 +625,9 @@ pub(crate) fn short_option_takes_arg(name: &str, ch: char) -> bool {
             ch,
             'p' | 'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H'
         ),
-        "httpd" => matches!(ch, 'p' | 'f' | 'C' | 'e'),
+        "httpd" => HTTPD_VALUE_FLAGS
+            .iter()
+            .any(|flag| flag.len() == 2 && flag.ends_with(ch)),
         "dnsd" => matches!(ch, 'p' | 'c' | 't' | 'i'),
         "http" | "https" | "xh" => matches!(ch, 'o' | 'a' | 'A' | 'p' | 'P' | 's'),
         "rsync" | "rclone" => matches!(ch, 'e' | 'f' | 'T' | 'B'),

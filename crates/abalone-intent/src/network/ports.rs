@@ -411,6 +411,11 @@ fn record_port_option_value(
     if let Some(port) = parse_port_value(value) {
         if transfer_tool {
             state.transfer_flag_port = TransferTransportPortState::Port(port);
+        } else if listener_port && port == 0 {
+            // An explicit port 0 asks the OS to choose an ephemeral bind
+            // port. Keep listener evidence unresolved instead of fabricating
+            // a default or treating port 0 as a definite bind.
+            state.unresolved_listener_port = true;
         } else {
             push_nonzero_port(&mut state.ports, &mut state.ports_seen, port);
         }
@@ -1526,7 +1531,11 @@ pub(super) fn socat_listen_scan(positional: &[String]) -> (Vec<u16>, bool) {
                 if let Some(rest) = lower.strip_prefix(prefix) {
                     let port_field = rest.rsplit(':').next().unwrap_or("");
                     if let Ok(port) = port_field.parse::<u16>() {
-                        push_unique_port(&mut ports, &mut ports_seen, port);
+                        if port == 0 {
+                            unresolved = true;
+                        } else {
+                            push_unique_port(&mut ports, &mut ports_seen, port);
+                        }
                     } else if is_dynamic_target_text(port_field) {
                         unresolved = true;
                     }
@@ -1997,7 +2006,11 @@ fn record_gunicorn_bind_value(
         match port_field {
             Some(field) if !field.is_empty() => {
                 if let Ok(port) = field.parse::<u16>() {
-                    push_nonzero_port(ports, ports_seen, port);
+                    if port == 0 {
+                        unresolved = true;
+                    } else {
+                        push_nonzero_port(ports, ports_seen, port);
+                    }
                 } else if is_dynamic_target_text(field) {
                     unresolved = true;
                 }
@@ -2270,7 +2283,11 @@ pub(super) fn extract_ports(
         if let Some(last) = candidates.last() {
             if let Ok(port) = last.parse::<u16>() {
                 if has_port_flag || candidates.len() >= 2 || listen {
-                    push_nonzero_port(&mut ports, &mut ports_seen, port);
+                    if port == 0 && listen {
+                        unresolved_listener_port = true;
+                    } else {
+                        push_nonzero_port(&mut ports, &mut ports_seen, port);
+                    }
                 }
             } else if listen && is_dynamic_target_text(last) {
                 unresolved_listener_port = true;
@@ -2312,7 +2329,11 @@ pub(super) fn extract_ports(
     if matches!(name, "python" | "python3") {
         if let Some(value) = python_http_server_port(raw_args) {
             if let Ok(port) = value.parse::<u16>() {
-                push_nonzero_port(&mut ports, &mut ports_seen, port);
+                if port == 0 {
+                    unresolved_listener_port = true;
+                } else {
+                    push_nonzero_port(&mut ports, &mut ports_seen, port);
+                }
             } else if is_dynamic_target_text(value) {
                 unresolved_listener_port = true;
             }
@@ -2322,7 +2343,11 @@ pub(super) fn extract_ports(
     if matches!(name, "tcpsvd" | "udpsvd") {
         if let Some(value) = tcpsvd_port_operand(raw_args) {
             if let Ok(port) = value.parse::<u16>() {
-                push_nonzero_port(&mut ports, &mut ports_seen, port);
+                if port == 0 {
+                    unresolved_listener_port = true;
+                } else {
+                    push_nonzero_port(&mut ports, &mut ports_seen, port);
+                }
             } else if is_dynamic_target_text(value) {
                 unresolved_listener_port = true;
             }
