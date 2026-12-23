@@ -1089,7 +1089,8 @@ pub(crate) fn analyze_network(
             );
         }
     }
-    let mut ports = extract_ports(flags, positional, effective_raw_args, name, listen);
+    let (mut ports, transfer_port_unresolved) =
+        extract_ports(flags, positional, effective_raw_args, name, listen);
     let mut bind_ports = Vec::new();
     let mut bind_ports_seen: HashSet<u16> = HashSet::new();
     let mut ssh_hosts = Vec::new();
@@ -1523,7 +1524,11 @@ pub(crate) fn analyze_network(
         }
     }
 
-    if bind_ports.is_empty() && collector.ports.is_empty() && !ssh_port_unresolved {
+    if bind_ports.is_empty()
+        && collector.ports.is_empty()
+        && !ssh_port_unresolved
+        && !transfer_port_unresolved
+    {
         let fallback = scheme_default_port(name, effective_raw_args)
             .or(default_port)
             .or_else(|| {
@@ -1558,6 +1563,13 @@ pub(crate) fn analyze_network(
         // Retain a policy-visible unresolved marker instead of fabricating the
         // default port.
         collector.add_target(SSH_UNRESOLVED_PORT_MARKER);
+    }
+
+    if transfer_port_unresolved {
+        // An explicit rsync, scp, or sftp transport port option had a dynamic
+        // value. Retain a policy-visible unresolved marker instead of
+        // fabricating a default transport port.
+        collector.add_target(TRANSFER_UNRESOLVED_PORT_MARKER);
     }
 
     if ssh_forward_unresolved {

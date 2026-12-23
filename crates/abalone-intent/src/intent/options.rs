@@ -9,6 +9,8 @@ pub(super) struct InstallParse {
     pub(super) operands: Vec<String>,
     pub(super) directory: bool,
     pub(super) target_directory: Option<String>,
+    pub(super) stripping: bool,
+    pub(super) strip_programs: Vec<String>,
 }
 
 fn looks_like_install_mode(value: &str) -> bool {
@@ -43,6 +45,8 @@ pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
     let mut operands = Vec::new();
     let mut directory = false;
     let mut target_directory = None;
+    let mut stripping = false;
+    let mut strip_programs = Vec::new();
     let mut end_options = false;
     let mut i = 0;
     while i < raw_args.len() {
@@ -73,6 +77,11 @@ pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
                 i += 1;
                 continue;
             }
+            if name == "strip" {
+                stripping = true;
+                i += 1;
+                continue;
+            }
             let takes_value = matches!(
                 name,
                 "group" | "mode" | "owner" | "suffix" | "target-directory" | "strip-program"
@@ -90,6 +99,12 @@ pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
                     if let Some(value) = value {
                         target_directory = Some(value);
                     }
+                } else if name == "strip-program" {
+                    if let Some(value) = value {
+                        if !value.is_empty() && !strip_programs.contains(&value) {
+                            strip_programs.push(value);
+                        }
+                    }
                 }
             }
             i += 1;
@@ -104,6 +119,9 @@ pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
             let ch_len = ch.len_utf8();
             offset += ch_len;
             flags.push(format!("-{ch}"));
+            if ch == 's' {
+                stripping = true;
+            }
             if ch == 'd' {
                 directory = true;
                 continue;
@@ -142,6 +160,8 @@ pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
         operands,
         directory,
         target_directory,
+        stripping,
+        strip_programs,
     }
 }
 

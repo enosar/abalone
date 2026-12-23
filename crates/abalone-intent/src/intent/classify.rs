@@ -448,6 +448,9 @@ pub(super) fn classify_intents(
             | "npm"
             | "pnpm"
             | "cargo"
+            | "pip"
+            | "pip3"
+            | "pipx"
             | "mapfile"
             | "readarray"
     ) {
@@ -503,6 +506,8 @@ pub(super) fn classify_intents(
         Some(strip_vault_sensitive_raw_args(raw_args))
     } else if name == "cargo" {
         Some(strip_cargo_sensitive_raw_args(raw_args))
+    } else if matches!(name, "pip" | "pip3" | "pipx") {
+        Some(pip_network_raw_args(raw_args))
     } else {
         None
     };
@@ -759,6 +764,18 @@ pub(super) fn classify_intents(
         _ => None,
     };
     let mut intents = apply_redirect_intents(intents, redirects);
+    if let Some(parsed) = options.install {
+        if parsed.stripping {
+            for program in parsed.strip_programs.iter().rev() {
+                let runner = format!("install --strip-program {program}");
+                if !intents.iter().any(
+                    |intent| matches!(intent, IntentKind::ArbitraryExec { runner: existing } if existing == &runner),
+                ) {
+                    intents.insert(0, IntentKind::ArbitraryExec { runner });
+                }
+            }
+        }
+    }
     if let Some(runner) = execution_runner {
         if matches!(
             name,
@@ -806,10 +823,11 @@ fn parse_git_config_args(args: &[String]) -> GitConfigParse {
     };
     let mut index = 0usize;
     let mut end_options = false;
+    let mut operands_started = false;
     let mut action_checked = false;
     while index < args.len() {
         let arg = &args[index];
-        if end_options {
+        if end_options || operands_started {
             parsed.operands.push(arg.clone());
             index += 1;
             continue;
@@ -916,6 +934,7 @@ fn parse_git_config_args(args: &[String]) -> GitConfigParse {
             }
         }
         parsed.operands.push(arg.clone());
+        operands_started = true;
         index += 1;
     }
     parsed
@@ -2399,17 +2418,35 @@ fn cargo_config_key_is_sensitive(key: &str) -> bool {
 
 fn cargo_config_value_has_credentials(value: &str) -> bool {
     // Scan URL userinfo (`scheme://user[:pass]@host`) anywhere in the value,
-    // including inside quoted TOML strings. The authority ends at the first
-    // path/query/fragment delimiter or quote/separator.
+    // including inside quoted TOML strings. RFC 3986 userinfo may contain
+    // sub-delimiters such as `,`, `;`, `:`, `=` and apostrophes, so only
+    // authority delimiters or the active outer quote terminate the scan.
+    let active_quote = value
+        .trim_start()
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '"' | '\''));
     let mut rest = value;
     while let Some(index) = rest.find("://") {
         let after = &rest[index + 3..];
         let end = after
             .find(|ch: char| {
-                matches!(
-                    ch,
-                    '/' | '?' | '#' | '"' | '\'' | ' ' | '\t' | ',' | ';' | '}' | ']'
-                )
+                Some(ch) == active_quote
+                    || matches!(
+                        ch,
+                        '/' | '?'
+                            | '#'
+                            | '"'
+                            | ' '
+                            | '\t'
+                            | '\r'
+                            | '\n'
+                            | '{'
+                            | '}'
+                            | ']'
+                            | '`'
+                            | '\\'
+                    )
             })
             .unwrap_or(after.len());
         let authority = &after[..end];
@@ -2725,15 +2762,19 @@ fn strip_npm_token_revoke_operands(args: Vec<String>) -> Vec<String> {
     let Some(&action_index) = operands.get(1) else {
         return args;
     };
-    if !matches!(args[action_index].as_str(), "revoke" | "delete" | "remove") {
+    if !matches!(
+        args[action_index].as_str(),
+        "revoke" | "rm" | "delete" | "remove"
+    ) {
         return args;
     }
-    let Some(&remove_index) = operands.get(2) else {
+    let remove_indices: HashSet<usize> = operands.iter().skip(2).copied().collect();
+    if remove_indices.is_empty() {
         return args;
-    };
+    }
     args.into_iter()
         .enumerate()
-        .filter_map(|(index, arg)| (index != remove_index).then_some(arg))
+        .filter_map(|(index, arg)| (!remove_indices.contains(&index)).then_some(arg))
         .collect()
 }
 
@@ -2948,9 +2989,131 @@ fn svn_destination_and_positional_operands(filtered: &[String]) -> Vec<String> {
     operands
 }
 
+fn pip_direct_reference_url(arg: &str) -> Option<String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if crate::network::split_url_scheme(trimmed).is_some() {
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let candidate = &trimmed[..end];
+        if crate::network::split_url_scheme(candidate).is_some() {
+            return Some(candidate.to_string());
+        }
+    }
+    let bytes = trimmed.as_bytes();
+    let mut index = 0usize;
+    let first = *bytes.first()?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    index += 1;
+    while index < bytes.len()
+        && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'.' | b'_' | b'-'))
+    {
+        index += 1;
+    }
+    if !trimmed[..index]
+        .bytes()
+        .last()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if bytes.get(index) == Some(&b'[') {
+        index += 1;
+        let mut closed = false;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b']' {
+                index += 1;
+                closed = true;
+                break;
+            }
+            if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'_' | b'-' | b',' | b' ' | b'\t')
+            {
+                index += 1;
+            } else {
+                return None;
+            }
+        }
+        if !closed {
+            return None;
+        }
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+    }
+    if bytes.get(index) != Some(&b'@') {
+        return None;
+    }
+    index += 1;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let rest = &trimmed[index..];
+    if rest.is_empty() {
+        return None;
+    }
+    let url_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let url = &rest[..url_end];
+    crate::network::split_url_scheme(url)?;
+    let trailing = rest[url_end..].trim_start();
+    if !trailing.is_empty() && !trailing.starts_with(';') {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+fn pip_url_is_file(url: &str) -> bool {
+    crate::network::split_url_scheme(url)
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+}
+
+fn pip_sanitized_url(url: &str) -> String {
+    super::effects::sanitize_network_target(url)
+}
+
+fn pip_network_raw_args(raw_args: &[String]) -> Vec<String> {
+    raw_args
+        .iter()
+        .map(|arg| {
+            if let Some(url) = pip_direct_reference_url(arg) {
+                return pip_sanitized_url(&url);
+            }
+            if arg.starts_with('-') {
+                if let Some((_, value)) = arg.split_once('=') {
+                    if let Some(url) = pip_direct_reference_url(value) {
+                        return pip_sanitized_url(&url);
+                    }
+                }
+            }
+            arg.clone()
+        })
+        .collect()
+}
+
+pub(super) fn pip_file_operands(positional: &[String]) -> Vec<String> {
+    positional
+        .iter()
+        .filter_map(|arg| match pip_direct_reference_url(arg) {
+            Some(url) if pip_url_is_file(&url) => Some(pip_sanitized_url(&url)),
+            Some(_) => None,
+            None => Some(arg.clone()),
+        })
+        .collect()
+}
+
 fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[String]) -> Vec<String> {
     if name == "mapfile" || name == "readarray" {
         return mapfile_operands(raw_args);
+    }
+    if matches!(name, "pip" | "pip3" | "pipx") {
+        return pip_file_operands(positional);
     }
     if name == "openssl" {
         return strip_openssl_sensitive_operands(raw_args);

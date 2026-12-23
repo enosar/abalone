@@ -155,6 +155,16 @@ fn is_dynamic_target_text(value: &str) -> bool {
         || value.contains(">(")
 }
 
+/// Byte offset of the last dynamic marker occurrence in `value`, if any.
+/// Callers that test many suffixes of one string can compute this once to
+/// avoid rescanning each suffix.
+fn last_dynamic_marker_offset(value: &str) -> Option<usize> {
+    ["$", "`", "{{", "}}", "<(", ">("]
+        .into_iter()
+        .filter_map(|marker| value.rfind(marker))
+        .max()
+}
+
 /// Interpret a Docker Boolean option value. Dynamic shell expansions return
 /// `None` so callers can fail closed instead of treating them as false.
 fn docker_boolean_value(value: &str) -> Option<bool> {
@@ -562,25 +572,26 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
             continue;
         }
         if arg.starts_with('-') && arg.len() > 1 {
-            let mut chars = arg[1..].chars();
+            let cluster = &arg[1..];
+            let last_dynamic = last_dynamic_marker_offset(cluster);
             let mut consumes_next = false;
-            while let Some(ch) = chars.next() {
+            for (pos, ch) in cluster.char_indices() {
+                let rest_start = pos + ch.len_utf8();
+                let rest = &cluster[rest_start..];
                 match ch {
                     'p' => {
                         saw_publish = true;
-                        let rest: String = chars.collect();
                         if rest.is_empty() {
                             if let Some(value) = raw_args.get(i + 1) {
                                 specs.push(value.clone());
                             }
                             consumes_next = true;
                         } else {
-                            specs.push(rest.strip_prefix('=').unwrap_or(&rest).to_string());
+                            specs.push(rest.strip_prefix('=').unwrap_or(rest).to_string());
                         }
                         break;
                     }
                     'P' => {
-                        let rest: String = chars.clone().collect();
                         if rest.is_empty() {
                             publish_all = true;
                             break;
@@ -595,7 +606,7 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
                             }
                             break;
                         }
-                        if is_dynamic_target_text(&rest) {
+                        if last_dynamic.is_some_and(|offset| offset >= rest_start) {
                             publication.unresolved = true;
                             publish_all_unresolved = true;
                             break;
@@ -604,7 +615,6 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
                         publish_all = true;
                     }
                     'e' | 'u' | 'v' | 'w' | 'h' | 'l' | 'm' | 'a' | 'c' | 'H' => {
-                        let rest: String = chars.collect();
                         if rest.is_empty() {
                             consumes_next = true;
                         }
@@ -897,6 +907,12 @@ pub(super) const SSH_UNRESOLVED_PORT_MARKER: &str = "unknown.invalid/unresolved-
 /// preserving statically known bind ports, forwarding destinations, host
 /// evidence, and listener status.
 pub(super) const SSH_UNRESOLVED_FORWARD_MARKER: &str = "unknown.invalid/unresolved-ssh-forward";
+
+/// Unresolved transport marker recorded when an explicit rsync, scp, or sftp
+/// transport port option has a dynamic value that cannot be determined
+/// statically. The existing unresolved-target path turns it into
+/// policy-visible `Effect::Unknown` while avoiding a fabricated default port.
+pub(super) const TRANSFER_UNRESOLVED_PORT_MARKER: &str = "unknown.invalid/unresolved-transfer-port";
 
 pub(super) fn ssh_transport_port_state(raw_args: &[String]) -> SshTransportPortState {
     let raw_args = ssh_pre_command_args(raw_args);
@@ -1546,12 +1562,18 @@ fn apply_ssh_forward(option: char, spec: &str, collector: &mut SshForwardCollect
             .last()
             .is_some_and(|field| is_unix_socket_path(field))
     {
+        for field in &fields[..fields.len() - 2] {
+            ssh_forward_host_field(field, collector);
+        }
         if let Some(field) = fields.get(fields.len() - 2) {
             if let Some(port) = ssh_forward_port(field, collector) {
                 collector.push_bind(port);
             }
         }
     } else if fields.len() >= 3 {
+        for field in &fields[..fields.len() - 3] {
+            ssh_forward_host_field(field, collector);
+        }
         if let Some(port) = ssh_forward_port(fields[fields.len() - 3], collector) {
             collector.push_bind(port);
         }
@@ -1586,7 +1608,7 @@ pub(super) fn extract_ports(
     raw_args: &[String],
     name: &str,
     listen: bool,
-) -> Vec<u16> {
+) -> (Vec<u16>, bool) {
     let raw_args = if name == "ssh" {
         ssh_pre_command_args(raw_args)
     } else {
@@ -1612,6 +1634,8 @@ pub(super) fn extract_ports(
         }
     };
     let mut has_port_flag = false;
+    let track_transfer_port = matches!(name, "rsync" | "scp" | "sftp");
+    let mut transport_port_unresolved = false;
 
     let mut raw_index = 0;
     while raw_index < raw_args.len() {
@@ -1631,6 +1655,8 @@ pub(super) fn extract_ports(
                 has_port_flag = true;
                 if let Some(port) = parse_port_value(value) {
                     push_port(port);
+                } else if track_transfer_port && is_dynamic_target_text(value) {
+                    transport_port_unresolved = true;
                 }
                 raw_index += 1;
                 continue;
@@ -1641,6 +1667,8 @@ pub(super) fn extract_ports(
             if let Some(value) = raw_args.get(raw_index + 1) {
                 if let Some(port) = parse_port_value(value) {
                     push_port(port);
+                } else if track_transfer_port && is_dynamic_target_text(value) {
+                    transport_port_unresolved = true;
                 }
             }
             raw_index += 2;
@@ -1668,6 +1696,8 @@ pub(super) fn extract_ports(
                         if let Some(value) = raw_args.get(raw_index + 1) {
                             if let Some(port) = parse_port_value(value) {
                                 push_port(port);
+                            } else if track_transfer_port && is_dynamic_target_text(value) {
+                                transport_port_unresolved = true;
                             }
                         }
                     }
@@ -1707,6 +1737,8 @@ pub(super) fn extract_ports(
             if let Some(value) = port_value {
                 if let Some(port) = parse_port_value(&value) {
                     push_port(port);
+                } else if track_transfer_port && is_dynamic_target_text(&value) {
+                    transport_port_unresolved = true;
                 }
             }
             raw_index += if consumes_next { 2 } else { 1 };
@@ -1813,7 +1845,7 @@ pub(super) fn extract_ports(
         }
     }
 
-    ports
+    (ports, transport_port_unresolved)
 }
 
 pub(super) fn detect_listen(

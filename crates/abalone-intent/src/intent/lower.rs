@@ -398,6 +398,9 @@ impl LowerCtx {
                 } else {
                     None
                 };
+                if matches!(class_name, "pip" | "pip3" | "pipx") {
+                    positional_args = pip_file_operands(&positional_args);
+                }
                 classify_intents(
                     class_name,
                     &flags,

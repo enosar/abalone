@@ -495,7 +495,10 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 let scheme = &raw[index..colon];
                 let mut authority_end = rest_start;
                 while authority_end < bytes.len()
-                    && !matches!(bytes[authority_end], b'/' | b'?' | b'#')
+                    && !matches!(
+                        bytes[authority_end],
+                        b'/' | b'?' | b'#' | b' ' | b'\t' | b'\n' | b'\r'
+                    )
                 {
                     authority_end += 1;
                 }
@@ -520,7 +523,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 continue;
             }
         }
-        at_boundary = byte == b'/';
+        at_boundary = matches!(byte, b'/' | b' ' | b'\t' | b'\n' | b'\r');
         index += 1;
     }
     if let Some(mut buffer) = output {
