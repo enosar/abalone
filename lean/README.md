@@ -17,7 +17,11 @@ Rust.  Each definition maps to the retained source paths documented below.
 - `AbaloneProofs/SshRemote.lean`: SSH inline remote-command policy evidence,
   host/path blocking, host-attribution separation, and fail-closed lowering
   model.
-- `AbaloneProofs.lean`: library root importing all three modules.
+- `AbaloneProofs/DecisionReasons.lean`: structured decision-reason contract
+  (issue #10): generated reason codes/categories, structured facts, matched
+  policy IDs, author Cedar annotations, deterministic collection, and
+  per-command/overall aggregation.
+- `AbaloneProofs.lean`: library root importing all four modules.
 
 ## Model (`AbaloneProofs/Invariants.lean`)
 
@@ -333,6 +337,85 @@ separate from remote-command network domains.
   - `ssh_consistency_witness`: combined accept/reject/boundary/fail-closed
     witness.
 
+## Model (`AbaloneProofs/DecisionReasons.lean`, issue #10)
+
+- `ReasonCode`: generated reason codes `executeForbid`,
+  `executeNoMatchingPermit`, `executeEvaluationDiagnostic`,
+  `riskThresholdExceeded`, `syntaxForbid`, `syntaxNoMatchingPermit`, and
+  `syntaxEvaluationDiagnostic`, with deterministic Rust-style `.code` strings,
+  five `ReasonCategory` classifications, and a canonical `.rank` ordering.
+  The current Rust `cedar_deny` rule covers both explicit forbid and missing
+  permit; the structured model separates the missing-permit code/category while
+  preserving the Rust rule mapping.
+- `DecisionFacts`: structured facts for a failing check: optional `program` and
+  `delegatedProgram`, standardized `intents`, command `tags`, string `effects`,
+  `targets`, optional future canonical-edge facts (`canonicalEdges`) and
+  provenance facts (`provenance`), supporting `unknownEvidence`, optional risk
+  score/threshold facts, and an optional evaluation diagnostic.  `forCommand`
+  derives command facts from `CommandIntent`.
+- `AuthorAnnotations`: Cedar author explanation annotations (`@reason`,
+  `@explanation`, `@advice`) with ordered `.texts`; `AuthorAnnotations` are
+  stored separately from generated fields and deterministically determined
+  policy IDs.
+- `PolicyRule`, `CedarDecision`, and `cedarDecision`: abstract Cedar rules with
+  deterministic `policyId`, effect, match predicate, and author annotations.
+  Deny overrides allow, and evaluation diagnostics fail closed even alongside a
+  matching permit.
+- `DecisionReason`: generated `code`, structured `facts`, a `summary` derived
+  only from code and facts, deterministically determined `matchedPolicyIds`, and
+  separate `annotations`.  `attachAnnotations` preserves the annotation-free
+  `core` (code, facts, summary, matched policy IDs).
+- `DecisionResult`, `DecisionOutcome` (`Except AnalysisError DecisionResult`),
+  and `mkDecisionResult`: shared result shape where `allowed` is true exactly
+  when normalized reasons are empty; parser/API/schema errors remain
+  `AnalysisError` values outside the reason model.
+- `normalizeReasons`: stable insertion sort by generated-code rank followed by
+  order-preserving deduplication; `evaluateCommand`, `evaluateSyntax`,
+  `evaluateRisk`, and `evaluateScript` produce per-command and overall results.
+  `evaluateScript` aggregates syntax reasons, per-command reasons in script
+  order, and risk reasons, then deterministically sorts and deduplicates.
+
+### Theorems (`AbaloneProofs/DecisionReasons.lean`)
+
+- `decision_result_denial_has_reason` and
+  `decision_result_allowed_has_no_reasons`: every denial decision satisfying the
+  result invariant has at least one reason, and allowed decisions have none;
+  `mkDecisionResult_invariant` establishes the invariant for constructed
+  results and `evaluateScript_overall_invariant`/`evaluateCommand_invariant`/
+  `evaluateSyntax_invariant`/`evaluateRisk_invariant` establish it per surface.
+- `execute_reason_corresponds`, `syntax_reason_corresponds`, and
+  `risk_reason_corresponds`: every generated reason code corresponds to the
+  actual failing check (Cedar forbid, missing permit, evaluation diagnostic,
+  risk threshold, or syntax policy denial).
+- `executeReasons_eq_nil_iff_permit`, `syntaxReasons_eq_nil_iff_allowed`,
+  `riskReasons_eq_nil_iff_allowed`, and `evaluateScript_overall_allowed_iff`:
+  reason absence matches the check outcome and overall permission equals
+  syntax, every per-command, and risk permission.
+- `annotations_preserve_generated_reason_core`,
+  `attachAnnotations_preserves_code`/`facts`/`summary`/`matchedPolicyIds`, and
+  `matched_policy_ids_annotation_independent`: author annotations never erase or
+  replace generated codes, facts, summaries, or policy IDs; matched policy IDs
+  are determined from rule IDs/matching independently of annotations.
+- `unknown_evidence_permit_has_no_reason` and
+  `policy_forbid_unknown_has_forbid_reason`: unknown evidence is a supporting
+  fact; it produces no reason under a permit and is denied only by a separately
+  matched policy forbid, producing a Cedar forbid reason with matched policy ID.
+- `normalizeReasons_nodup`, `normalizeReasons_ordered`,
+  `normalizeReasons_mem`, and `normalizeReasons_eq_nil_iff`: deterministic
+  ordering, deduplication, and membership preservation for collected reasons.
+- `decisionOutcome_error_is_error`, `error_outcome_has_no_reasons`, and
+  `decisionOutcome_none_is_wellFormed_decision`: parser/API errors stay outside
+  the structured reason model.
+- Executable `decide` witnesses: `forbid_with_annotations_witness`,
+  `forbid_without_annotations_witness`, `no_matching_permit_witness`,
+  `cedar_evaluation_diagnostic_witness`, `risk_threshold_witness`,
+  `syntax_policy_violation_witness`, `unknown_evidence_witness`,
+  `multiple_reasons_deterministic_order_witness`,
+  `duplicate_reason_dedup_witness`, `per_command_vs_overall_witness`,
+  `allowed_script_witness`, `parser_api_error_outside_reasons_witness`, and
+  `decision_reasons_consistency_witness`.  `all_reason_codes_complete` lists the
+  full canonical code set.
+
 ## Assumptions and limitations
 
 - Cedar policies are abstracted to static command/intent/tag/pipe allow-deny
@@ -365,6 +448,25 @@ separate from remote-command network domains.
   `mergedDomains` is assumed to be the union of transport and remote-command
   network domains.  Mapping to Rust lowering is by definition mapping, not
   mechanically extracted or verified end-to-end.
+- The decision-reason model abstracts Cedar rules as deterministic
+  match predicates over `DecisionFacts`; it does not formalize Cedar expression
+  evaluation, schema/entity loading, policy compilation, or the Rust adapters
+  that will populate structured facts, canonical edges, or provenance.  The
+  existing `Invariants.lean` static `Policy`/`commandAllowed`/`checkScript`
+  model remains the source of command allow rules; `DecisionReasons.lean`
+  models the reason-generation contract and its matching/annotation boundary.
+  Structured facts are extensible (`canonicalEdges`, `provenance` are optional
+  and default absent), and summaries are derived from code plus facts rather
+  than author text.  Credential redaction of fact/summary rendering is a Rust
+  adapter requirement not enforced by this abstract model.
+- Mapping paths for decision reasons are the retained Rust surfaces:
+  `src/lib.rs` (`CheckResult`, `CommandEvaluation`, `ScriptEvaluation`,
+  `evaluate_with_hints`, risk-threshold `ValidationViolation`),
+  `crates/abalone-policy/src/error.rs` (`ValidationViolation`), and
+  `crates/abalone-policy/src/cedar_engine.rs` (`cedar_deny`,
+  `cedar_evaluation`, `cedar_syntax_deny`, `cedar_syntax_evaluation`,
+  policy feedback and annotations).  These correspondences are specification
+  mappings, not mechanically established implementation equivalence.
 - Mapping paths in the retained source are:
   `src/lib.rs`,
   `crates/abalone-intent/src/intent/` (standardized intents, verbs, network
@@ -404,4 +506,12 @@ The SSH remote-command model is checked with:
 
 ```sh
 forge-check lean -- lean/AbaloneProofs/SshRemote.lean
+```
+
+All affected proof modules can be checked together with:
+
+```sh
+forge-check lean -- lean/AbaloneProofs/Invariants.lean \
+  lean/AbaloneProofs/ShellSyntax.lean lean/AbaloneProofs/SshRemote.lean \
+  lean/AbaloneProofs/DecisionReasons.lean
 ```
