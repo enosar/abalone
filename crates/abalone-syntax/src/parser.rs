@@ -75,7 +75,10 @@ fn rebase_trap_handler_error(
     if let Some(span) = err.span {
         let start = source_map.map_offset(span.start).min(input.len());
         let end = if span.end > span.start {
-            source_map.map_offset(span.end).min(input.len()).max(start)
+            source_map
+                .map_end_offset(span.end)
+                .min(input.len())
+                .max(start)
         } else {
             start
         };
@@ -225,6 +228,36 @@ impl WordSourceMap {
             .last()
             .map_or(self.raw_end, |segment| segment.raw_end)
     }
+
+    // Map an exclusive decoded end offset onto the raw source. Unlike a start
+    // offset, an end at a decoded segment boundary must use the preceding
+    // decoded character's raw end so removed quote boundaries, ANSI-C escapes,
+    // and line continuations are not pulled into the span.
+    fn map_end_offset(&self, offset: usize) -> usize {
+        if !self.enabled {
+            return offset;
+        }
+        if self.segments.is_empty() {
+            return self.raw_start;
+        }
+        for segment in &self.segments {
+            if offset <= segment.decoded_end {
+                if offset <= segment.decoded_start {
+                    return segment.raw_start;
+                }
+                let relative = offset - segment.decoded_start;
+                if segment.raw_end.saturating_sub(segment.raw_start)
+                    == segment.decoded_end.saturating_sub(segment.decoded_start)
+                {
+                    return segment.raw_start + relative;
+                }
+                return segment.raw_end;
+            }
+        }
+        self.segments
+            .last()
+            .map_or(self.raw_end, |segment| segment.raw_end)
+    }
 }
 
 /// Parse a shell script or command string for `dialect` into Layer 1 syntax IR ([`IrProgram`]).
@@ -281,7 +314,26 @@ pub fn parse_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, Par
             crate::ir::SourceSpan::from_offsets(input, 0, input.len()),
         ));
     }
+    enforce_syntax_tree_depth(&prog)?;
     Ok(prog)
+}
+
+// Reject syntax trees whose canonical JSON exceeds the decoding container
+// limit. Each parse level is scope-budgeted independently, so nested
+// substitution/trap programs can compose into a tree deeper than either half
+// alone; this endpoint check keeps every accepted IR round-trippable.
+fn enforce_syntax_tree_depth(program: &IrProgram) -> Result<(), ParseError> {
+    let depth = crate::ir::canonical_json_program_depth(program);
+    let limit = crate::ir::MAX_CANONICAL_JSON_DEPTH;
+    if depth > limit {
+        return Err(ParseError::new(
+            format!(
+                "maximum parser nesting depth exceeded: syntax tree depth {depth} exceeds canonical IR limit {limit}"
+            ),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 struct Parser<'a> {
@@ -557,12 +609,33 @@ impl<'a> Parser<'a> {
             body
         } else {
             let _scope = enter_parse_scope()?;
-            let stmt = self.parse_statement()?;
+            let stmt = self.parse_single_stage_statement()?;
             IrProgram {
                 statements: vec![stmt],
             }
         };
         Ok(IrStatement::Repeat(IrRepeat { count, body }))
+    }
+
+    // Parse one pipeline stage (with optional leading `!` negation) as a
+    // statement without consuming enclosing pipeline/list connectors. Used for
+    // alternate Zsh `repeat count body` bodies so a trailing `| cat` stays in
+    // the enclosing pipeline (notably for a single-stage coprocess body).
+    fn parse_single_stage_statement(&mut self) -> Result<IrStatement, ParseError> {
+        let negated = if matches!(self.peek(), Some(Token::Bang)) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let element = self.parse_pipeline_element()?;
+        Ok(IrStatement::List(IrList {
+            first: IrPipeline {
+                negated,
+                elements: vec![element],
+            },
+            rest: Vec::new(),
+        }))
     }
 
     // Parse a `while` or `until` loop (`cond; do body; done`).
@@ -721,22 +794,26 @@ impl<'a> Parser<'a> {
     }
 
     // Consume leading redirections (and prefix environment assignments) of a
-    // recognized `trap` invocation, returning the redirections attached to the
-    // trap builtin in source order.
-    fn parse_trap_prefix(&mut self) -> Result<Vec<IrRedirect>, ParseError> {
+    // recognized `trap` invocation, returning both in source order.
+    fn parse_trap_prefix(&mut self) -> Result<(Vec<EnvAssignment>, Vec<IrRedirect>), ParseError> {
+        let mut env_assignments = Vec::new();
         let mut redirects = Vec::new();
         loop {
             match self.peek().cloned() {
                 Some(Token::Redirect { fd, kind }) => {
                     redirects.push(self.parse_redirect_token(fd, kind)?);
                 }
-                Some(Token::Word { word, .. }) if try_split_env_assignment(&word).is_some() => {
+                Some(Token::Word { word, .. }) => {
+                    let Some((key, value)) = try_split_env_assignment(&word) else {
+                        break;
+                    };
+                    env_assignments.push(EnvAssignment { key, value });
                     self.pos += 1;
                 }
                 _ => break,
             }
         }
-        Ok(redirects)
+        Ok((env_assignments, redirects))
     }
 
     // Parse one redirect operator token and its target operand.
@@ -771,6 +848,7 @@ impl<'a> Parser<'a> {
     // Parse a `trap [action] [signals...] [redirects...]` signal-handler builtin.
     fn parse_trap(
         &mut self,
+        leading_env_assignments: Vec<EnvAssignment>,
         leading_redirects: Vec<IrRedirect>,
     ) -> Result<IrStatement, ParseError> {
         use crate::ir::{IrTrap, TrapAction};
@@ -784,6 +862,7 @@ impl<'a> Parser<'a> {
                 action: TrapAction::List,
                 signals: Vec::new(),
                 redirects,
+                env_assignments: leading_env_assignments,
             }));
         }
 
@@ -795,6 +874,7 @@ impl<'a> Parser<'a> {
                 action: TrapAction::List,
                 signals,
                 redirects,
+                env_assignments: leading_env_assignments,
             }));
         }
 
@@ -804,6 +884,7 @@ impl<'a> Parser<'a> {
                 action: TrapAction::List,
                 signals: Vec::new(),
                 redirects,
+                env_assignments: leading_env_assignments,
             }));
         };
         let action_word = &action.word;
@@ -820,6 +901,7 @@ impl<'a> Parser<'a> {
                 action: TrapAction::Reset,
                 signals,
                 redirects,
+                env_assignments: leading_env_assignments,
             }));
         }
 
@@ -846,6 +928,7 @@ impl<'a> Parser<'a> {
             action,
             signals,
             redirects,
+            env_assignments: leading_env_assignments,
         }))
     }
 
@@ -949,7 +1032,7 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1; // consume `coproc`
         let name = if let Some(cand) = self.peek_keyword() {
-            let is_compound_start = is_coproc_compound_start(&cand);
+            let is_compound_start = is_coproc_compound_start(&cand, self.dialect);
             if !is_compound_start && is_valid_env_key(&cand) {
                 // `coproc NAME { ... }` or `coproc NAME ( ... )`: only bare
                 // compound keywords or `(` start a named coprocess body.
@@ -958,7 +1041,7 @@ impl<'a> Parser<'a> {
                     Some(Token::LParen | Token::ArithCmd(_) | Token::ExtendedTest(_))
                 ) || self
                     .keyword_at(self.pos + 1)
-                    .is_some_and(is_coproc_compound_start);
+                    .is_some_and(|kw| is_coproc_compound_start(kw, self.dialect));
                 if next_is_compound {
                     self.pos += 1;
                     Some(cand)
@@ -1131,8 +1214,8 @@ impl<'a> Parser<'a> {
             return Ok(IrPipelineElement::Compound { stmt, redirects });
         }
         if self.trap_builtin_word_index().is_some() {
-            let leading_redirects = self.parse_trap_prefix()?;
-            let stmt = Box::new(self.parse_trap(leading_redirects)?);
+            let (leading_env_assignments, leading_redirects) = self.parse_trap_prefix()?;
+            let stmt = Box::new(self.parse_trap(leading_env_assignments, leading_redirects)?);
             let redirects = self.parse_trailing_redirects()?;
             return Ok(IrPipelineElement::Compound { stmt, redirects });
         }
@@ -1206,7 +1289,7 @@ impl<'a> Parser<'a> {
                     Ok(IrPipelineElement::Compound { stmt, redirects })
                 }
                 "trap" => {
-                    let stmt = Box::new(self.parse_trap(Vec::new())?);
+                    let stmt = Box::new(self.parse_trap(Vec::new(), Vec::new())?);
                     let redirects = self.parse_trailing_redirects()?;
                     Ok(IrPipelineElement::Compound { stmt, redirects })
                 }
@@ -1409,25 +1492,31 @@ impl<'a> Parser<'a> {
     }
 }
 
-// Return true when `keyword` starts a compound command that can follow a
-// coprocess name (`coproc NAME { ... }`, `coproc NAME ( ... )`, and the
+// Return true when `keyword` starts an actual compound command that can follow
+// a coprocess name (`coproc NAME { ... }`, `coproc NAME ( ... )`, and the
 // compound/loop keyword bodies parsed as pipeline elements). Keep this in sync
 // with the tokenizer lookahead so body headers (`repeat`, `for`, `select`,
 // etc.) establish pipeline-leading tokenization.
-fn is_coproc_compound_start(keyword: &str) -> bool {
-    matches!(
-        keyword,
-        "{" | "if"
-            | "for"
-            | "select"
-            | "while"
-            | "until"
-            | "case"
-            | "function"
-            | "repeat"
-            | "trap"
-            | "coproc"
-    )
+fn is_coproc_compound_start(keyword: &str, dialect: ShellDialect) -> bool {
+    match keyword {
+        "{" | "if" | "for" | "while" | "until" | "case" => true,
+        "function" => dialect.supports_function_keyword(),
+        "select" => dialect.supports_select(),
+        "repeat" => dialect.supports_repeat(),
+        "coproc" => dialect.supports_bash_extensions(),
+        _ => false,
+    }
+}
+
+// Return true when a bare word starts a loop header whose following
+// variable/count word must leave the loop body at pipeline-leading position.
+fn is_loop_header_keyword(keyword: &str, dialect: ShellDialect) -> bool {
+    match keyword {
+        "for" => true,
+        "select" => dialect.supports_select(),
+        "repeat" => dialect.supports_repeat(),
+        _ => false,
+    }
 }
 
 // Split a C-style arithmetic `for (( init; cond; step ))` header into exactly
@@ -1756,13 +1845,13 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     i += 1;
                 } else {
                     let (word, next_i, bare) = read_word(input, i, dialect, false)?;
-                    push_word_token(&mut tokens, &mut state, word, bare, start, next_i);
+                    push_word_token(&mut tokens, &mut state, word, bare, start, next_i, dialect);
                     i = next_i;
                 }
             }
             b'<' | b'>' if starts_process_sub => {
                 let (word, next_i, bare) = read_word(input, i, dialect, false)?;
-                push_word_token(&mut tokens, &mut state, word, bare, start, next_i);
+                push_word_token(&mut tokens, &mut state, word, bare, start, next_i, dialect);
                 i = next_i;
             }
             b'<' | b'>' => {
@@ -1816,13 +1905,13 @@ fn tokenize(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError
                     state.pipeline_leading = false;
                 } else {
                     let (word, next_i, bare) = read_word(input, i, dialect, false)?;
-                    push_word_token(&mut tokens, &mut state, word, bare, start, next_i);
+                    push_word_token(&mut tokens, &mut state, word, bare, start, next_i, dialect);
                     i = next_i;
                 }
             }
             _ => {
                 let (word, next_i, bare) = read_word(input, i, dialect, false)?;
-                push_word_token(&mut tokens, &mut state, word, bare, start, next_i);
+                push_word_token(&mut tokens, &mut state, word, bare, start, next_i, dialect);
                 i = next_i;
             }
         }
@@ -1871,6 +1960,7 @@ fn consume_dup_dash_target(
         true,
         dash,
         dash + 1,
+        dialect,
     );
     Ok(dash + 1)
 }
@@ -1883,6 +1973,7 @@ fn push_word_token(
     bare: bool,
     start: usize,
     end: usize,
+    dialect: ShellDialect,
 ) {
     if state.expect_function_name {
         // The word after `function` is the function name; the compound body
@@ -1903,15 +1994,8 @@ fn push_word_token(
         // command/compound body. Compound bodies start at pipeline-leading
         // position so `!`/header keywords tokenize like ordinary pipelines.
         state.expect_coproc_header = false;
-        if literal.is_some_and(is_coproc_compound_start) {
-            let starts_loop_header = matches!(literal, Some("for" | "select" | "repeat"));
-            state.pipeline_leading = word_preserves_pipeline_leading(&word, bare, true);
-            if starts_loop_header {
-                state.expect_header_word = true;
-            }
-            if literal == Some("function") {
-                state.expect_function_name = true;
-            }
+        if literal.is_some_and(|kw| is_coproc_compound_start(kw, dialect)) {
+            mark_coproc_compound_body(state, &word, bare, literal, dialect);
         } else if bare && literal.is_some_and(is_valid_env_key) {
             state.coproc_name_pending = true;
             state.pipeline_leading = true;
@@ -1930,15 +2014,8 @@ fn push_word_token(
         // The previous identifier is a coprocess NAME only when this next word
         // is a bare compound-command starter; otherwise it was a command word.
         state.coproc_name_pending = false;
-        if literal.is_some_and(is_coproc_compound_start) {
-            let starts_loop_header = matches!(literal, Some("for" | "select" | "repeat"));
-            state.pipeline_leading = word_preserves_pipeline_leading(&word, bare, true);
-            if starts_loop_header {
-                state.expect_header_word = true;
-            }
-            if literal == Some("function") {
-                state.expect_function_name = true;
-            }
+        if literal.is_some_and(|kw| is_coproc_compound_start(kw, dialect)) {
+            mark_coproc_compound_body(state, &word, bare, literal, dialect);
         } else {
             state.pipeline_leading = false;
         }
@@ -1951,7 +2028,8 @@ fn push_word_token(
         return;
     }
     let was_leading = state.pipeline_leading;
-    let starts_loop_header = was_leading && matches!(literal, Some("for" | "select" | "repeat"));
+    let starts_loop_header =
+        was_leading && literal.is_some_and(|kw| is_loop_header_keyword(kw, dialect));
     if state.expect_header_word {
         // The variable/count word follows a loop keyword; whatever comes next
         // (`do`, `{`, or a body pipeline) begins at pipeline-leading position.
@@ -1976,6 +2054,30 @@ fn push_word_token(
         start,
         end,
     });
+}
+
+// Mark the state after a compound-command starter at a coprocess body
+// position. Nested `coproc` headers re-enter coprocess header tracking so a
+// following `!`/compound header tokenizes like its own pipeline start.
+fn mark_coproc_compound_body(
+    state: &mut TokenizeState,
+    word: &IrWord,
+    bare: bool,
+    literal: Option<&str>,
+    dialect: ShellDialect,
+) {
+    if literal == Some("coproc") {
+        state.expect_coproc_header = true;
+        state.pipeline_leading = true;
+        return;
+    }
+    state.pipeline_leading = word_preserves_pipeline_leading(word, bare, true);
+    if literal.is_some_and(|kw| is_loop_header_keyword(kw, dialect)) {
+        state.expect_header_word = true;
+    }
+    if literal == Some("function") {
+        state.expect_function_name = true;
+    }
 }
 
 // Return the literal text when a bare word consists of a single literal part.
@@ -4098,6 +4200,7 @@ fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
             None,
         ));
     }
+    enforce_syntax_tree_depth(&prog)?;
     Ok(prog)
 }
 
@@ -7399,6 +7502,81 @@ mod tests {
             inner_command.args[0].parts,
             vec![IrWordPart::SingleQuoted(")".to_string())]
         );
+    }
+
+    #[test]
+    fn syntax_tree_json_depth_matches_canonical_json_containers() {
+        fn json_depth(json: &str) -> usize {
+            let mut depth = 0usize;
+            let mut max_depth = 0usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            for &byte in json.as_bytes() {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match byte {
+                    b'"' => in_string = true,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        max_depth = max_depth.max(depth);
+                    }
+                    b'}' | b']' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            max_depth
+        }
+
+        let cases = [
+            ("echo hi", ShellDialect::Bash),
+            (
+                "coproc worker { ! touch marker; } | cat",
+                ShellDialect::Bash,
+            ),
+            (
+                "X=$(printf '%s' \"a b\") trap 'echo ok' EXIT 2>/dev/null >out",
+                ShellDialect::Sh,
+            ),
+            (
+                "for ((i=0; i<3; i++)); do if true; then echo $(cat <(echo x)); fi; done",
+                ShellDialect::Bash,
+            ),
+            (
+                "repeat 2 { case $X in a|b) echo ${Y:-z};; esac; } | cat",
+                ShellDialect::Zsh,
+            ),
+            (
+                "function f() { while [[ -n $X ]]; do echo $((1+2)); done; }; f",
+                ShellDialect::Bash,
+            ),
+            (
+                "((1 + 2)); X=$(echo a); cat <(echo b) >(cat)",
+                ShellDialect::Bash,
+            ),
+            (
+                "trap \"$CMD\" EXIT; trap - INT >out; select x in a b; do echo \"$x\"; done; until false; do echo done; done",
+                ShellDialect::Bash,
+            ),
+            (
+                "echo \"${X:-$(printf '%s' @)}\"; ( echo hi )",
+                ShellDialect::Bash,
+            ),
+        ];
+        for (script, dialect) in cases {
+            let program = parse_script(script, dialect)
+                .unwrap_or_else(|err| panic!("{dialect} {script:?}: {err}"));
+            let expected = json_depth(&program.canonical_serialize());
+            let computed = crate::ir::canonical_json_program_depth(&program);
+            assert_eq!(computed, expected, "{dialect}: {script:?}");
+        }
     }
 
     #[test]

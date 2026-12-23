@@ -126,12 +126,21 @@ impl LowerCtx {
             }
             IrStatement::Trap(trap) => {
                 self.has_conditionals = true;
+                for assignment in &trap.env_assignments {
+                    self.lower_nested_subs(&assignment.value, true, in_sub, in_bg);
+                }
                 match &trap.action {
                     abalone_syntax::ir::TrapAction::Handler(prog) => {
                         self.lower_program(prog, true, in_sub, in_bg, in_pipeline);
                     }
                     abalone_syntax::ir::TrapAction::Dynamic(w) => {
-                        self.lower_dynamic_trap_handler(w, in_sub, in_bg, in_pipeline);
+                        self.lower_dynamic_trap_handler(
+                            w,
+                            &trap.env_assignments,
+                            in_sub,
+                            in_bg,
+                            in_pipeline,
+                        );
                     }
                     abalone_syntax::ir::TrapAction::Reset
                     | abalone_syntax::ir::TrapAction::Ignore
@@ -287,6 +296,7 @@ impl LowerCtx {
     fn lower_dynamic_trap_handler(
         &mut self,
         word: &IrWord,
+        env_assignments: &[abalone_syntax::ir::EnvAssignment],
         in_sub: bool,
         in_bg: bool,
         in_pipeline: bool,
@@ -294,6 +304,16 @@ impl LowerCtx {
         let mut variables_used = Vec::new();
         let mut variables_seen = HashSet::new();
         let mut has_command_sub = false;
+        let mut env_keys = Vec::new();
+        for assignment in env_assignments {
+            env_keys.push(assignment.key.clone());
+            collect_word_effects(
+                &assignment.value,
+                &mut variables_used,
+                &mut variables_seen,
+                &mut has_command_sub,
+            );
+        }
         collect_word_effects(
             word,
             &mut variables_used,
@@ -332,7 +352,7 @@ impl LowerCtx {
             effects,
             flags: Vec::new(),
             positional_args: Vec::new(),
-            env_keys: Vec::new(),
+            env_keys,
             redirects: Vec::new(),
             variables_used,
             has_command_sub,

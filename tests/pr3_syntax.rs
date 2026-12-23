@@ -1,8 +1,8 @@
 use std::str::FromStr;
 
 use abalone::{
-    lower_to_intent, parse_script, Abalone, Effect, IntentKind, IrPipelineElement, IrProgram,
-    IrRedirect, IrStatement, RedirectKind, ShellDialect, TrapAction, ValidationSpec,
+    lower_to_intent, parse_script, Abalone, DynamicKind, Effect, IntentKind, IrPipelineElement,
+    IrProgram, IrRedirect, IrStatement, RedirectKind, ShellDialect, TrapAction, ValidationSpec,
 };
 
 fn first_compound_statement(program: &IrProgram) -> &IrStatement {
@@ -1327,6 +1327,639 @@ fn deep_coproc_ir_round_trips_canonical_json_with_bounded_depth() {
         err.message.contains("maximum nesting depth"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn trap_prefix_environment_assignments_preserve_nested_commands() {
+    let script = "X=$(touch marker) trap - EXIT";
+    let program = parse_script(script, ShellDialect::Sh).unwrap();
+    let IrStatement::Trap(trap) = first_compound_statement(&program) else {
+        panic!("expected trap statement");
+    };
+    assert_eq!(trap.env_assignments.len(), 1);
+    assert_eq!(trap.env_assignments[0].key, "X");
+    assert!(trap.env_assignments[0].value.has_command_sub());
+    assert!(matches!(trap.action, TrapAction::Reset));
+
+    let dynamic = program.collect_dynamic_expressions();
+    assert!(dynamic.iter().any(|expr| {
+        expr.role == "env_assignment" && matches!(expr.kind, DynamicKind::CommandSubstitution)
+    }));
+    let lowered = lower_to_intent(&program, ShellDialect::Sh);
+    let touch = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "touch")
+        .expect("nested touch in trap prefix assignment must lower");
+    assert_eq!(touch.positional_args, vec!["marker".to_string()]);
+    assert!(touch.in_conditional);
+    assert!(touch.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::FileWrite { paths, .. } if paths.iter().any(|path| path == "marker")
+    )));
+
+    let deny_write_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_file_write
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(deny_write_policy)).unwrap();
+    let result = engine.check(script, ShellDialect::Sh).unwrap();
+    assert!(
+        !result.allowed,
+        "Cedar must see the nested touch write effect from the trap assignment"
+    );
+    assert!(result
+        .violations
+        .iter()
+        .any(|violation| violation.rule == "cedar_deny"));
+    round_trip(&program, ShellDialect::Sh);
+
+    let multi = "A=$(touch one) 2>/dev/null B=$(touch two) trap 'echo cleanup' EXIT >log";
+    let program = parse_script(multi, ShellDialect::Sh).unwrap();
+    let IrStatement::Trap(trap) = first_compound_statement(&program) else {
+        panic!("expected trap statement");
+    };
+    assert_eq!(
+        trap.env_assignments
+            .iter()
+            .map(|assignment| assignment.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["A", "B"]
+    );
+    assert!(trap
+        .env_assignments
+        .iter()
+        .all(|assignment| assignment.value.has_command_sub()));
+    assert_eq!(
+        trap.redirects
+            .iter()
+            .map(|redirect| redirect.target.display_text())
+            .collect::<Vec<_>>(),
+        vec!["/dev/null".to_string(), "log".to_string()]
+    );
+    let dynamic = program.collect_dynamic_expressions();
+    assert_eq!(
+        dynamic
+            .iter()
+            .filter(|expr| expr.role == "env_assignment"
+                && matches!(expr.kind, DynamicKind::CommandSubstitution))
+            .count(),
+        2
+    );
+    let lowered = lower_to_intent(&program, ShellDialect::Sh);
+    let touch_args = lowered
+        .intents
+        .iter()
+        .filter(|intent| intent.program == "touch")
+        .map(|intent| intent.positional_args.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        touch_args,
+        vec![vec!["one".to_string()], vec!["two".to_string()]]
+    );
+    assert!(lowered
+        .intents
+        .iter()
+        .filter(|intent| intent.program == "touch")
+        .all(|intent| intent.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileWrite { paths, .. }
+                if paths.iter().any(|path| path == "one" || path == "two")
+        ))));
+    round_trip(&program, ShellDialect::Sh);
+
+    // Cedar syntax features visit assignment values, not just the handler.
+    let syntax_script = "X=$(echo $FOO) trap - EXIT";
+    let syntax_program = parse_script(syntax_script, ShellDialect::Sh).unwrap();
+    let syntax_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource) when {
+            context.has_command_sub && context.has_variable
+        };
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(syntax_policy)).unwrap();
+    let result = engine.check(syntax_script, ShellDialect::Sh).unwrap();
+    assert!(result.allowed, "{:?}", result.violations);
+    round_trip(&syntax_program, ShellDialect::Sh);
+
+    let dynamic_prefix = "X=$FOO trap \"$CMD\" EXIT";
+    let dynamic_program = parse_script(dynamic_prefix, ShellDialect::Sh).unwrap();
+    let dynamic_exprs = dynamic_program.collect_dynamic_expressions();
+    assert!(dynamic_exprs.iter().any(|expr| {
+        expr.role == "env_assignment"
+            && matches!(&expr.kind, DynamicKind::VariableExpansion { name, .. } if name == "FOO")
+    }));
+    let dynamic_lowered = lower_to_intent(&dynamic_program, ShellDialect::Sh);
+    let dynamic_trap = dynamic_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap")
+        .expect("dynamic trap intent missing");
+    assert_eq!(dynamic_trap.env_keys, vec!["X".to_string()]);
+    assert!(dynamic_trap.variables_used.contains(&"FOO".to_string()));
+    assert!(dynamic_trap.variables_used.contains(&"CMD".to_string()));
+    round_trip(&dynamic_program, ShellDialect::Sh);
+
+    // Older canonical JSON without `env_assignments` still decodes via serde default.
+    let json = parse_script("trap - EXIT", ShellDialect::Sh)
+        .unwrap()
+        .canonical_serialize();
+    assert!(json.contains("\"env_assignments\":[]"), "{json}");
+    let legacy = json.replace(",\"env_assignments\":[]", "");
+    let decoded = IrProgram::from_canonical_json(&legacy).unwrap();
+    assert_eq!(decoded.statements.len(), 1);
+}
+
+#[test]
+fn coproc_distinguishes_arguments_from_compound_bodies() {
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        for (script, expected_program, expected_arg) in [
+            ("coproc touch trap", "touch", "trap"),
+            ("coproc echo trap", "echo", "trap"),
+        ] {
+            let program = parse_script(script, dialect)
+                .unwrap_or_else(|err| panic!("{dialect} {script:?}: {err}"));
+            let IrStatement::Coproc { name, body } = first_compound_statement(&program) else {
+                panic!("{dialect} {script:?} did not produce Coproc");
+            };
+            assert_eq!(name, &None, "{dialect} {script:?}");
+            let IrStatement::List(body_list) = body.as_ref() else {
+                panic!("expected coproc body list for {dialect} {script:?}");
+            };
+            let IrPipelineElement::Command(command) = &body_list.first.elements[0] else {
+                panic!("expected simple coproc body for {dialect} {script:?}");
+            };
+            assert_eq!(
+                command.program.as_ref().map(|word| word.display_text()),
+                Some(expected_program.to_string()),
+                "{dialect} {script:?}"
+            );
+            assert_eq!(
+                command
+                    .args
+                    .iter()
+                    .map(|arg| arg.display_text())
+                    .collect::<Vec<_>>(),
+                vec![expected_arg.to_string()],
+                "{dialect} {script:?}"
+            );
+            let lowered = lower_to_intent(&program, dialect);
+            assert!(
+                lowered
+                    .intents
+                    .iter()
+                    .all(|intent| intent.program != "trap"),
+                "{dialect} {script:?}: argument `trap` became a builtin invocation"
+            );
+            let body_intent = lowered
+                .intents
+                .iter()
+                .find(|intent| intent.program == expected_program)
+                .unwrap_or_else(|| panic!("{dialect} {script:?}: missing body intent"));
+            assert_eq!(
+                body_intent.positional_args,
+                vec![expected_arg.to_string()],
+                "{dialect} {script:?}"
+            );
+            assert!(body_intent.in_background && body_intent.in_subshell);
+            round_trip(&program, dialect);
+        }
+    }
+
+    for (script, dialect) in [
+        ("coproc repeat 2 echo hi", ShellDialect::Bash),
+        ("coproc repeat 2 echo hi", ShellDialect::Zsh),
+    ] {
+        let program = parse_script(script, dialect)
+            .unwrap_or_else(|err| panic!("{dialect} {script:?}: {err}"));
+        let IrStatement::Coproc { name, body } = first_compound_statement(&program) else {
+            panic!("{dialect} {script:?} did not produce Coproc");
+        };
+        assert_eq!(name, &None, "{dialect} {script:?}");
+        let IrStatement::List(body_list) = body.as_ref() else {
+            panic!("expected coproc body list for {dialect} {script:?}");
+        };
+        match dialect {
+            ShellDialect::Bash => {
+                let IrPipelineElement::Command(command) = &body_list.first.elements[0] else {
+                    panic!("Bash `repeat` must stay a command argument form");
+                };
+                assert_eq!(
+                    command.program.as_ref().map(|word| word.display_text()),
+                    Some("repeat".to_string())
+                );
+                assert_eq!(
+                    command
+                        .args
+                        .iter()
+                        .map(|arg| arg.display_text())
+                        .collect::<Vec<_>>(),
+                    vec!["2".to_string(), "echo".to_string(), "hi".to_string()]
+                );
+            }
+            ShellDialect::Zsh => {
+                let IrPipelineElement::Compound { stmt, .. } = &body_list.first.elements[0] else {
+                    panic!("Zsh `repeat` must be a compound loop");
+                };
+                let IrStatement::Repeat(repeat) = stmt.as_ref() else {
+                    panic!("expected Zsh repeat statement");
+                };
+                assert_eq!(repeat.count.display_text(), "2");
+            }
+            _ => unreachable!(),
+        }
+        round_trip(&program, dialect);
+    }
+
+    let err = parse_script("coproc repeat 2 { echo hi; }", ShellDialect::Bash)
+        .expect_err("Bash must reject repeat loop syntax after coproc");
+    assert!(
+        err.message.contains("`repeat` loops are not supported"),
+        "{err}"
+    );
+
+    let named_cases = [
+        ("coproc worker { echo hi; }", ShellDialect::Bash),
+        ("coproc worker ((1))", ShellDialect::Bash),
+        ("coproc worker [[ -n x ]]", ShellDialect::Bash),
+        (
+            "coproc worker if true; then echo hi; fi",
+            ShellDialect::Bash,
+        ),
+        (
+            "coproc worker for x in a; do echo hi; done",
+            ShellDialect::Bash,
+        ),
+        (
+            "coproc worker while false; do echo hi; done",
+            ShellDialect::Bash,
+        ),
+        (
+            "coproc worker select x in a; do echo hi; done",
+            ShellDialect::Bash,
+        ),
+        ("coproc worker ( echo hi )", ShellDialect::Bash),
+        ("coproc worker repeat 2 echo hi", ShellDialect::Zsh),
+    ];
+    for (script, dialect) in named_cases {
+        let program = parse_script(script, dialect)
+            .unwrap_or_else(|err| panic!("{dialect} {script:?}: {err}"));
+        let IrStatement::Coproc { name, .. } = first_compound_statement(&program) else {
+            panic!("{dialect} {script:?} did not produce Coproc");
+        };
+        assert_eq!(name.as_deref(), Some("worker"), "{dialect} {script:?}");
+        round_trip(&program, dialect);
+    }
+}
+
+#[test]
+fn nested_coproc_headers_restore_negation_and_writes() {
+    let cases = [
+        ("coproc coproc { ! touch marker; }", None, Some(None)),
+        (
+            "coproc coproc worker { ! touch marker; }",
+            None,
+            Some(Some("worker")),
+        ),
+        (
+            "coproc outer coproc inner { ! touch marker; }",
+            Some("outer"),
+            Some(Some("inner")),
+        ),
+    ];
+    for (script, outer_name, inner_name) in cases {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let IrStatement::Coproc { name, body } = first_compound_statement(&program) else {
+            panic!("{script:?} did not produce outer Coproc");
+        };
+        assert_eq!(name.as_deref(), outer_name, "{script:?}");
+        let IrStatement::List(outer_list) = body.as_ref() else {
+            panic!("expected outer coproc body list for {script:?}");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &outer_list.first.elements[0] else {
+            panic!("expected inner coproc compound for {script:?}");
+        };
+        let IrStatement::Coproc { name, body } = stmt.as_ref() else {
+            panic!("expected nested Coproc for {script:?}");
+        };
+        assert_eq!(name.as_deref(), inner_name.unwrap(), "{script:?}");
+        let IrStatement::List(inner_list) = body.as_ref() else {
+            panic!("expected inner coproc body list for {script:?}");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &inner_list.first.elements[0] else {
+            panic!("expected brace group in nested coproc for {script:?}");
+        };
+        let IrStatement::BraceGroup(group) = stmt.as_ref() else {
+            panic!("expected nested brace group for {script:?}");
+        };
+        let IrStatement::List(inner_body) = &group.statements[0] else {
+            panic!("expected negated list in nested brace group for {script:?}");
+        };
+        assert!(
+            inner_body.first.negated,
+            "{script:?}: bang token was not negation"
+        );
+        let IrPipelineElement::Command(command) = &inner_body.first.elements[0] else {
+            panic!("expected touch command in nested coproc for {script:?}");
+        };
+        assert_eq!(
+            command.program.as_ref().map(|word| word.display_text()),
+            Some("touch".to_string()),
+            "{script:?}"
+        );
+        assert_eq!(
+            command
+                .args
+                .iter()
+                .map(|arg| arg.display_text())
+                .collect::<Vec<_>>(),
+            vec!["marker".to_string()],
+            "{script:?}"
+        );
+
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        assert!(lowered.has_background, "{script:?}");
+        assert!(
+            lowered.intents.iter().all(|intent| intent.program != "!"),
+            "{script:?}: bang token leaked as a command"
+        );
+        let touch = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "touch")
+            .unwrap_or_else(|| panic!("{script:?}: touch intent missing"));
+        assert_eq!(touch.positional_args, vec!["marker".to_string()]);
+        assert!(touch.in_background && touch.in_subshell, "{script:?}");
+        assert!(touch.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FileWrite { paths, .. } if paths.iter().any(|path| path == "marker")
+        )));
+
+        let policy = r#"
+            permit(principal, action == Abalone::Action::"syntax", resource) when {
+                context.has_negation && context.has_background
+            };
+            permit(principal, action == Abalone::Action::"execute", resource) when {
+                !context.has_file_write
+            };
+        "#;
+        let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+        let result = engine.check(script, ShellDialect::Bash).unwrap();
+        assert!(!result.allowed, "{script:?}: nested touch write must deny");
+        assert!(result
+            .violations
+            .iter()
+            .any(|violation| violation.rule == "cedar_deny"));
+        round_trip(&program, ShellDialect::Bash);
+    }
+
+    let script = "coproc coproc { ! touch marker; } | cat";
+    let program = parse_script(script, ShellDialect::Bash).unwrap();
+    let IrStatement::List(list) = &program.statements[0] else {
+        panic!("expected outer pipeline list");
+    };
+    assert_eq!(list.first.elements.len(), 2);
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let cat = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "cat")
+        .expect("outer cat intent missing");
+    assert!(cat.in_pipeline);
+    assert!(!cat.in_background && !cat.in_subshell);
+}
+
+#[test]
+fn zsh_coproc_alternate_repeat_respects_pipeline_boundary() {
+    let cases = [
+        ("coproc repeat 2 { echo hi; } | cat", "echo", "hi"),
+        ("coproc repeat 2 echo hi | cat", "echo", "hi"),
+        (
+            "coproc repeat 2 { ! touch marker; } | cat",
+            "touch",
+            "marker",
+        ),
+    ];
+    for (script, program_name, arg) in cases {
+        let program = parse_script(script, ShellDialect::Zsh)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected top-level list for {script:?}");
+        };
+        assert_eq!(
+            list.first.elements.len(),
+            2,
+            "{script:?}: trailing cat must stay in enclosing pipeline"
+        );
+        let IrPipelineElement::Compound { stmt, .. } = &list.first.elements[0] else {
+            panic!("expected coproc compound element for {script:?}");
+        };
+        let IrStatement::Coproc { body, .. } = stmt.as_ref() else {
+            panic!("expected Coproc statement for {script:?}");
+        };
+        let IrStatement::List(coproc_list) = body.as_ref() else {
+            panic!("expected coproc body list for {script:?}");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &coproc_list.first.elements[0] else {
+            panic!("expected repeat compound inside coproc for {script:?}");
+        };
+        let IrStatement::Repeat(repeat) = stmt.as_ref() else {
+            panic!("expected Repeat inside coproc for {script:?}");
+        };
+        assert_eq!(repeat.count.display_text(), "2", "{script:?}");
+        let IrPipelineElement::Command(cat) = &list.first.elements[1] else {
+            panic!("expected trailing cat command for {script:?}");
+        };
+        assert_eq!(
+            cat.program.as_ref().map(|word| word.display_text()),
+            Some("cat".to_string()),
+            "{script:?}"
+        );
+
+        let lowered = lower_to_intent(&program, ShellDialect::Zsh);
+        assert!(lowered.has_pipes, "{script:?}");
+        assert!(
+            lowered.intents.iter().all(|intent| intent.program != "!"),
+            "{script:?}: bang token must not become a command"
+        );
+        let body_intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == program_name)
+            .unwrap_or_else(|| panic!("{script:?}: missing {program_name} intent"));
+        assert_eq!(body_intent.positional_args, vec![arg.to_string()]);
+        assert!(
+            body_intent.in_background && body_intent.in_subshell && body_intent.in_conditional,
+            "{script:?}: repeat body context flags wrong: {body_intent:?}"
+        );
+        if program_name == "touch" {
+            assert!(body_intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileWrite { paths, .. } if paths.iter().any(|path| path == "marker")
+            )));
+        }
+        let cat_intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "cat")
+            .unwrap_or_else(|| panic!("{script:?}: missing cat intent"));
+        assert!(
+            cat_intent.in_pipeline && !cat_intent.in_background && !cat_intent.in_subshell,
+            "{script:?}: cat must stay outside coproc: {cat_intent:?}"
+        );
+        round_trip(&program, ShellDialect::Zsh);
+    }
+
+    let normal = parse_script("repeat 2 { echo hi; } | cat", ShellDialect::Zsh).unwrap();
+    let IrStatement::List(list) = &normal.statements[0] else {
+        panic!("expected normal repeat pipeline list");
+    };
+    assert_eq!(
+        list.first.elements.len(),
+        2,
+        "alternate repeat body must not consume the enclosing pipeline"
+    );
+}
+
+#[test]
+fn composed_nested_substitution_and_coproc_depth_is_bounded_and_roundtrips() {
+    fn nested_coproc_braces(depth: usize) -> String {
+        let mut script = "echo hi".to_string();
+        for _ in 0..depth {
+            script = format!("coproc {{ {script}; }}");
+        }
+        script
+    }
+    fn combined_script(depth: usize) -> String {
+        let inner = nested_coproc_braces(depth);
+        format!(
+            "{}echo $({inner}){}",
+            "coproc { ".repeat(depth),
+            "; }".repeat(depth)
+        )
+    }
+    fn json_depth(json: &str) -> usize {
+        let mut depth = 0usize;
+        let mut max_depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for &byte in json.as_bytes() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    max_depth = max_depth.max(depth);
+                }
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        max_depth
+    }
+
+    let repro = combined_script(25);
+    let err = parse_script(&repro, ShellDialect::Bash)
+        .expect_err("combined nested substitution + coprocs must exceed the tree budget");
+    assert!(
+        err.message
+            .contains("maximum parser nesting depth exceeded"),
+        "{err}"
+    );
+    assert!(err.message.contains("canonical IR limit"), "{err}");
+
+    let mut max_accepted = 0usize;
+    for depth in 1..=25 {
+        let script = combined_script(depth);
+        match parse_script(&script, ShellDialect::Bash) {
+            Ok(program) => {
+                max_accepted = depth;
+                let json = program.canonical_serialize();
+                assert!(
+                    json_depth(&json) <= 64 * 12 + 64,
+                    "accepted depth {depth} exceeds canonical JSON limit"
+                );
+                let decoded = IrProgram::from_canonical_json(&json)
+                    .unwrap_or_else(|err| panic!("accepted depth {depth}: {err}"));
+                assert_eq!(decoded, program, "depth {depth}");
+            }
+            Err(err) => {
+                assert!(
+                    err.message
+                        .contains("maximum parser nesting depth exceeded"),
+                    "depth {depth}: {err}"
+                );
+            }
+        }
+    }
+    assert!(
+        (16..25).contains(&max_accepted),
+        "unexpected combined accepted depth boundary {max_accepted}"
+    );
+    let next = combined_script(max_accepted + 1);
+    assert!(parse_script(&next, ShellDialect::Bash).is_err());
+}
+
+#[test]
+fn trap_handler_source_map_exclusive_spans_end_at_content() {
+    let cases: [(&str, &str); 5] = [
+        ("trap 'trap - $SIG'' INT' EXIT", "$SIG"),
+        (
+            r#"trap $'trap - \x24\x53I\x47'' INT' EXIT"#,
+            r"\x24\x53I\x47",
+        ),
+        ("trap 'trap - $SIG'\\\n' INT' EXIT", "$SIG"),
+        ("trap 'echo é; ''trap - $SIG'' INT' EXIT", "$SIG"),
+        (
+            r#"trap $'echo \u00e9; trap - \x24\x53I\x47'' INT' EXIT"#,
+            r"\x24\x53I\x47",
+        ),
+    ];
+    for (script, expected_raw) in cases {
+        let err = parse_script(script, ShellDialect::Sh)
+            .expect_err("nested dynamic trap signal must reject");
+        assert!(
+            err.message.contains("dynamic trap signal"),
+            "{script:?}: {err}"
+        );
+        let span = err
+            .span
+            .unwrap_or_else(|| panic!("{script:?}: missing span"));
+        let expected_start = script
+            .find(expected_raw)
+            .unwrap_or_else(|| panic!("{script:?}: expected raw text not found"));
+        assert_eq!(err.position, Some(expected_start), "{script:?}: {err}");
+        assert_eq!(span.start, expected_start, "{script:?}: {err}");
+        assert_eq!(
+            span.end,
+            expected_start + expected_raw.len(),
+            "{script:?}: {err}"
+        );
+        assert!(
+            script.is_char_boundary(span.start) && script.is_char_boundary(span.end),
+            "{script:?}: span must stay on UTF-8 boundaries"
+        );
+        assert_eq!(&script[span.start..span.end], expected_raw, "{script:?}");
+    }
+
+    // A nonempty span inside a single quoted segment still ends on the last
+    // decoded character when a multibyte character follows in the handler.
+    let script = "trap 'trap - $SIG é' EXIT";
+    let err = parse_script(script, ShellDialect::Sh).unwrap_err();
+    let span = err.span.expect("nonempty nested diagnostic span");
+    assert_eq!(&script[span.start..span.end], "$SIG", "{err}");
 }
 
 #[test]

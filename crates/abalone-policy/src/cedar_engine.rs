@@ -680,6 +680,9 @@ impl SyntaxFeatures {
                 self.visit_statement(body);
             }
             IrStatement::Trap(trap) => {
+                for assignment in &trap.env_assignments {
+                    self.visit_word(&assignment.value);
+                }
                 match &trap.action {
                     abalone_syntax::ir::TrapAction::Handler(prog) => self.visit_program(prog),
                     abalone_syntax::ir::TrapAction::Dynamic(w) => self.visit_word(w),

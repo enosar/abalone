@@ -259,10 +259,14 @@ impl IrProgram {
 ///
 /// Each parser scope can add several serialized wrapper containers (list,
 /// pipeline, compound element, statement), so allow a generous per-scope
-/// multiplier over [`crate::parser::MAX_PARSE_DEPTH`]. The limit is enforced
-/// iteratively before calling `serde_json` with its recursion limit disabled,
-/// keeping decoding stack-bounded by an accepted syntax tree's depth.
-const MAX_CANONICAL_JSON_DEPTH: usize = crate::parser::MAX_PARSE_DEPTH * 12 + 64;
+/// multiplier over [`crate::parser::MAX_PARSE_DEPTH`]. The parser also enforces
+/// this exact serialized-container depth at every parse endpoint through
+/// [`canonical_json_program_depth`], including nested substitution and trap
+/// handler programs, so every accepted syntax tree round-trips through
+/// canonical JSON. The limit is enforced iteratively before calling
+/// `serde_json` with its recursion limit disabled, keeping decoding
+/// stack-bounded by an accepted syntax tree's depth.
+pub(crate) const MAX_CANONICAL_JSON_DEPTH: usize = crate::parser::MAX_PARSE_DEPTH * 12 + 64;
 
 // Compute maximum `{`/`[` nesting depth in JSON text, ignoring brackets inside strings.
 fn canonical_json_nesting_depth(json: &str) -> usize {
@@ -292,6 +296,324 @@ fn canonical_json_nesting_depth(json: &str) -> usize {
             }
             b'}' | b']' => depth = depth.saturating_sub(1),
             _ => {}
+        }
+    }
+    max_depth
+}
+
+// One pending IR value while iteratively computing the canonical JSON
+// container depth. `parent_depth` counts the JSON containers already open
+// around this value, mirroring serde's externally tagged enum encoding.
+#[derive(Clone, Copy)]
+enum JsonDepthTask<'a> {
+    Program(&'a IrProgram, usize),
+    Statement(&'a IrStatement, usize),
+    List(&'a IrList, usize),
+    If(&'a IrIf, usize),
+    For(&'a IrFor, usize),
+    Loop(&'a IrLoop, usize),
+    Repeat(&'a IrRepeat, usize),
+    Case(&'a IrCase, usize),
+    CaseArm(&'a IrCaseArm, usize),
+    Function(&'a IrFunction, usize),
+    Trap(&'a IrTrap, usize),
+    TrapAction(&'a TrapAction, usize),
+    Pipeline(&'a IrPipeline, usize),
+    PipelineElement(&'a IrPipelineElement, usize),
+    Command(&'a IrCommand, usize),
+    Redirect(&'a IrRedirect, usize),
+    EnvAssignment(&'a EnvAssignment, usize),
+    Word(&'a IrWord, usize),
+    WordPart(&'a IrWordPart, usize),
+    VarExpansion(&'a VarExpansion, usize),
+    VarModifier(&'a VarModifier, usize),
+}
+
+// Compute the maximum JSON container nesting depth of `program`'s canonical
+// serialization without allocating JSON or recursing over the syntax tree.
+pub(crate) fn canonical_json_program_depth(program: &IrProgram) -> usize {
+    let mut max_depth = 0usize;
+    let mut stack = vec![JsonDepthTask::Program(program, 0)];
+    while let Some(task) = stack.pop() {
+        match task {
+            JsonDepthTask::Program(prog, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let statements = object + 1;
+                max_depth = max_depth.max(statements);
+                for stmt in &prog.statements {
+                    stack.push(JsonDepthTask::Statement(stmt, statements));
+                }
+            }
+            JsonDepthTask::Statement(stmt, parent) => {
+                let wrapper = parent + 1;
+                max_depth = max_depth.max(wrapper);
+                match stmt {
+                    IrStatement::List(list) => stack.push(JsonDepthTask::List(list, wrapper)),
+                    IrStatement::If(ir_if) => stack.push(JsonDepthTask::If(ir_if, wrapper)),
+                    IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
+                        stack.push(JsonDepthTask::For(ir_for, wrapper));
+                    }
+                    IrStatement::ArithmeticFor { body, .. } => {
+                        let content = wrapper + 1;
+                        max_depth = max_depth.max(content);
+                        stack.push(JsonDepthTask::Program(body, content));
+                    }
+                    IrStatement::While(lp) | IrStatement::Until(lp) => {
+                        stack.push(JsonDepthTask::Loop(lp, wrapper));
+                    }
+                    IrStatement::Repeat(rep) => stack.push(JsonDepthTask::Repeat(rep, wrapper)),
+                    IrStatement::Case(ir_case) => {
+                        stack.push(JsonDepthTask::Case(ir_case, wrapper));
+                    }
+                    IrStatement::Function(func) => {
+                        stack.push(JsonDepthTask::Function(func, wrapper));
+                    }
+                    IrStatement::Coproc { body, .. } => {
+                        let content = wrapper + 1;
+                        max_depth = max_depth.max(content);
+                        stack.push(JsonDepthTask::Statement(body, content));
+                    }
+                    IrStatement::Trap(trap) => stack.push(JsonDepthTask::Trap(trap, wrapper)),
+                    IrStatement::Arithmetic(_) => {}
+                    IrStatement::ExtendedTest(words) => {
+                        let array = wrapper + 1;
+                        max_depth = max_depth.max(array);
+                        for word in words {
+                            stack.push(JsonDepthTask::Word(word, array));
+                        }
+                    }
+                    IrStatement::Subshell(prog) | IrStatement::BraceGroup(prog) => {
+                        stack.push(JsonDepthTask::Program(prog, wrapper));
+                    }
+                }
+            }
+            JsonDepthTask::List(list, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Pipeline(&list.first, object));
+                let rest = object + 1;
+                max_depth = max_depth.max(rest);
+                for (_, pipeline) in &list.rest {
+                    let tuple = rest + 1;
+                    max_depth = max_depth.max(tuple);
+                    stack.push(JsonDepthTask::Pipeline(pipeline, tuple));
+                }
+            }
+            JsonDepthTask::If(ir_if, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let branches = object + 1;
+                max_depth = max_depth.max(branches);
+                for (condition, body) in &ir_if.branches {
+                    let tuple = branches + 1;
+                    max_depth = max_depth.max(tuple);
+                    stack.push(JsonDepthTask::Program(condition, tuple));
+                    stack.push(JsonDepthTask::Program(body, tuple));
+                }
+                if let Some(else_branch) = &ir_if.else_branch {
+                    stack.push(JsonDepthTask::Program(else_branch, object));
+                }
+            }
+            JsonDepthTask::For(ir_for, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                if let Some(items) = &ir_for.items {
+                    let array = object + 1;
+                    max_depth = max_depth.max(array);
+                    for item in items {
+                        stack.push(JsonDepthTask::Word(item, array));
+                    }
+                }
+                stack.push(JsonDepthTask::Program(&ir_for.body, object));
+            }
+            JsonDepthTask::Loop(lp, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Program(&lp.condition, object));
+                stack.push(JsonDepthTask::Program(&lp.body, object));
+            }
+            JsonDepthTask::Repeat(rep, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Word(&rep.count, object));
+                stack.push(JsonDepthTask::Program(&rep.body, object));
+            }
+            JsonDepthTask::Case(ir_case, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Word(&ir_case.word, object));
+                let arms = object + 1;
+                max_depth = max_depth.max(arms);
+                for arm in &ir_case.arms {
+                    stack.push(JsonDepthTask::CaseArm(arm, arms));
+                }
+            }
+            JsonDepthTask::CaseArm(arm, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let patterns = object + 1;
+                max_depth = max_depth.max(patterns);
+                for pattern in &arm.patterns {
+                    stack.push(JsonDepthTask::Word(pattern, patterns));
+                }
+                stack.push(JsonDepthTask::Program(&arm.body, object));
+            }
+            JsonDepthTask::Function(func, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Statement(&func.body, object));
+            }
+            JsonDepthTask::Trap(trap, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::TrapAction(&trap.action, object));
+                let signals = object + 1;
+                max_depth = max_depth.max(signals);
+                let redirects = object + 1;
+                max_depth = max_depth.max(redirects);
+                for redirect in &trap.redirects {
+                    stack.push(JsonDepthTask::Redirect(redirect, redirects));
+                }
+                let assignments = object + 1;
+                max_depth = max_depth.max(assignments);
+                for assignment in &trap.env_assignments {
+                    stack.push(JsonDepthTask::EnvAssignment(assignment, assignments));
+                }
+            }
+            JsonDepthTask::TrapAction(action, parent) => match action {
+                TrapAction::Handler(prog) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    stack.push(JsonDepthTask::Program(prog, wrapper));
+                }
+                TrapAction::Dynamic(word) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    stack.push(JsonDepthTask::Word(word, wrapper));
+                }
+                TrapAction::Reset | TrapAction::Ignore | TrapAction::List => {}
+            },
+            JsonDepthTask::Pipeline(pipeline, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let elements = object + 1;
+                max_depth = max_depth.max(elements);
+                for element in &pipeline.elements {
+                    stack.push(JsonDepthTask::PipelineElement(element, elements));
+                }
+            }
+            JsonDepthTask::PipelineElement(element, parent) => {
+                let wrapper = parent + 1;
+                max_depth = max_depth.max(wrapper);
+                match element {
+                    IrPipelineElement::Command(command) => {
+                        stack.push(JsonDepthTask::Command(command, wrapper));
+                    }
+                    IrPipelineElement::Compound { stmt, redirects } => {
+                        let content = wrapper + 1;
+                        max_depth = max_depth.max(content);
+                        stack.push(JsonDepthTask::Statement(stmt, content));
+                        let redirs = content + 1;
+                        max_depth = max_depth.max(redirs);
+                        for redirect in redirects {
+                            stack.push(JsonDepthTask::Redirect(redirect, redirs));
+                        }
+                    }
+                }
+            }
+            JsonDepthTask::Command(command, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let assignments = object + 1;
+                max_depth = max_depth.max(assignments);
+                for assignment in &command.env_assignments {
+                    stack.push(JsonDepthTask::EnvAssignment(assignment, assignments));
+                }
+                if let Some(program) = &command.program {
+                    stack.push(JsonDepthTask::Word(program, object));
+                }
+                let args = object + 1;
+                max_depth = max_depth.max(args);
+                for arg in &command.args {
+                    stack.push(JsonDepthTask::Word(arg, args));
+                }
+                let redirects = object + 1;
+                max_depth = max_depth.max(redirects);
+                for redirect in &command.redirects {
+                    stack.push(JsonDepthTask::Redirect(redirect, redirects));
+                }
+            }
+            JsonDepthTask::Redirect(redirect, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Word(&redirect.target, object));
+            }
+            JsonDepthTask::EnvAssignment(assignment, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Word(&assignment.value, object));
+            }
+            JsonDepthTask::Word(word, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let parts = object + 1;
+                max_depth = max_depth.max(parts);
+                for part in &word.parts {
+                    stack.push(JsonDepthTask::WordPart(part, parts));
+                }
+            }
+            JsonDepthTask::WordPart(part, parent) => match part {
+                IrWordPart::Literal(_)
+                | IrWordPart::SingleQuoted(_)
+                | IrWordPart::AnsiCQuoted(_)
+                | IrWordPart::Arithmetic(_) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                }
+                IrWordPart::DoubleQuoted(parts) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    let array = wrapper + 1;
+                    max_depth = max_depth.max(array);
+                    for part in parts {
+                        stack.push(JsonDepthTask::WordPart(part, array));
+                    }
+                }
+                IrWordPart::Variable(variable) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    stack.push(JsonDepthTask::VarExpansion(variable, wrapper));
+                }
+                IrWordPart::CommandSub(prog) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    stack.push(JsonDepthTask::Program(prog, wrapper));
+                }
+                IrWordPart::ProcessSub { program, .. } => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    let content = wrapper + 1;
+                    max_depth = max_depth.max(content);
+                    stack.push(JsonDepthTask::Program(program, content));
+                }
+            },
+            JsonDepthTask::VarExpansion(variable, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                if let Some(modifier) = &variable.modifier {
+                    stack.push(JsonDepthTask::VarModifier(modifier, object));
+                }
+            }
+            JsonDepthTask::VarModifier(modifier, parent) => {
+                let wrapper = parent + 1;
+                max_depth = max_depth.max(wrapper);
+                let array = wrapper + 1;
+                max_depth = max_depth.max(array);
+                for part in modifier.parts() {
+                    stack.push(JsonDepthTask::WordPart(part, array));
+                }
+            }
         }
     }
     max_depth
@@ -407,6 +729,9 @@ pub struct IrTrap {
     pub signals: Vec<String>,
     /// Interspersed redirections attached to the `trap` builtin invocation.
     pub redirects: Vec<IrRedirect>,
+    /// Leading environment assignments before the `trap` builtin, in source order.
+    #[serde(default)]
+    pub env_assignments: Vec<EnvAssignment>,
 }
 
 /// A list of pipelines connected by list operators (`&&`, `||`, `;`, `&`).
@@ -759,6 +1084,9 @@ impl IrStatement {
             IrStatement::Function(f) => f.body.collect_dynamic(out),
             IrStatement::Coproc { body, .. } => body.collect_dynamic(out),
             IrStatement::Trap(t) => {
+                for env in &t.env_assignments {
+                    env.value.collect_dynamic("env_assignment", out);
+                }
                 match &t.action {
                     TrapAction::Handler(prog) => {
                         for s in &prog.statements {
