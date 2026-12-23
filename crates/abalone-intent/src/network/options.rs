@@ -422,8 +422,12 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--history-print",
             "-s",
             "--style",
+            "--pretty",
             "--raw",
+            "--boundary",
             "--format-options",
+            "--response-charset",
+            "--response-mime",
             "--timeout",
             "--proxy",
             "--verify",
@@ -438,6 +442,11 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
             "--max-redirects",
             "--session",
             "--session-read-only",
+            "--resolve",
+            "--interface",
+            "--unix-socket",
+            "--http-version",
+            "--generate",
         ],
         "ssh" | "mosh" => &[
             "-p", "-i", "-l", "-o", "-F", "-L", "-R", "-D", "-J", "-b", "-c", "-e", "-m", "-E",
@@ -448,6 +457,7 @@ pub(crate) fn value_flags_for(name: &str) -> &'static [&'static str] {
         ],
         "ping" | "ping6" => &["-c", "-i", "-w", "-W", "-s", "-t", "-T", "-l", "-Q", "-p"],
         "dig" | "host" | "nslookup" => &["-p", "-P", "-t", "-c", "-b", "-q", "-x", "--query"],
+        "dnsd" => &["-p", "-c", "-t", "-i"],
         "httpd" => HTTPD_VALUE_FLAGS,
         "scp" | "sftp" => &["-P", "-i", "-o", "-F", "-l", "-S", "-c", "-J", "-b"],
         "rsync" | "rclone" => &[
@@ -640,9 +650,7 @@ pub(super) fn is_http_tool(name: &str) -> bool {
 }
 
 pub(super) fn is_http_method_token(arg: &str) -> bool {
-    !arg.is_empty()
-        && arg.chars().any(|ch| ch.is_ascii_uppercase())
-        && arg.chars().all(|ch| ch.is_ascii_uppercase() || ch == '-')
+    !arg.is_empty() && arg.bytes().all(|byte| byte.is_ascii_alphabetic())
 }
 
 const WGET_LONG_OPTIONS: &[(&str, bool)] = &[
@@ -2015,6 +2023,16 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
                 continue;
             }
         }
+        if matches!(name, "dig" | "host" | "nslookup") {
+            if arg == "--query" {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--query=") {
+                i += 1;
+                continue;
+            }
+        }
         if arg.starts_with('-') && arg != "-" {
             let takes_next = if arg.starts_with("--") {
                 long_option_takes_value(name, value_flags, raw_arg)
@@ -2035,6 +2053,13 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
     if is_http_tool(name) && out.len() > 1 && is_http_method_token(out[0]) {
         out.remove(0);
     }
+    if is_http_tool(name) {
+        // HTTPie operands after the first destination are request items
+        // (`name=value`, `name:=json`, `Header:value`) or file inputs; they
+        // are not network destinations and must not feed rejected-host
+        // fallback or destination-port parsing.
+        out.truncate(out.len().min(1));
+    }
     out
 }
 
@@ -2046,6 +2071,23 @@ pub(crate) fn transfer_operand_args(name: &str, raw_args: &[String]) -> Vec<Stri
         .into_iter()
         .map(str::to_string)
         .collect()
+}
+
+// BIND nslookup parses its options as one `-` token with an attached
+// `name=value` spelling (case-insensitive prefix), unlike dig's `-q name`
+// query-name option. These switches select the record type, never the queried
+// host, so they must not fall through to attached `-q` query-name extraction.
+fn is_nslookup_query_type_option(arg: &str) -> bool {
+    let Some(body) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if body.starts_with('-') || !body.contains('=') {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    ["querytype=", "query=", "type=", "qu=", "ty=", "q="]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
 pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<String> {
@@ -2083,6 +2125,10 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
                     continue;
                 }
             }
+            i += 1;
+            continue;
+        }
+        if name == "nslookup" && is_nslookup_query_type_option(arg) {
             i += 1;
             continue;
         }
@@ -2128,7 +2174,9 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
             i += 1;
             continue;
         }
-        if matches!(name, "dig" | "host" | "nslookup") && matches!(arg, "-q" | "-x" | "--query") {
+        if matches!(name, "dig" | "host" | "nslookup")
+            && (arg == "-q" || arg == "-x" || arg == "--query")
+        {
             if let Some(value) = raw_args.get(i + 1) {
                 values.push(value.clone());
             }
@@ -3021,6 +3069,9 @@ pub(super) fn aria2c_proxy_endpoints(raw_args: &[String]) -> Vec<String> {
 }
 
 pub(super) fn docker_daemon_endpoint_port(raw: &str) -> Option<u16> {
+    if super::targets::endpoint_malformed_port(raw) {
+        return None;
+    }
     if let Some((scheme, _)) = super::targets::split_url_scheme(raw) {
         let (host, explicit_port) = super::targets::parse_url_host_port(raw)?;
         super::targets::classify_host(&host)?;

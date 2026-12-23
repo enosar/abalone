@@ -20,8 +20,8 @@ mod wrappers;
 
 use classify::*;
 use effects::{
-    apply_redirect_intents, effects_from_intents, lower_redirect, redirect_intents_only,
-    EffectInputs,
+    apply_redirect_intents, effects_from_intents, lower_redirect, lower_redirect_with_target,
+    redirect_intents_only, redirect_is_effect_free_ir, EffectInputs,
 };
 use git::*;
 use options::*;

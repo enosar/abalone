@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use super::effects::{describe_env_mutation, env_mutation_keys_truncated, sanitize_file_target};
 use super::*;
 
 /// Layer 2 IR: Semantic intent representation lowered from Layer 1 syntax IR (`IrProgram`).
@@ -49,6 +50,7 @@ pub enum IntentKind {
         domains: Vec<String>,
         ip_addresses: Vec<String>,
         ports: Vec<u16>,
+        raw_operands: Vec<String>,
     },
     NetworkListen {
         ports: Vec<u16>,
@@ -155,6 +157,9 @@ pub struct CommandIntent {
     pub env_keys: Vec<String>,
     pub redirects: Vec<RedirectIntent>,
     pub variables_used: Vec<String>,
+    /// True when any variable expansion was observed, even if bounded
+    /// evidence storage omitted the variable names.
+    pub has_variable: bool,
     pub has_command_sub: bool,
     pub in_pipeline: bool,
     pub in_conditional: bool,
@@ -338,6 +343,27 @@ impl CommandIntent {
         ips
     }
 
+    /// Return deduplicated rejected/unparsed raw network operands retained as
+    /// policy-visible evidence separately from classified domain/IP targets.
+    #[must_use]
+    pub fn network_raw_operands(&self) -> Vec<String> {
+        let mut operands = Vec::new();
+        let mut seen = HashSet::new();
+        for eff in &self.effects {
+            if let Effect::Network {
+                raw_operands: raws, ..
+            } = eff
+            {
+                for raw in raws {
+                    if seen.insert(raw.as_str()) {
+                        operands.push(raw.clone());
+                    }
+                }
+            }
+        }
+        operands
+    }
+
     /// Return deduplicated standardized network operations for this command.
     #[must_use]
     pub fn network_operations(&self) -> Vec<NetworkOperation> {
@@ -421,8 +447,27 @@ impl CommandIntent {
     /// Return human-readable descriptions of all actions this command will take.
     #[must_use]
     pub fn describe_actions(&self) -> Vec<String> {
-        let mut actions: Vec<String> = self.effects.iter().map(Effect::describe).collect();
-        if actions.is_empty() {
+        let env_keys_truncated = env_mutation_keys_truncated(&self.effects);
+        let mut actions: Vec<String> = self
+            .effects
+            .iter()
+            .map(|effect| match effect {
+                Effect::EnvMutation { keys } if keys.is_empty() && env_keys_truncated => {
+                    describe_env_mutation(keys, true)
+                }
+                _ => effect.describe(),
+            })
+            .collect();
+        if self.is_synthetic_redirect_marker() {
+            let redirect_action = if actions.is_empty() {
+                Some(self.describe_synthetic_redirect_action())
+            } else {
+                self.describe_unrepresented_redirect_action()
+            };
+            if let Some(action) = redirect_action {
+                actions.push(action);
+            }
+        } else if actions.is_empty() {
             actions.push(format!(
                 "run `{}` ({})",
                 self.program,
@@ -431,6 +476,141 @@ impl CommandIntent {
         }
         actions
     }
+
+    // Synthetic `:redirect` intents are created only for parser-lowered
+    // redirect-only/compound redirects (never for a user command named
+    // `:redirect`, which resolves as an ExternalCommand). Keep the marker
+    // distinguishable without changing real executable reporting.
+    fn is_synthetic_redirect_marker(&self) -> bool {
+        self.program == ":redirect"
+            && self.family == CoreutilFamily::ShellBuiltin
+            && self.delegated_program.is_none()
+            && !self.intents.is_empty()
+            && self.intents.iter().all(|intent| {
+                matches!(
+                    intent,
+                    IntentKind::ReadFiles { .. }
+                        | IntentKind::WriteFiles { .. }
+                        | IntentKind::NetworkSend { .. }
+                        | IntentKind::NetworkReceive { .. }
+                        | IntentKind::DnsResolve { .. }
+                        | IntentKind::ControlFlowCheck
+                )
+            })
+    }
+
+    fn describe_synthetic_redirect_action(&self) -> String {
+        let redirects: Vec<&RedirectIntent> = self.redirects.iter().collect();
+        describe_redirect_list(&redirects)
+    }
+
+    // Effect-free redirects (descriptor duplication, here-strings, and
+    // here-documents) do not produce file/network effects, so their action
+    // description must still be appended when other effects (for example a
+    // key-free inherited trap env_mutation marker) are present.
+    fn describe_unrepresented_redirect_action(&self) -> Option<String> {
+        let redirects: Vec<&RedirectIntent> = self
+            .redirects
+            .iter()
+            .filter(|redirect| {
+                matches!(
+                    redirect.kind,
+                    RedirectKind::DupIn
+                        | RedirectKind::DupOut
+                        | RedirectKind::HereString
+                        | RedirectKind::HereDoc
+                        | RedirectKind::HereDocStrip
+                )
+            })
+            .collect();
+        if redirects.is_empty() {
+            None
+        } else {
+            Some(describe_redirect_list(&redirects))
+        }
+    }
+}
+
+// Return whether a descriptor-duplication operand is ordinary descriptor
+// syntax (bounded all-digit duplication, exact `-` close, or bounded digits
+// with a trailing `-` move) rather than an arbitrary payload that display must
+// omit. `u32::MAX` has ten decimal digits; capping before parsing rejects
+// oversized digit operands in constant time.
+const MAX_DESCRIPTOR_OPERAND_DIGITS: usize = 10;
+
+fn is_descriptor_operand_text(target: &str) -> bool {
+    if target == "-" {
+        return true;
+    }
+    let digits = target.strip_suffix('-').unwrap_or(target);
+    if digits.is_empty()
+        || digits.len() > MAX_DESCRIPTOR_OPERAND_DIGITS
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    digits.parse::<u32>().is_ok()
+}
+
+fn describe_redirect_list(redirects: &[&RedirectIntent]) -> String {
+    if redirects.is_empty() {
+        return "apply redirects".to_string();
+    }
+    let redirects = redirects
+        .iter()
+        .map(|redirect| {
+            let fd = redirect.fd.map(|fd| fd.to_string()).unwrap_or_default();
+            let (operator, spaced) = match redirect.kind {
+                RedirectKind::Stdin => ("<", true),
+                RedirectKind::StdoutTruncate => (">", true),
+                RedirectKind::StdoutAppend => (">>", true),
+                RedirectKind::DupIn => ("<&", false),
+                RedirectKind::DupOut => (">&", false),
+                RedirectKind::StdoutStderrTruncate => {
+                    if redirect.fd.is_some() {
+                        (">&", false)
+                    } else {
+                        ("&>", true)
+                    }
+                }
+                RedirectKind::StdoutStderrAppend => {
+                    if redirect.fd.is_some() {
+                        (">&", false)
+                    } else {
+                        ("&>>", true)
+                    }
+                }
+                RedirectKind::HereString => ("<<<", true),
+                RedirectKind::HereDoc => ("<<", true),
+                RedirectKind::HereDocStrip => ("<<-", true),
+            };
+            // Here-string, here-document, and descriptor payloads are arbitrary
+            // data that may embed credential-bearing URLs after any prefix.
+            // Omit the payload from human-readable descriptions instead of
+            // trying to sanitize every embedded URL form; structured redirect
+            // records remain unchanged for policy/IR consumers. Ordinary
+            // descriptor numbers and close/move syntax stay readable.
+            let (target, omitted) = match redirect.kind {
+                RedirectKind::HereString => ("<here-string payload omitted>".to_string(), true),
+                RedirectKind::HereDoc | RedirectKind::HereDocStrip => {
+                    ("<here-document payload omitted>".to_string(), true)
+                }
+                RedirectKind::DupIn | RedirectKind::DupOut
+                    if !is_descriptor_operand_text(&redirect.target) =>
+                {
+                    ("<descriptor operand omitted>".to_string(), true)
+                }
+                _ => (sanitize_file_target(&redirect.target), false),
+            };
+            let separator = if spaced || omitted { " " } else { "" };
+            if target.is_empty() {
+                format!("{fd}{operator}")
+            } else {
+                format!("{fd}{operator}{separator}{target}")
+            }
+        })
+        .collect::<Vec<_>>();
+    format!("apply redirects: {}", redirects.join(", "))
 }
 
 #[cfg(test)]
@@ -451,6 +631,7 @@ mod tests {
             env_keys: Vec::new(),
             redirects: Vec::new(),
             variables_used: Vec::new(),
+            has_variable: false,
             has_command_sub: false,
             in_pipeline: false,
             in_conditional: false,
@@ -474,6 +655,7 @@ mod tests {
                 targets: vec![target.clone(), target.clone()],
                 domains: vec![domain.clone(), domain.clone()],
                 ip_addresses: vec![ip.clone(), ip.clone()],
+                raw_operands: Vec::new(),
                 ports: vec![443, 443],
                 operations: vec![NetworkOperation::Send, NetworkOperation::Send],
                 outbound: true,
@@ -487,6 +669,7 @@ mod tests {
                     targets: vec!["https://host0.example/".to_string()],
                     domains: vec!["host0.example".to_string()],
                     ip_addresses: vec!["10.0.2.0".to_string()],
+                    raw_operands: Vec::new(),
                     ports: vec![443],
                     operations: vec![NetworkOperation::Resolve, NetworkOperation::Send],
                     outbound: true,

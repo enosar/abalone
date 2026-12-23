@@ -96,72 +96,44 @@ fn password_generating_applets_exclude_password_operands_from_file_effects() {
 }
 
 #[test]
-fn command_bearing_traps_emit_execution_without_leaking_handler_as_signal_target() {
+fn command_bearing_traps_lower_handler_commands_without_signal_target_leaks() {
     let handler_marker = "HANDLERMARKER";
     let engine = Abalone::from_cedar_policy("permit(principal, action, resource);").unwrap();
     let cases = [
-        (
-            "trap 'echo HANDLERMARKER' EXIT",
-            ShellDialect::Sh,
-            vec!["EXIT"],
-        ),
-        (
-            "trap 'echo HANDLERMARKER' INT TERM",
-            ShellDialect::Bash,
-            vec!["INT", "TERM"],
-        ),
-        (
-            "trap -- 'echo HANDLERMARKER' EXIT",
-            ShellDialect::Zsh,
-            vec!["EXIT"],
-        ),
-        ("trap \"echo HANDLERMARKER\" 0", ShellDialect::Sh, vec!["0"]),
+        ("trap 'echo HANDLERMARKER' EXIT", ShellDialect::Sh),
+        ("trap 'echo HANDLERMARKER' INT TERM", ShellDialect::Bash),
+        ("trap -- 'echo HANDLERMARKER' EXIT", ShellDialect::Zsh),
+        ("trap \"echo HANDLERMARKER\" 0", ShellDialect::Sh),
     ];
 
-    for (script, dialect, expected_signals) in cases {
-        let command = lower_with(script, dialect);
-        assert!(
-            command
-                .intents
-                .iter()
-                .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
-            "{script}: missing arbitrary_exec intent: {:?}",
-            command.intents
-        );
-        assert!(
-            command
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::ProcessExec { .. })),
-            "{script}: missing process_exec effect: {:?}",
-            command.effects
-        );
-        assert_eq!(
-            command.primary_intent_name(),
-            "arbitrary_exec",
-            "{script}: {:?}",
-            command.intents
-        );
-
-        let control_targets = command
+    for (script, dialect) in cases {
+        let lowered = lower_to_intent(&parse_script(script, dialect).unwrap(), dialect);
+        assert!(lowered.has_conditionals, "{script}");
+        let handler = lowered
             .intents
             .iter()
-            .find_map(|intent| match intent {
-                IntentKind::ProcessControl { targets, .. } => Some(targets),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{script}: missing process_control intent"));
-        let expected_signals: Vec<String> =
-            expected_signals.into_iter().map(str::to_string).collect();
-        assert_eq!(control_targets, &expected_signals, "{script}");
-        assert!(
-            control_targets
-                .iter()
-                .all(|target| !target.contains(handler_marker)),
-            "{script}: handler leaked into process_control targets: {control_targets:?}"
-        );
+            .find(|intent| intent.program == "echo")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{script}: handler command intent missing: {:?}",
+                    lowered.intents
+                )
+            });
+        assert!(handler.in_conditional, "{script}");
 
-        for effect in &command.effects {
+        for command in &lowered.intents {
+            for kind in &command.intents {
+                if let IntentKind::ProcessControl { targets, .. } = kind {
+                    assert!(
+                        targets
+                            .iter()
+                            .all(|target| !target.contains(handler_marker)),
+                        "{script}: handler leaked into process_control targets: {targets:?}"
+                    );
+                }
+            }
+        }
+        for effect in &handler.effects {
             if let Effect::ProcessSignal { targets, .. } = effect {
                 assert!(
                     targets
@@ -172,17 +144,16 @@ fn command_bearing_traps_emit_execution_without_leaking_handler_as_signal_target
             }
         }
 
-        let effects = format!("{:?}", command.effects);
-        let intents = format!("{:?}", command.intents);
-        let actions = command.describe_actions().join(" ");
-        for value in [effects.as_str(), intents.as_str(), actions.as_str()] {
+        let effects = format!("{:?}", handler.effects);
+        let actions = handler.describe_actions().join(" ");
+        for value in [effects.as_str(), actions.as_str()] {
             assert!(
                 !value.contains(handler_marker),
                 "{script}: handler leaked into `{value}`"
             );
         }
         assert!(
-            command
+            handler
                 .affected_paths()
                 .iter()
                 .all(|path| !path.contains(handler_marker)),
@@ -210,114 +181,61 @@ fn trap_inspection_reset_and_ignore_forms_do_not_report_execution() {
         ("trap --", ShellDialect::Sh),
     ];
     for (script, dialect) in inspection_cases {
-        let command = lower_with(script, dialect);
+        let lowered = lower_to_intent(&parse_script(script, dialect).unwrap(), dialect);
         assert!(
-            !command.intents.iter().any(|intent| matches!(
-                intent,
-                IntentKind::ArbitraryExec { .. } | IntentKind::ExternalCommand
-            )),
-            "{script}: inspection reported execution: {:?}",
-            command.intents
-        );
-        assert!(
-            !command
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::ProcessExec { .. })),
-            "{script}: inspection reported process_exec: {:?}",
-            command.effects
-        );
-        assert!(
-            command
-                .intents
-                .iter()
-                .any(|intent| matches!(intent, IntentKind::SystemInspect)),
-            "{script}: expected system_inspect: {:?}",
-            command.intents
+            lowered.intents.is_empty(),
+            "{script}: inert trap action should lower no intents: {:?}",
+            lowered.intents
         );
     }
 
     let non_execution_cases = [
-        ("trap - SIGINT", ShellDialect::Sh, vec!["SIGINT"]),
-        ("trap - INT TERM", ShellDialect::Bash, vec!["INT", "TERM"]),
-        ("trap -- - EXIT", ShellDialect::Sh, vec!["EXIT"]),
-        ("trap '' SIGINT", ShellDialect::Sh, vec!["SIGINT"]),
-        ("trap \"\" HUP", ShellDialect::Bash, vec!["HUP"]),
-        (
-            "trap -- '' INT TERM",
-            ShellDialect::Zsh,
-            vec!["INT", "TERM"],
-        ),
-        ("trap SIGINT", ShellDialect::Bash, vec!["SIGINT"]),
-        ("trap 2 15", ShellDialect::Sh, vec!["2", "15"]),
-        ("trap -- 2 15", ShellDialect::Bash, vec!["2", "15"]),
-        ("trap '2' SIGINT", ShellDialect::Sh, vec!["2", "SIGINT"]),
+        ("trap - SIGINT", ShellDialect::Sh),
+        ("trap - INT TERM", ShellDialect::Bash),
+        ("trap -- - EXIT", ShellDialect::Sh),
+        ("trap '' SIGINT", ShellDialect::Sh),
+        ("trap \"\" HUP", ShellDialect::Bash),
+        ("trap -- '' INT TERM", ShellDialect::Zsh),
+        ("trap SIGINT", ShellDialect::Bash),
+        ("trap 2 15", ShellDialect::Sh),
+        ("trap -- 2 15", ShellDialect::Bash),
     ];
-    for (script, dialect, expected_targets) in non_execution_cases {
-        let command = lower_with(script, dialect);
+    for (script, dialect) in non_execution_cases {
+        let lowered = lower_to_intent(&parse_script(script, dialect).unwrap(), dialect);
         assert!(
-            !command.intents.iter().any(|intent| matches!(
-                intent,
-                IntentKind::ArbitraryExec { .. } | IntentKind::ExternalCommand
-            )),
-            "{script}: reset/ignore reported execution: {:?}",
-            command.intents
+            lowered.intents.is_empty(),
+            "{script}: reset/ignore trap should lower no intents: {:?}",
+            lowered.intents
         );
-        assert!(
-            !command
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::ProcessExec { .. })),
-            "{script}: reset/ignore reported process_exec: {:?}",
-            command.effects
-        );
-        let targets = command
-            .intents
-            .iter()
-            .find_map(|intent| match intent {
-                IntentKind::ProcessControl { targets, .. } => Some(targets),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{script}: missing process_control intent"));
-        let expected_targets: Vec<String> =
-            expected_targets.into_iter().map(str::to_string).collect();
-        assert_eq!(targets, &expected_targets, "{script}");
     }
 }
 
 #[test]
-fn cedar_denying_arbitrary_exec_sees_command_bearing_traps() {
+fn cedar_denying_handler_effects_sees_command_bearing_traps() {
     let policy = r#"
         permit(principal, action == Abalone::Action::"execute", resource) when {
-            !context.intents.contains("arbitrary_exec")
+            !context.intents.contains("delete_files") &&
+            !context.intents.contains("write_files")
         };
     "#;
     let engine = Abalone::from_cedar_policy(policy).unwrap();
 
     for script in [
-        "trap 'echo finished' EXIT",
-        "trap -- 'echo finished' INT TERM",
+        "trap 'rm -f /tmp/lock' EXIT",
+        "trap -- 'touch /tmp/marker' INT TERM",
     ] {
         let result = engine.check(script, ShellDialect::Sh).unwrap();
         assert!(
             !result.allowed,
-            "{script}: policy denying arbitrary_exec should deny command-bearing trap"
+            "{script}: policy denying handler effects should deny command-bearing trap"
         );
         assert!(
-            result.intent_ir.intents[0]
-                .intents
-                .iter()
-                .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
+            result.intent_ir.intents.iter().any(|command| matches!(
+                command.primary_intent(),
+                Some(IntentKind::DeleteFiles { .. } | IntentKind::WriteFiles { .. })
+            )),
             "{script}: {:?}",
-            result.intent_ir.intents[0].intents
-        );
-        assert!(
-            result.intent_ir.intents[0]
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::ProcessExec { .. })),
-            "{script}: {:?}",
-            result.intent_ir.intents[0].effects
+            result.intent_ir.intents
         );
     }
 
@@ -334,6 +252,11 @@ fn cedar_denying_arbitrary_exec_sees_command_bearing_traps() {
             result.allowed,
             "{script}: non-executing trap form should be allowed: {:?}",
             result.violations
+        );
+        assert!(
+            result.intent_ir.intents.is_empty(),
+            "{script}: inert trap form should lower no commands: {:?}",
+            result.intent_ir.intents
         );
     }
 }

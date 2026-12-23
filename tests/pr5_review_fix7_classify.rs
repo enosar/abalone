@@ -567,7 +567,7 @@ fn command_bearing_process_launchers_emit_execution_without_process_control() {
 }
 
 #[test]
-fn external_trap_fallback_uses_external_command_unknown_while_builtin_stays_inspect() {
+fn external_trap_fallback_uses_external_command_unknown_while_builtin_is_inert() {
     for script in ["/tmp/trap -p", "env trap -p", "/bin/trap -l"] {
         let command = lower(script);
         assert!(
@@ -593,108 +593,66 @@ fn external_trap_fallback_uses_external_command_unknown_while_builtin_stays_insp
         );
     }
 
-    let builtin = lower_with("trap -p", ShellDialect::Bash);
+    let builtin = lower_to_intent(
+        &parse_script("trap -p", ShellDialect::Bash).unwrap(),
+        ShellDialect::Bash,
+    );
     assert!(
-        builtin
-            .intents
-            .iter()
-            .any(|intent| matches!(intent, IntentKind::SystemInspect)),
-        "{:?}",
+        builtin.intents.is_empty(),
+        "builtin inert trap should lower no intents: {:?}",
         builtin.intents
     );
     assert!(
-        !builtin
-            .intents
-            .iter()
-            .any(|intent| matches!(intent, IntentKind::ExternalCommand)),
+        builtin.intents.iter().all(|command| !command.has_unknown()),
         "{:?}",
         builtin.intents
     );
-    assert!(!builtin.has_unknown(), "{:?}", builtin.effects);
 }
 
 #[test]
-fn numeric_trap_first_operand_resets_all_signals_without_execution() {
+fn numeric_trap_first_operand_resets_without_execution_and_handlers_stay_conditional() {
     let reset_cases = [
-        ("trap 2 15", ShellDialect::Sh, vec!["2", "15"]),
-        ("trap 2", ShellDialect::Bash, vec!["2"]),
-        ("trap -- 2 15", ShellDialect::Sh, vec!["2", "15"]),
-        ("trap - 2 15", ShellDialect::Bash, vec!["2", "15"]),
-        ("trap '2' SIGINT", ShellDialect::Bash, vec!["2", "SIGINT"]),
-        ("trap 0", ShellDialect::Sh, vec!["0"]),
+        ("trap 2 15", ShellDialect::Sh),
+        ("trap 2", ShellDialect::Bash),
+        ("trap -- 2 15", ShellDialect::Sh),
+        ("trap - 2 15", ShellDialect::Bash),
+        ("trap 0", ShellDialect::Sh),
     ];
-    for (script, dialect, expected_targets) in reset_cases {
-        let command = lower_with(script, dialect);
+    for (script, dialect) in reset_cases {
+        let lowered = lower_to_intent(&parse_script(script, dialect).unwrap(), dialect);
         assert!(
-            !command.intents.iter().any(|intent| matches!(
-                intent,
-                IntentKind::ArbitraryExec { .. } | IntentKind::ExternalCommand
-            )),
-            "{script}: reset reported execution: {:?}",
-            command.intents
+            lowered.intents.is_empty(),
+            "{script}: reset trap should lower no intents: {:?}",
+            lowered.intents
         );
-        assert!(
-            !command
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::ProcessExec { .. })),
-            "{script}: reset reported process_exec: {:?}",
-            command.effects
-        );
-        let targets = command
-            .intents
-            .iter()
-            .find_map(|intent| match intent {
-                IntentKind::ProcessControl { targets, .. } => Some(targets),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{script}: missing process_control intent"));
-        let expected: Vec<String> = expected_targets.into_iter().map(str::to_string).collect();
-        assert_eq!(targets, &expected, "{script}");
     }
 
     let command_cases = [
-        ("trap 'echo 2' 15", ShellDialect::Sh, vec!["15"]),
-        ("trap \"echo 2\" 2", ShellDialect::Bash, vec!["2"]),
-        (
-            "trap '2; echo finished' SIGINT",
-            ShellDialect::Sh,
-            vec!["SIGINT"],
-        ),
+        ("trap 'echo 2' 15", ShellDialect::Sh),
+        ("trap \"echo 2\" 2", ShellDialect::Bash),
+        ("trap '2; echo finished' SIGINT", ShellDialect::Sh),
     ];
-    for (script, dialect, expected_signals) in command_cases {
-        let command = lower_with(script, dialect);
+    for (script, dialect) in command_cases {
+        let lowered = lower_to_intent(&parse_script(script, dialect).unwrap(), dialect);
+        assert!(lowered.has_conditionals, "{script}");
+        let handler = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "echo")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{script}: command-bearing trap handler intent missing: {:?}",
+                    lowered.intents
+                )
+            });
+        assert!(handler.in_conditional, "{script}");
         assert!(
-            command
+            !handler
                 .intents
                 .iter()
                 .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
-            "{script}: command-bearing trap missing arbitrary_exec: {:?}",
-            command.intents
+            "{script}: echo handler should not be arbitrary_exec: {:?}",
+            handler.intents
         );
-        assert_eq!(
-            command.primary_intent_name(),
-            "arbitrary_exec",
-            "{script}: {:?}",
-            command.intents
-        );
-        assert!(
-            command
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::ProcessExec { .. })),
-            "{script}: missing process_exec: {:?}",
-            command.effects
-        );
-        let targets = command
-            .intents
-            .iter()
-            .find_map(|intent| match intent {
-                IntentKind::ProcessControl { targets, .. } => Some(targets),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{script}: missing process_control intent"));
-        let expected: Vec<String> = expected_signals.into_iter().map(str::to_string).collect();
-        assert_eq!(targets, &expected, "{script}");
     }
 }

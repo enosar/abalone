@@ -265,12 +265,17 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
     }
 
     // Variables & command substitutions
-    if !intent.variables_used.is_empty() {
+    if intent.has_variable || !intent.variables_used.is_empty() {
         risk = risk.saturating_add(8).min(99);
+        let reason = if intent.variables_used.is_empty() {
+            "variable expansion".to_string()
+        } else {
+            format!("variable expansion ({})", intent.variables_used.join(", "))
+        };
         factors.push(RiskFactor {
             category: "variable".to_string(),
             points: 8,
-            reason: format!("variable expansion ({})", intent.variables_used.join(", ")),
+            reason,
         });
     }
 

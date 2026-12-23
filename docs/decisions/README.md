@@ -11,3 +11,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0005](0005-top-250-command-catalog.md) | 2026-12-22 | Accepted | Top-250 external command catalog with standardized intents for new tools |
 | [0006](0006-command-tags.md) | 2026-12-22 | Accepted | Primary-purpose command tags and Cedar tag denylists |
 | [0007](0007-policy-annotations-and-hook-binary.md) | 2026-12-23 | Accepted | Cedar policy annotations and pre-execution hook binary |
+| [0008](0008-pr3-syntax-features.md) | 2026-12-22 | Accepted | Port PR #3 static-checker syntax features |

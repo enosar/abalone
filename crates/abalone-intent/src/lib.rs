@@ -7,6 +7,7 @@
 mod budget;
 pub mod catalog;
 pub mod coreutils;
+mod dynamic;
 pub mod intent;
 mod network;
 pub mod vocab;

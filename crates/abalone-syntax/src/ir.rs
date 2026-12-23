@@ -48,6 +48,8 @@ pub enum ShellDialect {
     Zsh,
     Dash,
     Ash,
+    Ksh,
+    Mksh,
     Fish,
 }
 
@@ -61,6 +63,8 @@ impl ShellDialect {
             ShellDialect::Zsh => "zsh",
             ShellDialect::Dash => "dash",
             ShellDialect::Ash => "ash",
+            ShellDialect::Ksh => "ksh",
+            ShellDialect::Mksh => "mksh",
             ShellDialect::Fish => "fish",
         }
     }
@@ -71,7 +75,7 @@ impl ShellDialect {
         !matches!(self, ShellDialect::Fish)
     }
 
-    /// Returns `true` if this dialect supports Bash/Zsh extensions
+    /// Returns `true` if this dialect supports Bash/Zsh/Ksh/Mksh extensions
     /// (`[[ ... ]]`, `(( ... ))`, `<<<`, `&>`, `|&`, `<(...)`, `function` keyword).
     #[must_use]
     pub fn supports_bash_extensions(&self) -> bool {
@@ -105,37 +109,55 @@ impl ShellDialect {
     /// Returns `true` if the `function` keyword is supported.
     #[must_use]
     pub fn supports_function_keyword(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if `[[ ... ]]` extended test expressions are supported.
     #[must_use]
     pub fn supports_extended_test(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if `(( ... ))` arithmetic commands are supported.
     #[must_use]
     pub fn supports_arithmetic_commands(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if process substitutions (`<(...)`, `>(...)`) are supported.
     #[must_use]
     pub fn supports_process_substitution(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if here-strings (`<<<`) are supported.
     #[must_use]
     pub fn supports_here_strings(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if `select` loops are supported.
     #[must_use]
     pub fn supports_select(&self) -> bool {
-        matches!(self, ShellDialect::Bash | ShellDialect::Zsh)
+        matches!(
+            self,
+            ShellDialect::Bash | ShellDialect::Zsh | ShellDialect::Ksh | ShellDialect::Mksh
+        )
     }
 
     /// Returns `true` if Zsh `repeat` loops are supported.
@@ -163,6 +185,8 @@ impl FromStr for ShellDialect {
             "zsh" => Ok(ShellDialect::Zsh),
             "dash" => Ok(ShellDialect::Dash),
             "ash" => Ok(ShellDialect::Ash),
+            "ksh" | "ksh93" => Ok(ShellDialect::Ksh),
+            "mksh" => Ok(ShellDialect::Mksh),
             "fish" => Ok(ShellDialect::Fish),
             _ => Err(format!("unsupported shell dialect: `{s}`")),
         }
@@ -186,6 +210,70 @@ pub struct DynamicExpression {
     pub quoted: bool,
 }
 
+/// Collect unbraced parameter-expansion variable names from an arithmetic
+/// expression string accepted by the parser (`$NAME`, `$1`, and special
+/// parameters such as `$?`/`$#`). Dynamic braced expansions and command
+/// substitutions are rejected by the parser before reaching this helper.
+#[must_use]
+pub fn arithmetic_expression_variables(expr: &str) -> Vec<String> {
+    let bytes = expr.as_bytes();
+    let mut variables = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+        let next = bytes.get(index + 1).copied();
+        match next {
+            Some(byte) if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = index + 1;
+                let mut end = start + 1;
+                while let Some(&byte) = bytes.get(end) {
+                    if byte.is_ascii_alphanumeric() || byte == b'_' {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                variables.push(expr[start..end].to_string());
+                index = end;
+            }
+            Some(byte)
+                if matches!(
+                    byte,
+                    b'?' | b'#' | b'@' | b'*' | b'$' | b'!' | b'-' | b'0'..=b'9'
+                ) =>
+            {
+                variables.push((byte as char).to_string());
+                index += 2;
+            }
+            _ => index += 1,
+        }
+    }
+    variables
+}
+
+fn push_arithmetic_dynamic(expr: &str, role: &str, quoted: bool, out: &mut Vec<DynamicExpression>) {
+    out.push(DynamicExpression {
+        kind: DynamicKind::ArithmeticExpansion {
+            expr: expr.to_string(),
+        },
+        role: role.to_string(),
+        quoted,
+    });
+    for name in arithmetic_expression_variables(expr) {
+        out.push(DynamicExpression {
+            kind: DynamicKind::VariableExpansion {
+                name,
+                has_modifier: false,
+            },
+            role: role.to_string(),
+            quoted,
+        });
+    }
+}
+
 /// Top-level IR representation of a parsed shell script or command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrProgram {
@@ -201,9 +289,23 @@ impl IrProgram {
 
     /// Deserialize an [`IrProgram`] from canonical JSON.
     pub fn from_canonical_json(json: &str) -> Result<Self, crate::error::ParseError> {
-        serde_json::from_str(json).map_err(|e| {
+        if canonical_json_nesting_depth(json) > MAX_CANONICAL_JSON_DEPTH {
+            return Err(crate::error::ParseError::new(
+                format!(
+                    "invalid canonical IR JSON: maximum nesting depth ({MAX_CANONICAL_JSON_DEPTH}) exceeded"
+                ),
+                None,
+            ));
+        }
+        let mut deserializer = serde_json::Deserializer::from_str(json);
+        deserializer.disable_recursion_limit();
+        let program = Self::deserialize(&mut deserializer).map_err(|e| {
             crate::error::ParseError::new(format!("invalid canonical IR JSON: {e}"), None)
-        })
+        })?;
+        deserializer.end().map_err(|e| {
+            crate::error::ParseError::new(format!("invalid canonical IR JSON: {e}"), None)
+        })?;
+        Ok(program)
     }
 
     /// Collect all dynamic / unresolved expressions across all statements in this program.
@@ -217,6 +319,370 @@ impl IrProgram {
     }
 }
 
+/// Canonical IR JSON nesting limit aligned with the parser's scope budget.
+///
+/// Each parser scope can add several serialized wrapper containers (list,
+/// pipeline, compound element, statement), so allow a generous per-scope
+/// multiplier over [`crate::parser::MAX_PARSE_DEPTH`]. The parser also enforces
+/// this exact serialized-container depth at every parse endpoint through
+/// [`canonical_json_program_depth`], including nested substitution and trap
+/// handler programs, so every accepted syntax tree round-trips through
+/// canonical JSON. The limit is enforced iteratively before calling
+/// `serde_json` with its recursion limit disabled, keeping decoding
+/// stack-bounded by an accepted syntax tree's depth.
+pub(crate) const MAX_CANONICAL_JSON_DEPTH: usize = crate::parser::MAX_PARSE_DEPTH * 12 + 64;
+
+// Compute maximum `{`/`[` nesting depth in JSON text, ignoring brackets inside strings.
+fn canonical_json_nesting_depth(json: &str) -> usize {
+    let bytes = json.as_bytes();
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    max_depth = depth;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max_depth
+}
+
+// One pending IR value while iteratively computing the canonical JSON
+// container depth. `parent_depth` counts the JSON containers already open
+// around this value, mirroring serde's externally tagged enum encoding.
+#[derive(Clone, Copy)]
+enum JsonDepthTask<'a> {
+    Program(&'a IrProgram, usize),
+    Statement(&'a IrStatement, usize),
+    List(&'a IrList, usize),
+    If(&'a IrIf, usize),
+    For(&'a IrFor, usize),
+    Loop(&'a IrLoop, usize),
+    Repeat(&'a IrRepeat, usize),
+    Case(&'a IrCase, usize),
+    CaseArm(&'a IrCaseArm, usize),
+    Function(&'a IrFunction, usize),
+    Trap(&'a IrTrap, usize),
+    TrapAction(&'a TrapAction, usize),
+    Pipeline(&'a IrPipeline, usize),
+    PipelineElement(&'a IrPipelineElement, usize),
+    Command(&'a IrCommand, usize),
+    Redirect(&'a IrRedirect, usize),
+    EnvAssignment(&'a EnvAssignment, usize),
+    Word(&'a IrWord, usize),
+    WordPart(&'a IrWordPart, usize),
+    VarExpansion(&'a VarExpansion, usize),
+    VarModifier(&'a VarModifier, usize),
+}
+
+// Compute the maximum JSON container nesting depth of `program`'s canonical
+// serialization without allocating JSON or recursing over the syntax tree.
+pub(crate) fn canonical_json_program_depth(program: &IrProgram) -> usize {
+    let mut max_depth = 0usize;
+    let mut stack = vec![JsonDepthTask::Program(program, 0)];
+    while let Some(task) = stack.pop() {
+        match task {
+            JsonDepthTask::Program(prog, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let statements = object + 1;
+                max_depth = max_depth.max(statements);
+                for stmt in &prog.statements {
+                    stack.push(JsonDepthTask::Statement(stmt, statements));
+                }
+            }
+            JsonDepthTask::Statement(stmt, parent) => {
+                let wrapper = parent + 1;
+                max_depth = max_depth.max(wrapper);
+                match stmt {
+                    IrStatement::List(list) => stack.push(JsonDepthTask::List(list, wrapper)),
+                    IrStatement::If(ir_if) => stack.push(JsonDepthTask::If(ir_if, wrapper)),
+                    IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
+                        stack.push(JsonDepthTask::For(ir_for, wrapper));
+                    }
+                    IrStatement::ArithmeticFor { body, .. } => {
+                        let content = wrapper + 1;
+                        max_depth = max_depth.max(content);
+                        stack.push(JsonDepthTask::Program(body, content));
+                    }
+                    IrStatement::While(lp) | IrStatement::Until(lp) => {
+                        stack.push(JsonDepthTask::Loop(lp, wrapper));
+                    }
+                    IrStatement::Repeat(rep) => stack.push(JsonDepthTask::Repeat(rep, wrapper)),
+                    IrStatement::Case(ir_case) => {
+                        stack.push(JsonDepthTask::Case(ir_case, wrapper));
+                    }
+                    IrStatement::Function(func) => {
+                        stack.push(JsonDepthTask::Function(func, wrapper));
+                    }
+                    IrStatement::Coproc { body, .. } => {
+                        let content = wrapper + 1;
+                        max_depth = max_depth.max(content);
+                        stack.push(JsonDepthTask::Statement(body, content));
+                    }
+                    IrStatement::Trap(trap) => stack.push(JsonDepthTask::Trap(trap, wrapper)),
+                    IrStatement::Arithmetic(_) => {}
+                    IrStatement::ExtendedTest(words) => {
+                        let array = wrapper + 1;
+                        max_depth = max_depth.max(array);
+                        for word in words {
+                            stack.push(JsonDepthTask::Word(word, array));
+                        }
+                    }
+                    IrStatement::Subshell(prog) | IrStatement::BraceGroup(prog) => {
+                        stack.push(JsonDepthTask::Program(prog, wrapper));
+                    }
+                }
+            }
+            JsonDepthTask::List(list, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Pipeline(&list.first, object));
+                let rest = object + 1;
+                max_depth = max_depth.max(rest);
+                for (_, pipeline) in &list.rest {
+                    let tuple = rest + 1;
+                    max_depth = max_depth.max(tuple);
+                    stack.push(JsonDepthTask::Pipeline(pipeline, tuple));
+                }
+            }
+            JsonDepthTask::If(ir_if, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let branches = object + 1;
+                max_depth = max_depth.max(branches);
+                for (condition, body) in &ir_if.branches {
+                    let tuple = branches + 1;
+                    max_depth = max_depth.max(tuple);
+                    stack.push(JsonDepthTask::Program(condition, tuple));
+                    stack.push(JsonDepthTask::Program(body, tuple));
+                }
+                if let Some(else_branch) = &ir_if.else_branch {
+                    stack.push(JsonDepthTask::Program(else_branch, object));
+                }
+            }
+            JsonDepthTask::For(ir_for, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                if let Some(items) = &ir_for.items {
+                    let array = object + 1;
+                    max_depth = max_depth.max(array);
+                    for item in items {
+                        stack.push(JsonDepthTask::Word(item, array));
+                    }
+                }
+                stack.push(JsonDepthTask::Program(&ir_for.body, object));
+            }
+            JsonDepthTask::Loop(lp, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Program(&lp.condition, object));
+                stack.push(JsonDepthTask::Program(&lp.body, object));
+            }
+            JsonDepthTask::Repeat(rep, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Word(&rep.count, object));
+                stack.push(JsonDepthTask::Program(&rep.body, object));
+            }
+            JsonDepthTask::Case(ir_case, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Word(&ir_case.word, object));
+                let arms = object + 1;
+                max_depth = max_depth.max(arms);
+                for arm in &ir_case.arms {
+                    stack.push(JsonDepthTask::CaseArm(arm, arms));
+                }
+            }
+            JsonDepthTask::CaseArm(arm, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let patterns = object + 1;
+                max_depth = max_depth.max(patterns);
+                for pattern in &arm.patterns {
+                    stack.push(JsonDepthTask::Word(pattern, patterns));
+                }
+                stack.push(JsonDepthTask::Program(&arm.body, object));
+            }
+            JsonDepthTask::Function(func, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Statement(&func.body, object));
+            }
+            JsonDepthTask::Trap(trap, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::TrapAction(&trap.action, object));
+                let signals = object + 1;
+                max_depth = max_depth.max(signals);
+                let redirects = object + 1;
+                max_depth = max_depth.max(redirects);
+                for redirect in &trap.redirects {
+                    stack.push(JsonDepthTask::Redirect(redirect, redirects));
+                }
+                let assignments = object + 1;
+                max_depth = max_depth.max(assignments);
+                for assignment in &trap.env_assignments {
+                    stack.push(JsonDepthTask::EnvAssignment(assignment, assignments));
+                }
+            }
+            JsonDepthTask::TrapAction(action, parent) => match action {
+                TrapAction::Handler(prog) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    stack.push(JsonDepthTask::Program(prog, wrapper));
+                }
+                TrapAction::Dynamic(word) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    stack.push(JsonDepthTask::Word(word, wrapper));
+                }
+                TrapAction::Reset | TrapAction::Ignore | TrapAction::List => {}
+            },
+            JsonDepthTask::Pipeline(pipeline, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let elements = object + 1;
+                max_depth = max_depth.max(elements);
+                for element in &pipeline.elements {
+                    stack.push(JsonDepthTask::PipelineElement(element, elements));
+                }
+            }
+            JsonDepthTask::PipelineElement(element, parent) => {
+                let wrapper = parent + 1;
+                max_depth = max_depth.max(wrapper);
+                match element {
+                    IrPipelineElement::Command(command) => {
+                        stack.push(JsonDepthTask::Command(command, wrapper));
+                    }
+                    IrPipelineElement::Compound { stmt, redirects } => {
+                        let content = wrapper + 1;
+                        max_depth = max_depth.max(content);
+                        stack.push(JsonDepthTask::Statement(stmt, content));
+                        let redirs = content + 1;
+                        max_depth = max_depth.max(redirs);
+                        for redirect in redirects {
+                            stack.push(JsonDepthTask::Redirect(redirect, redirs));
+                        }
+                    }
+                }
+            }
+            JsonDepthTask::Command(command, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let assignments = object + 1;
+                max_depth = max_depth.max(assignments);
+                for assignment in &command.env_assignments {
+                    stack.push(JsonDepthTask::EnvAssignment(assignment, assignments));
+                }
+                if let Some(program) = &command.program {
+                    stack.push(JsonDepthTask::Word(program, object));
+                }
+                let args = object + 1;
+                max_depth = max_depth.max(args);
+                for arg in &command.args {
+                    stack.push(JsonDepthTask::Word(arg, args));
+                }
+                let redirects = object + 1;
+                max_depth = max_depth.max(redirects);
+                for redirect in &command.redirects {
+                    stack.push(JsonDepthTask::Redirect(redirect, redirects));
+                }
+            }
+            JsonDepthTask::Redirect(redirect, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Word(&redirect.target, object));
+            }
+            JsonDepthTask::EnvAssignment(assignment, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                stack.push(JsonDepthTask::Word(&assignment.value, object));
+            }
+            JsonDepthTask::Word(word, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                let parts = object + 1;
+                max_depth = max_depth.max(parts);
+                for part in &word.parts {
+                    stack.push(JsonDepthTask::WordPart(part, parts));
+                }
+            }
+            JsonDepthTask::WordPart(part, parent) => match part {
+                IrWordPart::Literal(_)
+                | IrWordPart::SingleQuoted(_)
+                | IrWordPart::AnsiCQuoted(_)
+                | IrWordPart::Arithmetic(_) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                }
+                IrWordPart::DoubleQuoted(parts) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    let array = wrapper + 1;
+                    max_depth = max_depth.max(array);
+                    for part in parts {
+                        stack.push(JsonDepthTask::WordPart(part, array));
+                    }
+                }
+                IrWordPart::Variable(variable) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    stack.push(JsonDepthTask::VarExpansion(variable, wrapper));
+                }
+                IrWordPart::CommandSub(prog) => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    stack.push(JsonDepthTask::Program(prog, wrapper));
+                }
+                IrWordPart::ProcessSub { program, .. } => {
+                    let wrapper = parent + 1;
+                    max_depth = max_depth.max(wrapper);
+                    let content = wrapper + 1;
+                    max_depth = max_depth.max(content);
+                    stack.push(JsonDepthTask::Program(program, content));
+                }
+            },
+            JsonDepthTask::VarExpansion(variable, parent) => {
+                let object = parent + 1;
+                max_depth = max_depth.max(object);
+                if let Some(modifier) = &variable.modifier {
+                    stack.push(JsonDepthTask::VarModifier(modifier, object));
+                }
+            }
+            JsonDepthTask::VarModifier(modifier, parent) => {
+                let wrapper = parent + 1;
+                max_depth = max_depth.max(wrapper);
+                let array = wrapper + 1;
+                max_depth = max_depth.max(array);
+                for part in modifier.parts() {
+                    stack.push(JsonDepthTask::WordPart(part, array));
+                }
+            }
+        }
+    }
+    max_depth
+}
+
 /// A statement in the shell IR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IrStatement {
@@ -226,8 +692,15 @@ pub enum IrStatement {
     If(IrIf),
     /// A `for <var> [in <words...>] do ... done` loop.
     For(IrFor),
-    /// A `select <var> [in <words...>] do ... done` loop (bash/zsh).
+    /// A `select <var> [in <words...>] do ... done` loop (bash/zsh/ksh/mksh).
     Select(IrFor),
+    /// A C-style arithmetic `for (( init; cond; step )); do ... done` loop (bash/zsh/ksh/mksh).
+    ArithmeticFor {
+        init: String,
+        cond: String,
+        step: String,
+        body: IrProgram,
+    },
     /// A `while <cond> do ... done` loop.
     While(IrLoop),
     /// An `until <cond> do ... done` loop.
@@ -238,9 +711,16 @@ pub enum IrStatement {
     Case(IrCase),
     /// A shell function definition (`name() ...` or `function name ...`).
     Function(IrFunction),
-    /// An arithmetic command `(( ... ))` (bash/zsh).
+    /// A coprocess (`coproc [NAME] command`) (bash/zsh/ksh/mksh).
+    Coproc {
+        name: Option<String>,
+        body: Box<IrStatement>,
+    },
+    /// A signal handler (`trap [action] [signals...]`).
+    Trap(IrTrap),
+    /// An arithmetic command `(( ... ))` (bash/zsh/ksh/mksh).
     Arithmetic(String),
-    /// An extended test expression `[[ ... ]]` (bash/zsh).
+    /// An extended test expression `[[ ... ]]` (bash/zsh/ksh/mksh).
     ExtendedTest(Vec<IrWord>),
     /// A subshell `( ... )`.
     Subshell(IrProgram),
@@ -288,6 +768,34 @@ pub struct IrCaseArm {
 pub struct IrFunction {
     pub name: String,
     pub body: Box<IrStatement>,
+}
+
+/// Action associated with a `trap` signal handler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrapAction {
+    /// Statically parsed handler program (`trap 'cmd' SIG...`).
+    Handler(IrProgram),
+    /// Dynamically constructed handler word (`trap "$CMD" SIG...`), tracked for fail-closed analysis.
+    Dynamic(IrWord),
+    /// Reset signal disposition to default (`trap - SIG...`).
+    Reset,
+    /// Ignore the specified signals (`trap '' SIG...`).
+    Ignore,
+    /// List active traps (`trap` or `trap -p` / `trap -l`).
+    List,
+}
+
+/// A `trap` signal-handler statement (`trap [action] [signals...] [redirects...]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrTrap {
+    pub action: TrapAction,
+    /// Static signal names/numbers; dynamic signal operands are rejected at parse time.
+    pub signals: Vec<String>,
+    /// Interspersed redirections attached to the `trap` builtin invocation.
+    pub redirects: Vec<IrRedirect>,
+    /// Leading environment assignments before the `trap` builtin, in source order.
+    #[serde(default)]
+    pub env_assignments: Vec<EnvAssignment>,
 }
 
 /// A list of pipelines connected by list operators (`&&`, `||`, `;`, `&`).
@@ -447,8 +955,15 @@ impl IrWordPart {
                 }
             }
             IrWordPart::Variable(v) => {
-                out.push('$');
-                out.push_str(&v.name);
+                if let Some(suffix) = &v.suffix {
+                    out.push_str("${");
+                    out.push_str(&v.name);
+                    out.push_str(suffix);
+                    out.push('}');
+                } else {
+                    out.push('$');
+                    out.push_str(&v.name);
+                }
             }
             IrWordPart::Arithmetic(expr) => {
                 out.push_str("$((");
@@ -511,7 +1026,7 @@ impl IrWordPart {
                 out.push(DynamicExpression {
                     kind: DynamicKind::VariableExpansion {
                         name: v.name.clone(),
-                        has_modifier: v.modifier.is_some(),
+                        has_modifier: v.modifier.is_some() || v.suffix.is_some(),
                     },
                     role: role.to_string(),
                     quoted,
@@ -523,11 +1038,7 @@ impl IrWordPart {
                 }
             }
             IrWordPart::Arithmetic(expr) => {
-                out.push(DynamicExpression {
-                    kind: DynamicKind::ArithmeticExpansion { expr: expr.clone() },
-                    role: role.to_string(),
-                    quoted,
-                });
+                push_arithmetic_dynamic(expr, role, quoted, out);
             }
             IrWordPart::CommandSub(prog) => {
                 out.push(DynamicExpression {
@@ -589,6 +1100,25 @@ impl IrStatement {
                     s.collect_dynamic(out);
                 }
             }
+            IrStatement::ArithmeticFor {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                for (role, expr) in [
+                    ("arith_for_init", init),
+                    ("arith_for_cond", cond),
+                    ("arith_for_step", step),
+                ] {
+                    if !expr.trim().is_empty() {
+                        push_arithmetic_dynamic(expr, role, false, out);
+                    }
+                }
+                for s in &body.statements {
+                    s.collect_dynamic(out);
+                }
+            }
             IrStatement::Repeat(rep) => {
                 rep.count.collect_dynamic("repeat_count", out);
                 for s in &rep.body.statements {
@@ -615,11 +1145,27 @@ impl IrStatement {
                 }
             }
             IrStatement::Function(f) => f.body.collect_dynamic(out),
-            IrStatement::Arithmetic(expr) => out.push(DynamicExpression {
-                kind: DynamicKind::ArithmeticExpansion { expr: expr.clone() },
-                role: "arithmetic_cmd".to_string(),
-                quoted: false,
-            }),
+            IrStatement::Coproc { body, .. } => body.collect_dynamic(out),
+            IrStatement::Trap(t) => {
+                for env in &t.env_assignments {
+                    env.value.collect_dynamic("env_assignment", out);
+                }
+                match &t.action {
+                    TrapAction::Handler(prog) => {
+                        for s in &prog.statements {
+                            s.collect_dynamic(out);
+                        }
+                    }
+                    TrapAction::Dynamic(w) => w.collect_dynamic("trap_handler", out),
+                    TrapAction::Reset | TrapAction::Ignore | TrapAction::List => {}
+                }
+                for redir in &t.redirects {
+                    redir.target.collect_dynamic("trap_redirect", out);
+                }
+            }
+            IrStatement::Arithmetic(expr) => {
+                push_arithmetic_dynamic(expr, "arithmetic_cmd", false, out);
+            }
             IrStatement::ExtendedTest(words) => {
                 for w in words {
                     w.collect_dynamic("extended_test", out);
@@ -669,6 +1215,12 @@ pub struct VarExpansion {
     pub name: String,
     pub braced: bool,
     pub modifier: Option<VarModifier>,
+    /// Raw braced pattern/transform suffix (for example `/pattern/replacement`
+    /// or `#prefix`) whose operator has no dedicated structured variant yet.
+    /// Kept verbatim so display rendering preserves the enclosing `${...}`
+    /// boundary instead of leaking operators such as `/` into host parsing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

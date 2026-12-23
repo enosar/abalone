@@ -13,7 +13,7 @@ Rust.  Each definition maps to the retained source paths documented below.
   target semantics, catalog flavor selection, and the static safety-check
   model.
 - `AbaloneProofs/ShellSyntax.lean`: Layer 1 shell flavor hints and syntax
-  feature support matrix for `sh`, `bash`, `zsh`, and `ash`.
+  feature support matrix for `sh`, `ash`, `bash`, `zsh`, `ksh`, and `mksh`.
 - `AbaloneProofs.lean`: library root importing both modules.
 
 ## Model (`AbaloneProofs/Invariants.lean`)
@@ -43,9 +43,12 @@ Rust.  Each definition maps to the retained source paths documented below.
 - `CommandIntent`: carries `program : String`, `intents : List IntentKind`
   (primary intent first), `tags : List CommandTag` (default empty), raw
   command-level `networkTargets : List NetworkTarget` (including targets
-  merged from other intents such as Bash `/dev/tcp` redirects), and
-  DNS-specific `dnsTargets : List NetworkTarget` exposed by DNS resolve
-  intents.  A well-formed cataloged command has a nonempty `intents` list
+  merged from other intents such as Bash `/dev/tcp` redirects), DNS-specific
+  `dnsTargets : List NetworkTarget` exposed by DNS resolve intents, and
+  `rawOperands : List String` (default empty; rejected/unparsed operands such
+  as malformed DNS operands kept separate from classified targets and exposed
+  as `context.network_raw_operands`).  A well-formed cataloged command has a
+  nonempty `intents` list
   (`CommandIntent.IsWellFormed`); `CommandIntent.wellFormedCheck` is its
   Boolean decision procedure and `primaryIntentVerb?` returns the primary
   verb when defined.
@@ -186,38 +189,45 @@ maximum risk threshold.
 
 ## Model (`AbaloneProofs/ShellSyntax.lean`)
 
-- `ShellFlavor`: `sh` (plain POSIX shell), `bash`, `zsh`, and `ash`.
+- `ShellFlavor`: `sh` (plain POSIX shell), `ash`, `bash`, `zsh`, `ksh`, and
+  `mksh`.
 - `ShellFeature`: `posixFunctions`, `variables`, `conditionals`, `loops`,
   `functionKeyword`, `extendedTest`, `arithmetic`, `processSubstitution`,
-  `hereString`, `select`, and `repeat`.
+  `hereString`, `select`, `coproc`, and `repeat`.
 - `ShellFlavor.supportedFeatures` / `ShellFlavor.supports`: support matrix:
   - all flavors support `posixFunctions`, `variables`, `conditionals`, and
     `loops`;
-  - `bash` and `zsh` additionally support `functionKeyword`, `extendedTest`,
-    `arithmetic`, `processSubstitution`, `hereString`, and `select`;
+  - `bash`, `zsh`, `ksh`, and `mksh` additionally support `functionKeyword`,
+    `extendedTest`, `arithmetic`, `processSubstitution`, `hereString`, `select`,
+    and `coproc`;
   - `zsh` additionally supports `repeat`;
-  - `sh` and `ash` reject all bash/zsh-only extensions, and `bash` rejects
-    `repeat`.
+  - `sh` and `ash` reject all bash/zsh/ksh/mksh-only extensions, and `bash`,
+    `ksh`, and `mksh` reject `repeat`.
 - `ShellSyntaxHints`: explicit shell flavor hint with default `sh`.
 
 The Rust `ShellDialect` additionally retains `Dash` (same POSIX base as `sh`)
-and the legacy `Fish` variant (non-POSIX base and no bash/zsh extensions). The
-model's `sh` flavor represents plain POSIX-compatible shells; integration tests
-exercise `sh`, `dash`, `ash`, `bash`, and `zsh` against the Rust matrix.
+and the legacy `Fish` variant (non-POSIX base and no bash/zsh/ksh/mksh
+extensions). The model's `sh` flavor represents plain POSIX-compatible
+shells; integration tests exercise `sh`, `dash`, `ash`, `bash`, `zsh`, `ksh`,
+and `mksh` against the Rust matrix.
 
 ### Theorems (`AbaloneProofs/ShellSyntax.lean`)
 
-- `all_flavors_support_functions_and_variables`: all four flavors support
+- `all_flavors_support_functions_and_variables`: all modeled flavors support
   POSIX functions and variables.
-- `all_flavors_support_conditionals_and_loops`: all four flavors support
+- `all_flavors_support_conditionals_and_loops`: all modeled flavors support
   conditionals and loops.
 - `bash_zsh_support_extensions`: `bash` and `zsh` support the function
   keyword and all listed extensions.
-- `sh_ash_reject_extensions`: plain `sh` and `ash` reject all bash/zsh-only
-  extensions.
-- `repeat_only_in_zsh`: `repeat` is supported only by `zsh`.
+- `ksh_mksh_support_extensions`: `ksh` and `mksh` support the same bash
+  extension set as `bash`/`zsh` and reject `repeat`.
+- `sh_ash_reject_extensions`: plain `sh` and `ash` reject all
+  bash/zsh/ksh/mksh-only extensions.
+- `repeat_only_in_zsh`: `repeat` is supported only by `zsh`, including
+  rejection by `ksh`/`mksh`.
 - `shell_flavor_witness`: concrete `decide` witness across `sh`, `bash`,
-  `zsh`, and `ash`.
+  `zsh`, `ash`, `ksh`, and `mksh`, including `ksh`/`mksh` extension and
+  `repeat` behavior.
 - `default_shell_syntax_hints_flavor_sh`: default shell hint is `sh`.
 
 Every key theorem, both consistency witnesses, the mixed-redirect witness, the

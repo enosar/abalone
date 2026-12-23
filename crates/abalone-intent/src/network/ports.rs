@@ -7,7 +7,11 @@ use super::options::{
     candidate_target_args, canonical_curl_option, docker_value_flags, long_option_takes_value,
     short_option_takes_arg, value_flags_for, walk_curl_short_cluster,
 };
-use super::targets::{has_url_scheme, parse_host_port, parse_url_host_port, split_url_scheme};
+use super::targets::{
+    has_url_scheme, parse_host_port, parse_url_host_port, split_transfer_host, split_url_scheme,
+    TRANSFER_TOOLS,
+};
+use crate::dynamic::{authority_end_without_expansions, DynamicExpansionScanner};
 
 fn push_unique_string(values: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
     if !seen.contains(&value) {
@@ -237,7 +241,7 @@ fn parse_port_value(value: &str) -> Option<u16> {
     if let Some((_, Some(port))) = parse_url_host_port(value) {
         return Some(port);
     }
-    let end = value.find(['/', '?', '#']).unwrap_or(value.len());
+    let end = authority_end_without_expansions(value);
     let authority = &value[..end];
     parse_host_port(authority).1
 }
@@ -1229,11 +1233,26 @@ pub(super) fn ssh_config_hostnames_for(name: &str, raw_args: &[String]) -> Vec<S
 }
 
 fn push_ssh_jump_spec(jumps: &mut Vec<String>, jumps_seen: &mut HashSet<String>, spec: &str) {
-    for entry in spec.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() || entry.eq_ignore_ascii_case("none") {
+    let bytes = spec.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(spec);
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
             continue;
         }
+        if bytes[index] == b',' {
+            let entry = spec[start..index].trim();
+            if !entry.is_empty() && !entry.eq_ignore_ascii_case("none") {
+                push_unique_string(jumps, jumps_seen, entry.to_string());
+            }
+            start = index + 1;
+        }
+        index += 1;
+    }
+    let entry = spec[start..].trim();
+    if !entry.is_empty() && !entry.eq_ignore_ascii_case("none") {
         push_unique_string(jumps, jumps_seen, entry.to_string());
     }
 }
@@ -2145,6 +2164,60 @@ fn gunicorn_bind_ports(raw_args: &[String]) -> (Vec<u16>, bool) {
     (ports, unresolved)
 }
 
+pub(super) fn has_explicit_rsync_daemon_port(raw_args: &[String]) -> bool {
+    let value_flags = value_flags_for("rsync");
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let raw_arg = &raw_args[index];
+        if raw_arg == "--" {
+            break;
+        }
+        if let Some((flag, value)) = raw_arg.split_once('=') {
+            if flag == "--port" && matches!(parse_port_value(value), Some(port) if port > 0) {
+                return true;
+            }
+            index += 1;
+            continue;
+        }
+        if raw_arg == "--port" {
+            if raw_args
+                .get(index + 1)
+                .and_then(|value| parse_port_value(value))
+                .is_some_and(|port| port > 0)
+            {
+                return true;
+            }
+            index += 2;
+            continue;
+        }
+        if raw_arg.starts_with("--") {
+            index += if long_option_takes_value("rsync", value_flags, raw_arg) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if raw_arg.starts_with('-') && raw_arg != "-" {
+            let mut chars = raw_arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if short_option_takes_arg("rsync", ch) {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                    }
+                    break;
+                }
+            }
+            index += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
 pub(super) fn extract_ports(
     _flags: &[String],
     positional: &[String],
@@ -2349,6 +2422,12 @@ pub(super) fn extract_ports(
         {
             continue;
         }
+        if TRANSFER_TOOLS.contains(&name) && split_transfer_host(arg, name == "rsync").is_some() {
+            // Transfer remotes are `[user@]host:path` / `host::module`: path
+            // colons are not ports. Daemon port defaults are added during
+            // target collection.
+            continue;
+        }
         if let Some(value) = arg
             .strip_prefix('-')
             .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
@@ -2359,7 +2438,7 @@ pub(super) fn extract_ports(
             }
         }
         if has_port_flag {
-            let authority_end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
+            let authority_end = authority_end_without_expansions(arg);
             let authority = &arg[..authority_end];
             let first_segment = authority.split(':').next().unwrap_or(authority);
             if let Ok(port) = first_segment.parse::<u16>() {
@@ -2367,7 +2446,7 @@ pub(super) fn extract_ports(
                 continue;
             }
         }
-        let authority_end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
+        let authority_end = authority_end_without_expansions(arg);
         let authority = &arg[..authority_end];
         let (_, port) = parse_host_port(authority);
         if let Some(port) = port {

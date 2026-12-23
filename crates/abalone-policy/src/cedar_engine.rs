@@ -473,6 +473,12 @@ fn build_command_context(
             .into_iter()
             .map(RestrictedExpression::new_string),
     );
+    let network_raw_operands_expr = RestrictedExpression::new_set(
+        intent
+            .network_raw_operands()
+            .into_iter()
+            .map(RestrictedExpression::new_string),
+    );
     let has_file_write = intent
         .effects
         .iter()
@@ -521,6 +527,10 @@ fn build_command_context(
         ("network_operations".to_string(), network_operations_expr),
         ("domains".to_string(), domains_expr),
         ("ip_addresses".to_string(), ip_addresses_expr),
+        (
+            "network_raw_operands".to_string(),
+            network_raw_operands_expr,
+        ),
         (
             "has_network".to_string(),
             RestrictedExpression::new_bool(intent.has_network_effect()),
@@ -584,7 +594,9 @@ fn build_command_context(
         ),
         (
             "has_variable".to_string(),
-            RestrictedExpression::new_bool(!intent.variables_used.is_empty()),
+            RestrictedExpression::new_bool(
+                intent.has_variable || !intent.variables_used.is_empty(),
+            ),
         ),
         (
             "has_command_sub".to_string(),
@@ -676,6 +688,21 @@ impl SyntaxFeatures {
                 }
                 self.visit_program(&ir_for.body);
             }
+            IrStatement::ArithmeticFor {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                self.has_loop = true;
+                self.has_arithmetic = true;
+                if [init, cond, step].iter().any(|expr| {
+                    !abalone_syntax::ir::arithmetic_expression_variables(expr).is_empty()
+                }) {
+                    self.has_variable = true;
+                }
+                self.visit_program(body);
+            }
             IrStatement::Repeat(rep) => {
                 self.has_loop = true;
                 self.visit_word(&rep.count);
@@ -700,8 +727,40 @@ impl SyntaxFeatures {
                 self.has_function = true;
                 self.visit_statement(&func.body);
             }
-            IrStatement::Arithmetic(_) => {
+            IrStatement::Coproc { body, .. } => {
+                self.has_background = true;
+                self.visit_statement(body);
+            }
+            IrStatement::Trap(trap) => {
+                for assignment in &trap.env_assignments {
+                    self.visit_word(&assignment.value);
+                }
+                match &trap.action {
+                    abalone_syntax::ir::TrapAction::Handler(prog) => self.visit_program(prog),
+                    abalone_syntax::ir::TrapAction::Dynamic(w) => self.visit_word(w),
+                    abalone_syntax::ir::TrapAction::Reset
+                    | abalone_syntax::ir::TrapAction::Ignore
+                    | abalone_syntax::ir::TrapAction::List => {}
+                }
+                if !trap.redirects.is_empty() {
+                    self.has_redirect = true;
+                }
+                for r in &trap.redirects {
+                    if matches!(
+                        r.kind,
+                        abalone_syntax::ir::RedirectKind::HereDoc
+                            | abalone_syntax::ir::RedirectKind::HereDocStrip
+                    ) {
+                        self.has_heredoc = true;
+                    }
+                    self.visit_word(&r.target);
+                }
+            }
+            IrStatement::Arithmetic(expr) => {
                 self.has_arithmetic = true;
+                if !abalone_syntax::ir::arithmetic_expression_variables(expr).is_empty() {
+                    self.has_variable = true;
+                }
             }
             IrStatement::ExtendedTest(words) => {
                 self.has_extended_test = true;
@@ -799,8 +858,11 @@ impl SyntaxFeatures {
                     }
                 }
             }
-            IrWordPart::Arithmetic(_) => {
+            IrWordPart::Arithmetic(expr) => {
                 self.has_arithmetic = true;
+                if !abalone_syntax::ir::arithmetic_expression_variables(expr).is_empty() {
+                    self.has_variable = true;
+                }
             }
             IrWordPart::CommandSub(program) => {
                 self.has_command_sub = true;

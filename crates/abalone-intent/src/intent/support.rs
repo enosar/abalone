@@ -50,6 +50,14 @@ pub(super) fn collect_part_effects(
                 }
             }
         }
+        IrWordPart::Arithmetic(expr) => {
+            for name in abalone_syntax::ir::arithmetic_expression_variables(expr) {
+                if !vars_seen.contains(&name) {
+                    vars_seen.insert(name.clone());
+                    vars.push(name);
+                }
+            }
+        }
         IrWordPart::CommandSub(_) | IrWordPart::ProcessSub { .. } => {
             *has_sub = true;
         }
@@ -58,14 +66,257 @@ pub(super) fn collect_part_effects(
                 collect_part_effects(p, vars, vars_seen, has_sub);
             }
         }
-        IrWordPart::Literal(_)
-        | IrWordPart::SingleQuoted(_)
-        | IrWordPart::AnsiCQuoted(_)
-        | IrWordPart::Arithmetic(_) => {}
+        IrWordPart::Literal(_) | IrWordPart::SingleQuoted(_) | IrWordPart::AnsiCQuoted(_) => {}
     }
 }
 
 // Convert a syntax-level `IrRedirect` into a `RedirectIntent`.
+
+// Return the rendered display length of `word` without allocating, matching
+// `IrWord::display_text` byte-for-byte.
+pub(super) fn display_text_len(word: &IrWord) -> usize {
+    fn part_len(part: &IrWordPart) -> usize {
+        match part {
+            IrWordPart::Literal(text)
+            | IrWordPart::SingleQuoted(text)
+            | IrWordPart::AnsiCQuoted(text) => text.len(),
+            IrWordPart::DoubleQuoted(parts) => parts
+                .iter()
+                .map(part_len)
+                .fold(0usize, usize::saturating_add),
+            IrWordPart::Variable(variable) => variable
+                .suffix
+                .as_ref()
+                .map_or(1usize, |_| 3usize)
+                .saturating_add(
+                    variable.name.len().saturating_add(
+                        variable
+                            .suffix
+                            .as_ref()
+                            .map_or(0usize, |suffix| suffix.len()),
+                    ),
+                ),
+            IrWordPart::Arithmetic(expr) => 5usize.saturating_add(expr.len()),
+            IrWordPart::CommandSub(_) | IrWordPart::ProcessSub { .. } => 6,
+        }
+    }
+    word.parts
+        .iter()
+        .map(part_len)
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Render `word` for network analysis while preserving lexical provenance for
+/// literal (quoted or escaped) expansion-looking text. Real variable,
+/// arithmetic, command, and process substitutions keep their rendered dynamic
+/// spelling; literal spans containing URL-sensitive delimiters are marked so
+/// parsers treat their internal `@`, `?`, `#`, `:`, and `/` bytes as literal
+/// text rather than skipping them as expansions.
+pub(super) fn render_network_word(word: &IrWord) -> String {
+    struct Renderer {
+        out: String,
+        pending_literal: String,
+    }
+
+    impl Renderer {
+        fn flush_literal(&mut self) {
+            if !self.pending_literal.is_empty() {
+                crate::dynamic::append_internal_literal_text(&mut self.out, &self.pending_literal);
+                self.pending_literal.clear();
+            }
+        }
+
+        fn push_part(&mut self, part: &IrWordPart) {
+            match part {
+                IrWordPart::Literal(text)
+                | IrWordPart::SingleQuoted(text)
+                | IrWordPart::AnsiCQuoted(text) => self.pending_literal.push_str(text),
+                IrWordPart::DoubleQuoted(parts) => {
+                    for inner in parts {
+                        self.push_part(inner);
+                    }
+                }
+                IrWordPart::Variable(variable) => {
+                    self.flush_literal();
+                    if let Some(suffix) = &variable.suffix {
+                        crate::dynamic::push_internal_escaped(&mut self.out, "${");
+                        crate::dynamic::push_internal_escaped(&mut self.out, &variable.name);
+                        crate::dynamic::push_internal_escaped(&mut self.out, suffix);
+                        crate::dynamic::push_internal_escaped(&mut self.out, "}");
+                    } else {
+                        crate::dynamic::push_internal_escaped(&mut self.out, "$");
+                        crate::dynamic::push_internal_escaped(&mut self.out, &variable.name);
+                    }
+                }
+                IrWordPart::Arithmetic(expr) => {
+                    self.flush_literal();
+                    crate::dynamic::push_internal_escaped(&mut self.out, "$((");
+                    crate::dynamic::push_internal_escaped(&mut self.out, expr);
+                    crate::dynamic::push_internal_escaped(&mut self.out, "))");
+                }
+                IrWordPart::CommandSub(_) => {
+                    self.flush_literal();
+                    crate::dynamic::push_internal_escaped(&mut self.out, "$(...)");
+                }
+                IrWordPart::ProcessSub { is_output, .. } => {
+                    self.flush_literal();
+                    crate::dynamic::push_internal_escaped(
+                        &mut self.out,
+                        if *is_output { ">(...)" } else { "<(...)" },
+                    );
+                }
+            }
+        }
+    }
+
+    let mut renderer = Renderer {
+        out: String::new(),
+        pending_literal: String::new(),
+    };
+    for part in &word.parts {
+        renderer.push_part(part);
+    }
+    renderer.flush_literal();
+    renderer.out
+}
+
+// Render `word` like `IrWord::display_text` while retaining at most
+// `max_bytes` (UTF-8 boundary safe). Returns `(text, truncated)` so callers
+// can bound redirect evidence without allocating an oversized target.
+pub(super) fn display_text_bounded(word: &IrWord, max_bytes: usize) -> (String, bool) {
+    struct BoundedText {
+        out: String,
+        max_bytes: usize,
+        truncated: bool,
+    }
+
+    impl BoundedText {
+        fn push(&mut self, text: &str) {
+            if self.truncated || text.is_empty() {
+                return;
+            }
+            let remaining = self.max_bytes - self.out.len();
+            if text.len() <= remaining {
+                self.out.push_str(text);
+                return;
+            }
+            let mut end = remaining;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.out.push_str(&text[..end]);
+            self.truncated = true;
+        }
+    }
+
+    fn push_part(bounded: &mut BoundedText, part: &IrWordPart) {
+        match part {
+            IrWordPart::Literal(text)
+            | IrWordPart::SingleQuoted(text)
+            | IrWordPart::AnsiCQuoted(text) => bounded.push(text),
+            IrWordPart::DoubleQuoted(parts) => {
+                for inner in parts {
+                    push_part(bounded, inner);
+                }
+            }
+            IrWordPart::Variable(variable) => {
+                if let Some(suffix) = &variable.suffix {
+                    bounded.push("${");
+                    bounded.push(&variable.name);
+                    bounded.push(suffix);
+                    bounded.push("}");
+                } else {
+                    bounded.push("$");
+                    bounded.push(&variable.name);
+                }
+            }
+            IrWordPart::Arithmetic(expr) => {
+                bounded.push("$((");
+                bounded.push(expr);
+                bounded.push("))");
+            }
+            IrWordPart::CommandSub(_) => bounded.push("$(...)"),
+            IrWordPart::ProcessSub { is_output, .. } => {
+                bounded.push(if *is_output { ">(...)" } else { "<(...)" });
+            }
+        }
+    }
+
+    let mut bounded = BoundedText {
+        out: String::new(),
+        max_bytes,
+        truncated: false,
+    };
+    for part in &word.parts {
+        push_part(&mut bounded, part);
+    }
+    (bounded.out, bounded.truncated)
+}
+
+fn visit_display_part<'a>(part: &'a IrWordPart, visitor: &mut dyn FnMut(&'a [u8]) -> bool) -> bool {
+    match part {
+        IrWordPart::Literal(text)
+        | IrWordPart::SingleQuoted(text)
+        | IrWordPart::AnsiCQuoted(text) => visitor(text.as_bytes()),
+        IrWordPart::DoubleQuoted(parts) => {
+            for inner in parts {
+                if !visit_display_part(inner, visitor) {
+                    return false;
+                }
+            }
+            true
+        }
+        IrWordPart::Variable(variable) => {
+            if let Some(suffix) = &variable.suffix {
+                visitor(b"${")
+                    && visitor(variable.name.as_bytes())
+                    && visitor(suffix.as_bytes())
+                    && visitor(b"}")
+            } else {
+                visitor(b"$") && visitor(variable.name.as_bytes())
+            }
+        }
+        IrWordPart::Arithmetic(expr) => {
+            visitor(b"$((") && visitor(expr.as_bytes()) && visitor(b"))")
+        }
+        IrWordPart::CommandSub(_) => visitor(b"$(...)"),
+        IrWordPart::ProcessSub { is_output, .. } => {
+            visitor(if *is_output { b">(...)" } else { b"<(...)" })
+        }
+    }
+}
+
+// Visit rendered display bytes without allocating so descriptor classification
+// can inspect huge targets in bounded memory.
+pub(super) fn visit_display_text<'a>(
+    word: &'a IrWord,
+    visitor: &mut dyn FnMut(&'a [u8]) -> bool,
+) -> bool {
+    for part in &word.parts {
+        if !visit_display_part(part, visitor) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn display_text_equals(word: &IrWord, expected: &str) -> bool {
+    let mut matched = true;
+    let mut offset = 0usize;
+    visit_display_text(word, &mut |piece| {
+        let Some(end) = offset.checked_add(piece.len()) else {
+            matched = false;
+            return false;
+        };
+        if end > expected.len() || &expected.as_bytes()[offset..end] != piece {
+            matched = false;
+            return false;
+        }
+        offset = end;
+        true
+    });
+    matched && offset == expected.len()
+}
 
 /// Append `value` to a small bounded collection unless present.
 ///
@@ -177,10 +428,12 @@ impl Hash for IntentKind {
                 domains,
                 ip_addresses,
                 ports,
+                raw_operands,
             } => {
                 domains.hash(state);
                 ip_addresses.hash(state);
                 ports.hash(state);
+                raw_operands.hash(state);
             }
             IntentKind::NetworkListen { ports } => ports.hash(state),
             IntentKind::ProcessControl { targets, signal } => {
@@ -219,7 +472,9 @@ pub(super) fn append_flag(name: &str, flags: &[String]) -> bool {
 
 pub(super) fn is_builtin_for_dialect(name: &str, dialect: ShellDialect) -> bool {
     let builtins: &[&str] = match dialect {
-        ShellDialect::Sh | ShellDialect::Dash => catalog::SHELL_SH_BUILTINS,
+        ShellDialect::Sh | ShellDialect::Dash | ShellDialect::Ksh | ShellDialect::Mksh => {
+            catalog::SHELL_SH_BUILTINS
+        }
         ShellDialect::Bash => catalog::SHELL_BASH_BUILTINS,
         ShellDialect::Zsh => catalog::SHELL_ZSH_BUILTINS,
         ShellDialect::Ash => catalog::SHELL_ASH_BUILTINS,
@@ -230,6 +485,10 @@ pub(super) fn is_builtin_for_dialect(name: &str, dialect: ShellDialect) -> bool 
     }
     matches!(
         dialect,
-        ShellDialect::Sh | ShellDialect::Dash | ShellDialect::Ash
+        ShellDialect::Sh
+            | ShellDialect::Dash
+            | ShellDialect::Ash
+            | ShellDialect::Ksh
+            | ShellDialect::Mksh
     ) && matches!(name, "echo" | "printf")
 }

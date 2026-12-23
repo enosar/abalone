@@ -1,7 +1,16 @@
 use std::collections::HashSet;
 use std::hash::Hash;
 
+use crate::dynamic::{
+    authority_end_without_expansions, decode_internal_markers, first_delimiter_outside_expansions,
+    split_authority_without_expansions, DynamicExpansionScanner,
+};
 use crate::vocab::NetworkOperation;
+
+/// Reserved unresolved-network target/domain markers shared by network target
+/// collection and intent effects.
+pub(crate) const UNRESOLVED_NETWORK_TARGET: &str = "https://unknown.invalid/unresolved";
+pub(crate) const UNRESOLVED_NETWORK_DOMAIN: &str = "unknown.invalid";
 
 mod options;
 mod ports;
@@ -19,13 +28,13 @@ pub(crate) use options::{
     value_flags_for, wget_long_option_takes_value,
 };
 pub(crate) use ports::{docker_port_budget_guard, ssh_log_targets, tcpsvd_program_operand};
-pub(crate) use targets::{has_url_scheme, split_url_scheme};
+pub(crate) use targets::{classify_host, has_url_scheme, split_url_scheme};
 
 pub(crate) fn is_download_operand(raw: &str) -> bool {
     if has_url_scheme(raw) {
         return true;
     }
-    if let Some(end) = raw.find(['/', '?', '#']) {
+    if let Some(end) = first_delimiter_outside_expansions(raw, b"/?#") {
         let authority = &raw[..end];
         if authority.is_empty() {
             return false;
@@ -66,7 +75,10 @@ pub(crate) fn split_scp_remote(raw: &str) -> Option<(&str, &str)> {
 /// Recognize an SCP-style transfer endpoint, including an empty path
 /// (`host:`) that scp/rsync/sftp interpret as the remote home directory.
 pub(super) fn split_transfer_scp_remote(raw: &str) -> Option<(&str, &str)> {
-    split_scp_remote_with(raw, true)
+    let (host, _daemon) = split_transfer_host(raw, false)?;
+    classify_host(host)?;
+    let path = host_suffix_after(raw, host).strip_prefix(':')?;
+    Some((host, path))
 }
 
 fn split_scp_remote_with(raw: &str, allow_empty_path: bool) -> Option<(&str, &str)> {
@@ -89,7 +101,14 @@ fn split_scp_remote_parts(raw: &str, allow_empty_path: bool) -> Option<(&str, &s
     }
     let mut bracket_depth = 0usize;
     let mut separator = None;
-    for (index, ch) in raw.char_indices() {
+    let mut scanner = DynamicExpansionScanner::new(raw);
+    let mut index = 0usize;
+    while index < raw.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
+            continue;
+        }
+        let ch = raw[index..].chars().next().expect("valid utf-8 boundaries");
         match ch {
             '[' => bracket_depth += 1,
             ']' => bracket_depth = bracket_depth.saturating_sub(1),
@@ -99,19 +118,23 @@ fn split_scp_remote_parts(raw: &str, allow_empty_path: bool) -> Option<(&str, &s
             }
             _ => {}
         }
+        index += ch.len_utf8();
     }
     let separator = separator?;
     let host_part = &raw[..separator];
     let path = &raw[separator + 1..];
     if host_part.is_empty()
+        || first_delimiter_outside_expansions(host_part, b"/\\?#").is_some()
         || host_part
             .chars()
-            .any(|ch| matches!(ch, '/' | '\\' | '?' | '#') || ch.is_whitespace() || ch.is_control())
+            .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return None;
     }
-    let host = match host_part.split_once('@') {
-        Some((user, host)) => {
+    let host = match first_delimiter_outside_expansions(host_part, b"@") {
+        Some(at) => {
+            let user = &host_part[..at];
+            let host = &host_part[at + 1..];
             if user.is_empty() || host.is_empty() {
                 return None;
             }
@@ -131,27 +154,9 @@ fn split_scp_remote_parts(raw: &str, allow_empty_path: bool) -> Option<(&str, &s
 
 /// Recognize an SCP-style remote whose host contains dynamic shell text, so
 /// its default transport port still resolves independently from jump hops.
-fn split_dynamic_scp_remote(raw: &str) -> Option<(&str, &str)> {
-    if !is_dynamic_target_text(raw) {
-        return None;
-    }
-    let (host, path) = split_scp_remote_parts(raw, true)?;
-    if classify_host(host).is_some() {
-        return None;
-    }
-    Some((host, path))
-}
-
-fn split_dynamic_rsync_daemon_remote(raw: &str) -> Option<(&str, &str)> {
-    if !is_dynamic_target_text(raw) {
-        return None;
-    }
-    let (host, path) = split_scp_remote_parts(raw, false)?;
-    if classify_host(host).is_some() {
-        return None;
-    }
-    let module = path.strip_prefix(':')?;
-    Some((host, module))
+fn host_suffix_after<'a>(raw: &'a str, host: &str) -> &'a str {
+    let offset = host.as_ptr() as usize - raw.as_ptr() as usize;
+    &raw[offset + host.len()..]
 }
 
 /// Extract the destination host from a bare SFTP destination operand,
@@ -184,8 +189,12 @@ pub(super) const RSYNC_DAEMON_PORT: u16 = 873;
 /// single-colon SCP-style branch can consume it. The host classification and
 /// path validation are shared with [`split_scp_remote`].
 pub(super) fn split_rsync_daemon_remote(raw: &str) -> Option<(&str, &str)> {
-    let (host, path) = split_scp_remote(raw)?;
-    let module = path.strip_prefix(':')?;
+    let (host, daemon) = split_transfer_host(raw, true)?;
+    if !daemon {
+        return None;
+    }
+    classify_host(host)?;
+    let module = host_suffix_after(raw, host).strip_prefix("::")?;
     Some((host, module))
 }
 
@@ -954,6 +963,7 @@ pub(crate) struct NetworkAnalysis {
     pub(crate) targets: Vec<String>,
     pub(crate) domains: Vec<String>,
     pub(crate) ip_addresses: Vec<String>,
+    pub(crate) raw_operands: Vec<String>,
     pub(crate) ports: Vec<u16>,
     pub(crate) bind_ports: Vec<u16>,
     pub(crate) operations: Vec<NetworkOperation>,
@@ -979,68 +989,105 @@ fn is_dynamic_target_text(value: &str) -> bool {
         || value.contains(">(")
 }
 
-fn ssh_jump_authority(jump: &str) -> Option<&str> {
-    if let Some((_, rest)) = split_url_scheme(jump) {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.is_empty() {
-            return None;
-        }
-        return Some(
-            authority
-                .rsplit_once('@')
-                .map(|(_, host)| host)
-                .unwrap_or(authority),
-        );
-    }
-    if has_userinfo_prefix(jump) {
-        return userinfo_authority(jump);
-    }
-    let end = jump.find(['/', '?', '#']).unwrap_or(jump.len());
-    let authority = &jump[..end];
-    (!authority.is_empty()).then_some(authority)
-}
-
-/// Split a jump endpoint authority into its host text and raw port field while
-/// preserving bracketed IPv6 literals and dynamic port placeholders.
-fn split_ssh_jump_host_port(authority: &str) -> (&str, Option<&str>) {
-    if parse_ip_literal(authority).is_some() {
-        return (authority, None);
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        if let Some((host, after)) = rest.split_once(']') {
-            return (host, after.strip_prefix(':'));
-        }
-    }
-    if let Some((host, port)) = authority.rsplit_once(':') {
-        if !host.is_empty() {
-            return (host, Some(port));
-        }
-    }
-    (authority, None)
-}
-
 /// Preserve independently static host/port evidence from a dynamic jump entry
 /// (for example `$USER@jump.example:2201`) without inventing a host for a fully
 /// dynamic value such as `$JUMP`. The raw jump remains a target so unresolved
 /// evidence and `Effect::Unknown` stay policy-visible.
 fn add_dynamic_ssh_jump_components(collector: &mut TargetCollector, jump: &str) {
-    let Some(authority) = ssh_jump_authority(jump) else {
-        return;
+    let authority = if let Some((_, rest)) = split_url_scheme(jump) {
+        let split = split_authority_without_expansions(rest);
+        if split.authority.is_empty() {
+            return;
+        }
+        split.host
+    } else if has_userinfo_prefix(jump) {
+        let Some(authority) = userinfo_authority(jump) else {
+            return;
+        };
+        authority
+    } else {
+        let end = authority_end_without_expansions(jump);
+        let authority = &jump[..end];
+        if authority.is_empty() {
+            return;
+        }
+        authority
     };
-    let (host, port_field) = split_ssh_jump_host_port(authority);
-    let host_static = classify_host(host).is_some();
+    let (host, port_state) = schemeless_authority_host_port_state(authority)
+        .unwrap_or_else(|| (authority.to_string(), AuthorityPortState::Absent));
+    let host_static = classify_host(&host).is_some();
     if host_static {
-        collector.add_host(host);
+        collector.add_host(&host);
     }
-    if let Some(port) = port_field
-        .and_then(|field| field.parse::<u16>().ok())
-        .filter(|port| *port > 0)
-    {
-        collector.add_port(port);
+    match port_state {
+        AuthorityPortState::Static(port) if port > 0 => collector.add_port(port),
+        AuthorityPortState::Unresolved | AuthorityPortState::Static(_) => {}
+        AuthorityPortState::Absent if host_static => collector.add_port(22),
+        AuthorityPortState::Absent | AuthorityPortState::Invalid => {}
     }
-    if host_static && port_field.is_none() {
-        collector.add_port(22);
+}
+
+// Collect one DNS query operand with identical classification/raw evidence.
+// Positional record-type and getent-database shorthand filtering applies only
+// to positional operands: explicit query options (`dig -q ns`, `--query=hosts`)
+// always name the queried host even when the name collides with a type/database
+// keyword.
+fn collect_dns_operand(collector: &mut TargetCollector, arg: &str, positional: bool) {
+    if positional && (arg.starts_with('+') || is_dns_record_type(arg) || is_getent_database(arg)) {
+        return;
     }
+    if let Some(server) = arg.strip_prefix('@') {
+        if classify_host(server).is_some() {
+            collector.add_target(server);
+            collector.add_host(server);
+        } else if is_dns_owner_name(server) {
+            // Valid underscore owner names (for example `_server.example`)
+            // may name the resolver without becoming a hostname domain.
+        } else if is_dynamic_target_text(server) {
+            collector.add_target(server);
+            collector.add_raw_operand(server);
+        } else if !server.is_empty() {
+            collector.add_target(server);
+            collector.add_unresolved_host();
+            collector.add_raw_operand(server);
+        }
+        return;
+    }
+    if let Some((kind, value)) = classify_dns_query(arg) {
+        collector.add_target(arg);
+        collector.add_normalized_host(kind, value);
+    } else if is_dynamic_target_text(arg) {
+        collector.add_target(arg);
+        collector.add_raw_operand(arg);
+    } else if !arg.is_empty() {
+        if !has_invalid_owner_label_syntax(arg) {
+            collector.add_target(arg);
+            collector.add_unresolved_host();
+            collector.add_raw_operand(arg);
+        }
+    }
+}
+
+fn has_invalid_owner_label_syntax(arg: &str) -> bool {
+    arg.contains('_')
+        || arg
+            .split('.')
+            .any(|label| label.starts_with('-') || label.ends_with('-'))
+}
+
+fn looks_like_rejected_hostname(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let mut has_alnum = false;
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() {
+            has_alnum = true;
+        } else if !matches!(ch, '.' | '-' | '_') {
+            return false;
+        }
+    }
+    has_alnum
 }
 
 pub(crate) fn normalize_curl_url(raw: &str) -> Option<String> {
@@ -1346,6 +1393,8 @@ pub(crate) fn analyze_network(
     }
 
     let is_dns = operations_seen.contains(&NetworkOperation::Resolve);
+    let explicit_rsync_daemon_port =
+        name == "rsync" && has_explicit_rsync_daemon_port(effective_raw_args);
 
     if name == "curl" {
         let (resolve_specs, connect_to_specs) = curl_connection_overrides(raw_args);
@@ -1379,6 +1428,13 @@ pub(crate) fn analyze_network(
             if is_dynamic_target_text(&endpoint.value) {
                 collector.add_target(&endpoint.value);
             }
+            if endpoint_malformed_port(parsed) {
+                // A malformed nonempty port field is not a rejected hostname
+                // and historically produced no endpoint evidence. Check the
+                // actual port field rather than inferring a malformed port
+                // from colons in a rejected IPv6 host.
+                continue;
+            }
             let (host, port_state) = if let Some(host) = curl_schemeless_empty_port_host(parsed) {
                 (Some(host), AuthorityPortState::Absent)
             } else if has_url_scheme(parsed) {
@@ -1409,14 +1465,16 @@ pub(crate) fn analyze_network(
             } else {
                 host
             };
-            if let Some(host) = host.as_deref().filter(|host| classify_host(host).is_some()) {
-                collector.add_target(&endpoint.value);
-                collector.add_host(host);
-                if matches!(port_state, AuthorityPortState::Absent) {
+            if let Some(host) = host.as_deref() {
+                collector.add_endpoint_evidence(&endpoint.value, Some(host), None);
+                if matches!(port_state, AuthorityPortState::Absent) && classify_host(host).is_some()
+                {
                     if let Some(port) = endpoint.default_port {
                         collector.add_port(port);
                     }
                 }
+            } else {
+                collector.add_endpoint_evidence(&endpoint.value, None, None);
             }
             match port_state {
                 AuthorityPortState::Static(port) => collector.add_port(port),
@@ -1449,12 +1507,7 @@ pub(crate) fn analyze_network(
     };
     for (value, proto_default) in destination_values {
         if is_dns {
-            if let Some((kind, value)) = classify_dns_query(&value) {
-                collector.add_target(&value);
-                collector.add_normalized_host(kind, value);
-            } else if is_dynamic_target_text(&value) {
-                collector.add_target(&value);
-            }
+            collect_dns_operand(&mut collector, &value, false);
             continue;
         }
         let scheme_less_host = if name == "curl" {
@@ -1496,7 +1549,7 @@ pub(crate) fn analyze_network(
         if URL_TOOLS.contains(&name) && normalized.is_none() && !has_url_scheme(&value) {
             let unresolved_proto = apply_unresolved_proto_default(&mut collector, proto_default);
             if !scheme_less_port_unresolved && !unresolved_proto {
-                let end = value.find(['/', '?', '#']).unwrap_or(value.len());
+                let end = authority_end_without_expansions(&value);
                 let authority = &value[..end];
                 let (_, port) = parse_host_port(authority);
                 if port.is_none() {
@@ -1514,17 +1567,16 @@ pub(crate) fn analyze_network(
     }
 
     for host in &ssh_hosts {
-        collector.add_target(host);
-        collector.add_host(host);
+        collector.add_endpoint_evidence(host, Some(host), None);
     }
 
     for host in &ssh_config_hosts {
-        let (host_part, port) = parse_host_port(host);
-        collector.add_target(host);
-        collector.add_host(&host_part);
-        if let Some(port) = port {
-            collector.add_port(port);
+        if host_port_malformed(host) {
+            collector.add_endpoint_evidence(host, None, None);
+            continue;
         }
+        let (host_part, port) = parse_host_port(host);
+        collector.add_endpoint_evidence(host, Some(&host_part), port);
     }
 
     for jump in &ssh_jumps {
@@ -1541,7 +1593,7 @@ pub(crate) fn analyze_network(
                 .and_then(|authority| parse_user_host(authority).1)
                 .is_some()
         } else {
-            let end = jump.find(['/', '?', '#']).unwrap_or(jump.len());
+            let end = authority_end_without_expansions(jump);
             parse_host_port(&jump[..end]).1.is_some()
         };
         if !has_explicit_port {
@@ -1554,7 +1606,7 @@ pub(crate) fn analyze_network(
             let arg = arg.as_str();
             let proto_default = *proto_default;
             if listen && !bind_ports.is_empty() && !matches!(name, "ssh" | "docker") && {
-                let end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
+                let end = authority_end_without_expansions(arg);
                 let authority = &arg[..end];
                 let (_, port) = parse_host_port(authority);
                 port.is_some_and(|port| bind_ports_seen.contains(&port))
@@ -1563,12 +1615,20 @@ pub(crate) fn analyze_network(
             }
             if name == "git" && is_dynamic_target_text(arg) && !has_url_scheme(arg) {
                 collector.add_target(arg);
+                if let Some((host, _daemon)) = split_transfer_host(arg, false) {
+                    if classify_host(host).is_some() {
+                        collector.add_host(host);
+                    } else if !is_dynamic_target_text(host) {
+                        collector.add_unresolved_host();
+                    }
+                }
                 continue;
             }
             if name == "git" {
-                let slash_before_colon = arg
-                    .split_once(':')
-                    .is_some_and(|(before, _)| before.contains('/'));
+                let slash_before_colon =
+                    first_delimiter_outside_expansions(arg, b":").is_some_and(|colon| {
+                        first_delimiter_outside_expansions(&arg[..colon], b"/").is_some()
+                    });
                 if split_scp_remote(arg).is_some() || slash_before_colon {
                     continue;
                 }
@@ -1585,16 +1645,18 @@ pub(crate) fn analyze_network(
                     );
                     continue;
                 }
-                if let Some((host, _module)) = split_dynamic_rsync_daemon_remote(arg) {
-                    collector.add_target(arg);
-                    collector.add_host(host);
-                    transfer_tracker.resolve_endpoint(
-                        &mut collector,
-                        None,
-                        Some(RSYNC_DAEMON_PORT),
-                        false,
-                    );
-                    continue;
+                if let Some((host, daemon)) = split_transfer_host(arg, true) {
+                    if daemon && classify_host(host).is_none() && is_dynamic_target_text(host) {
+                        collector.add_target(arg);
+                        collector.add_host(host);
+                        transfer_tracker.resolve_endpoint(
+                            &mut collector,
+                            None,
+                            Some(RSYNC_DAEMON_PORT),
+                            false,
+                        );
+                        continue;
+                    }
                 }
             }
             if matches!(name, "scp" | "rsync" | "sftp") {
@@ -1604,13 +1666,13 @@ pub(crate) fn analyze_network(
                     transfer_tracker.resolve_endpoint(&mut collector, None, default_port, true);
                     continue;
                 }
-            }
-            if matches!(name, "scp" | "rsync") {
-                if let Some((host, _path)) = split_dynamic_scp_remote(arg) {
-                    collector.add_target(arg);
-                    collector.add_host(host);
-                    transfer_tracker.resolve_endpoint(&mut collector, None, default_port, true);
-                    continue;
+                if let Some((host, _daemon)) = split_transfer_host(arg, name == "rsync") {
+                    if classify_host(host).is_none() && is_dynamic_target_text(host) {
+                        collector.add_target(arg);
+                        collector.add_host(host);
+                        transfer_tracker.resolve_endpoint(&mut collector, None, default_port, true);
+                        continue;
+                    }
                 }
             }
             if name == "curl" {
@@ -1621,12 +1683,14 @@ pub(crate) fn analyze_network(
             }
             if has_url_scheme(arg) {
                 if name == "ssh" {
-                    if let Some((host, port_state)) = parse_url_host_port_state(arg) {
-                        collector.add_target(arg);
-                        if !matches!(port_state, AuthorityPortState::Invalid) {
-                            collector.add_host(&host);
-                        }
-                    }
+                    let host = if endpoint_malformed_port(arg) {
+                        None
+                    } else if let Some((host, port_state)) = parse_url_host_port_state(arg) {
+                        (!matches!(port_state, AuthorityPortState::Invalid)).then_some(host)
+                    } else {
+                        None
+                    };
+                    collector.add_endpoint_evidence(arg, host.as_deref(), None);
                 } else if transfer_tool {
                     if let Some((host, port_state)) = transfer_uri_endpoint(arg) {
                         collector.add_target(arg);
@@ -1649,7 +1713,7 @@ pub(crate) fn analyze_network(
             if name == "sftp" {
                 if let Some(host) = sftp_destination_host(arg) {
                     let static_host = classify_host(&host).is_some();
-                    let dynamic = is_dynamic_target_text(arg);
+                    let dynamic = is_dynamic_target_text(&host);
                     if static_host || dynamic {
                         collector.add_target(arg);
                         collector.add_host(&host);
@@ -1657,6 +1721,11 @@ pub(crate) fn analyze_network(
                         continue;
                     }
                 }
+            }
+            if TRANSFER_TOOLS.contains(&name)
+                && collector.add_transfer_destination(arg, name, explicit_rsync_daemon_port)
+            {
+                continue;
             }
             if has_userinfo_prefix(arg) {
                 collector.add_user_host(arg);
@@ -1719,21 +1788,7 @@ pub(crate) fn analyze_network(
 
     if is_dns {
         for (arg, _) in &candidate_entries {
-            let arg = arg.as_str();
-            if arg.starts_with('+') || is_dns_record_type(arg) || is_getent_database(arg) {
-                continue;
-            }
-            if let Some(server) = arg.strip_prefix('@') {
-                if classify_host(server).is_some() {
-                    collector.add_target(server);
-                    collector.add_host(server);
-                }
-                continue;
-            }
-            if let Some((kind, value)) = classify_dns_query(arg) {
-                collector.add_target(arg);
-                collector.add_normalized_host(kind, value);
-            }
+            collect_dns_operand(&mut collector, arg, true);
         }
     } else {
         if HOST_FIRST_TOOLS.contains(&name) {
@@ -1741,20 +1796,19 @@ pub(crate) fn analyze_network(
                 let arg = arg.as_str();
                 if arg.starts_with('/')
                     || arg.starts_with('.')
-                    || arg == "-"
+                    || arg.starts_with('-')
                     || has_url_scheme(arg)
                     || has_userinfo_prefix(arg)
                     || parse_ip_literal(arg).is_some()
+                    || (TRANSFER_TOOLS.contains(&name)
+                        && split_transfer_host(arg, name == "rsync").is_some())
                 {
                     continue;
                 }
-                if arg.parse::<u16>().is_ok() {
+                if arg.parse::<u16>().is_ok() || parse_host_port(arg).1.is_some() {
                     continue;
                 }
-                if let Some((_, value)) = classify_host(arg) {
-                    collector.add_target(arg);
-                    collector.add_host(&value);
-                }
+                collector.add_bare_host(arg);
             }
         }
         if URL_TOOLS.contains(&name) {
@@ -1795,8 +1849,15 @@ pub(crate) fn analyze_network(
                     collector.mark_unresolved_default_port();
                     continue;
                 }
-                let end = arg.find(['/', '?', '#']).unwrap_or(arg.len());
+                let end = authority_end_without_expansions(arg);
                 let authority = &arg[..end];
+                if host_port_malformed(authority) {
+                    if arg.starts_with('[') {
+                        collector.add_target(arg);
+                    }
+                    collector.add_unresolved_host();
+                    continue;
+                }
                 let (host, port) = parse_host_port(authority);
                 if let Some(port) = port {
                     collector.add_port(port);
@@ -1810,6 +1871,17 @@ pub(crate) fn analyze_network(
                             collector.add_port(port);
                         }
                     }
+                } else if is_dynamic_target_text(arg) {
+                    collector.add_target(arg);
+                } else if looks_like_rejected_hostname(&host)
+                    || host.contains('%')
+                    || host.matches(':').count() > 1
+                    || arg.starts_with('[')
+                {
+                    collector.add_target(arg);
+                    collector.add_unresolved_host();
+                } else {
+                    collector.add_bare_host(arg);
                 }
             }
         }
@@ -1938,10 +2010,17 @@ pub(crate) fn analyze_network(
     }
 
     let ports = collector.ports;
+    let decode = |values: Vec<String>| -> Vec<String> {
+        values
+            .into_iter()
+            .map(|value| decode_internal_markers(&value))
+            .collect()
+    };
     NetworkAnalysis {
-        targets: collector.targets,
-        domains: collector.domains,
-        ip_addresses: collector.ip_addresses,
+        targets: decode(collector.targets),
+        domains: decode(collector.domains),
+        ip_addresses: decode(collector.ip_addresses),
+        raw_operands: decode(collector.raw_operands),
         ports,
         bind_ports,
         operations,

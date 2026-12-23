@@ -238,6 +238,10 @@ structure CommandIntent where
   tags : List CommandTag := []
   networkTargets : List NetworkTarget := []
   dnsTargets : List NetworkTarget := []
+  /-- Rejected/unparsed raw network operands retained separately from
+  classified `networkTargets` (so DNS target-kind invariants stay intact)
+  and exposed to policies as `context.network_raw_operands`. -/
+  rawOperands : List String := []
   deriving Repr, DecidableEq
 
 namespace CommandIntent
@@ -287,7 +291,7 @@ theorem well_formed_has_standard_intent (c : CommandIntent)
 /-- The Boolean well-formedness check agrees with the predicate. -/
 theorem well_formed_check_eq_true_iff (c : CommandIntent) :
     c.wellFormedCheck = true ↔ c.IsWellFormed := by
-  rcases c with ⟨program, intents, networkTargets, dnsTargets⟩
+  rcases c with ⟨program, intents, networkTargets, dnsTargets, rawOperands⟩
   cases intents with
   | nil => simp [CommandIntent.wellFormedCheck, CommandIntent.IsWellFormed]
   | cons k ks =>

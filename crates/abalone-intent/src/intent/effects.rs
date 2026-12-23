@@ -1,6 +1,16 @@
 use std::collections::HashSet;
 
 use super::*;
+use crate::dynamic::{
+    first_sanitized_delimiter_outside_expansions, last_delimiter_outside_expansions,
+    split_authority_for_redaction, DynamicExpansionScanner,
+};
+use crate::network::{UNRESOLVED_NETWORK_DOMAIN, UNRESOLVED_NETWORK_TARGET};
+
+// Bounded placeholder kept in redirect records when a target cannot be
+// retained within the synthesis budget. It is an analysis marker, never a real
+// path or hostname, so derived effects must not treat it as network evidence.
+pub(super) const TRUNCATED_REDIRECT_TARGET: &str = "<truncated redirect target>";
 /// Semantic effect annotated on a [`CommandIntent`] during Layer 2 lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 
@@ -23,6 +33,7 @@ pub enum Effect {
         targets: Vec<String>,
         domains: Vec<String>,
         ip_addresses: Vec<String>,
+        raw_operands: Vec<String>,
         ports: Vec<u16>,
         operations: Vec<NetworkOperation>,
         outbound: bool,
@@ -137,6 +148,7 @@ impl Effect {
                 targets,
                 domains,
                 ip_addresses,
+                raw_operands,
                 ports,
                 operations,
                 outbound,
@@ -178,6 +190,14 @@ impl Effect {
                 if !ip_addresses.is_empty() {
                     out.push_str(&format!(" [ip addresses: {}]", ip_addresses.join(", ")));
                 }
+                if !raw_operands.is_empty() {
+                    let rendered = raw_operands
+                        .iter()
+                        .map(|operand| sanitize_network_target(operand))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!(" [raw operands: {rendered}]"));
+                }
                 out
             }
             Effect::PortBind { ports } => {
@@ -194,13 +214,43 @@ impl Effect {
             }
             Effect::ProcessExec { runner } => format!("execute subcommand via `{runner}`"),
             Effect::PrivilegeChange => "elevate or switch privileges".to_string(),
-            Effect::EnvMutation { keys } => {
-                format!("set/unset environment variable(s): {}", keys.join(", "))
-            }
+            Effect::EnvMutation { keys } => describe_env_mutation(keys, false),
             Effect::SystemRead => "inspect system/process state".to_string(),
             Effect::Unknown { reason } => format!("unknown/unsupported analysis: {reason}"),
         }
     }
+}
+
+pub(super) const TRAP_EVIDENCE_OVERFLOW_REASON: &str =
+    "trap prefix assignment evidence exceeded the bounded synthesis budget";
+
+/// Describe an environment mutation effect. Key-free markers either inherit a
+/// prior assignment's mutation or represent an assignment whose original key
+/// evidence was omitted by the bounded synthesis budget; callers that can see
+/// the paired overflow evidence distinguish the two, while a bare key-free
+/// marker keeps the generic inherited description.
+pub(super) fn describe_env_mutation(keys: &[String], keys_truncated: bool) -> String {
+    if keys.is_empty() {
+        if keys_truncated {
+            "environment variable mutation from assignment with truncated key evidence".to_string()
+        } else {
+            "inherit environment variable mutation from prior assignment".to_string()
+        }
+    } else {
+        format!("set/unset environment variable(s): {}", keys.join(", "))
+    }
+}
+
+/// Return `true` when an intent carries the bounded trap-prefix overflow marker
+/// paired with a key-free `EnvMutation` created from the original assignment
+/// rather than from key-free inheritance on a later handler command.
+pub(super) fn env_mutation_keys_truncated(effects: &[Effect]) -> bool {
+    effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Unknown { reason } if reason == TRAP_EVIDENCE_OVERFLOW_REASON
+        )
+    })
 }
 
 fn scheme_looks_like_host(scheme: &str) -> bool {
@@ -221,28 +271,118 @@ fn static_one_slash_hostlike_scheme(scheme: &str, slashes: usize) -> bool {
     slashes == 1 && !scheme_is_dynamic(scheme) && scheme_looks_like_host(scheme)
 }
 
+/// Return the end of a complete dynamic expansion starting at `start` that
+/// sanitization should skip as opaque. Expansion-looking spans containing URL
+/// delimiters (`@`, `?`, `#`) are treated as literal text because lexical
+/// quoting was lost in rendering, and one-byte special parameters stay literal
+/// when `ambiguous_specials` is set.
+fn sanitized_expansion_end(
+    raw: &str,
+    scanner: &mut DynamicExpansionScanner<'_>,
+    start: usize,
+    ambiguous_specials: bool,
+) -> Option<usize> {
+    let end = scanner.expansion_end(start)?;
+    let bytes = raw.as_bytes();
+    if end == start + 2 && bytes[start] == b'$' {
+        return if ambiguous_specials { None } else { Some(end) };
+    }
+    if bytes[start..end]
+        .iter()
+        .any(|byte| matches!(byte, b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    Some(end)
+}
+
+fn contains_outside_sanitized_expansions(raw: &str, start: usize, end: usize, needle: u8) -> bool {
+    let bytes = raw.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(raw);
+    let mut index = start;
+    while index < end {
+        if let Some(expansion_end) = sanitized_expansion_end(raw, &mut scanner, index, true) {
+            index = expansion_end;
+            continue;
+        }
+        if bytes[index] == needle {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn first_whitespace_outside_sanitized_expansions(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(text);
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = sanitized_expansion_end(text, &mut scanner, index, true) {
+            index = end;
+            continue;
+        }
+        let ch = text[index..].chars().next()?;
+        if ch.is_whitespace() {
+            return Some(index);
+        }
+        index += ch.len_utf8();
+    }
+    None
+}
+
+fn first_enclosing_query_stop(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(text);
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = sanitized_expansion_end(text, &mut scanner, index, true) {
+            index = end;
+            continue;
+        }
+        let ch = text[index..].chars().next()?;
+        if matches!(ch, '?' | '#' | '&' | ';') || ch.is_whitespace() {
+            return Some(index);
+        }
+        index += ch.len_utf8();
+    }
+    None
+}
+
 /// Find the end of a URL authority. Query/list separators terminate the
 /// authority only outside RFC 3986 userinfo, unless the scan is inside an
 /// enclosing query/fragment where outer `&` and `;` separators also end a
-/// nested destination. This keeps trailing outer query values such as
-/// `&token=user@host` from turning the value after `@` into an apparent
-/// hostname while preserving punctuation inside URL credentials.
+/// nested destination. Complete dynamic expansions are skipped as opaque,
+/// while expansion-looking spans with URL delimiters stay literal because
+/// lexical quoting was lost in rendering.
 fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: bool) -> usize {
     let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut base_scanner = DynamicExpansionScanner::new(raw);
     let mut base_end = start;
-    while base_end < bytes.len() {
-        let byte = bytes[base_end];
+    let mut last_at = None;
+    let mut cursor = start;
+    while cursor < len {
+        if let Some(end) = sanitized_expansion_end(raw, &mut base_scanner, cursor, true) {
+            cursor = end;
+            continue;
+        }
+        let byte = bytes[cursor];
         if matches!(byte, b'/' | b'?' | b'#') || byte.is_ascii_whitespace() {
+            base_end = cursor;
             break;
         }
-        base_end += 1;
+        if byte == b'@' {
+            last_at = Some(cursor);
+        }
+        cursor += 1;
     }
-    let last_at = raw[start..base_end].rfind('@');
-    let last_eq_before_at = last_at.and_then(|at| {
-        raw[start..start + at]
-            .rfind('=')
-            .map(|offset| start + offset)
-    });
+    if cursor >= len {
+        base_end = len;
+    }
+    let last_eq_before_at =
+        last_at.and_then(|at| raw[start..at].rfind('=').map(|offset| start + offset));
+    let mut scanner = DynamicExpansionScanner::new(raw);
     let mut host_len = 0usize;
     let mut colon_seen = false;
     let mut host_prefix_host_like = false;
@@ -253,6 +393,17 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
     let mut at_seen = false;
     let mut index = start;
     while index < base_end {
+        if let Some(end) = sanitized_expansion_end(raw, &mut scanner, index, true) {
+            let span_len = end - index;
+            if !colon_seen || in_brackets {
+                host_len += span_len;
+            } else {
+                port_all_digits = false;
+                port_dynamic = true;
+            }
+            index = end;
+            continue;
+        }
         let byte = bytes[index];
         if byte == b'@' {
             host_len = 0;
@@ -266,7 +417,7 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
             index += 1;
             continue;
         }
-        let before_final_at = last_at.is_some_and(|at| index - start < at);
+        let before_final_at = last_at.is_some_and(|at| index < at);
         // A separator before the final `@` belongs to userinfo only when the
         // authority already carries credential evidence. A dotted suffix after
         // an outer parameter's `@` must not turn `&token=user@secret.example`
@@ -304,8 +455,8 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
         }
         if byte == b':' {
             if !colon_seen {
-                host_prefix_host_like =
-                    bytes.get(start) == Some(&b'[') || raw[start..index].contains('.');
+                host_prefix_host_like = bytes.get(start) == Some(&b'[')
+                    || contains_outside_sanitized_expansions(raw, start, index, b'.');
             }
             if colon_seen {
                 userinfo_like = true;
@@ -337,10 +488,18 @@ fn network_authority_end(raw: &str, start: usize, stop_at_enclosing_separators: 
         }
         index += 1;
     }
-    let authority = &raw[start..base_end];
-    let host_start = authority.rfind('@').map_or(0, |at| at + 1);
-    if let Some(offset) = authority[host_start..].find(['&', ',', ';']) {
-        return start + host_start + offset;
+    let host_start = last_at.map_or(start, |at| at + 1);
+    let mut tail_scanner = DynamicExpansionScanner::new(raw);
+    let mut tail = host_start;
+    while tail < base_end {
+        if let Some(end) = sanitized_expansion_end(raw, &mut tail_scanner, tail, true) {
+            tail = end;
+            continue;
+        }
+        if matches!(bytes[tail], b'&' | b',' | b';') {
+            return tail;
+        }
+        tail += 1;
     }
     base_end
 }
@@ -444,10 +603,15 @@ fn split_authority_host_port(hostport: &str) -> (&str, Option<&str>) {
         }
     }
     let bytes = hostport.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(hostport);
     let mut last_colon = None;
     let mut depth = 0usize;
     let mut index = 0usize;
     while index < bytes.len() {
+        if let Some(end) = sanitized_expansion_end(hostport, &mut scanner, index, true) {
+            index = end;
+            continue;
+        }
         if bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{') {
             depth += 1;
             index += 2;
@@ -514,6 +678,21 @@ impl<'a> SchemelessScan<'a> {
     fn new(raw: &'a str) -> Self {
         let len = raw.len();
         let bytes = raw.as_bytes();
+        let mut opaque = vec![false; len];
+        {
+            let mut scanner = DynamicExpansionScanner::new(raw);
+            let mut cursor = 0usize;
+            while cursor < len {
+                if let Some(end) = sanitized_expansion_end(raw, &mut scanner, cursor, true) {
+                    for flag in &mut opaque[cursor..end] {
+                        *flag = true;
+                    }
+                    cursor = end;
+                    continue;
+                }
+                cursor += 1;
+            }
+        }
         let mut next_base = vec![len; len + 1];
         let mut next_whitespace = vec![len; len + 1];
         let mut next_query = vec![len; len + 1];
@@ -527,24 +706,26 @@ impl<'a> SchemelessScan<'a> {
         let mut host_sep = len;
         let mut double_dot = len;
         for index in (0..len).rev() {
-            let byte = bytes[index];
-            if byte.is_ascii_whitespace() {
-                whitespace = index;
-                base = index;
-            } else if matches!(byte, b'/' | b'?' | b'#') {
-                base = index;
-            }
-            if matches!(byte, b'?' | b'#') {
-                query = index;
-            }
-            if matches!(byte, b',' | b';') {
-                list_sep = index;
-            }
-            if matches!(byte, b'&' | b',' | b';') {
-                host_sep = index;
-            }
-            if byte == b'.' && bytes.get(index + 1) == Some(&b'.') {
-                double_dot = index;
+            if !opaque[index] {
+                let byte = bytes[index];
+                if byte.is_ascii_whitespace() {
+                    whitespace = index;
+                    base = index;
+                } else if matches!(byte, b'/' | b'?' | b'#') {
+                    base = index;
+                }
+                if matches!(byte, b'?' | b'#') {
+                    query = index;
+                }
+                if matches!(byte, b',' | b';') {
+                    list_sep = index;
+                }
+                if matches!(byte, b'&' | b',' | b';') {
+                    host_sep = index;
+                }
+                if byte == b'.' && bytes.get(index + 1) == Some(&b'.') {
+                    double_dot = index;
+                }
             }
             next_base[index] = base;
             next_whitespace[index] = whitespace;
@@ -563,13 +744,15 @@ impl<'a> SchemelessScan<'a> {
             prev_at[index] = last_at;
             prev_colon[index] = last_colon;
             prev_boundary[index] = last_boundary;
-            if byte == b'@' {
-                last_at = index;
-            } else if byte == b':' {
-                last_colon = index;
-            }
-            if matches!(byte, b'/' | b'?' | b'#') || byte.is_ascii_whitespace() {
-                last_boundary = index;
+            if !opaque[index] {
+                if byte == b'@' {
+                    last_at = index;
+                } else if byte == b':' {
+                    last_colon = index;
+                }
+                if matches!(byte, b'/' | b'?' | b'#') || byte.is_ascii_whitespace() {
+                    last_boundary = index;
+                }
             }
         }
         prev_at[len] = last_at;
@@ -890,10 +1073,18 @@ fn find_redacting_separator(value: &str) -> Option<usize> {
         return None;
     }
     let scan = SchemelessScan::new(value);
-    for (index, byte) in value.bytes().enumerate() {
-        if matches!(byte, b',' | b';') && scan.redacts(index + 1) {
+    let bytes = value.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(value);
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = sanitized_expansion_end(value, &mut scanner, index, true) {
+            index = end;
+            continue;
+        }
+        if matches!(bytes[index], b',' | b';') && scan.redacts(index + 1) {
             return Some(index);
         }
+        index += 1;
     }
     None
 }
@@ -927,13 +1118,11 @@ fn sanitize_url_interval(
     }
     let remaining = &slice[rest_offset + authority_len..];
     if inside_enclosing_query {
-        let stop = remaining
-            .find(|ch: char| matches!(ch, '?' | '#' | '&' | ';') || ch.is_whitespace())
-            .unwrap_or(remaining.len());
+        let stop = first_enclosing_query_stop(remaining).unwrap_or(remaining.len());
         output.push_str(&remaining[..stop]);
         return (output, true);
     }
-    let query_at = remaining.find(['?', '#']);
+    let query_at = first_sanitized_delimiter_outside_expansions(remaining, b"?#", true);
     let path = query_at.map_or(remaining, |position| &remaining[..position]);
     if let Some(position) = find_redacting_separator(path) {
         output.push_str(&path[..position]);
@@ -1270,6 +1459,9 @@ pub(super) fn network_target_has_userinfo(raw: &str) -> bool {
 /// strip URL userinfo and query/fragment data but preserve unresolved port
 /// fields so network analysis can still record uncertainty.
 pub(super) fn sanitize_network_operand(raw: &str) -> String {
+    if let Some((prefix, rest)) = dev_network_prefix(raw) {
+        return format!("{prefix}{}", sanitize_network_target_body(rest, false));
+    }
     sanitize_network_target_mode(raw, true)
 }
 
@@ -1280,7 +1472,46 @@ pub(super) fn sanitize_network_operand(raw: &str) -> String {
 /// scheme-less authority, or nested destination in a multi-URL argument is
 /// processed in one linear pass.
 pub(super) fn sanitize_network_target(raw: &str) -> String {
+    if let Some((prefix, rest)) = dev_network_prefix(raw) {
+        return format!("{prefix}{}", sanitize_network_target_body(rest, false));
+    }
     sanitize_network_target_mode(raw, false)
+}
+
+fn dev_network_prefix(raw: &str) -> Option<(&'static str, &str)> {
+    if let Some(rest) = raw.strip_prefix("/dev/tcp/") {
+        return Some(("/dev/tcp/", rest));
+    }
+    raw.strip_prefix("/dev/udp/")
+        .map(|rest| ("/dev/udp/", rest))
+}
+
+// Sanitize an ordinary network target body (including an embedded URL after a
+// `/dev/tcp`/`/dev/udp` prefix) without leaking userinfo or query/fragments.
+// URL targets use conservative ambiguous `$@`/`$?`/`$#` delimiter handling
+// because lexical quoting was lost in rendering; `/dev/tcp`/`/dev/udp` host
+// bodies keep real `$?` expansion spelling intact while still stripping literal
+// query/fragment suffixes.
+fn sanitize_network_target_body(raw: &str, ambiguous_delimiters: bool) -> String {
+    let fragment_end =
+        first_sanitized_delimiter_outside_expansions(raw, b"#", ambiguous_delimiters)
+            .unwrap_or(raw.len());
+    let without_fragment = &raw[..fragment_end];
+    let query_end =
+        first_sanitized_delimiter_outside_expansions(without_fragment, b"?", ambiguous_delimiters)
+            .unwrap_or(without_fragment.len());
+    let without_query = &without_fragment[..query_end];
+    if let Some((scheme, rest)) = split_sanitized_url(without_query) {
+        let split = split_authority_for_redaction(rest, ambiguous_delimiters);
+        return format!("{scheme}://{}{}", split.host, split.rest);
+    }
+    if !without_query.starts_with('@') {
+        let split = split_authority_for_redaction(without_query, ambiguous_delimiters);
+        if split.userinfo.is_some() {
+            return split.host.to_string();
+        }
+    }
+    without_query.to_string()
 }
 
 fn sanitize_network_target_mode(raw: &str, preserve_dynamic_ports: bool) -> String {
@@ -1302,8 +1533,7 @@ fn sanitize_network_target_mode(raw: &str, preserve_dynamic_ports: bool) -> Stri
         // Bound the whitespace search to the current URL interval so repeated
         // URLs separated by commas stay linear rather than rescanning the
         // remaining suffix for every scheme.
-        let whitespace_end = raw[start..next_start]
-            .find(char::is_whitespace)
+        let whitespace_end = first_whitespace_outside_sanitized_expansions(&raw[start..next_start])
             .map_or(next_start, |offset| start + offset);
         let original_end = whitespace_end;
         let mut content_end = original_end;
@@ -1688,6 +1918,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
     let mut at_boundary = true;
     let mut saw_url = false;
     let mut inside_enclosing_query = false;
+    let mut scanner = DynamicExpansionScanner::new(raw);
     while index < bytes.len() {
         let byte = bytes[index];
         if saw_url && (byte == b'?' || byte == b'#') {
@@ -1773,7 +2004,9 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                 let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
                 buffer.push_str(&raw[last_copy..index]);
                 let scheme = &raw[index..colon];
-                let authority_end = network_authority_end(raw, rest_start, inside_enclosing_query);
+                let (scanner_end, _) = scanner.authority_bounds_sanitized(rest_start, true);
+                let authority_end =
+                    network_authority_end(raw, rest_start, inside_enclosing_query).min(scanner_end);
                 let authority = &raw[rest_start..authority_end];
                 let host = authority
                     .rsplit_once('@')
@@ -1811,9 +2044,14 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
         }
         if byte == b'{' && bytes.get(index + 1) == Some(&b'{') {
             if let Some(end) = valid_placeholder_end(raw, &ends, &prefix, index) {
-                index = end;
-                at_boundary = false;
-                continue;
+                if !raw[index..end]
+                    .bytes()
+                    .any(|byte| matches!(byte, b'@' | b'?' | b'#'))
+                {
+                    index = end;
+                    at_boundary = false;
+                    continue;
+                }
             }
         }
         at_boundary = matches!(byte, b'/' | b',' | b';' | b' ' | b'\t' | b'\n' | b'\r');
@@ -1848,8 +2086,11 @@ fn dev_network_operation(
             | RedirectKind::StdoutStderrTruncate
             | RedirectKind::StdoutStderrAppend
     );
+    // Special `/dev/tcp` and `/dev/udp` redirect targets are a documented
+    // Bash/Zsh feature; other dialects (including ksh/mksh) treat them as files.
+    let supports_dev_network = matches!(dialect, ShellDialect::Bash | ShellDialect::Zsh);
     if !file_open
-        || !dialect.supports_bash_extensions()
+        || !supports_dev_network
         || !(target.starts_with("/dev/tcp/") || target.starts_with("/dev/udp/"))
     {
         return None;
@@ -1861,22 +2102,152 @@ fn dev_network_operation(
     })
 }
 
+fn unresolved_dev_network_intent(operation: NetworkOperation) -> IntentKind {
+    let targets = vec![UNRESOLVED_NETWORK_TARGET.to_string()];
+    let domains = vec![UNRESOLVED_NETWORK_DOMAIN.to_string()];
+    match operation {
+        NetworkOperation::Receive => IntentKind::NetworkReceive {
+            targets,
+            domains,
+            ip_addresses: Vec::new(),
+            ports: Vec::new(),
+        },
+        _ => IntentKind::NetworkSend {
+            targets,
+            domains,
+            ip_addresses: Vec::new(),
+            ports: Vec::new(),
+        },
+    }
+}
+
+// Structured dynamic expansion recognition is shared with network authority
+// parsing through `crate::dynamic`, which builds match tables once per text
+// so repeated unmatched openers stay linear.
+
+fn host_literal_bytes_invalid(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(host);
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
+            continue;
+        }
+        let byte = bytes[index];
+        if byte.is_ascii_whitespace()
+            || byte.is_ascii_control()
+            || matches!(byte, b'/' | b'?' | b'#' | b'@' | b'\\' | b'\'' | b'"')
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn host_literal_has_bracket(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    let mut scanner = DynamicExpansionScanner::new(host);
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(end) = scanner.expansion_end(index) {
+            index = end;
+            continue;
+        }
+        if matches!(bytes[index], b'[' | b']') {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn split_dev_network_host_port(rest: &str) -> (&str, Option<u16>) {
+    match last_delimiter_outside_expansions(rest, b"/") {
+        Some(slash) => (&rest[..slash], rest[slash + 1..].parse::<u16>().ok()),
+        None => (rest, None),
+    }
+}
+
+// Validate complete host structure independently of dynamic expansion so
+// dynamic text cannot smuggle paths, schemes, userinfo, quotes, or whitespace
+// into a raw policy-visible target. Brackets are either one balanced pair
+// around a static IPv6 literal (optionally zoned) or one unresolved bracketed
+// dynamic expression; any other bracket shape stays unresolved. Repeated
+// trailing hostname separators are malformed only for DNS hosts, while a
+// single root dot is a normal DNS root suffix and an IPv6 zone may contain
+// dots (including consecutive dots) as RFC 6874 unreserved characters.
+fn is_valid_dev_network_host(host: &str) -> bool {
+    if host.is_empty() || host.trim() != host || host_literal_bytes_invalid(host) {
+        return false;
+    }
+    if host.ends_with("..")
+        && !matches!(
+            crate::network::classify_host(host),
+            Some((crate::vocab::NetworkTargetKind::IpAddress, _))
+        )
+    {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some(inner) = rest.strip_suffix(']') else {
+            return false;
+        };
+        if inner.is_empty() || inner.trim() != inner || host_literal_has_bracket(inner) {
+            return false;
+        }
+        if target_text_is_dynamic(inner) {
+            return true;
+        }
+        return inner.contains(':')
+            && matches!(
+                crate::network::classify_host(host),
+                Some((crate::vocab::NetworkTargetKind::IpAddress, _))
+            );
+    } else if host_literal_has_bracket(host) {
+        return false;
+    }
+    true
+}
+
 fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
+    // A truncated redirect target is an analysis marker, not a hostname: keep
+    // the network operation observable through the reserved unresolved marker
+    // instead of inventing domain/port evidence from the marker text.
+    if target == TRUNCATED_REDIRECT_TARGET {
+        return unresolved_dev_network_intent(operation);
+    }
     let rest = target
         .strip_prefix("/dev/tcp/")
         .or_else(|| target.strip_prefix("/dev/udp/"))
         .unwrap_or(target);
-    let (host, port) = rest
-        .rsplit_once('/')
-        .map(|(host, port)| (host, port.parse::<u16>().ok()))
-        .unwrap_or((rest, None));
-    let clean_host = host.trim_matches(['[', ']']);
+    let (host, port) = split_dev_network_host_port(rest);
+    if !is_valid_dev_network_host(host) {
+        return unresolved_dev_network_intent(operation);
+    }
     let mut domains = Vec::new();
     let mut ip_addresses = Vec::new();
-    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
-        ip_addresses.push(ip.to_string());
-    } else if !clean_host.is_empty() {
-        domains.push(clean_host.trim_end_matches('.').to_ascii_lowercase());
+    if let Some((kind, value)) = crate::network::classify_host(host) {
+        match kind {
+            crate::vocab::NetworkTargetKind::IpAddress => ip_addresses.push(value),
+            crate::vocab::NetworkTargetKind::Domain => domains.push(value),
+            _ => {}
+        }
+    } else if !target_text_is_dynamic(host) {
+        // Strict DNS/IP host classification rejects static service aliases
+        // such as single-label underscore names (`db_service`). Keep their
+        // normalized host evidence in `domains` instead of silently dropping
+        // static policy-visible destinations, while dynamic expressions stay
+        // out of DNS domains and fail closed through their raw target text.
+        // Only hostname-compatible labels qualify: arbitrary redirect text
+        // (queries, credentials, paths, whitespace) must stay unresolved
+        // instead of being republished verbatim as a domain.
+        if !is_static_host_alias(host) {
+            return unresolved_dev_network_intent(operation);
+        }
+        let alias = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        domains.push(alias);
     }
     let ports = port.into_iter().collect();
     match operation {
@@ -1893,6 +2264,29 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
             ports,
         },
     }
+}
+
+// Static `/dev/tcp`/`/dev/udp` fallback aliases are limited to
+// hostname-compatible labels so arbitrary redirect text (queries, fragments,
+// credentials, paths, or whitespace) cannot become a fabricated domain.
+fn is_static_host_alias(host: &str) -> bool {
+    if host.is_empty() || host.trim() != host {
+        return false;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty() || name.len() > 253 || name.ends_with('.') {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().any(|byte| byte.is_ascii_alphanumeric())
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
 }
 
 /// Return `true` when the redirect target starts with a lexically unquoted `-`.
@@ -1913,22 +2307,42 @@ fn has_unquoted_leading_dash(word: &IrWord) -> bool {
 /// a descriptor move/close (`>&-report`, `>&2-`, `>&02-`); Zsh and POSIX
 /// shells keep those targets as file paths.
 fn is_descriptor_dup_target(word: &IrWord, dialect: ShellDialect) -> bool {
-    let target = word.display_text();
-    if target == "-" {
+    if display_text_equals(word, "-") {
         return true;
     }
-    if dialect == ShellDialect::Bash {
-        if has_unquoted_leading_dash(word) {
-            return true;
-        }
-        let digits = target.strip_suffix('-').unwrap_or(&target);
-        return !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    if dialect == ShellDialect::Bash && has_unquoted_leading_dash(word) {
+        return true;
     }
-    !target.is_empty() && target.bytes().all(|byte| byte.is_ascii_digit())
+    let allow_trailing_dash = dialect == ShellDialect::Bash;
+    let mut digits = 0usize;
+    let mut trailing_dash = false;
+    let mut valid = true;
+    visit_display_text(word, &mut |piece| {
+        for &byte in piece {
+            if byte.is_ascii_digit() {
+                if trailing_dash {
+                    valid = false;
+                    return false;
+                }
+                digits += 1;
+            } else if allow_trailing_dash && byte == b'-' && !trailing_dash {
+                trailing_dash = true;
+            } else {
+                valid = false;
+                return false;
+            }
+        }
+        true
+    });
+    valid && digits > 0
 }
 
 pub(super) fn lower_redirect(r: &IrRedirect, dialect: ShellDialect) -> RedirectIntent {
     let target = r.target.display_text();
+    lower_redirect_with_target(r, dialect, target)
+}
+
+fn lowered_redirect_kind(r: &IrRedirect, dialect: ShellDialect) -> RedirectKind {
     let mut kind = r.kind;
     if kind == RedirectKind::DupOut
         && (r.fd.is_none() || r.fd == Some(1))
@@ -1936,6 +2350,29 @@ pub(super) fn lower_redirect(r: &IrRedirect, dialect: ShellDialect) -> RedirectI
     {
         kind = RedirectKind::StdoutStderrTruncate;
     }
+    kind
+}
+
+/// Classify an `IrRedirect` as effect-free without rendering its target, so
+/// deferred metadata selection can route redirects before any allocation or
+/// budget charge.
+pub(super) fn redirect_is_effect_free_ir(r: &IrRedirect, dialect: ShellDialect) -> bool {
+    matches!(
+        lowered_redirect_kind(r, dialect),
+        RedirectKind::DupIn
+            | RedirectKind::DupOut
+            | RedirectKind::HereString
+            | RedirectKind::HereDoc
+            | RedirectKind::HereDocStrip
+    )
+}
+
+pub(super) fn lower_redirect_with_target(
+    r: &IrRedirect,
+    dialect: ShellDialect,
+    target: String,
+) -> RedirectIntent {
+    let kind = lowered_redirect_kind(r, dialect);
     let is_write = matches!(
         kind,
         RedirectKind::StdoutTruncate
@@ -2072,6 +2509,8 @@ pub(super) fn effects_from_intents(
     let mut net_domains_seen = HashSet::new();
     let mut net_ip_addresses = Vec::new();
     let mut net_ip_addresses_seen = HashSet::new();
+    let mut net_raw_operands = Vec::new();
+    let mut net_raw_operands_seen = HashSet::new();
     let mut net_ports = Vec::new();
     let mut net_ports_seen = HashSet::new();
     let mut net_bind_ports = Vec::new();
@@ -2147,6 +2586,7 @@ pub(super) fn effects_from_intents(
                 domains,
                 ip_addresses,
                 ports,
+                raw_operands,
             } => {
                 for domain in domains {
                     push_unique_str(&mut net_domains, &mut net_domains_seen, domain);
@@ -2155,6 +2595,13 @@ pub(super) fn effects_from_intents(
                 for ip in ip_addresses {
                     push_unique_str(&mut net_ip_addresses, &mut net_ip_addresses_seen, ip);
                     push_unique_str(&mut net_targets, &mut net_targets_seen, ip);
+                }
+                for raw_operand in raw_operands {
+                    push_unique_str(
+                        &mut net_raw_operands,
+                        &mut net_raw_operands_seen,
+                        raw_operand,
+                    );
                 }
                 for &port in ports {
                     if net_ports_seen.insert(port) {
@@ -2212,6 +2659,7 @@ pub(super) fn effects_from_intents(
             targets: net_targets,
             domains: net_domains,
             ip_addresses: net_ip_addresses,
+            raw_operands: net_raw_operands,
             ports: net_ports,
             operations: net_operations,
             outbound: net_outbound,
@@ -2343,9 +2791,18 @@ pub(super) fn effects_from_intents(
         unknown_reasons.push("unresolved file target".to_string());
     }
     let has_unresolved_network = effects.iter().any(|effect| match effect {
-        Effect::Network { targets, .. } => targets
-            .iter()
-            .any(|target| is_unresolved_network_target(target)),
+        Effect::Network {
+            targets,
+            raw_operands,
+            ..
+        } => {
+            targets
+                .iter()
+                .any(|target| is_unresolved_network_target(target))
+                || raw_operands
+                    .iter()
+                    .any(|operand| target_text_is_dynamic(operand))
+        }
         _ => false,
     });
     let dynamic_network_operand = effects
@@ -2674,6 +3131,7 @@ mod tests {
                     domains: vec![domain.clone(), domain],
                     ip_addresses: vec![ip.clone(), ip],
                     ports: vec![53, 53],
+                    raw_operands: Vec::new(),
                 });
                 expected_targets.push(format!("host{index}.example"));
                 expected_targets.push(format!("10.0.1.{index}"));
@@ -2699,6 +3157,7 @@ mod tests {
             targets,
             domains,
             ip_addresses,
+            raw_operands,
             ports,
             operations,
             outbound,
@@ -2714,6 +3173,7 @@ mod tests {
         assert_eq!(targets, &expected_targets);
         assert_eq!(domains, &expected_domains);
         assert_eq!(ip_addresses, &expected_ips);
+        assert!(raw_operands.is_empty());
         assert_eq!(ports, &vec![443, 53]);
         assert_eq!(
             operations,
@@ -2873,5 +3333,33 @@ mod tests {
             sanitized,
             "https://files.example/https://mirror.example/report"
         );
+    }
+
+    #[test]
+    fn sanitize_network_target_handles_dev_network_embedded_urls_and_userinfo() {
+        for (raw, expected) in [
+            (
+                "/dev/tcp/https://demo:PLACEHOLDER@$HOST/443",
+                "/dev/tcp/https://$HOST/443",
+            ),
+            (
+                "/dev/tcp/https:/demo:PLACEHOLDER@$HOST/443",
+                "/dev/tcp/https://$HOST/443",
+            ),
+            (
+                "/dev/udp/https:///u:p@example.org/53?token=secret#frag",
+                "/dev/udp/https://example.org/53",
+            ),
+        ] {
+            let sanitized = sanitize_network_target(raw);
+            assert_eq!(sanitized, expected, "{raw}");
+            assert!(!sanitized.contains("PLACEHOLDER"), "{raw}: {sanitized}");
+            assert!(!sanitized.contains("demo"), "{raw}: {sanitized}");
+            assert!(!sanitized.contains("secret"), "{raw}: {sanitized}");
+        }
+        let sanitized = sanitize_network_target("/dev/tcp/user:pass@$HOST/443");
+        assert!(sanitized.starts_with("/dev/tcp/$HOST"), "{sanitized}");
+        assert!(!sanitized.contains("user"), "{sanitized}");
+        assert!(!sanitized.contains("pass"), "{sanitized}");
     }
 }
