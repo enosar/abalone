@@ -27,7 +27,9 @@ pub(crate) use options::{
     canonical_curl_option, long_option_takes_value, short_option_takes_arg, transfer_operand_args,
     value_flags_for, wget_long_option_takes_value,
 };
-pub(crate) use ports::{docker_port_budget_guard, ssh_log_targets, tcpsvd_program_operand};
+pub(crate) use ports::{
+    docker_port_budget_guard, ssh_log_targets, ssh_remote_invocation, tcpsvd_program_operand,
+};
 pub(crate) use targets::{classify_host, has_url_scheme, split_url_scheme};
 
 pub(crate) fn is_download_operand(raw: &str) -> bool {

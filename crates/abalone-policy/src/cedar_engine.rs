@@ -382,6 +382,12 @@ fn build_command_context(
     prog: &IntentProgram,
     risk: &RiskScore,
 ) -> Result<Context, String> {
+    let remote_hosts_expr = RestrictedExpression::new_set(
+        intent
+            .remote_hosts
+            .iter()
+            .map(|host| RestrictedExpression::new_string(host.clone())),
+    );
     let flags_expr = RestrictedExpression::new_set(
         intent
             .flags
@@ -498,9 +504,14 @@ fn build_command_context(
             RestrictedExpression::new_string(intent.program.clone()),
         ),
         (
+            "effective_program".to_string(),
+            RestrictedExpression::new_string(intent.effective_program().to_string()),
+        ),
+        (
             "delegated_program".to_string(),
             RestrictedExpression::new_string(intent.delegated_program.clone().unwrap_or_default()),
         ),
+        ("remote_hosts".to_string(), remote_hosts_expr),
         (
             "intent".to_string(),
             RestrictedExpression::new_string(intent.primary_intent_name().to_string()),

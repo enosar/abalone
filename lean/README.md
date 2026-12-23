@@ -14,7 +14,10 @@ Rust.  Each definition maps to the retained source paths documented below.
   model.
 - `AbaloneProofs/ShellSyntax.lean`: Layer 1 shell flavor hints and syntax
   feature support matrix for `sh`, `ash`, `bash`, `zsh`, `ksh`, and `mksh`.
-- `AbaloneProofs.lean`: library root importing both modules.
+- `AbaloneProofs/SshRemote.lean`: SSH inline remote-command policy evidence,
+  host/path blocking, host-attribution separation, and fail-closed lowering
+  model.
+- `AbaloneProofs.lean`: library root importing all three modules.
 
 ## Model (`AbaloneProofs/Invariants.lean`)
 
@@ -231,11 +234,104 @@ and `mksh` against the Rust matrix.
 - `default_shell_syntax_hints_flavor_sh`: default shell hint is `sh`.
 
 Every key theorem, both consistency witnesses, the mixed-redirect witness, the
-command-tag witness, the flavor-selection witness, the shell matrix witnesses, and the safety-check
-theorems have `#print axioms` output during the build.  The development uses
-no `sorry`, `admit`, custom axioms, or disabled warnings; executable witnesses
-depend on no axioms, and other theorems depend only on Lean's standard
-`propext`/`Quot.sound`.
+command-tag witness, the flavor-selection witness, the shell matrix witnesses, the SSH remote
+witnesses, and the safety-check theorems have `#print axioms` output during the
+build.  The development uses no `sorry`, `admit`, custom axioms, or disabled
+warnings; executable witnesses depend on no axioms, and other theorems depend
+only on Lean's standard `propext`/`Quot.sound`.
+
+## Model (`AbaloneProofs/SshRemote.lean`)
+
+This abstract model covers SSH inline remote commands such as
+`ssh user@prod cat /etc/passwd` and `ssh user@prod 'cat /etc/passwd'`.
+Lowering merges the remote command's affected paths, standardized intents, and
+network domains into the SSH command intent while keeping SSH transport hosts
+separate from remote-command network domains.
+
+- `RemoteStatus`: `parsed`, `parseFailed`, `nestingLimit`, or
+  `unresolvedDynamic`; `RemoteStatus.marksUnknown` is false only for `parsed`.
+- `RemoteCommand`: inline remote command text, `quoted : Bool`, `status`,
+  lowered `intents : List IntentKind` (reusing the standardized `IntentKind`
+  from `Invariants.lean`), contributed `paths : List String`, and
+  `networkDomains : List String`.
+- `SshTransport`: SSH transport intent with `destinationHost`,
+  `destinationUser` (abstracting the `user@` prefix), `program` (default `ssh`),
+  optional `hostNameOverride`, and pre-existing local SSH behavior (`port`,
+  `forwarding`, `logFiles`) plus `transportDomains`.  `SshTransport.remoteHosts`
+  returns only the destination host and optional `HostName` override.
+- `SshEvidence`: `program`, `remoteHosts`, `remotePaths`, `remoteIntents`,
+  `mergedDomains` (transport domains plus remote-command network domains), and
+  `unknown`.  `SshTransport.evidence` lowers a transport intent; remote paths
+  and intents merge in, `mergedDomains` is the union, and `unknown` is true
+  exactly when the remote command status marks unknown.
+- `SshPolicy`: parameterized by `blockedHosts`, `protectedPaths`, and
+  `blockUnknown` (default true, fail closed).
+  - `SshPolicy.hostCondition`: some `remoteHosts` entry is blocked.
+  - `SshPolicy.hostPathForbidden`: the exact predicate — `program == "ssh"` AND
+    a listed transport host AND a protected remote path.
+  - `SshPolicy.forbids`: `hostPathForbidden` or, when `blockUnknown` is true,
+    `unknown = true`.
+- `LoweredSsh` and `SshTransport.lower`: lowered SSH evidence/intents plus
+  unchanged local SSH `port`, `forwarding`, and `logFiles`.
+- `IrProgram`: optional SSH transport intent with `evidence?`,
+  `hostPathForbidden`, and `forbids` helpers.
+
+### Theorems (`AbaloneProofs/SshRemote.lean`)
+
+- `RemoteStatus.marksUnknown_eq_true_iff`: unknown statuses are exactly the
+  non-`parsed` ones.
+- `SshPolicy.hostCondition_eq_true_iff` and
+  `SshPolicy.hostPathForbidden_eq_true_iff`: exact Boolean characterizations.
+- `SshPolicy.hostPathForbidden_sound`: forbidden implies `program == "ssh"`, a
+  listed transport host in `remoteHosts`, and a protected path in
+  `remotePaths`.
+- `SshPolicy.forbids_eq_true_iff`, `SshPolicy.forbids_sound`, and
+  `SshPolicy.unknown_fail_closed`: overall decision and fail-closed behavior.
+- `SshPolicy.hostCondition_ignores_mergedDomains`,
+  `SshPolicy.hostPathForbidden_ignores_mergedDomains`,
+  `SshPolicy.remote_domain_does_not_satisfy_host_condition`, and
+  `SshPolicy.merged_domain_not_remote_host_not_forbidden`: host-attribution
+  separation — remote-command network domains in `mergedDomains` cannot satisfy
+  the transport-host condition when absent from `remoteHosts`.
+- `evidence_program`, `evidence_remoteHosts` (with an inline remote command),
+  `evidence_no_remote_remoteHosts` (empty without one),
+  `transport_domains_subset_merged`, `merged_domains_append`,
+  `remote_paths_merged`, `remote_intents_merged`, and
+  `remote_network_domains_merged`: lowering preserves transport evidence and
+  merges remote effects.
+- `evidence_unknown_iff`, `parse_failure_unknown`, `nesting_limit_unknown`,
+  `unresolved_dynamic_unknown`, `merge_unknown_preserves_transport_evidence`,
+  `parse_failure_preserves_transport_evidence`, and
+  `nesting_limit_preserves_transport_evidence`: parse failure, nesting limit,
+  and unresolved dynamic commands set `unknown = true` while preserving
+  transport evidence.
+- `SshTransport.lower_preserves_local_ssh_behavior` and
+  `SshTransport.lower_intents_eq_remoteIntents`: lowering preserves local SSH
+  behavior and exposes merged remote intents.
+- `IrProgram.hostPathForbidden_sound`, `IrProgram.forbids_sound`, and
+  `IrProgram.without_transport_not_forbidden`: program-level soundness and
+  non-SSH behavior.
+- Executable `decide` witnesses:
+  - `ssh_unquoted_remote_witness` / `ssh_quoted_remote_witness`:
+    `ssh user@prod cat /etc/passwd` and its quoted form are forbidden for
+    `blockedHosts = ["prod", "staging"]` and `protectedPaths = ["/etc/passwd"]`.
+  - `ssh_listed_host_unrelated_path_witness`: listed host with `/etc/hosts` is
+    not forbidden.
+  - `ssh_unlisted_host_witness`: unlisted host `dev` reading `/etc/passwd` is
+    not forbidden.
+  - `ssh_no_remote_command_witness`: `ssh user@prod` with no remote command has
+    empty `remoteHosts` and is not forbidden.
+  - `ssh_remote_domain_attribution_witness`:
+    `ssh dev "curl prod && cat /etc/passwd"` has `"prod"` in `mergedDomains`
+    and `remoteHosts = ["dev"]`, so blocking host `prod` does not forbid it.
+  - `ssh_hostname_override_witness`: a `HostName` override adds a second
+    transport host.
+  - `ssh_parse_failure_witness`, `ssh_nesting_limit_witness`, and
+    `ssh_unresolved_dynamic_witness`: fail-closed `unknown = true` cases.
+  - `ssh_local_behavior_witness`: local port/forwarding/log-file behavior and
+    transport domains are preserved.
+  - `ssh_consistency_witness`: combined accept/reject/boundary/fail-closed
+    witness.
 
 ## Assumptions and limitations
 
@@ -261,6 +357,14 @@ depend on no axioms, and other theorems depend only on Lean's standard
   redirects or other intents) from DNS-specific `dnsTargets` (corresponding
   to a `DnsResolve` intent's domains and IP addresses).  The Rust lowering
   that populates these fields is outside the formal model.
+- The SSH remote-command model is abstract: it does not formalize SSH config
+  alias resolution, shell quoting/parsing of the remote command, or nested
+  `ssh` inventory beyond the abstract `RemoteStatus` values.  `remoteHosts` is
+  assumed to contain the resolved SSH transport hosts (destination host and
+  optional `HostName` override) and never remote-command network domains;
+  `mergedDomains` is assumed to be the union of transport and remote-command
+  network domains.  Mapping to Rust lowering is by definition mapping, not
+  mechanically extracted or verified end-to-end.
 - Mapping paths in the retained source are:
   `src/lib.rs`,
   `crates/abalone-intent/src/intent/` (standardized intents, verbs, network
@@ -294,4 +398,10 @@ The shell syntax model is checked with:
 
 ```sh
 forge-check lean -- lean/AbaloneProofs/ShellSyntax.lean
+```
+
+The SSH remote-command model is checked with:
+
+```sh
+forge-check lean -- lean/AbaloneProofs/SshRemote.lean
 ```

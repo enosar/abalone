@@ -181,11 +181,32 @@ For each `CommandIntent` in `IntentProgram`:
 - **Context fields:**
   - `dialect`: shell flavor string — `"sh"`, `"dash"`, `"ash"`, `"bash"`,
     `"zsh"`, `"ksh"`, `"mksh"`, or `"fish"`.
-  - `program`: command name. For wrappers this is the wrapper identity
-    (`busybox`/`env`).
+  - `program`: command name spelling from the invocation. For wrappers this is
+    the wrapper identity (`busybox`/`env`), and path-qualified executables keep
+    their path.
+  - `effective_program`: final path component of `delegated_program` when
+    delegated, otherwise of `program`. Use this stable executable identity for
+    tool checks across `env`/`busybox` wrappers and path-qualified invocations
+    such as `/usr/bin/ssh`.
   - `delegated_program`: delegated target command name for wrappers, or `""`
     when not delegated. Policies can distinguish `program == "env"` from
     `delegated_program == "rm"`.
+  - `remote_hosts`: Cedar string set of SSH transport hosts when an inline SSH
+    remote shell command is present, otherwise empty. Contains the lowercased
+    static destination alias/host (complete alias after expansion-aware
+    last-`@` userinfo removal; only `ssh://` URIs are URL-normalized, with
+    empty explicit or named service-port handling, and non-DNS,
+    delimiter-bearing, root-dot, and bracketed aliases are preserved) and any
+    `-o HostName` override (`%h`/`%%` tokens expanded before host handling
+    within the bounded synthesis budget; other or oversized tokens fail closed).
+    Quoted, partially quoted, and one-leading-`=` config keywords are accepted
+    with OpenSSH closing-quote boundaries. Excludes jump hosts, forwarding
+    destinations, non-shell SSH modes (`-s`, `-G`, `-N`, `-W`, `-O`, `-Q`,
+    `-V`, `-Z`, or effective `-o SessionType=none|subsystem` with first-value
+    semantics), and network domains contributed only by the remote command.
+    Dynamic/unparseable host attribution, dynamic option names/values, or
+    dynamic/malformed `-o` configuration (including unresolved SessionType
+    precedence) adds `Effect::Unknown` and prevents suppression from hiding it.
   - `intent`: primary standardized intent name, defaulting to
     `"external_command"`. Values: `"read_files"`, `"write_files"`,
     `"modify_files"`, `"delete_files"`, `"network_send"`, `"network_receive"`,
@@ -261,6 +282,41 @@ only `context.intent` can miss writes or other secondary effects. Prefer
 `containsAll(context.intents)` or explicit prohibitions
 (`!context.has_file_write`, `!context.has_network`) when denying secondary
 effects.
+
+### SSH inline remote commands
+
+Inline SSH remote commands (for example `ssh user@prod cat /etc/passwd` or
+`ssh user@prod 'cat /etc/passwd'`) are parsed and lowered with the invoking
+script's shell dialect after SSH's remaining arguments are joined with spaces.
+Their intents, effects, tags, flags, positional arguments, environment keys,
+redirects, variables, and unknown evidence are merged into the SSH transport
+command intent, while `context.remote_hosts` preserves only the SSH transport
+hosts. `context.affected_paths` is conservatively aggregated across local SSH
+redirects/logs and merged remote effects (it is not a remote-read-only signal).
+Only the outermost SSH transport host is exposed; nested SSH destinations are
+analyzed for effects but are not added to `context.remote_hosts`.
+
+```cedar
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context.effective_program == "ssh" && context.has_unknown
+};
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context.effective_program == "ssh" &&
+    (
+        context.remote_hosts.contains("prod") ||
+        context.remote_hosts.contains("staging")
+    ) &&
+    context.affected_paths.contains("/etc/passwd")
+};
+```
+
+Remote-command network domains remain visible in `context.domains` but never
+enter `context.remote_hosts`. Malformed or dynamic remote commands, unresolved
+host/option configuration, and excessive remote nesting add `Effect::Unknown`.
+OpenSSH option/config/URI parsing is heuristic; ambiguous shell-expanded option
+clusters and malformed configuration fail closed, while exotic or
+version-specific OpenSSH syntax is a known limitation to pair with firewall and
+sandbox controls.
 
 ### Deny unclassified analysis (recommended default)
 

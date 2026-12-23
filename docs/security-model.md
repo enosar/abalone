@@ -80,6 +80,36 @@ jump destinations, Docker publication and daemon endpoints, and
 can still hide commands. Full lowering details are in the
 [IR Specification](ir-spec.md).
 
+### SSH inline remote commands are lowered heuristically
+
+SSH words after the destination boundary are joined with spaces (matching
+OpenSSH forwarding) and parsed/lowered with the invoking script's dialect.
+Non-shell modes (`-s`, `-G`, `-N`, `-W`, `-O`, `-Q`, `-V`, `-Z`, or effective
+`-o SessionType=none|subsystem` with first-value semantics) and empty joined
+commands skip remote-command analysis. The remote shell's actual quoting,
+aliases, and shell features may differ, so quoted or nested shell invocations
+can hide operations just as they can in local analysis.
+
+Remote effects/intents/tags/args are merged into the SSH command intent;
+`affected_paths` is conservatively aggregated with local SSH redirects/logs
+(not a remote-read-only signal). `remote_hosts` contains the lowercased
+complete static SSH destination alias/host after expansion-aware userinfo
+removal (only `ssh://` URIs normalized with empty/named service-port and
+last-`@` handling; non-DNS, delimiter-bearing, root-dot, and bracketed aliases
+preserved) and `HostName` override (`%h`/`%%` expanded before normalization
+within the bounded synthesis budget), not jump hosts, forwarding destinations,
+nested SSH destinations, or remote-command network domains.
+
+Remote parse failures, dynamic remote programs, dynamic option names/values,
+dynamic/unparseable transport hosts or `-o` config (including unresolved
+SessionType precedence before suppression), and nesting beyond the
+remote-command depth limit add `Effect::Unknown`; policies should deny
+`context.has_unknown` unless intentionally accepting that gap. OpenSSH
+option/config/URI parsing is modeled heuristically: ambiguous shell-expanded
+option clusters and malformed configuration fail closed with `Unknown`, while
+version-specific or exotic OpenSSH syntax not covered by these rules may differ.
+Treat this as a known limitation and keep firewall and OS controls in place.
+
 ### Raw network targets and sanitization
 
 Raw IR network fields (`network_targets`, raw `IntentKind::NetworkSend` /

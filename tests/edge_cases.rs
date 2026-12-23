@@ -834,6 +834,7 @@ fn intent_vocabulary_and_effect_descriptions_cover_all_variants() {
         ],
         flavor: EnvironmentFlavor::Gnu,
         delegated_program: None,
+        remote_hosts: Vec::new(),
         tags: Default::default(),
         effects: vec![
             Effect::FileRead {

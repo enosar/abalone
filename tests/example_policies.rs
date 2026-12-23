@@ -139,6 +139,61 @@ fn example_07_enforces_strict_bsd_read_only_sandbox() {
 }
 
 #[test]
+fn example_09_blocks_ssh_remote_commands_touching_sensitive_paths() {
+    let policy = include_str!("../examples/policies/09-ssh-remote-command-policy.cedar");
+    assert!(check(policy, "ssh user@prod cat /etc/hosts"));
+    assert!(check(policy, "ssh user@dev cat /etc/passwd"));
+    assert!(check(policy, "cat /etc/passwd"));
+    assert!(check(policy, "ssh user@prod"));
+    assert!(check(policy, "ssh user@prod ''"));
+    assert!(!check(policy, "ssh user@prod cat /etc/passwd"));
+    assert!(!check(policy, "ssh user@prod 'cat /etc/passwd'"));
+    assert!(!check(policy, "ssh user@staging cat /etc/passwd"));
+    assert!(!check(policy, "env ssh user@prod cat /etc/passwd"));
+    assert!(!check(policy, "/usr/bin/ssh user@prod cat /etc/passwd"));
+    assert!(!check(policy, "env /usr/bin/ssh user@prod cat /etc/passwd"));
+    assert!(!check(
+        policy,
+        "ssh user@prod \"cat /etc/passwd | grep root\""
+    ));
+    assert!(!check(
+        policy,
+        "ssh user@prod 'echo root:x:0:0 > /etc/passwd'"
+    ));
+    assert!(!check(policy, "ssh user@prod 'echo \"unterminated'"));
+    assert!(!check(policy, "ssh user@prod \"$CMD /etc/passwd\""));
+    assert!(!check(policy, "ssh -o \"$OPT\" dev cat /etc/passwd"));
+    assert!(!check(policy, "ssh -o\"$OPT\" dev cat /etc/passwd"));
+    assert!(!check(
+        policy,
+        "ssh -oSessionType=\"$MODE\" dev cat /etc/passwd"
+    ));
+    assert!(!check(policy, "ssh -o User=\"$USER\" dev cat /etc/passwd"));
+    assert!(!check(
+        policy,
+        "ssh -oUser=$USER -oSessionType=none dev cat /etc/passwd"
+    ));
+    assert!(!check(policy, "ssh -\"$V\" prod cat /etc/passwd"));
+    assert!(!check(policy, "ssh prod -\"$i\" 'cat /etc/passwd'"));
+    assert!(!check(
+        policy,
+        "ssh -o 'SessionType=\"none' prod cat /etc/passwd"
+    ));
+    assert!(!check(
+        policy,
+        "ssh -o 'SessionType=none extra' prod cat /etc/passwd"
+    ));
+    assert!(!check(
+        policy,
+        "ssh -i\"$HOME/.ssh/id_ed25519\" prod 'cat /etc/passwd'"
+    ));
+    assert!(!check(
+        policy,
+        "ssh -vi\"$HOME/.ssh/id_ed25519\" prod 'cat /etc/passwd'"
+    ));
+}
+
+#[test]
 fn example_08_blocks_env_hijacking_and_untrusted_tool_paths() {
     let policy = include_str!("../examples/policies/08-trusted-tool-paths.cedar");
     assert!(check(policy, "ls -la"));

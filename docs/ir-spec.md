@@ -228,6 +228,10 @@ feature rationale and `tests/pr3_syntax.rs` for coverage.
     when redirects are present).
   - `delegated_program: Option<String>` — delegated target for wrappers such as
     `busybox <applet>` and `env [opts] <command>`.
+  - `remote_hosts: Vec<String>` — SSH transport hosts (destination alias/host
+    and any `HostName` override, excluding jump hosts, forwarding destinations,
+    nested SSH destinations, and remote-command network domains) when an inline
+    SSH remote command is analyzed; empty otherwise.
   - `tags: CommandTagSet`; `CommandIntent::tags()` and `tag_names()` expose
     primary-purpose tags, including delegated wrapper tags.
   - `effects: Vec<Effect>`.
@@ -240,8 +244,9 @@ feature rationale and `tests/pr3_syntax.rs` for coverage.
 - `RedirectIntent { fd: Option<u32>, kind: RedirectKind, target: String, is_write: bool, network_operation: Option<NetworkOperation> }`.
   `network_operation` is `Some(Receive)` for stdin-side and `Some(Send)` for
   stdout-side Bash/Zsh `/dev/tcp` or `/dev/udp` targets, and `None` otherwise.
-- Helper methods on `CommandIntent`: `primary_intent`, `primary_intent_name`,
-  `intent_names`, `verbs`, `tags`, `tag_names`, `network_operations`,
+- Helper methods on `CommandIntent`: `effective_program`, `primary_intent`,
+  `primary_intent_name`, `intent_names`, `verbs`, `tags`, `tag_names`,
+  `network_operations`,
   `network_domains`, `network_ip_addresses`, `network_targets`,
   `network_raw_operands`, `affected_paths`, `affected_ports`,
   `has_file_write`, `has_file_delete`, `has_dns_resolve`,
@@ -504,6 +509,33 @@ dynamic expansions. Real shell expansions retain structured expansion handling.
 Action descriptions sanitize embedded URLs and file targets; see
 [Permissions & Cedar Policy](permissions-spec.md#network-and-file-evidence) and
 [Security Model](security-model.md) for the policy-visible raw fields.
+
+#### SSH inline remote commands
+
+SSH argument words after the destination boundary are joined with spaces
+(matching OpenSSH remote-command construction) and parsed/lowered with the
+invoking script's shell dialect. Non-shell modes (`-s`, `-G`, `-N`, `-W`, `-O`,
+`-Q`, `-V`, `-Z`, or effective `-o SessionType=none|subsystem` with first-value
+semantics) and zero-length joined commands (interactive sessions) skip
+remote-command analysis. Remote command intents, effects, tags, flags,
+positional arguments, environment keys, redirects, variables, and unknown
+evidence are merged into the SSH transport command intent.
+
+`remote_hosts` records the lowercased complete static destination alias/host
+after expansion-aware last-`@` userinfo removal (only `ssh://` URIs are
+URL-normalized, with SSH-specific last-`@` authority parsing and empty/named
+service-port handling; non-DNS, delimiter-bearing, root-dot, and bracketed
+aliases are preserved) and any `HostName` override (quoted, partially quoted,
+and one-leading-`=` config keywords accepted with closing-quote boundaries;
+`%h`/`%%` expanded before normalization within the bounded synthesis budget,
+other or oversized tokens fail closed). Jump hosts, forwarding destinations,
+nested SSH destinations, and remote-command network domains are excluded.
+Remote parse failures, dynamic remote program text, dynamic option names/values,
+unresolved transport host or config attribution, and nesting beyond 8
+remote-command levels add `Effect::Unknown`; local SSH network, forwarding, and
+log behavior is unchanged. OpenSSH option/config/URI parsing remains heuristic;
+ambiguous shell-expanded option clusters and malformed configuration fail
+closed, and exotic/version-specific syntax is a documented limitation.
 
 #### Dialect resolution
 

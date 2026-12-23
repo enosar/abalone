@@ -35,6 +35,7 @@ const REDIRECT_TARGET_CLASSIFY_PREFIX_BYTES: usize = 16;
 // needed by subsequent known targets. The signature space is finite; this cap
 // keeps the retained fallback set explicitly bounded.
 const REDIRECT_OVERFLOW_REPRESENTATIVE_MAX_ENTRIES: usize = 128;
+const MAX_SSH_REMOTE_COMMAND_DEPTH: usize = 8;
 
 struct TrapEnvEvidence {
     env_keys: Vec<String>,
@@ -656,19 +657,7 @@ pub fn lower_to_intent_with_hints(
 ) -> IntentProgram {
     let _docker_port_budget = crate::network::docker_port_budget_guard();
     let _synthesis_budget = crate::budget::synthesis_budget_guard();
-    let mut ctx = LowerCtx {
-        dialect,
-        hints,
-        intents: Vec::new(),
-        intent_substitution_depths: Vec::new(),
-        substitution_depth: 0,
-        reserved_effectful_targets: HashMap::new(),
-        redirect_target_prescan_active: false,
-        has_pipes: false,
-        has_conditionals: false,
-        has_subshells: false,
-        has_background: false,
-    };
+    let mut ctx = LowerCtx::new(dialect, hints);
     ctx.lower_program(program, false, false, false, false);
     IntentProgram {
         dialect: ctx.dialect,
@@ -698,9 +687,27 @@ pub(super) struct LowerCtx {
     has_conditionals: bool,
     has_subshells: bool,
     has_background: bool,
+    ssh_remote_depth: usize,
 }
 
 impl LowerCtx {
+    fn new(dialect: ShellDialect, hints: IntentHints) -> Self {
+        Self {
+            dialect,
+            hints,
+            intents: Vec::new(),
+            intent_substitution_depths: Vec::new(),
+            substitution_depth: 0,
+            reserved_effectful_targets: HashMap::new(),
+            redirect_target_prescan_active: false,
+            has_pipes: false,
+            has_conditionals: false,
+            has_subshells: false,
+            has_background: false,
+            ssh_remote_depth: 0,
+        }
+    }
+
     fn push_intent(&mut self, intent: CommandIntent) {
         self.intent_substitution_depths
             .push(self.substitution_depth);
@@ -864,6 +871,7 @@ impl LowerCtx {
                             intents,
                             flavor,
                             delegated_program: None,
+                            remote_hosts: Vec::new(),
                             tags,
                             effects,
                             flags: Vec::new(),
@@ -1605,6 +1613,7 @@ impl LowerCtx {
             intents,
             flavor: EnvironmentFlavor::Auto,
             delegated_program: None,
+            remote_hosts: Vec::new(),
             tags: CommandTagSet::EMPTY,
             effects,
             flags: Vec::new(),
@@ -1807,6 +1816,7 @@ impl LowerCtx {
                 intents,
                 flavor,
                 delegated_program: None,
+                remote_hosts: Vec::new(),
                 tags,
                 effects,
                 flags: Vec::new(),
@@ -1963,6 +1973,7 @@ impl LowerCtx {
             intents,
             flavor,
             delegated_program: None,
+            remote_hosts: Vec::new(),
             tags,
             effects,
             flags: Vec::new(),
@@ -2051,6 +2062,7 @@ impl LowerCtx {
             intents,
             flavor,
             delegated_program: None,
+            remote_hosts: Vec::new(),
             tags,
             effects,
             flags: Vec::new(),
@@ -2437,12 +2449,19 @@ impl LowerCtx {
             tags = CommandTagSet::from_tag(CommandTag::Utilities);
         }
 
-        CommandIntent {
+        let ssh_remote = delegated_program
+            .as_deref()
+            .unwrap_or(base_name.as_str())
+            .rsplit('/')
+            .next()
+            == Some("ssh");
+        let mut intent = CommandIntent {
             program,
             family,
             intents,
             flavor,
             delegated_program,
+            remote_hosts: Vec::new(),
             tags,
             effects,
             flags,
@@ -2456,6 +2475,75 @@ impl LowerCtx {
             in_conditional,
             in_subshell,
             in_background,
+        };
+        if ssh_remote {
+            self.attach_ssh_remote_command(&mut intent, &raw_args);
+        }
+        intent
+    }
+
+    fn attach_ssh_remote_command(&mut self, intent: &mut CommandIntent, raw_args: &[String]) {
+        let Some(remote) = crate::network::ssh_remote_invocation(raw_args) else {
+            return;
+        };
+        intent.remote_hosts = remote.hosts;
+        if remote.unresolved_host {
+            intent.effects.push(Effect::Unknown {
+                reason: "SSH remote command transport host could not be resolved statically"
+                    .to_string(),
+            });
+        }
+        if self.ssh_remote_depth >= MAX_SSH_REMOTE_COMMAND_DEPTH {
+            intent.effects.push(Effect::Unknown {
+                reason: "SSH remote command nesting limit exceeded".to_string(),
+            });
+            return;
+        }
+        let program = match abalone_syntax::parse_script(&remote.command, self.dialect) {
+            Ok(program) => program,
+            Err(_) => {
+                intent.effects.push(Effect::Unknown {
+                    reason: "SSH remote command could not be parsed".to_string(),
+                });
+                return;
+            }
+        };
+        let mut remote_ctx = LowerCtx::new(self.dialect, self.hints);
+        remote_ctx.ssh_remote_depth = self.ssh_remote_depth + 1;
+        remote_ctx.lower_program(&program, false, false, false, false);
+        if remote_ctx.intents.iter().any(|remote_intent| {
+            remote_intent.program.contains('$') || remote_intent.program.contains('`')
+        }) {
+            intent.effects.push(Effect::Unknown {
+                reason: "SSH remote command program is dynamic".to_string(),
+            });
+        }
+        let mut seen_intents: HashSet<IntentKind> = intent.intents.iter().cloned().collect();
+        let mut seen_flags: HashSet<String> = intent.flags.iter().cloned().collect();
+        let mut seen_args: HashSet<String> = intent.positional_args.iter().cloned().collect();
+        let mut seen_env: HashSet<String> = intent.env_keys.iter().cloned().collect();
+        let mut seen_variables: HashSet<String> = intent.variables_used.iter().cloned().collect();
+        for remote_intent in remote_ctx.intents {
+            for kind in remote_intent.intents {
+                push_unique_intent(&mut intent.intents, &mut seen_intents, kind);
+            }
+            intent.effects.extend(remote_intent.effects);
+            intent.tags = intent.tags.union(remote_intent.tags);
+            for flag in remote_intent.flags {
+                push_unique_owned(&mut intent.flags, &mut seen_flags, flag);
+            }
+            for arg in remote_intent.positional_args {
+                push_unique_owned(&mut intent.positional_args, &mut seen_args, arg);
+            }
+            for key in remote_intent.env_keys {
+                push_unique_owned(&mut intent.env_keys, &mut seen_env, key);
+            }
+            for variable in remote_intent.variables_used {
+                push_unique_owned(&mut intent.variables_used, &mut seen_variables, variable);
+            }
+            intent.redirects.extend(remote_intent.redirects);
+            intent.has_variable |= remote_intent.has_variable;
+            intent.has_command_sub |= remote_intent.has_command_sub;
         }
     }
 

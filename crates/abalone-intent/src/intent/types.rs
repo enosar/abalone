@@ -149,6 +149,9 @@ pub struct CommandIntent {
     pub flavor: EnvironmentFlavor,
     /// Delegated command name for wrappers such as `busybox` and `env`.
     pub delegated_program: Option<String>,
+    /// SSH transport hosts (destination and `HostName` override) when an
+    /// inline remote command was analyzed; empty otherwise.
+    pub remote_hosts: Vec<String>,
     /// Primary-purpose tags resolved for this invocation, including wrapper chain.
     pub tags: crate::catalog::CommandTagSet,
     pub effects: Vec<Effect>,
@@ -168,6 +171,14 @@ pub struct CommandIntent {
 }
 
 impl CommandIntent {
+    /// Return the effective executable/program name: the delegated wrapper
+    /// target when present, otherwise the final path component of `program`.
+    #[must_use]
+    pub fn effective_program(&self) -> &str {
+        let target = self.delegated_program.as_deref().unwrap_or(&self.program);
+        target.rsplit('/').next().unwrap_or(target)
+    }
+
     /// Return the primary standardized intent, if any.
     #[must_use]
     pub fn primary_intent(&self) -> Option<&IntentKind> {
@@ -624,6 +635,7 @@ mod tests {
             intents: Vec::new(),
             flavor: EnvironmentFlavor::Auto,
             delegated_program: None,
+            remote_hosts: Vec::new(),
             tags: Default::default(),
             effects,
             flags: Vec::new(),

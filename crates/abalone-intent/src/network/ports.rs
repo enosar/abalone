@@ -11,7 +11,10 @@ use super::targets::{
     has_url_scheme, parse_host_port, parse_url_host_port, split_transfer_host, split_url_scheme,
     TRANSFER_TOOLS,
 };
-use crate::dynamic::{authority_end_without_expansions, DynamicExpansionScanner};
+use crate::dynamic::{
+    authority_end_without_expansions, decode_internal_markers, last_delimiter_outside_expansions,
+    split_authority_without_expansions, DynamicExpansionScanner,
+};
 
 fn push_unique_string(values: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
     if !seen.contains(&value) {
@@ -818,6 +821,391 @@ pub(super) fn ssh_pre_command_args(raw_args: &[String]) -> &[String] {
     raw_args
 }
 
+/// Inline SSH remote-command evidence: the shell text SSH forwards after the
+/// destination and the SSH transport hosts (destination plus any `HostName`
+/// override) for policy matching. Returns `None` when no inline remote command
+/// is present. Jump hosts and network domains contributed only by the remote
+/// command are intentionally not transport hosts.
+pub(crate) struct SshRemoteInvocation {
+    pub(crate) command: String,
+    pub(crate) hosts: Vec<String>,
+    pub(crate) unresolved_host: bool,
+}
+
+pub(crate) fn ssh_remote_invocation(raw_args: &[String]) -> Option<SshRemoteInvocation> {
+    let prefix = ssh_pre_command_args(raw_args);
+    if ssh_has_ambiguous_option(raw_args, prefix) {
+        return Some(SshRemoteInvocation {
+            command: String::new(),
+            hosts: Vec::new(),
+            unresolved_host: true,
+        });
+    }
+    if prefix.len() >= raw_args.len() || ssh_suppresses_remote_command(raw_args) {
+        return None;
+    }
+    let command = raw_args[prefix.len()..].join(" ");
+    if command.is_empty() {
+        return None;
+    }
+    let mut hosts = Vec::new();
+    let mut seen = HashSet::new();
+    let mut unresolved_host = ssh_config_has_unresolved_host(raw_args);
+    let destinations = candidate_target_args("ssh", prefix);
+    if destinations.is_empty() {
+        unresolved_host = true;
+    }
+    for destination in destinations {
+        match ssh_policy_host(destination) {
+            Some(host) => push_unique_string(&mut hosts, &mut seen, host),
+            None => unresolved_host = true,
+        }
+    }
+    let template_host = hosts.first().cloned().unwrap_or_default();
+    for hostname in ssh_config_hostnames_for("ssh", prefix) {
+        let expanded = expand_ssh_hostname_template(&hostname, &template_host)
+            .and_then(|host| ssh_policy_host(&host));
+        match expanded {
+            Some(host) => push_unique_string(&mut hosts, &mut seen, host),
+            None => unresolved_host = true,
+        }
+    }
+    Some(SshRemoteInvocation {
+        command,
+        hosts,
+        unresolved_host,
+    })
+}
+
+fn ssh_policy_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ssh_uri_rest = split_url_scheme(trimmed)
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("ssh"))
+        .map(|(_, rest)| rest);
+    let host = if let Some(rest) = ssh_uri_rest {
+        let without_user = last_delimiter_outside_expansions(rest, b"@")
+            .map(|at| &rest[at + 1..])
+            .unwrap_or(rest);
+        let authority = split_authority_without_expansions(without_user).host;
+        let host = if authority.starts_with('[') {
+            parse_host_port(authority).0
+        } else if authority.matches(':').count() == 1 {
+            authority
+                .split_once(':')
+                .map(|(host, _)| host)
+                .unwrap_or(authority)
+                .to_string()
+        } else {
+            parse_host_port(authority).0
+        };
+        decode_internal_markers(&host)
+    } else {
+        let without_user = last_delimiter_outside_expansions(trimmed, b"@")
+            .map(|at| &trimmed[at + 1..])
+            .unwrap_or(trimmed);
+        decode_internal_markers(without_user)
+    };
+    let host = host.rsplit_once('@').map(|(_, host)| host).unwrap_or(&host);
+    if host.is_empty()
+        || host.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '$' | '`' | '{' | '}' | '<' | '>' | '\\')
+        })
+    {
+        return None;
+    }
+    // SSH config aliases need not be valid DNS hostnames and may include
+    // delimiter characters (for example `prod_db`, `prod.`, `[::1]`, or
+    // `prod:2222`); retain the complete static alias for policy matching.
+    Some(host.to_ascii_lowercase())
+}
+
+fn ssh_config_has_unresolved_host(raw_args: &[String]) -> bool {
+    let prefix = ssh_pre_command_args(raw_args);
+    let value_flags = value_flags_for("ssh");
+    let mut i = 0;
+    let mut options_ended = false;
+    while i < prefix.len() {
+        let arg = &prefix[i];
+        if !options_ended && arg == "--" {
+            options_ended = true;
+            i += 1;
+            continue;
+        }
+        if !options_ended && arg.starts_with('-') && arg != "-" {
+            if ssh_dynamic_text(arg) {
+                return true;
+            }
+            if arg.starts_with("--") {
+                if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                    if prefix
+                        .get(i + 1)
+                        .is_some_and(|value| ssh_dynamic_text(value))
+                    {
+                        return true;
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                if ch == 'o' {
+                    let Some(spec) = prefix.get(i + 1) else {
+                        return true;
+                    };
+                    if ssh_config_spec_has_unresolved_host(spec) {
+                        return true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                let consumes_next = short_option_takes_arg("ssh", ch);
+                if consumes_next
+                    && prefix
+                        .get(i + 1)
+                        .is_some_and(|value| ssh_dynamic_text(value))
+                {
+                    return true;
+                }
+                i += if consumes_next { 2 } else { 1 };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == 'o' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        let Some(spec) = prefix.get(i + 1) else {
+                            return true;
+                        };
+                        if ssh_config_spec_has_unresolved_host(spec) {
+                            return true;
+                        }
+                    } else if ssh_config_spec_has_unresolved_host(&rest) {
+                        return true;
+                    }
+                    break;
+                }
+                if short_option_takes_arg("ssh", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            if consumes_next
+                && prefix
+                    .get(i + 1)
+                    .is_some_and(|value| ssh_dynamic_text(value))
+            {
+                return true;
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn ssh_has_ambiguous_option(raw_args: &[String], prefix: &[String]) -> bool {
+    let scope = if prefix.len() < raw_args.len() {
+        prefix
+    } else {
+        raw_args
+    };
+    scope
+        .iter()
+        .any(|arg| ssh_option_has_ambiguous_cluster(arg))
+}
+
+fn ssh_option_has_ambiguous_cluster(arg: &str) -> bool {
+    if !arg.starts_with('-') || arg == "-" {
+        return false;
+    }
+    if arg.starts_with("--") {
+        return ssh_dynamic_text(arg);
+    }
+    let Some(mut remaining) = arg.strip_prefix('-') else {
+        return false;
+    };
+    while let Some(ch) = remaining.chars().next() {
+        if matches!(ch, '$' | '`' | '{' | '}' | '<' | '>') {
+            return true;
+        }
+        if ch == 'o' || short_option_takes_arg("ssh", ch) {
+            return false;
+        }
+        remaining = &remaining[ch.len_utf8()..];
+    }
+    false
+}
+
+fn ssh_config_spec_has_unresolved_host(spec: &str) -> bool {
+    let Some((key, tokens)) = split_ssh_option(spec) else {
+        return true;
+    };
+    if ssh_dynamic_text(&key) {
+        return true;
+    }
+    if tokens.iter().any(|token| ssh_dynamic_text(token)) {
+        return true;
+    }
+    if key.eq_ignore_ascii_case("sessiontype") && ssh_session_type_value(&tokens).is_none() {
+        return true;
+    }
+    key.eq_ignore_ascii_case("hostname") && ssh_policy_host(&tokens.join(" ")).is_none()
+}
+
+fn ssh_session_type_value(tokens: &[String]) -> Option<String> {
+    if tokens.len() != 1 {
+        return None;
+    }
+    let value = tokens[0].to_ascii_lowercase();
+    matches!(value.as_str(), "none" | "subsystem" | "default").then_some(value)
+}
+
+fn ssh_dynamic_text(text: &str) -> bool {
+    text.contains('$')
+        || text.contains('`')
+        || text.contains('{')
+        || text.contains('}')
+        || text.contains("<(")
+        || text.contains(">(")
+}
+
+const MAX_SSH_HOSTNAME_TEMPLATE_BYTES: usize = 64 * 1024;
+
+fn expand_ssh_hostname_template(value: &str, base_host: &str) -> Option<String> {
+    let mut expanded_len = 0usize;
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            expanded_len = expanded_len.checked_add(ch.len_utf8())?;
+            continue;
+        }
+        match chars.next()? {
+            '%' => expanded_len = expanded_len.checked_add(1)?,
+            'h' if !base_host.is_empty() => {
+                expanded_len = expanded_len.checked_add(base_host.len())?;
+            }
+            _ => return None,
+        }
+    }
+    if expanded_len == 0 || expanded_len > MAX_SSH_HOSTNAME_TEMPLATE_BYTES {
+        return None;
+    }
+    if !crate::budget::try_consume_synthesis_budget(expanded_len) {
+        return None;
+    }
+    let mut expanded = String::with_capacity(expanded_len);
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            expanded.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '%' => expanded.push('%'),
+            'h' => expanded.push_str(base_host),
+            _ => return None,
+        }
+    }
+    Some(expanded)
+}
+
+fn ssh_suppresses_remote_command(raw_args: &[String]) -> bool {
+    if ssh_config_has_unresolved_host(raw_args) {
+        return false;
+    }
+    let prefix = ssh_pre_command_args(raw_args);
+    let value_flags = value_flags_for("ssh");
+    let mut session_type: Option<String> = None;
+    let mut session_type_unknown = false;
+    let mut i = 0;
+    let mut options_ended = false;
+    while i < prefix.len() {
+        let arg = &prefix[i];
+        if !options_ended && arg == "--" {
+            options_ended = true;
+            i += 1;
+            continue;
+        }
+        if !options_ended && arg.starts_with('-') && arg != "-" {
+            if arg.starts_with("--") {
+                if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if matches!(ch, 's' | 'G' | 'N' | 'W' | 'O' | 'Q' | 'V' | 'Z') {
+                    return true;
+                }
+                if ch == 'o' {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    let spec = if rest.is_empty() {
+                        prefix.get(i + 1).map(String::as_str)
+                    } else {
+                        Some(rest.as_str())
+                    };
+                    if let Some(spec) = spec {
+                        if session_type.is_none() && !session_type_unknown {
+                            match split_ssh_option(spec) {
+                                Some((key, tokens)) => {
+                                    if ssh_dynamic_text(&key) {
+                                        session_type_unknown = true;
+                                    } else if key.eq_ignore_ascii_case("sessiontype") {
+                                        if tokens.iter().any(|token| ssh_dynamic_text(token)) {
+                                            session_type_unknown = true;
+                                        } else if let Some(value) = ssh_session_type_value(&tokens)
+                                        {
+                                            session_type = Some(value);
+                                        } else {
+                                            session_type_unknown = true;
+                                        }
+                                    }
+                                }
+                                None => session_type_unknown = true,
+                            }
+                        }
+                    }
+                    break;
+                }
+                if short_option_takes_arg("ssh", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    !session_type_unknown
+        && matches!(
+            session_type
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("none" | "subsystem")
+        )
+}
+
 /// Extract the effective client-side SSH logging destination (`-E`), i.e. the
 /// last one specified before the destination and remote command boundary.
 /// Attached forms such as `-Esession.log` are recognized, while `-o` operands
@@ -1364,7 +1752,7 @@ fn is_ssh_command_token(token: &str) -> bool {
 /// OpenSSH `ssh`. Non-SSH remote shells such as `rsh` must not have their
 /// option operands interpreted as SSH jump or transport options.
 fn ssh_rsh_tokens(rsh: &str) -> Option<Vec<String>> {
-    let tokens = tokenize_ssh_config_value(rsh);
+    let tokens = tokenize_ssh_config_value_checked(rsh)?;
     let (command, _) = tokens.split_first()?;
     if !is_ssh_command_token(command) {
         return None;
@@ -1718,72 +2106,140 @@ pub(super) fn ssh_forward_ports(raw_args: &[String]) -> (Vec<u16>, Vec<u16>, Vec
 /// Matching OpenSSH's `argv_split`, an unquoted `#` at the start of a token
 /// begins a comment and ends tokenization, while `#` inside a token or quotes
 /// is preserved literally.
+#[cfg(test)]
 fn tokenize_ssh_config_value(value: &str) -> Vec<String> {
+    tokenize_ssh_config_value_checked(value).unwrap_or_default()
+}
+
+fn tokenize_ssh_config_value_checked(value: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {
-        match quote {
-            Some(q) => {
-                if ch == q {
-                    quote = None;
-                } else if ch == '\\' && q == '"' {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                    }
-                } else {
-                    current.push(ch);
+        if let Some(q) = quote {
+            if escaped {
+                current.push(ch);
+                escaped = false;
+            } else if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '#' if !in_token => break,
+            '"' | '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            '\\' => {
+                let next = chars.next()?;
+                current.push(next);
+                in_token = true;
+            }
+            ch if ch.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
                 }
             }
-            None => match ch {
-                '#' if !in_token => break,
-                '"' | '\'' => {
-                    quote = Some(ch);
-                    in_token = true;
-                }
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                        in_token = true;
-                    }
-                }
-                ch if ch.is_whitespace() => {
-                    if in_token {
-                        tokens.push(std::mem::take(&mut current));
-                        in_token = false;
-                    }
-                }
-                ch => {
-                    current.push(ch);
-                    in_token = true;
-                }
-            },
+            ch => {
+                current.push(ch);
+                in_token = true;
+            }
         }
+    }
+    if quote.is_some() || escaped {
+        return None;
     }
     if in_token {
         tokens.push(current);
     }
-    tokens
+    Some(tokens)
 }
 
-fn split_ssh_option(spec: &str) -> Option<(&str, Vec<String>)> {
+fn split_ssh_option(spec: &str) -> Option<(String, Vec<String>)> {
     let spec = spec.trim_start();
-    let key_end = spec
-        .find(|ch: char| ch.is_whitespace() || ch == '=')
-        .unwrap_or(spec.len());
-    let key = &spec[..key_end];
-    if key.is_empty() || key.starts_with('#') {
-        return None;
-    }
-    let rest = spec[key_end..].trim_start();
+    let (key, rest_spec) = parse_ssh_config_keyword(spec)?;
+    let rest = rest_spec.trim_start();
     let value = rest.strip_prefix('=').unwrap_or(rest).trim_start();
-    let tokens = tokenize_ssh_config_value(value);
+    let tokens = tokenize_ssh_config_value_checked(value)?;
     if tokens.is_empty() || tokens.iter().all(|token| token.is_empty()) {
         return None;
     }
     Some((key, tokens))
+}
+
+fn parse_ssh_config_keyword(spec: &str) -> Option<(String, &str)> {
+    let spec = spec.trim_start();
+    if spec.starts_with('#') {
+        return None;
+    }
+    let mut key = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut saw_quoted = false;
+    let mut skipped_leading_equals = false;
+    let mut iter = spec.char_indices().peekable();
+    while let Some((index, ch)) = iter.next() {
+        if let Some(open_quote) = quote {
+            if escaped {
+                key.push(ch);
+                escaped = false;
+            } else if ch == '\\' && open_quote == '"' {
+                escaped = true;
+            } else if ch == open_quote {
+                if key.is_empty() {
+                    return None;
+                }
+                return Some((key, &spec[index + ch.len_utf8()..]));
+            } else {
+                key.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                saw_quoted = true;
+            }
+            '\\' => {
+                if let Some((_, next)) = iter.next() {
+                    key.push(next);
+                }
+            }
+            '=' => {
+                if key.is_empty() && !saw_quoted && !skipped_leading_equals {
+                    skipped_leading_equals = true;
+                    continue;
+                }
+                if key.is_empty() {
+                    return None;
+                }
+                return Some((key, &spec[index..]));
+            }
+            ch if ch.is_whitespace() => {
+                if key.is_empty() && !saw_quoted {
+                    return None;
+                }
+                if key.is_empty() {
+                    return None;
+                }
+                return Some((key, &spec[index..]));
+            }
+            ch => key.push(ch),
+        }
+    }
+    if quote.is_some() || key.is_empty() {
+        return None;
+    }
+    Some((key, ""))
 }
 
 fn ssh_option_is_forward(spec: &str) -> bool {

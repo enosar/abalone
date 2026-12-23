@@ -204,31 +204,33 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
     });
 
     // Intent-specific escalations
-    let mut delete_escalated = false;
+    let mut delete_recursive_escalated = false;
+    let mut delete_force_escalated = false;
     let mut exec_escalated = false;
     let mut privilege_escalated = false;
     for kind in &intent.intents {
         match kind {
             IntentKind::DeleteFiles {
                 recursive, force, ..
-            } if !delete_escalated => {
-                if *recursive {
+            } => {
+                if *recursive && !delete_recursive_escalated {
                     risk = risk.saturating_add(15).min(99);
                     factors.push(RiskFactor {
                         category: "flag".to_string(),
                         points: 15,
                         reason: format!("recursive deletion in `{program_name}`"),
                     });
+                    delete_recursive_escalated = true;
                 }
-                if *force {
+                if *force && !delete_force_escalated {
                     risk = risk.saturating_add(10).min(99);
                     factors.push(RiskFactor {
                         category: "flag".to_string(),
                         points: 10,
                         reason: format!("forced deletion in `{program_name}`"),
                     });
+                    delete_force_escalated = true;
                 }
-                delete_escalated = true;
             }
             IntentKind::ArbitraryExec { runner } if !exec_escalated => {
                 risk = risk.saturating_add(25).min(99);
