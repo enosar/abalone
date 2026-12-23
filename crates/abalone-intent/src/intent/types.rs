@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use super::effects::sanitize_file_target;
 use super::*;
 
 /// Layer 2 IR: Semantic intent representation lowered from Layer 1 syntax IR (`IrProgram`).
@@ -426,13 +427,84 @@ impl CommandIntent {
     pub fn describe_actions(&self) -> Vec<String> {
         let mut actions: Vec<String> = self.effects.iter().map(Effect::describe).collect();
         if actions.is_empty() {
-            actions.push(format!(
-                "run `{}` ({})",
-                self.program,
-                self.primary_intent_name()
-            ));
+            if self.is_synthetic_redirect_marker() {
+                actions.push(self.describe_synthetic_redirect_action());
+            } else {
+                actions.push(format!(
+                    "run `{}` ({})",
+                    self.program,
+                    self.primary_intent_name()
+                ));
+            }
         }
         actions
+    }
+
+    // Synthetic `:redirect` intents are created only for parser-lowered
+    // redirect-only/compound redirects (never for a user command named
+    // `:redirect`, which resolves as an ExternalCommand). Keep the marker
+    // distinguishable without changing real executable reporting.
+    fn is_synthetic_redirect_marker(&self) -> bool {
+        self.program == ":redirect"
+            && self.family == CoreutilFamily::ShellBuiltin
+            && self.delegated_program.is_none()
+            && !self.intents.is_empty()
+            && self.intents.iter().all(|intent| {
+                matches!(
+                    intent,
+                    IntentKind::ReadFiles { .. }
+                        | IntentKind::WriteFiles { .. }
+                        | IntentKind::NetworkSend { .. }
+                        | IntentKind::NetworkReceive { .. }
+                        | IntentKind::DnsResolve { .. }
+                        | IntentKind::ControlFlowCheck
+                )
+            })
+    }
+
+    fn describe_synthetic_redirect_action(&self) -> String {
+        if self.redirects.is_empty() {
+            return "apply redirects".to_string();
+        }
+        let redirects = self
+            .redirects
+            .iter()
+            .map(|redirect| {
+                let fd = redirect.fd.map(|fd| fd.to_string()).unwrap_or_default();
+                let (operator, spaced) = match redirect.kind {
+                    RedirectKind::Stdin => ("<", true),
+                    RedirectKind::StdoutTruncate => (">", true),
+                    RedirectKind::StdoutAppend => (">>", true),
+                    RedirectKind::DupIn => ("<&", false),
+                    RedirectKind::DupOut => (">&", false),
+                    RedirectKind::StdoutStderrTruncate => {
+                        if redirect.fd.is_some() {
+                            (">&", false)
+                        } else {
+                            ("&>", true)
+                        }
+                    }
+                    RedirectKind::StdoutStderrAppend => {
+                        if redirect.fd.is_some() {
+                            (">&", false)
+                        } else {
+                            ("&>>", true)
+                        }
+                    }
+                    RedirectKind::HereString => ("<<<", true),
+                    RedirectKind::HereDoc => ("<<", true),
+                    RedirectKind::HereDocStrip => ("<<-", true),
+                };
+                let target = sanitize_file_target(&redirect.target);
+                let separator = if spaced { " " } else { "" };
+                if target.is_empty() {
+                    format!("{fd}{operator}")
+                } else {
+                    format!("{fd}{operator}{separator}{target}")
+                }
+            })
+            .collect::<Vec<_>>();
+        format!("apply redirects: {}", redirects.join(", "))
     }
 }
 

@@ -3163,11 +3163,12 @@ fn trap_redirect_records_reach_all_action_carriers_and_cedar() {
     let allow_here_string = r#"
         permit(principal, action == Abalone::Action::"syntax", resource);
         permit(principal, action == Abalone::Action::"execute", resource) when {
-            context.has_redirect &&
-            context.redirect_targets.contains("$VALUE") &&
-            !context.has_write_redirect &&
-            !context.has_file_write &&
-            !context.has_file_delete
+            !context.has_redirect ||
+            (context.has_redirect &&
+             context.redirect_targets.contains("$VALUE") &&
+             !context.has_write_redirect &&
+             !context.has_file_write &&
+             !context.has_file_delete)
         };
     "#;
     let deny_redirect = r#"
@@ -3216,15 +3217,23 @@ fn trap_redirect_records_reach_all_action_carriers_and_cedar() {
             "{script:?}: first carrier must retain variable name: {:?}",
             carriers[0]
         );
-        for carrier in carriers {
-            assert!(
-                carrier.redirects.iter().any(|redirect| {
-                    redirect.kind == RedirectKind::HereString
-                        && redirect.target == "$VALUE"
-                        && !redirect.is_write
-                }),
-                "{script:?}: carrier lost here-string redirect metadata: {carrier:?}"
-            );
+        let mut carriers_with_redirects = 0;
+        for (index, carrier) in carriers.iter().enumerate() {
+            if carrier.redirects.is_empty() {
+                assert!(index > 0, "{script:?}: first carrier lost redirects");
+            } else {
+                carriers_with_redirects += 1;
+            }
+            if index == 0 {
+                assert!(
+                    carrier.redirects.iter().any(|redirect| {
+                        redirect.kind == RedirectKind::HereString
+                            && redirect.target == "$VALUE"
+                            && !redirect.is_write
+                    }),
+                    "{script:?}: first carrier lost here-string redirect metadata: {carrier:?}"
+                );
+            }
             assert!(carrier.has_variable, "{script:?}: {carrier:?}");
             assert!(!carrier.has_command_sub, "{script:?}: {carrier:?}");
             assert!(
@@ -3242,6 +3251,10 @@ fn trap_redirect_records_reach_all_action_carriers_and_cedar() {
                 "{script:?}: here-string invented file intents: {carrier:?}"
             );
         }
+        assert_eq!(
+            carriers_with_redirects, 1,
+            "{script:?}: redirect metadata must attach once"
+        );
         let allowed = allow_engine.check(script, ShellDialect::Bash).unwrap();
         assert!(
             allowed.allowed,
@@ -3264,10 +3277,11 @@ fn trap_redirect_records_reach_all_action_carriers_and_cedar() {
     let allow_descriptor = r#"
         permit(principal, action == Abalone::Action::"syntax", resource);
         permit(principal, action == Abalone::Action::"execute", resource) when {
-            context.has_redirect &&
-            context.redirect_targets.contains("1") &&
-            !context.has_write_redirect &&
-            !context.has_file_write
+            !context.has_redirect ||
+            (context.has_redirect &&
+             context.redirect_targets.contains("1") &&
+             !context.has_write_redirect &&
+             !context.has_file_write)
         };
     "#;
     let allow_descriptor_engine =
@@ -3289,22 +3303,32 @@ fn trap_redirect_records_reach_all_action_carriers_and_cedar() {
             .filter(|intent| intent.program == expected_program)
             .collect();
         assert!(!carriers.is_empty(), "{script:?}: missing carrier");
-        for carrier in carriers {
-            assert!(
-                carrier.redirects.iter().any(|redirect| {
-                    redirect.kind == RedirectKind::DupOut
-                        && redirect.fd == Some(2)
-                        && redirect.target == "1"
-                        && !redirect.is_write
-                }),
-                "{script:?}: carrier lost descriptor redirect metadata: {carrier:?}"
-            );
+        let mut carriers_with_redirects = 0;
+        for (index, carrier) in carriers.iter().enumerate() {
+            if !carrier.redirects.is_empty() {
+                carriers_with_redirects += 1;
+            }
+            if index == 0 {
+                assert!(
+                    carrier.redirects.iter().any(|redirect| {
+                        redirect.kind == RedirectKind::DupOut
+                            && redirect.fd == Some(2)
+                            && redirect.target == "1"
+                            && !redirect.is_write
+                    }),
+                    "{script:?}: first carrier lost descriptor redirect metadata: {carrier:?}"
+                );
+            }
             assert!(
                 !carrier.variables_used.iter().any(|name| name == "1"),
                 "{script:?}: descriptor target became variable evidence: {carrier:?}"
             );
             assert!(!carrier.has_file_write(), "{script:?}: {carrier:?}");
         }
+        assert_eq!(
+            carriers_with_redirects, 1,
+            "{script:?}: descriptor redirect metadata must attach once"
+        );
         let allowed = allow_descriptor_engine
             .check(script, ShellDialect::Bash)
             .unwrap();
@@ -3963,4 +3987,286 @@ fn redirect_only_commands_preserve_writes_without_program_execution() {
         .effects
         .iter()
         .any(|effect| matches!(effect, Effect::ProcessExec { .. })));
+}
+
+#[test]
+fn trap_mixed_effect_free_and_write_redirects_preserve_echo_metadata() {
+    let mixed_script = "trap 'echo cleanup' EXIT <<< \"$VALUE\" >out";
+    let mixed_program = parse_script(mixed_script, ShellDialect::Bash).unwrap();
+    let mixed = lower_to_intent(&mixed_program, ShellDialect::Bash);
+    let echo = mixed
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("mixed trap handler echo intent");
+    assert!(echo.has_variable, "{echo:?}");
+    assert!(
+        echo.variables_used.contains(&"VALUE".to_string()),
+        "{echo:?}"
+    );
+    assert!(
+        echo.redirects.iter().any(|redirect| {
+            redirect.kind == RedirectKind::HereString
+                && redirect.target == "$VALUE"
+                && !redirect.is_write
+        }),
+        "effect-free here-string metadata lost: {echo:?}"
+    );
+    assert!(
+        echo.redirects.iter().all(|redirect| !redirect.is_write),
+        "write redirect should stay on the synthetic redirect intent: {echo:?}"
+    );
+    assert!(!echo.has_file_write(), "{echo:?}");
+
+    let only_here_script = "trap 'echo cleanup' EXIT <<< \"$VALUE\"";
+    let only_here_program = parse_script(only_here_script, ShellDialect::Bash).unwrap();
+    let only_here = lower_to_intent(&only_here_program, ShellDialect::Bash);
+    let only_here_echo = only_here
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("here-string only trap handler echo intent");
+    assert_eq!(
+        echo.redirects, only_here_echo.redirects,
+        "mixed write redirect must not change echo redirect metadata"
+    );
+    assert_eq!(
+        echo.variables_used, only_here_echo.variables_used,
+        "mixed write redirect must not change echo variable evidence"
+    );
+    assert_eq!(
+        echo.has_variable, only_here_echo.has_variable,
+        "mixed write redirect must not change echo variable presence"
+    );
+
+    let redirect_intent = mixed
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("mixed trap write redirect must emit a separate synthetic intent");
+    assert!(redirect_intent.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::FileWrite { paths, append }
+            if !append && paths == &vec!["out".to_string()]
+    )));
+    assert!(redirect_intent.redirects.iter().any(|redirect| {
+        redirect.kind == RedirectKind::StdoutTruncate
+            && redirect.target == "out"
+            && redirect.is_write
+    }));
+    assert!(
+        redirect_intent
+            .redirects
+            .iter()
+            .all(|redirect| redirect.kind != RedirectKind::HereString),
+        "effect-free redirect should attach to the action carrier, not duplicate"
+    );
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            (context.program == "echo" &&
+             context.has_redirect &&
+             context.redirect_targets.contains("$VALUE") &&
+             context.variables.contains("VALUE") &&
+             context.has_variable &&
+             !context.has_write_redirect &&
+             !context.has_file_write)
+            ||
+            (context.program == ":redirect" &&
+             context.has_redirect &&
+             context.has_write_redirect &&
+             context.redirect_targets.contains("out") &&
+             context.has_file_write)
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    let evaluation = engine.evaluate(mixed_script, ShellDialect::Bash).unwrap();
+    assert!(
+        evaluation.allowed,
+        "echo Cedar redirect/variable context inconsistent: {:?}",
+        evaluation
+            .commands
+            .iter()
+            .filter_map(|command| command.violation.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn trap_redirect_evidence_is_bounded_for_large_handlers() {
+    let large_literal = "x".repeat(50_000);
+    let handler = ":; ".repeat(20_000);
+    let script = format!("trap '{handler}' EXIT <<< \"$VALUE\" <<< \"{large_literal}\"");
+    let program = parse_script(&script, ShellDialect::Bash)
+        .expect("large trap handler with here-strings should parse");
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    assert!(
+        lowered.intents.len() >= 20_000,
+        "handler commands should lower individually: {}",
+        lowered.intents.len()
+    );
+    let carriers: Vec<_> = lowered
+        .intents
+        .iter()
+        .filter(|intent| !intent.redirects.is_empty())
+        .collect();
+    assert_eq!(
+        carriers.len(),
+        1,
+        "redirect evidence must attach once, not per handler command"
+    );
+    assert_eq!(carriers[0].redirects.len(), 2);
+    let total_redirect_target_bytes: usize = lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.redirects.iter())
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert_eq!(
+        total_redirect_target_bytes,
+        "$VALUE".len() + large_literal.len(),
+        "aggregate copied redirect target bytes must stay proportional to the script"
+    );
+    for intent in lowered.intents.iter().skip(1) {
+        assert!(
+            intent.redirects.is_empty(),
+            "later handler intent cloned redirect target: {intent:?}"
+        );
+    }
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_redirect && context.redirect_targets.contains("$VALUE")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    let result = engine
+        .check(&script, ShellDialect::Bash)
+        .expect("large bounded trap policy check must complete");
+    assert!(
+        !result.allowed,
+        "Cedar must still observe trap redirect_targets on the bounded carrier"
+    );
+    assert!(result
+        .violations
+        .iter()
+        .any(|violation| violation.rule == "cedar_deny"));
+}
+
+#[test]
+fn trap_redirect_evidence_overflow_fails_closed_with_bounded_records() {
+    let huge_target = "x".repeat(524_289);
+    let script = format!("trap 'echo cleanup' EXIT 2>&1 <<< \"{huge_target}\"");
+    let program = parse_script(&script, ShellDialect::Bash)
+        .expect("oversized trap redirect target should parse within parser budget");
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let echo = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("trap handler echo intent");
+    assert!(
+        echo.has_unknown(),
+        "oversized redirect evidence must fail closed: {echo:?}"
+    );
+    assert!(echo.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Unknown { reason } if reason.contains("redirect evidence")
+    )));
+    assert_eq!(
+        echo.redirects.len(),
+        1,
+        "overflowing later redirect target must be truncated: {:?}",
+        echo.redirects
+    );
+    assert_eq!(echo.redirects[0].kind, RedirectKind::DupOut);
+    assert_eq!(echo.redirects[0].target, "1");
+    let total_redirect_target_bytes: usize = lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.redirects.iter())
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert!(
+        total_redirect_target_bytes < 1024,
+        "overflowed redirect target must not be retained: {total_redirect_target_bytes}"
+    );
+}
+
+#[test]
+fn synthetic_redirect_actions_do_not_claim_program_execution() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+
+    let eval = engine.evaluate("2>&1", ShellDialect::Bash).unwrap();
+    assert_eq!(eval.commands.len(), 1);
+    assert_eq!(eval.commands[0].program, ":redirect");
+    assert_eq!(
+        eval.commands[0].actions,
+        vec!["apply redirects: 2>&1".to_string()]
+    );
+    assert_eq!(
+        eval.all_actions,
+        vec![":redirect: apply redirects: 2>&1".to_string()]
+    );
+    assert!(!eval.all_actions.join(" ").contains("run `:redirect`"));
+
+    let here_string = engine.evaluate("<<< literal", ShellDialect::Bash).unwrap();
+    assert_eq!(
+        here_string.commands[0].actions,
+        vec!["apply redirects: <<< literal".to_string()]
+    );
+    assert!(here_string.commands[0].effects.is_empty());
+    assert!(!here_string
+        .all_actions
+        .join(" ")
+        .contains("run `:redirect`"));
+
+    let compound = engine
+        .evaluate("{ echo ok; } > out", ShellDialect::Bash)
+        .unwrap();
+    let synthetic = compound
+        .commands
+        .iter()
+        .find(|command| command.program == ":redirect")
+        .expect("compound write redirect should lower");
+    assert_eq!(synthetic.actions, vec!["write file(s): out".to_string()]);
+    assert!(!compound.all_actions.join(" ").contains("run `:redirect`"));
+
+    let lowered = lower_to_intent(
+        &parse_script(":redirect", ShellDialect::Bash).unwrap(),
+        ShellDialect::Bash,
+    );
+    assert_eq!(lowered.intents.len(), 1);
+    assert_eq!(
+        lowered.intents[0].family,
+        abalone::CoreutilFamily::External,
+        "literal :redirect executable must stay external"
+    );
+    assert!(lowered.intents[0]
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ExternalCommand)));
+    assert_eq!(
+        lowered.intents[0].describe_actions(),
+        vec![
+            "unknown/unsupported analysis: command `:redirect` is not fully modeled by the catalog"
+                .to_string()
+        ]
+    );
+    let literal = engine.evaluate(":redirect", ShellDialect::Bash).unwrap();
+    assert_eq!(
+        literal.all_actions,
+        vec![format!(
+            ":redirect: {}",
+            lowered.intents[0].describe_actions()[0]
+        )]
+    );
+    assert!(!literal.all_actions.join(" ").contains("apply redirects"));
 }

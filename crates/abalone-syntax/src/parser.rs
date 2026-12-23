@@ -3238,7 +3238,10 @@ fn parse_fd_redirect(input: &str, i: usize) -> Result<Option<(u32, usize)>, Pars
             bytes[i - 1],
             // `-` ends a split descriptor-close target (`>&-01>out`), so the
             // following digits start a fresh token at a redirect boundary.
-            b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b'-'
+            // `)` closes a subshell or arithmetic/compound command, so an
+            // adjacent numeric redirect (`(echo ok)2>err`) starts a fresh
+            // descriptor token rather than a separate word.
+            b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'-'
         ))
     {
         return Ok(None);
@@ -6420,6 +6423,171 @@ mod tests {
                 vec![vec!["echo".to_string(), "hi".to_string()]],
                 "{script:?}"
             );
+        }
+    }
+
+    #[test]
+    fn numeric_redirects_adjacent_to_compound_closes_attach_to_compound() {
+        fn collect_compound_redirects(stmt: &IrStatement, out: &mut Vec<IrRedirect>) {
+            match stmt {
+                IrStatement::List(list) => {
+                    for pipeline in std::iter::once(&list.first)
+                        .chain(list.rest.iter().map(|(_, pipeline)| pipeline))
+                    {
+                        for element in &pipeline.elements {
+                            if let IrPipelineElement::Compound { stmt, redirects } = element {
+                                out.extend(redirects.iter().cloned());
+                                collect_compound_redirects(stmt, out);
+                            }
+                        }
+                    }
+                }
+                IrStatement::If(ir_if) => {
+                    for (condition, body) in &ir_if.branches {
+                        for stmt in condition.statements.iter().chain(body.statements.iter()) {
+                            collect_compound_redirects(stmt, out);
+                        }
+                    }
+                    if let Some(else_branch) = &ir_if.else_branch {
+                        for stmt in &else_branch.statements {
+                            collect_compound_redirects(stmt, out);
+                        }
+                    }
+                }
+                IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
+                    for stmt in &ir_for.body.statements {
+                        collect_compound_redirects(stmt, out);
+                    }
+                }
+                IrStatement::ArithmeticFor { body, .. } => {
+                    for stmt in &body.statements {
+                        collect_compound_redirects(stmt, out);
+                    }
+                }
+                IrStatement::Repeat(rep) => {
+                    for stmt in &rep.body.statements {
+                        collect_compound_redirects(stmt, out);
+                    }
+                }
+                IrStatement::While(lp) | IrStatement::Until(lp) => {
+                    for stmt in lp
+                        .condition
+                        .statements
+                        .iter()
+                        .chain(lp.body.statements.iter())
+                    {
+                        collect_compound_redirects(stmt, out);
+                    }
+                }
+                IrStatement::Case(ir_case) => {
+                    for arm in &ir_case.arms {
+                        for stmt in &arm.body.statements {
+                            collect_compound_redirects(stmt, out);
+                        }
+                    }
+                }
+                IrStatement::Function(func) => collect_compound_redirects(&func.body, out),
+                IrStatement::Coproc { body, .. } => collect_compound_redirects(body, out),
+                IrStatement::Trap(trap) => {
+                    if let crate::ir::TrapAction::Handler(prog) = &trap.action {
+                        for stmt in &prog.statements {
+                            collect_compound_redirects(stmt, out);
+                        }
+                    }
+                }
+                IrStatement::Subshell(program) | IrStatement::BraceGroup(program) => {
+                    for stmt in &program.statements {
+                        collect_compound_redirects(stmt, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for dialect in [ShellDialect::Sh, ShellDialect::Bash] {
+            for (script, fd, kind, target) in [
+                (
+                    "(echo ok)2>err",
+                    Some(2),
+                    RedirectKind::StdoutTruncate,
+                    "err",
+                ),
+                (
+                    "(echo ok) 2>err",
+                    Some(2),
+                    RedirectKind::StdoutTruncate,
+                    "err",
+                ),
+                ("(echo ok)2>&1", Some(2), RedirectKind::DupOut, "1"),
+                (
+                    "(echo ok)12>>log",
+                    Some(12),
+                    RedirectKind::StdoutAppend,
+                    "log",
+                ),
+            ] {
+                let program = parse_script(script, dialect)
+                    .unwrap_or_else(|err| panic!("{dialect} {script:?}: {err}"));
+                let mut redirects = Vec::new();
+                for stmt in &program.statements {
+                    collect_compound_redirects(stmt, &mut redirects);
+                }
+                assert_eq!(redirects.len(), 1, "{dialect}: {script:?}");
+                assert_eq!(redirects[0].fd, fd, "{dialect}: {script:?}");
+                assert_eq!(redirects[0].kind, kind, "{dialect}: {script:?}");
+                assert_eq!(
+                    redirects[0].target.display_text(),
+                    target,
+                    "{dialect}: {script:?}"
+                );
+                assert_eq!(
+                    collect_commands(&program),
+                    vec![vec!["echo".to_string(), "ok".to_string()]],
+                    "{dialect}: {script:?}"
+                );
+            }
+        }
+
+        for script in [
+            "( (echo ok)2>err )",
+            "{ (echo ok)2>err; }",
+            "if true; then (echo ok)2>err; fi",
+            "for x in a; do (echo ok)2>err; done",
+            "while true; do (echo ok)2>&1; done",
+            "trap '(echo ok)2>err' EXIT",
+            "trap '(echo ok)2>&1' EXIT",
+        ] {
+            let program = parse_script(script, ShellDialect::Bash)
+                .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+            let mut redirects = Vec::new();
+            for stmt in &program.statements {
+                collect_compound_redirects(stmt, &mut redirects);
+            }
+            assert_eq!(redirects.len(), 1, "{script:?}: {redirects:?}");
+            assert_eq!(redirects[0].fd, Some(2), "{script:?}");
+        }
+
+        // Adjacent statements without a separator still reject: the numeric
+        // redirect attaches to the compound command instead of loosening the
+        // statement-separator check.
+        for script in [
+            "(echo ok)2>err echo next",
+            "(echo ok)2>err (echo next)",
+            "trap '(echo ok)2>err echo next' EXIT",
+            "trap '(echo ok)2>&1 echo next' EXIT",
+        ] {
+            assert!(
+                parse_script(script, ShellDialect::Bash).is_err(),
+                "{script:?} must still require a statement separator"
+            );
+        }
+        for script in [
+            "(echo ok)2>err; echo next",
+            "trap '(echo ok)2>err; echo next' EXIT",
+            "{ (echo ok)2>err; }",
+        ] {
+            parse_script(script, ShellDialect::Bash)
+                .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
         }
     }
 

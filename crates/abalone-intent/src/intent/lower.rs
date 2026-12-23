@@ -16,6 +16,8 @@ const TRAP_EVIDENCE_MAX_ENTRIES: usize = 65_536;
 const TRAP_EVIDENCE_MAX_BYTES: usize = 1024 * 1024;
 const TRAP_EVIDENCE_OVERFLOW_REASON: &str =
     "trap prefix assignment evidence exceeded the bounded synthesis budget";
+const TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON: &str =
+    "trap redirect evidence exceeded the bounded synthesis budget";
 
 struct TrapEnvEvidence {
     env_keys: Vec<String>,
@@ -30,6 +32,110 @@ struct RedirectEvidence {
     variables_used: Vec<String>,
     has_variable: bool,
     has_command_sub: bool,
+    overflow: bool,
+}
+
+struct RedirectEvidenceLimits {
+    bytes: usize,
+    entries: usize,
+    overflow: bool,
+}
+
+impl RedirectEvidenceLimits {
+    fn new() -> Self {
+        Self {
+            bytes: 0,
+            entries: 0,
+            overflow: false,
+        }
+    }
+
+    fn charge(&mut self, target_len: usize) -> bool {
+        if self.overflow {
+            return false;
+        }
+        // Redirect records are retained once per carrier/category; charge a
+        // conservative two copies (record plus derived effects/contexts) so
+        // synthetic targets cannot amplify beyond the synthesis budget.
+        let Some(copy_bytes) = target_len.checked_mul(2) else {
+            self.overflow = true;
+            return false;
+        };
+        let Some(next_bytes) = self.bytes.checked_add(copy_bytes) else {
+            self.overflow = true;
+            return false;
+        };
+        let Some(next_entries) = self.entries.checked_add(1) else {
+            self.overflow = true;
+            return false;
+        };
+        if next_entries > TRAP_EVIDENCE_MAX_ENTRIES
+            || next_bytes > TRAP_EVIDENCE_MAX_BYTES
+            || !crate::budget::consume_synthesis_budget(copy_bytes)
+        {
+            self.overflow = true;
+            return false;
+        }
+        self.bytes = next_bytes;
+        self.entries = next_entries;
+        true
+    }
+}
+
+// One coherent redirect-evidence bucket. Records stay in source order and are
+// bounded by entry count, expanded target bytes, and the program synthesis
+// budget; the first record of a nonempty bucket is always retained so policy
+// `has_redirect`/write/kind visibility survives truncation with `Unknown`.
+struct RedirectGroup {
+    redirects: Vec<RedirectIntent>,
+    variables_used: Vec<String>,
+    variables_seen: HashSet<String>,
+    has_variable: bool,
+    has_command_sub: bool,
+    overflow: bool,
+    limits: RedirectEvidenceLimits,
+}
+
+impl RedirectGroup {
+    fn new() -> Self {
+        Self {
+            redirects: Vec::new(),
+            variables_used: Vec::new(),
+            variables_seen: HashSet::new(),
+            has_variable: false,
+            has_command_sub: false,
+            overflow: false,
+            limits: RedirectEvidenceLimits::new(),
+        }
+    }
+
+    fn record(&mut self, word: &IrWord, redirect: RedirectIntent) {
+        collect_word_effects(
+            word,
+            &mut self.variables_used,
+            &mut self.variables_seen,
+            &mut self.has_command_sub,
+        );
+        self.has_variable |= word.has_variable();
+        let fits = self.limits.charge(redirect.target.len());
+        if fits || self.redirects.is_empty() {
+            self.redirects.push(redirect);
+        }
+        if !fits {
+            self.overflow = true;
+        }
+    }
+
+    fn into_evidence(self) -> RedirectEvidence {
+        let has_variable = self.has_variable || !self.variables_used.is_empty();
+        RedirectEvidence {
+            redirects: self.redirects,
+            variables_used: self.variables_used,
+            has_variable,
+            has_command_sub: self.has_command_sub,
+            overflow: self.overflow,
+        }
+    }
 }
 
 impl TrapEnvEvidence {
@@ -150,6 +256,20 @@ fn merge_unique_strings(target: &mut Vec<String>, additions: &[String]) {
     }
     drop(seen);
     target.extend(missing.into_iter().cloned());
+}
+
+// Redirects that create no file/network intent. Their metadata is carried as
+// trap-handler evidence rather than a synthetic executable redirect command.
+fn redirect_is_effect_free(redirect: &RedirectIntent) -> bool {
+    redirect.network_operation.is_none()
+        && matches!(
+            redirect.kind,
+            RedirectKind::DupIn
+                | RedirectKind::DupOut
+                | RedirectKind::HereString
+                | RedirectKind::HereDoc
+                | RedirectKind::HereDocStrip
+        )
 }
 
 pub fn lower_to_intent(program: &IrProgram, dialect: ShellDialect) -> IntentProgram {
@@ -325,6 +445,7 @@ impl LowerCtx {
                     true,
                     in_sub,
                     in_bg,
+                    true,
                 );
                 if let Some(evidence) = redirect_evidence {
                     self.attach_trap_redirect_evidence(
@@ -412,18 +533,19 @@ impl LowerCtx {
                 IrPipelineElement::Compound { stmt, redirects } => {
                     self.lower_statement(stmt, in_cond, in_sub, in_bg, is_pipe);
                     let _ = self.lower_trailing_redirect_intents(
-                        redirects, is_pipe, in_cond, in_sub, in_bg,
+                        redirects, is_pipe, in_cond, in_sub, in_bg, false,
                     );
                 }
             }
         }
     }
 
-    // Lower redirects attached to a compound statement or trap builtin. Only
-    // effectful redirects produce a synthetic `:redirect` intent; descriptor-only,
-    // here-string, and here-document redirects emit no pseudo command, but their
-    // lowered redirect records and dynamic evidence are returned so trap intents
-    // preserve both redirect metadata and variable/substitution context.
+    // Lower redirects attached to a compound statement or trap builtin.
+    // Effectful redirects produce one synthetic `:redirect` intent. For traps
+    // (`split_effect_free`), effect-free descriptor/here-string/here-document
+    // redirects are returned separately so their records and dynamic evidence
+    // stay on action carriers even when a write redirect also emits a synthetic
+    // intent; compounds keep all redirected records on the synthetic intent.
     fn lower_trailing_redirect_intents(
         &mut self,
         redirects: &[IrRedirect],
@@ -431,59 +553,111 @@ impl LowerCtx {
         in_cond: bool,
         in_sub: bool,
         in_bg: bool,
+        split_effect_free: bool,
     ) -> Option<RedirectEvidence> {
         if redirects.is_empty() {
             return None;
         }
-        let mut variables_used = Vec::new();
-        let mut variables_seen = HashSet::new();
-        let mut has_command_sub = false;
+        let mut effect_free = RedirectGroup::new();
+        let mut effectful = RedirectGroup::new();
+        let mut combined = RedirectGroup::new();
         for r in redirects {
-            collect_word_effects(
-                &r.target,
-                &mut variables_used,
-                &mut variables_seen,
-                &mut has_command_sub,
-            );
+            let target = r.target.display_text();
+            let lowered = lower_redirect_with_target(r, self.dialect, target);
             self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
+            if split_effect_free {
+                if redirect_is_effect_free(&lowered) {
+                    effect_free.record(&r.target, lowered);
+                } else {
+                    effectful.record(&r.target, lowered);
+                }
+            } else {
+                combined.record(&r.target, lowered);
+            }
         }
-        let lowered: Vec<RedirectIntent> = redirects
-            .iter()
-            .map(|r| lower_redirect(r, self.dialect))
-            .collect();
-        let intents = redirect_intents_only(&lowered);
-        if !intents.is_empty() {
-            let has_variable = !variables_used.is_empty();
-            let effects = effects_from_intents(":redirect", None, false, &intents, &[], &[], &[]);
-            self.intents.push(CommandIntent {
-                program: ":redirect".to_string(),
-                family: CoreutilFamily::ShellBuiltin,
-                intents,
-                flavor: EnvironmentFlavor::Auto,
-                delegated_program: None,
-                tags: CommandTagSet::EMPTY,
-                effects,
-                flags: Vec::new(),
-                positional_args: Vec::new(),
-                env_keys: Vec::new(),
-                redirects: lowered,
-                variables_used,
-                has_variable,
-                has_command_sub,
-                in_pipeline,
-                in_conditional: in_cond,
-                in_subshell: in_sub,
-                in_background: in_bg,
-            });
+        if split_effect_free {
+            let effectful = effectful.into_evidence();
+            if !effectful.redirects.is_empty() {
+                let intents = redirect_intents_only(&effectful.redirects);
+                if !intents.is_empty() {
+                    self.push_synthetic_redirect_intent(
+                        intents,
+                        effectful,
+                        in_pipeline,
+                        in_cond,
+                        in_sub,
+                        in_bg,
+                    );
+                }
+            }
+            let effect_free = effect_free.into_evidence();
+            if effect_free.redirects.is_empty() {
+                return None;
+            }
+            return Some(effect_free);
+        }
+        let combined = combined.into_evidence();
+        if combined.redirects.is_empty() {
             return None;
         }
-        let has_variable = !variables_used.is_empty();
-        Some(RedirectEvidence {
-            redirects: lowered,
+        let intents = redirect_intents_only(&combined.redirects);
+        if !intents.is_empty() {
+            self.push_synthetic_redirect_intent(
+                intents,
+                combined,
+                in_pipeline,
+                in_cond,
+                in_sub,
+                in_bg,
+            );
+            return None;
+        }
+        Some(combined)
+    }
+
+    fn push_synthetic_redirect_intent(
+        &mut self,
+        intents: Vec<IntentKind>,
+        evidence: RedirectEvidence,
+        in_pipeline: bool,
+        in_cond: bool,
+        in_sub: bool,
+        in_bg: bool,
+    ) {
+        let RedirectEvidence {
+            redirects,
             variables_used,
             has_variable,
             has_command_sub,
-        })
+            overflow,
+        } = evidence;
+        let has_variable = has_variable || !variables_used.is_empty();
+        let mut effects = effects_from_intents(":redirect", None, false, &intents, &[], &[], &[]);
+        if overflow {
+            effects.push(Effect::Unknown {
+                reason: TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON.to_string(),
+            });
+        }
+        self.intents.push(CommandIntent {
+            program: ":redirect".to_string(),
+            family: CoreutilFamily::ShellBuiltin,
+            intents,
+            flavor: EnvironmentFlavor::Auto,
+            delegated_program: None,
+            tags: CommandTagSet::EMPTY,
+            effects,
+            flags: Vec::new(),
+            positional_args: Vec::new(),
+            env_keys: Vec::new(),
+            redirects,
+            variables_used,
+            has_variable,
+            has_command_sub,
+            in_pipeline,
+            in_conditional: in_cond,
+            in_subshell: in_sub,
+            in_background: in_bg,
+        });
     }
 
     // Collect policy-visible evidence for leading trap prefix assignments:
@@ -575,10 +749,12 @@ impl LowerCtx {
 
     // Attach redirect records and dynamic evidence from effect-free redirects
     // (for example here-strings, here-documents, or descriptor-only redirects)
-    // to the trap statement's existing action intents. Variable names are merged
-    // once onto the first action intent while redirect records and constant-size
-    // presence flags reach every action intent; a synthetic trap intent carries
-    // the evidence when the trap action produced no command intent.
+    // to the trap statement's action intents. Variable names and redirect
+    // records are attached once to the first action intent (or a synthetic
+    // trap intent when the action produced no command intent), while only
+    // constant-size presence flags reach later action intents so handler size
+    // cannot multiply owned redirect target strings. Overflow fails closed with
+    // a static `Effect::Unknown` reason.
     fn attach_trap_redirect_evidence(
         &mut self,
         start: usize,
@@ -593,11 +769,17 @@ impl LowerCtx {
             variables_used,
             has_variable,
             has_command_sub,
+            overflow,
         } = evidence;
         let has_variable = has_variable || !variables_used.is_empty();
         if start >= end {
             let intents = vec![IntentKind::ControlFlowCheck];
-            let effects = effects_from_intents("trap", None, false, &intents, &[], &[], &[]);
+            let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &[]);
+            if overflow {
+                effects.push(Effect::Unknown {
+                    reason: TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON.to_string(),
+                });
+            }
             let entry = catalog::lookup_catalog_entry_with_flavor("trap", self.hints.flavor);
             let family = entry
                 .as_ref()
@@ -638,13 +820,16 @@ impl LowerCtx {
             merge_unique_strings(&mut first.variables_used, &variables_used);
             first.has_variable |= has_variable;
             first.has_command_sub |= has_command_sub;
+            first.redirects.extend(redirects);
+            if overflow {
+                first.effects.push(Effect::Unknown {
+                    reason: TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON.to_string(),
+                });
+            }
         }
         for intent in &mut self.intents[start + 1..end] {
             intent.has_variable |= has_variable;
             intent.has_command_sub |= has_command_sub;
-        }
-        for intent in &mut self.intents[start..end] {
-            intent.redirects.extend(redirects.iter().cloned());
         }
     }
 

@@ -628,6 +628,14 @@ fn is_descriptor_dup_target(word: &IrWord, dialect: ShellDialect) -> bool {
 
 pub(super) fn lower_redirect(r: &IrRedirect, dialect: ShellDialect) -> RedirectIntent {
     let target = r.target.display_text();
+    lower_redirect_with_target(r, dialect, target)
+}
+
+pub(super) fn lower_redirect_with_target(
+    r: &IrRedirect,
+    dialect: ShellDialect,
+    target: String,
+) -> RedirectIntent {
     let mut kind = r.kind;
     if kind == RedirectKind::DupOut
         && (r.fd.is_none() || r.fd == Some(1))
