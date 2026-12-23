@@ -893,10 +893,11 @@ impl LowerCtx {
         }
     }
 
-    // First redirect-evidence phase: lower nested substitutions in source
-    // order and charge effectful targets immediately. Metadata targets and
-    // variable names are deferred so effectful targets (and any nested
-    // substitution effects) claim the shared budget first.
+    // First redirect-evidence phase: reserve effectful targets in source order
+    // before recursively lowering substitutions, so nested metadata charging
+    // cannot starve an enclosing write/read/network target. Nested
+    // substitutions still lower once each, in source order, before deferred
+    // metadata targets and variable names are charged in the second phase.
     fn begin_redirect_evidence(
         &mut self,
         redirects: &[IrRedirect],
@@ -906,9 +907,6 @@ impl LowerCtx {
         let mut primary = RedirectGroup::new();
         let mut effectful = RedirectGroup::new();
         for (index, r) in redirects.iter().enumerate() {
-            if let Some((in_cond, in_sub, in_bg)) = nested_subs {
-                self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
-            }
             let is_effect_free = redirect_is_effect_free_ir(r, self.dialect);
             let group: &mut RedirectGroup = if split_effect_free && !is_effect_free {
                 &mut effectful
@@ -920,6 +918,11 @@ impl LowerCtx {
                 let (target, target_truncated) = bounded_redirect_target(&r.target);
                 let lowered = lower_redirect_with_target(r, self.dialect, target);
                 group.record_effectful(index, lowered, target_truncated);
+            }
+        }
+        if let Some((in_cond, in_sub, in_bg)) = nested_subs {
+            for r in redirects {
+                self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
             }
         }
         (primary, effectful)

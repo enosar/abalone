@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::effects::sanitize_file_target;
+use super::effects::{sanitize_file_target, sanitize_redirect_payload};
 use super::*;
 
 /// Layer 2 IR: Semantic intent representation lowered from Layer 1 syntax IR (`IrProgram`).
@@ -426,16 +426,21 @@ impl CommandIntent {
     #[must_use]
     pub fn describe_actions(&self) -> Vec<String> {
         let mut actions: Vec<String> = self.effects.iter().map(Effect::describe).collect();
-        if actions.is_empty() {
-            if self.is_synthetic_redirect_marker() {
-                actions.push(self.describe_synthetic_redirect_action());
+        if self.is_synthetic_redirect_marker() {
+            let redirect_action = if actions.is_empty() {
+                Some(self.describe_synthetic_redirect_action())
             } else {
-                actions.push(format!(
-                    "run `{}` ({})",
-                    self.program,
-                    self.primary_intent_name()
-                ));
+                self.describe_unrepresented_redirect_action()
+            };
+            if let Some(action) = redirect_action {
+                actions.push(action);
             }
+        } else if actions.is_empty() {
+            actions.push(format!(
+                "run `{}` ({})",
+                self.program,
+                self.primary_intent_name()
+            ));
         }
         actions
     }
@@ -463,49 +468,84 @@ impl CommandIntent {
     }
 
     fn describe_synthetic_redirect_action(&self) -> String {
-        if self.redirects.is_empty() {
-            return "apply redirects".to_string();
-        }
-        let redirects = self
+        let redirects: Vec<&RedirectIntent> = self.redirects.iter().collect();
+        describe_redirect_list(&redirects)
+    }
+
+    // Effect-free redirects (descriptor duplication, here-strings, and
+    // here-documents) do not produce file/network effects, so their action
+    // description must still be appended when other effects (for example a
+    // key-free inherited trap env_mutation marker) are present.
+    fn describe_unrepresented_redirect_action(&self) -> Option<String> {
+        let redirects: Vec<&RedirectIntent> = self
             .redirects
             .iter()
-            .map(|redirect| {
-                let fd = redirect.fd.map(|fd| fd.to_string()).unwrap_or_default();
-                let (operator, spaced) = match redirect.kind {
-                    RedirectKind::Stdin => ("<", true),
-                    RedirectKind::StdoutTruncate => (">", true),
-                    RedirectKind::StdoutAppend => (">>", true),
-                    RedirectKind::DupIn => ("<&", false),
-                    RedirectKind::DupOut => (">&", false),
-                    RedirectKind::StdoutStderrTruncate => {
-                        if redirect.fd.is_some() {
-                            (">&", false)
-                        } else {
-                            ("&>", true)
-                        }
-                    }
-                    RedirectKind::StdoutStderrAppend => {
-                        if redirect.fd.is_some() {
-                            (">&", false)
-                        } else {
-                            ("&>>", true)
-                        }
-                    }
-                    RedirectKind::HereString => ("<<<", true),
-                    RedirectKind::HereDoc => ("<<", true),
-                    RedirectKind::HereDocStrip => ("<<-", true),
-                };
-                let target = sanitize_file_target(&redirect.target);
-                let separator = if spaced { " " } else { "" };
-                if target.is_empty() {
-                    format!("{fd}{operator}")
-                } else {
-                    format!("{fd}{operator}{separator}{target}")
-                }
+            .filter(|redirect| {
+                matches!(
+                    redirect.kind,
+                    RedirectKind::DupIn
+                        | RedirectKind::DupOut
+                        | RedirectKind::HereString
+                        | RedirectKind::HereDoc
+                        | RedirectKind::HereDocStrip
+                )
             })
-            .collect::<Vec<_>>();
-        format!("apply redirects: {}", redirects.join(", "))
+            .collect();
+        if redirects.is_empty() {
+            None
+        } else {
+            Some(describe_redirect_list(&redirects))
+        }
     }
+}
+
+fn describe_redirect_list(redirects: &[&RedirectIntent]) -> String {
+    if redirects.is_empty() {
+        return "apply redirects".to_string();
+    }
+    let redirects = redirects
+        .iter()
+        .map(|redirect| {
+            let fd = redirect.fd.map(|fd| fd.to_string()).unwrap_or_default();
+            let (operator, spaced) = match redirect.kind {
+                RedirectKind::Stdin => ("<", true),
+                RedirectKind::StdoutTruncate => (">", true),
+                RedirectKind::StdoutAppend => (">>", true),
+                RedirectKind::DupIn => ("<&", false),
+                RedirectKind::DupOut => (">&", false),
+                RedirectKind::StdoutStderrTruncate => {
+                    if redirect.fd.is_some() {
+                        (">&", false)
+                    } else {
+                        ("&>", true)
+                    }
+                }
+                RedirectKind::StdoutStderrAppend => {
+                    if redirect.fd.is_some() {
+                        (">&", false)
+                    } else {
+                        ("&>>", true)
+                    }
+                }
+                RedirectKind::HereString => ("<<<", true),
+                RedirectKind::HereDoc => ("<<", true),
+                RedirectKind::HereDocStrip => ("<<-", true),
+            };
+            let target = match redirect.kind {
+                RedirectKind::HereString | RedirectKind::HereDoc | RedirectKind::HereDocStrip => {
+                    sanitize_redirect_payload(&redirect.target)
+                }
+                _ => sanitize_file_target(&redirect.target),
+            };
+            let separator = if spaced { " " } else { "" };
+            if target.is_empty() {
+                format!("{fd}{operator}")
+            } else {
+                format!("{fd}{operator}{separator}{target}")
+            }
+        })
+        .collect::<Vec<_>>();
+    format!("apply redirects: {}", redirects.join(", "))
 }
 
 #[cfg(test)]

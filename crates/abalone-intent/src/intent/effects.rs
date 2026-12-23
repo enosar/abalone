@@ -195,7 +195,11 @@ impl Effect {
             Effect::ProcessExec { runner } => format!("execute subcommand via `{runner}`"),
             Effect::PrivilegeChange => "elevate or switch privileges".to_string(),
             Effect::EnvMutation { keys } => {
-                format!("set/unset environment variable(s): {}", keys.join(", "))
+                if keys.is_empty() {
+                    "inherit environment variable mutation from prior assignment".to_string()
+                } else {
+                    format!("set/unset environment variable(s): {}", keys.join(", "))
+                }
             }
             Effect::SystemRead => "inspect system/process state".to_string(),
             Effect::Unknown { reason } => format!("unknown/unsupported analysis: {reason}"),
@@ -522,6 +526,102 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
         }
         at_boundary = byte == b'/';
         index += 1;
+    }
+    if let Some(mut buffer) = output {
+        buffer.push_str(&raw[last_copy..]);
+        buffer
+    } else {
+        raw.to_string()
+    }
+}
+
+fn is_scheme_continuation(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'$' | b'`')
+}
+
+fn here_payload_token_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if byte.is_ascii_whitespace() || byte < 0x20 || byte == 0x7f {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+/// Sanitize arbitrary here-string or here-document payload text for human
+/// display. Unlike file targets, payloads may embed URLs after arbitrary
+/// prefixes (`url=https://user:pass@host/path?token=...`). Embedded URLs with
+/// userinfo or query/fragment data are normalized to `scheme://host/path` so
+/// credentials and tokens are omitted while surrounding ordinary payload text
+/// (and non-URL payloads) is preserved. Structured redirect targets are never
+/// modified.
+pub(super) fn sanitize_redirect_payload(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let ends = placeholder_end_map(raw);
+    let prefix = if ends.iter().any(Option::is_some) {
+        boundary_prefix(raw)
+    } else {
+        Vec::new()
+    };
+    let mut output: Option<String> = None;
+    let mut last_copy = 0usize;
+    let mut index = 0usize;
+    let mut cut: Option<(usize, usize)> = None;
+    while index < bytes.len() {
+        if let Some((cut_start, cut_end)) = cut {
+            if index >= cut_start {
+                let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
+                buffer.push_str(&raw[last_copy..cut_start]);
+                last_copy = cut_end;
+                index = cut_end;
+                cut = None;
+                continue;
+            }
+        }
+        let previous_is_scheme = index > 0 && is_scheme_continuation(bytes[index - 1]);
+        if !previous_is_scheme {
+            if let Some((colon, rest_start)) = embedded_url_start(raw, index, &ends, &prefix) {
+                let token_end = here_payload_token_end(bytes, rest_start);
+                if token_end > rest_start {
+                    let query_start = raw[rest_start..token_end]
+                        .find(['?', '#'])
+                        .map(|offset| rest_start + offset);
+                    let authority_limit = query_start.unwrap_or(token_end);
+                    let authority_end = raw[rest_start..authority_limit]
+                        .find('/')
+                        .map_or(authority_limit, |offset| rest_start + offset);
+                    let authority = &raw[rest_start..authority_end];
+                    if authority.contains('@') || query_start.is_some() {
+                        let host = authority
+                            .rsplit_once('@')
+                            .map_or(authority, |(_, host)| host);
+                        let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
+                        buffer.push_str(&raw[last_copy..index]);
+                        buffer.push_str(&raw[index..colon]);
+                        buffer.push_str("://");
+                        buffer.push_str(host);
+                        last_copy = authority_end;
+                        index = authority_end;
+                        if let Some(query_start) = query_start {
+                            cut = Some((query_start, token_end));
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    if let Some((cut_start, cut_end)) = cut {
+        let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
+        buffer.push_str(&raw[last_copy..cut_start.min(raw.len())]);
+        last_copy = cut_end.min(raw.len());
     }
     if let Some(mut buffer) = output {
         buffer.push_str(&raw[last_copy..]);
