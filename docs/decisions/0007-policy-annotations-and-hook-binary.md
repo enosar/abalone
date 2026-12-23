@@ -44,9 +44,12 @@ around Bash tool calls.
 - **Hook binary:** `src/bin/abalone-hook.rs` builds as `abalone-hook`. It accepts
   `--policy`/`ABALONE_POLICY`, `--shell`/`ABALONE_SHELL`, `--flavor`/`ABALONE_FLAVOR`,
   `--max-risk`/`ABALONE_MAX_RISK_SCORE`, `--command`, and `--verbose`. Input is
-  raw command text or Claude-style hook JSON (`tool_name` + `tool_input.command`)
-  on stdin. Exit `0` allows; exit `1` blocks or reports hook/policy/analysis
-  errors to stderr. Non-Bash hook JSON exits `0`.
+  raw command text or Claude-style hook JSON (`tool_name` + `tool_input.command`,
+  optional `hook_event_name`) on stdin. For Claude Code `PreToolUse` JSON, exit
+  `0` allows (normal permission flow) and exit `2` blocks or reports
+  hook/policy/analysis errors to stderr, matching Claude Code's blocking
+  contract (exit `1` is non-blocking there). For raw command input, exit `1`
+  blocks or reports errors. Non-Bash hook JSON exits `0`.
 
 ## Rationale
 

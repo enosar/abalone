@@ -1,10 +1,13 @@
 //! Pre-execution hook binary for Bash/shell tool calls.
 //!
-//! Reads a command (raw text on stdin, `--command`, or Claude-style hook JSON
-//! `{"tool_name":"Bash","tool_input":{"command":"..."}}`), evaluates it with
-//! the configured Cedar policy, and exits:
-//! - `0` when allowed,
-//! - `1` when blocked or when hook/policy/command execution has an error.
+//! Reads a command (raw text on stdin, `--command`, or Claude Code
+//! `PreToolUse` hook JSON with `tool_input.command`), evaluates it with the
+//! configured Cedar policy, and exits:
+//! - for Claude Code hook JSON: `0` allows (normal permission flow continues),
+//!   `2` blocks the tool call and sends the reason to stderr (which Claude Code
+//!   feeds back to the model). Exit `1` is a non-blocking hook error in Claude
+//!   Code, so it is never used for blocked/Claude-hook failures.
+//! - for raw command input: `0` allows, `1` blocks or reports errors.
 //!
 //! Blocking reasons and errors are printed to stderr.
 
@@ -41,17 +44,18 @@ impl Default for Config {
 }
 
 enum ParsedInput {
-    Command(String),
+    Command { command: String, claude: bool },
     NotApplicable,
 }
 
 fn usage() -> &'static str {
     "Usage: abalone-hook --policy <file> [options]\n\
      \n\
-     Reads a shell command from stdin (raw command text or agent hook JSON with\n\
-     tool_input.command) or from --command, evaluates it with Cedar, and exits\n\
-     0 if allowed, 1 if blocked or on execution errors. Denial details and errors\n\
-     are written to stderr.\n\
+     Reads a shell command from stdin (raw command text or Claude Code PreToolUse\n\
+     hook JSON with tool_input.command) or from --command, evaluates it with Cedar,\n\
+     and exits 0 if allowed. For Claude Code hook JSON, blocking and errors exit 2\n\
+     (the Claude Code PreToolUse blocking convention); for raw command input they\n\
+     exit 1. Denial details and errors are written to stderr.\n\
      \n\
      Options:\n\
        --policy <path>     Cedar policy file (or ABALONE_POLICY env var)\n\
@@ -161,54 +165,69 @@ fn parse_max_risk(value: &str) -> Result<u8, String> {
     Ok(parsed)
 }
 
-fn parse_input(raw: &str) -> Result<ParsedInput, String> {
+fn parse_input(raw: &str) -> Result<ParsedInput, (String, bool)> {
     let trimmed_start = raw.trim_start();
     if trimmed_start.is_empty() {
-        return Err(
+        return Err((
             "no command provided (expected raw command text or hook JSON on stdin, or --command)"
                 .to_string(),
-        );
+            false,
+        ));
     }
     if trimmed_start.starts_with('{') {
         let value: Value = serde_json::from_str(trimmed_start)
-            .map_err(|e| format!("invalid hook JSON on stdin: {e}"))?;
+            .map_err(|e| (format!("invalid hook JSON on stdin: {e}"), true))?;
+        let claude = value.get("hook_event_name").is_some()
+            || (value.get("tool_name").is_some() && value.get("tool_input").is_some());
         if let Some(tool) = value.get("tool_name").and_then(Value::as_str) {
             if !tool.eq_ignore_ascii_case("bash") && !tool.eq_ignore_ascii_case("shell") {
                 return Ok(ParsedInput::NotApplicable);
             }
         }
         if let Some(command) = value.pointer("/tool_input/command").and_then(Value::as_str) {
-            return Ok(ParsedInput::Command(command.to_string()));
+            return Ok(ParsedInput::Command {
+                command: command.to_string(),
+                claude,
+            });
+        }
+        if claude {
+            return Err((
+                "Claude hook JSON missing string `tool_input.command`".to_string(),
+                true,
+            ));
         }
         for key in ["command", "cmd"] {
             if let Some(command) = value.get(key).and_then(Value::as_str) {
-                return Ok(ParsedInput::Command(command.to_string()));
+                return Ok(ParsedInput::Command {
+                    command: command.to_string(),
+                    claude: false,
+                });
             }
         }
-        return Err("hook JSON missing string `tool_input.command`".to_string());
+        return Err((
+            "hook JSON missing string `tool_input.command` or `command`".to_string(),
+            claude,
+        ));
     }
-    Ok(ParsedInput::Command(
-        raw.trim_end_matches(['\r', '\n']).to_string(),
-    ))
+    Ok(ParsedInput::Command {
+        command: raw.trim_end_matches(['\r', '\n']).to_string(),
+        claude: false,
+    })
 }
 
-fn run() -> Result<(), String> {
-    let Some(config) = parse_args()? else {
+struct Failure {
+    message: String,
+    exit_code: u8,
+}
+
+fn run() -> Result<(), Failure> {
+    let Some(config) = parse_args().map_err(|message| Failure {
+        message,
+        exit_code: 1,
+    })?
+    else {
         return Ok(());
     };
-
-    let policy_path = config
-        .policy
-        .as_ref()
-        .ok_or_else(|| "missing --policy <file> (or ABALONE_POLICY)".to_string())?;
-    let policy_src = fs::read_to_string(policy_path)
-        .map_err(|e| format!("failed to read policy `{}`: {e}", policy_path.display()))?;
-
-    let mut spec = ValidationSpec::from_policy(policy_src);
-    if let Some(max) = config.max_risk {
-        spec = spec.with_max_risk_score(max);
-    }
-    let engine = Abalone::new(spec).map_err(|e| format!("failed to load Cedar policy: {e}"))?;
 
     let raw_input = match config.command {
         Some(command) => command,
@@ -216,26 +235,56 @@ fn run() -> Result<(), String> {
             let mut input = String::new();
             io::stdin()
                 .read_to_string(&mut input)
-                .map_err(|e| format!("failed to read stdin: {e}"))?;
+                .map_err(|e| Failure {
+                    message: format!("failed to read stdin: {e}"),
+                    exit_code: 1,
+                })?;
             input
         }
     };
 
-    let command = match parse_input(&raw_input) {
-        Ok(ParsedInput::Command(command)) => command,
+    let (command, claude) = match parse_input(&raw_input) {
+        Ok(ParsedInput::Command { command, claude }) => (command, claude),
         Ok(ParsedInput::NotApplicable) => {
             if config.verbose {
                 eprintln!("abalone-hook: allowed (no applicable Bash hook input)");
             }
             return Ok(());
         }
-        Err(message) => return Err(message),
+        Err((message, claude)) => {
+            return Err(Failure {
+                message,
+                exit_code: if claude { 2 } else { 1 },
+            });
+        }
     };
+    let failure_exit = if claude { 2 } else { 1 };
+
+    let policy_path = config.policy.as_ref().ok_or_else(|| Failure {
+        message: "missing --policy <file> (or ABALONE_POLICY)".to_string(),
+        exit_code: failure_exit,
+    })?;
+    let policy_src = fs::read_to_string(policy_path).map_err(|e| Failure {
+        message: format!("failed to read policy `{}`: {e}", policy_path.display()),
+        exit_code: failure_exit,
+    })?;
+
+    let mut spec = ValidationSpec::from_policy(policy_src);
+    if let Some(max) = config.max_risk {
+        spec = spec.with_max_risk_score(max);
+    }
+    let engine = Abalone::new(spec).map_err(|e| Failure {
+        message: format!("failed to load Cedar policy: {e}"),
+        exit_code: failure_exit,
+    })?;
 
     let hints = IntentHints::new().with_flavor(config.flavor);
     let result = engine
         .check_with_hints(&command, config.shell, hints)
-        .map_err(|e| format!("execution analysis failed: {e}"))?;
+        .map_err(|e| Failure {
+            message: format!("execution analysis failed: {e}"),
+            exit_code: failure_exit,
+        })?;
 
     if result.allowed {
         if config.verbose {
@@ -257,17 +306,20 @@ fn run() -> Result<(), String> {
     if result.violations.is_empty() {
         eprintln!("abalone-hook: blocked by policy");
     }
-    Err(String::new())
+    Err(Failure {
+        message: String::new(),
+        exit_code: failure_exit,
+    })
 }
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            if !message.is_empty() {
-                eprintln!("abalone-hook: error: {message}");
+        Err(failure) => {
+            if !failure.message.is_empty() {
+                eprintln!("abalone-hook: error: {}", failure.message);
             }
-            ExitCode::from(1)
+            ExitCode::from(failure.exit_code)
         }
     }
 }

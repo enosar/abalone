@@ -67,12 +67,36 @@ fn hook_accepts_claude_style_hook_json() {
 
     let denied_json = r#"{"tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/x"}}"#;
     let denied = run_hook(&["--policy", policy], Some(denied_json));
-    assert_eq!(denied.status.code(), Some(1));
+    assert_eq!(denied.status.code(), Some(2));
     assert!(stderr(&denied).contains("Dangerous operations"));
+
+    let claude_denied = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm -rf /tmp/x"}}"#;
+    let claude_denied = run_hook(&["--policy", policy], Some(claude_denied));
+    assert_eq!(claude_denied.status.code(), Some(2));
+    assert!(stderr(&claude_denied).contains("Dangerous operations"));
 
     let non_bash_json = r#"{"tool_name":"Read","tool_input":{"file_path":"README.md"}}"#;
     let non_bash = run_hook(&["--policy", policy], Some(non_bash_json));
     assert_eq!(non_bash.status.code(), Some(0), "{}", stderr(&non_bash));
+}
+
+#[test]
+fn hook_fails_closed_with_claude_blocking_exit_for_claude_errors() {
+    let policy = policy_01();
+    let policy = policy.to_str().expect("utf8 path");
+    let missing_command = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{}}"#;
+    let output = run_hook(&["--policy", policy], Some(missing_command));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("missing string"));
+
+    let nonexistent_policy = run_hook(
+        &["--policy", "/definitely/missing/policy.cedar"],
+        Some(
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+        ),
+    );
+    assert_eq!(nonexistent_policy.status.code(), Some(2));
+    assert!(stderr(&nonexistent_policy).contains("failed to read policy"));
 }
 
 #[test]
