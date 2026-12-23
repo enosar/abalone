@@ -558,8 +558,12 @@ outside the selected `ShellDialect`'s builtin inventory as `External`.
    alongside `dig example.org`), which does not weaken DNS target validation.
 3. Canonical Syntax IR JSON round-trips deterministically; variable names and
    environment keys follow shell identifier rules during parsing.
-4. Every lowered `CommandIntent` (including nested command substitutions lowered
-   from command words, environment assignments, and arguments) is validated by
-   Cedar `Action::"execute"` before callers execute the original script. This
-   does not guarantee a separate intent for every shell construct; see
-   [Security Model](security-model.md).
+4. Every lowered `CommandIntent` in the final `IntentProgram` (including nested
+   command substitutions lowered from command words, environment assignments,
+   and arguments) is validated by Cedar `Action::"execute"` before callers
+   execute the original script. Inline SSH remote commands are merged into the
+   outer SSH transport `CommandIntent`; remote programs are not separately
+   execute-checked, so policies must inspect the merged transport facts
+   (`remote_hosts`, merged `intents`/`effects`/`tags`/paths/domains, and
+   `has_unknown`). This also does not guarantee a separate intent for every
+   shell construct; see [Security Model](security-model.md).

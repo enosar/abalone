@@ -40,8 +40,9 @@ determinism, safety, and dependency constraints.
   annotation separation; multiple permit/forbid rules; syntax feature
   contexts; execute context fields and delegated facts; risk boundaries;
   Cedar evaluation diagnostics and parser/specification errors; SSH
-  remote-command host/path/unknown policies; direct `CedarValidator` methods;
-  and schema/entity builder surfaces.
+  remote-command host/path/unknown policies with expectations derived
+  independently from generator metadata; DNS target classification; direct
+  `CedarValidator` methods; and schema/entity builder surfaces.
 - Tie each property test to the relevant Lean theorem names in code comments
   and maintain the mapping table in [`lean/README.md`](../../lean/README.md).
 - Keep property tests in the normal `cargo test --workspace` run; use
@@ -72,7 +73,7 @@ public Rust API.
 
 ## Links and verification
 
-- Property tests: `tests/property_policy.rs` (11 tests; includes deterministic
+- Property tests: `tests/property_policy.rs` (12 tests; includes deterministic
   generators for scripts, syntax fragments, policies, and SSH commands).
 - Lean models: `lean/AbaloneProofs/Invariants.lean`,
   `lean/AbaloneProofs/ShellSyntax.lean`,

@@ -28,7 +28,10 @@ For each `Abalone::check` or `Abalone::evaluate` call:
 2. Lower the syntax tree into `IntentProgram` using `IntentHints`.
 3. Score the intent program on the `0..=99` risk scale.
 4. Evaluate `Action::"syntax"` against the parsed syntax.
-5. Evaluate `Action::"execute"` for every lowered `CommandIntent`.
+5. Evaluate `Action::"execute"` for every lowered `CommandIntent`. SSH inline
+   remote commands are merged into the outer SSH transport `CommandIntent`
+   rather than checked as separate execute intents (see [SSH inline remote
+   commands](#ssh-inline-remote-commands)).
 6. Apply the optional `ValidationSpec::max_risk_score`.
 
 `allowed` is true only when the combined result has no violations. Violations
@@ -354,10 +357,14 @@ script's shell dialect after SSH's remaining arguments are joined with spaces.
 Their intents, effects, tags, flags, positional arguments, environment keys,
 redirects, variables, and unknown evidence are merged into the SSH transport
 command intent, while `context.remote_hosts` preserves only the SSH transport
-hosts. `context.affected_paths` is conservatively aggregated across local SSH
-redirects/logs and merged remote effects (it is not a remote-read-only signal).
-Only the outermost SSH transport host is exposed; nested SSH destinations are
-analyzed for effects but are not added to `context.remote_hosts`.
+hosts. Remote programs are **not** separately submitted to Cedar
+`Action::"execute"`: policies authorize the transport command using the merged
+context facts and must deny `context.has_unknown` (or inspect the merged
+intents/effects/tags/paths) to restrict remote commands. `context.affected_paths`
+is conservatively aggregated across local SSH redirects/logs and merged remote
+effects (it is not a remote-read-only signal). Only the outermost SSH transport
+host is exposed; nested SSH destinations are analyzed for effects but are not
+added to `context.remote_hosts`.
 
 ```cedar
 forbid(principal, action == Abalone::Action::"execute", resource) when {

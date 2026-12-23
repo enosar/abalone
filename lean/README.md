@@ -437,6 +437,7 @@ seed, case index, and generated input on failure; they run as part of
 | `property_ssh_remote_command_policy_matches_confirmed_facts` | `SshRemote.SshPolicy.forbids_sound`, `hostPathForbidden_sound`, `evidence_unknown_iff`, `unknown_fail_closed`, `hostCondition_ignores_mergedDomains`, `merged_domain_not_remote_host_not_forbidden` |
 | `property_validator_convenience_methods_agree_with_facade` | `DecisionReasons.evaluateCommand_invariant`, `evaluateSyntax_invariant`, `evaluateScript_overall_invariant` (adapter consistency) |
 | `property_schema_and_entity_builder_surfaces_stay_cedar_spec_errors_or_decisions` | `DecisionReasons.decisionOutcome_error_is_error`, `error_outcome_has_no_reasons` (pre-decision errors stay errors) |
+| `property_dns_target_facts_preserve_dns_specific_classification` | `Invariants.dns_resolve_target_kind_sound`, `dns_resolve_only_domain_or_ip_targets`, `dns_resolve_targets_valid_ignores_raw_network_targets` |
 
 These are sampled empirical checks, not a refinement proof: passing them shows
 the tested Rust paths agree with the stated invariants for the generated cases,

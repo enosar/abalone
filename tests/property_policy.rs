@@ -22,8 +22,8 @@ use std::fmt;
 use abalone::{
     lower_to_intent_with_hints, normalize_reasons, parse_script, score_intent_program, Abalone,
     AbaloneError, AuthorAnnotations, CommandIntent, DecisionFacts, DecisionReason,
-    EnvironmentFlavor, IntentHints, IntentProgram, ReasonCategory, ReasonCode, RiskScore,
-    ShellDialect, ValidationSpec, ValidationViolation,
+    EnvironmentFlavor, IntentHints, IntentKind, IntentProgram, NetworkTargetKind, ReasonCategory,
+    ReasonCode, RiskScore, ShellDialect, ValidationSpec, ValidationViolation,
 };
 
 fn cedar_str(value: &str) -> String {
@@ -920,8 +920,8 @@ fn property_reason_normalization_matches_lean_laws() {
         0xab_a1_0e_02,
         300,
         |rng| {
-            let count = rng.below(12);
-            let mut reasons = Vec::with_capacity(count);
+            let count = 1 + rng.below(12);
+            let mut reasons = Vec::with_capacity(count + 4);
             for _ in 0..count {
                 let code = *rng.pick(&codes);
                 let program = match rng.below(5) {
@@ -954,14 +954,72 @@ fn property_reason_normalization_matches_lean_laws() {
                     .collect();
                 reasons.push(DecisionReason::new(code, facts, ids, annotations));
             }
+            // Deliberately include exact duplicates and equal-rank reasons with
+            // different facts so deduplication and stable ordering are both
+            // independently exercised.
+            let duplicate = reasons
+                .first()
+                .expect("at least one generated reason")
+                .clone();
+            reasons.push(duplicate.clone());
+            reasons.push(duplicate);
+            let shared_code = *rng.pick(&codes);
+            let first_fact = format!("same-rank-a-{}", rng.below(3));
+            let second_fact = format!("same-rank-b-{}", rng.below(3));
+            reasons.push(DecisionReason::new(
+                shared_code,
+                DecisionFacts {
+                    program: Some(first_fact.clone()),
+                    ..DecisionFacts::default()
+                },
+                vec!["duplicate-id".to_string(), "duplicate-id".to_string()],
+                Vec::new(),
+            ));
+            reasons.push(DecisionReason::new(
+                shared_code,
+                DecisionFacts {
+                    program: Some(first_fact),
+                    ..DecisionFacts::default()
+                },
+                vec!["duplicate-id".to_string()],
+                Vec::new(),
+            ));
+            reasons.push(DecisionReason::new(
+                shared_code,
+                DecisionFacts {
+                    program: Some(second_fact),
+                    ..DecisionFacts::default()
+                },
+                Vec::new(),
+                Vec::new(),
+            ));
             reasons
         },
         |reasons| {
             for reason in reasons {
                 assert_reason_shape(reason);
             }
+            let mut distinct = Vec::new();
+            for reason in reasons {
+                if !distinct.contains(reason) {
+                    distinct.push(reason.clone());
+                }
+            }
             let normalized = normalize_reasons(reasons.clone());
             assert_reasons_normalized(&normalized);
+            assert_eq!(
+                normalized.len(),
+                distinct.len(),
+                "normalization must deduplicate exact reasons"
+            );
+            for reason in &normalized {
+                assert_eq!(
+                    normalized.iter().filter(|other| *other == reason).count(),
+                    1,
+                    "normalized reasons must be unique: {reason:?}"
+                );
+            }
+            assert!(distinct.iter().all(|reason| normalized.contains(reason)));
             assert!(normalized.iter().all(|reason| reasons.contains(reason)));
             assert!(reasons.iter().all(|reason| normalized.contains(reason)));
             assert_eq!(normalize_reasons(normalized.clone()), normalized);
@@ -2678,63 +2736,401 @@ fn nested_ssh(levels: usize) -> String {
     script
 }
 
-fn gen_ssh_script(rng: &mut Rng) -> String {
+#[derive(Debug, Clone, Copy)]
+struct SshOptionSpec {
+    text: &'static str,
+    unknown_direct: bool,
+    unknown_remote: bool,
+    suppress_remote: bool,
+    hosts_prod: bool,
+    hosts_prod_example: bool,
+}
+
+const SSH_OPTION_SPECS: &[SshOptionSpec] = &[
+    SshOptionSpec {
+        text: "",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o HostName=prod",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: false,
+        hosts_prod: true,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o HostName=staging",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o HostName=pro%h",
+        unknown_direct: true,
+        unknown_remote: true,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o HostName=\"$HOST\"",
+        unknown_direct: true,
+        unknown_remote: true,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o SessionType=none",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: true,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o SessionType=default",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o SessionType=none -o SessionType=default",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: true,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o \"$OPT\"",
+        unknown_direct: true,
+        unknown_remote: true,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o \"$OPT\" -oSessionType=none",
+        unknown_direct: true,
+        unknown_remote: true,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o 'SessionType=none extra'",
+        unknown_direct: false,
+        unknown_remote: true,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o 'SessionType=\"none'",
+        unknown_direct: false,
+        unknown_remote: true,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-i\"$HOME/.ssh/id_ed25519\"",
+        unknown_direct: false,
+        unknown_remote: true,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-J bastion.example",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-L 8080:internal.example:80",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-N",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: true,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-G",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: true,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-T",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-l alice",
+        unknown_direct: false,
+        unknown_remote: false,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
+        text: "-o '==SessionType=none'",
+        unknown_direct: false,
+        unknown_remote: true,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+];
+
+#[derive(Debug, Clone, Copy)]
+struct SshDestinationSpec {
+    text: &'static str,
+    unknown: bool,
+    hosts_prod: bool,
+    hosts_prod_example: bool,
+}
+
+const SSH_DESTINATION_SPECS: &[SshDestinationSpec] = &[
+    SshDestinationSpec {
+        text: "prod",
+        unknown: false,
+        hosts_prod: true,
+        hosts_prod_example: false,
+    },
+    SshDestinationSpec {
+        text: "staging",
+        unknown: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshDestinationSpec {
+        text: "dev",
+        unknown: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshDestinationSpec {
+        text: "prod.example",
+        unknown: false,
+        hosts_prod: false,
+        hosts_prod_example: true,
+    },
+    SshDestinationSpec {
+        text: "prod_db",
+        unknown: true,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshDestinationSpec {
+        text: "team/user@prod",
+        unknown: false,
+        hosts_prod: true,
+        hosts_prod_example: false,
+    },
+    SshDestinationSpec {
+        text: "ssh://user@prod:2222",
+        unknown: false,
+        hosts_prod: true,
+        hosts_prod_example: false,
+    },
+    SshDestinationSpec {
+        text: "prod.",
+        unknown: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshDestinationSpec {
+        text: "[::1]",
+        unknown: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshDestinationSpec {
+        text: "$HOST",
+        unknown: true,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+];
+
+#[derive(Debug, Clone, Copy)]
+struct SshRemoteSpec {
+    text: &'static str,
+    unknown_direct: bool,
+    unknown_remote: bool,
+    empty: bool,
+    touches_passwd: Option<bool>,
+}
+
+const SSH_REMOTE_SPECS: &[SshRemoteSpec] = &[
+    SshRemoteSpec {
+        text: "",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: true,
+        touches_passwd: Some(false),
+    },
+    SshRemoteSpec {
+        text: "cat /etc/passwd",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: false,
+        touches_passwd: Some(true),
+    },
+    SshRemoteSpec {
+        text: "'cat /etc/passwd'",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: false,
+        touches_passwd: Some(true),
+    },
+    SshRemoteSpec {
+        text: "\"cat /etc/passwd | grep root\"",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: false,
+        touches_passwd: Some(true),
+    },
+    SshRemoteSpec {
+        text: "'echo root:x:0:0 > /etc/passwd'",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: false,
+        touches_passwd: Some(true),
+    },
+    SshRemoteSpec {
+        text: "cat /etc/hosts",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: false,
+        touches_passwd: Some(false),
+    },
+    SshRemoteSpec {
+        text: "ls -la",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: false,
+        touches_passwd: Some(false),
+    },
+    SshRemoteSpec {
+        text: "''",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: true,
+        touches_passwd: Some(false),
+    },
+    SshRemoteSpec {
+        text: "'echo \"unterminated'",
+        unknown_direct: false,
+        unknown_remote: true,
+        empty: false,
+        touches_passwd: None,
+    },
+    SshRemoteSpec {
+        text: "\"$CMD /etc/passwd\"",
+        unknown_direct: true,
+        unknown_remote: true,
+        empty: false,
+        touches_passwd: None,
+    },
+    SshRemoteSpec {
+        text: "'curl https://prod.example/ && cat /etc/passwd'",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: false,
+        touches_passwd: Some(true),
+    },
+    SshRemoteSpec {
+        text: "ssh user@prod cat /etc/passwd",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: false,
+        touches_passwd: Some(true),
+    },
+    SshRemoteSpec {
+        text: "ssh user@prod 'cat /etc/passwd'",
+        unknown_direct: false,
+        unknown_remote: false,
+        empty: false,
+        touches_passwd: Some(true),
+    },
+];
+
+#[derive(Debug, Clone)]
+struct GeneratedSsh {
+    script: String,
+    expected_unknown: bool,
+    expected_hosts_prod: Option<bool>,
+    expected_hosts_prod_example: Option<bool>,
+    expected_passwd_path: Option<bool>,
+    expected_host_path: Option<bool>,
+    expected_domain_path: Option<bool>,
+}
+
+fn gen_ssh_script(rng: &mut Rng) -> GeneratedSsh {
     let prefix = *rng.pick(&["", "env ", "/usr/bin/", "env /usr/bin/"]);
-    let destination = *rng.pick(&[
-        "prod",
-        "staging",
-        "dev",
-        "prod.example",
-        "prod_db",
-        "team/user@prod",
-        "ssh://user@prod:2222",
-        "prod.",
-        "[::1]",
-        "$HOST",
-    ]);
-    let options = *rng.pick(&[
-        "",
-        "-o HostName=prod",
-        "-o HostName=staging",
-        "-o HostName=pro%h",
-        "-o HostName=\"$HOST\"",
-        "-o SessionType=none",
-        "-o SessionType=default",
-        "-o SessionType=none -o SessionType=default",
-        "-o \"$OPT\"",
-        "-o \"$OPT\" -oSessionType=none",
-        "-o 'SessionType=none extra'",
-        "-o 'SessionType=\"none'",
-        "-i\"$HOME/.ssh/id_ed25519\"",
-        "-J bastion.example",
-        "-L 8080:internal.example:80",
-        "-N",
-        "-G",
-        "-T",
-        "-l alice",
-        "-o '==SessionType=none'",
-    ]);
-    let suffix = *rng.pick(&[
-        "",
-        "cat /etc/passwd",
-        "'cat /etc/passwd'",
-        "\"cat /etc/passwd | grep root\"",
-        "'echo root:x:0:0 > /etc/passwd'",
-        "cat /etc/hosts",
-        "ls -la",
-        "''",
-        "'echo \"unterminated'",
-        "\"$CMD /etc/passwd\"",
-        "'curl https://prod.example/ && cat /etc/passwd'",
-        "ssh user@prod cat /etc/passwd",
-        "ssh user@prod 'cat /etc/passwd'",
-    ]);
-    let mut script = format!("{prefix}ssh {options} {destination} {suffix}");
-    script = script.trim_end().to_string();
-    if rng.chance(1, 8) {
-        script = format!("ssh user@host8 {script}");
+    let option = rng.pick(SSH_OPTION_SPECS);
+    let destination = rng.pick(SSH_DESTINATION_SPECS);
+    let remote = rng.pick(SSH_REMOTE_SPECS);
+    let script = format!(
+        "{prefix}ssh {} {} {}",
+        option.text, destination.text, remote.text
+    )
+    .trim_end()
+    .to_string();
+    let transport_active = !option.suppress_remote && !remote.empty;
+    let remote_unknown = transport_active && (option.unknown_remote || remote.unknown_remote);
+    let expected_unknown =
+        destination.unknown || option.unknown_direct || remote.unknown_direct || remote_unknown;
+    let hosts_prod = transport_active && (destination.hosts_prod || option.hosts_prod);
+    let hosts_prod_example =
+        transport_active && (destination.hosts_prod_example || option.hosts_prod_example);
+    let passwd_path = if option.suppress_remote || remote.empty {
+        Some(false)
+    } else {
+        remote.touches_passwd
+    };
+    let expected_hosts_prod = Some(hosts_prod);
+    let expected_hosts_prod_example = Some(hosts_prod_example);
+    let expected_passwd_path = passwd_path;
+    let expected_host_path = passwd_path.map(|touches| hosts_prod && touches);
+    let expected_domain_path = passwd_path.map(|touches| hosts_prod_example && touches);
+    GeneratedSsh {
+        script,
+        expected_unknown,
+        expected_hosts_prod,
+        expected_hosts_prod_example,
+        expected_passwd_path,
+        expected_host_path,
+        expected_domain_path,
     }
-    script
 }
 
 #[test]
@@ -2800,54 +3196,59 @@ fn property_ssh_remote_command_policy_matches_confirmed_facts() {
     run_property(
         "property_ssh_remote_command_policy_matches_confirmed_facts",
         0xab_a1_0e_08,
-        220,
-        |rng| {
-            if rng.chance(1, 5) {
-                let levels = rng.below(10);
-                nested_ssh(levels)
-            } else {
-                gen_ssh_script(rng)
-            }
-        },
-        |script| {
+        260,
+        gen_ssh_script,
+        |generated| {
             let dialect = ShellDialect::Bash;
             let hints = IntentHints::default();
+            let script = &generated.script;
             let syntax = parse_script(script, dialect).unwrap_or_else(|error| {
                 panic!("generated SSH script failed parse: {script:?}: {error}")
             });
             let program = lower_to_intent_with_hints(&syntax, dialect, hints);
-            let expectations: Vec<(String, bool)> = program
-                .intents
-                .iter()
-                .map(|intent| {
-                    (
-                        intent.program.clone(),
-                        intent.effective_program() == "ssh"
-                            && intent.remote_hosts.contains(&"prod".to_string())
-                            && intent.affected_paths().contains(&"/etc/passwd".to_string()),
-                    )
-                })
-                .collect();
-            let unknown_expectations: Vec<bool> = program
-                .intents
-                .iter()
-                .map(CommandIntent::has_unknown)
-                .collect();
-            let domain_expectations: Vec<bool> = program
-                .intents
-                .iter()
-                .map(|intent| {
-                    intent.remote_hosts.contains(&"prod.example".to_string())
-                        && intent.affected_paths().contains(&"/etc/passwd".to_string())
-                })
-                .collect();
+            assert_eq!(
+                program.intents.len(),
+                1,
+                "expected one transport command for {script:?}: {program:?}"
+            );
+            let intent = &program.intents[0];
+            // Independent expectations from generator metadata, not from the
+            // lowered fields consumed by Cedar.
+            assert_eq!(
+                intent.has_unknown(),
+                generated.expected_unknown,
+                "unknown evidence mismatch for {script:?}"
+            );
+            if let Some(expected) = generated.expected_hosts_prod {
+                assert_eq!(
+                    intent.remote_hosts.contains(&"prod".to_string()),
+                    expected,
+                    "remote_hosts prod mismatch for {script:?}: {:?}",
+                    intent.remote_hosts
+                );
+            }
+            if let Some(expected) = generated.expected_hosts_prod_example {
+                assert_eq!(
+                    intent.remote_hosts.contains(&"prod.example".to_string()),
+                    expected,
+                    "remote_hosts prod.example mismatch for {script:?}: {:?}",
+                    intent.remote_hosts
+                );
+            }
+            if let Some(expected) = generated.expected_passwd_path {
+                assert_eq!(
+                    intent.affected_paths().contains(&"/etc/passwd".to_string()),
+                    expected,
+                    "affected passwd path mismatch for {script:?}: {:?}",
+                    intent.affected_paths()
+                );
+            }
 
-            for (spec, engine, expectations, expected_code, expected_id, expected_annotations) in [
+            let cases = [
                 (
                     &host_spec,
                     &host_engine,
-                    &expectations,
-                    ReasonCode::ExecuteForbid,
+                    generated.expected_host_path,
                     "deny-prod-passwd",
                     vec![AuthorAnnotations {
                         reason: Some("Remote access to /etc/passwd on prod is blocked".to_string()),
@@ -2858,11 +3259,7 @@ fn property_ssh_remote_command_policy_matches_confirmed_facts() {
                 (
                     &unknown_spec,
                     &unknown_engine,
-                    &unknown_expectations
-                        .iter()
-                        .map(|unknown| (String::new(), *unknown))
-                        .collect::<Vec<_>>(),
-                    ReasonCode::ExecuteForbid,
+                    Some(generated.expected_unknown),
                     "deny-unknown",
                     vec![AuthorAnnotations {
                         reason: Some("Unknown SSH remote analysis is blocked".to_string()),
@@ -2873,11 +3270,7 @@ fn property_ssh_remote_command_policy_matches_confirmed_facts() {
                 (
                     &domain_spec,
                     &domain_engine,
-                    &domain_expectations
-                        .iter()
-                        .map(|domain| (String::new(), *domain))
-                        .collect::<Vec<_>>(),
-                    ReasonCode::ExecuteForbid,
+                    generated.expected_domain_path,
                     "deny-domain",
                     vec![AuthorAnnotations {
                         reason: Some(
@@ -2887,45 +3280,47 @@ fn property_ssh_remote_command_policy_matches_confirmed_facts() {
                         advice: None,
                     }],
                 ),
-            ] {
-                assert_decision_invariants(spec, script, dialect, hints);
+            ];
+            assert_decision_invariants(&host_spec, script, dialect, hints);
+            assert_decision_invariants(&unknown_spec, script, dialect, hints);
+            assert_decision_invariants(&domain_spec, script, dialect, hints);
+            for (spec, engine, expected_denied, expected_id, expected_annotations) in cases {
+                let Some(expected_denied) = expected_denied else {
+                    continue;
+                };
                 let evaluation = engine
                     .evaluate_with_hints(script, dialect, hints)
                     .expect("generated SSH script should parse");
-                assert_eq!(evaluation.commands.len(), expectations.len());
-                for (index, (command, (_, expected_denied))) in
-                    evaluation.commands.iter().zip(expectations).enumerate()
-                {
-                    assert_eq!(
-                        command.allowed, !*expected_denied,
-                        "SSH policy mismatch for script {script:?} command {index} ({expected_id})"
-                    );
-                    if *expected_denied {
-                        let reason = &command.reasons[0];
-                        assert_eq!(reason.code, expected_code);
-                        assert_eq!(reason.matched_policy_ids, vec![expected_id.to_string()]);
-                        assert_eq!(reason.annotations, expected_annotations);
-                        assert_eq!(reason.explanation_texts(), {
-                            let mut texts = Vec::new();
-                            for annotation in &expected_annotations {
-                                for text in annotation.texts() {
-                                    if !texts.contains(&text) {
-                                        texts.push(text);
-                                    }
-                                }
-                            }
-                            texts
-                        });
-                        assert_eq!(command.violation.as_ref().unwrap().rule, "cedar_deny");
-                    } else {
-                        assert!(command.reasons.is_empty());
-                    }
-                }
+                assert_eq!(evaluation.commands.len(), 1, "{script:?}");
+                let command = &evaluation.commands[0];
                 assert_eq!(
-                    evaluation.allowed,
-                    expectations.iter().all(|(_, denied)| !*denied),
-                    "overall SSH policy decision mismatch for {script:?}"
+                    command.allowed, !expected_denied,
+                    "SSH policy mismatch for script {script:?} ({expected_id})"
                 );
+                assert_eq!(
+                    evaluation.allowed, !expected_denied,
+                    "overall SSH policy mismatch for script {script:?} ({expected_id})"
+                );
+                if expected_denied {
+                    let reason = &command.reasons[0];
+                    assert_eq!(reason.code, ReasonCode::ExecuteForbid);
+                    assert_eq!(reason.matched_policy_ids, vec![expected_id.to_string()]);
+                    assert_eq!(reason.annotations, expected_annotations);
+                    let mut expected_texts = Vec::new();
+                    for annotation in &expected_annotations {
+                        for text in annotation.texts() {
+                            if !expected_texts.contains(&text) {
+                                expected_texts.push(text);
+                            }
+                        }
+                    }
+                    assert_eq!(reason.explanation_texts(), expected_texts);
+                    assert_eq!(command.violation.as_ref().unwrap().rule, "cedar_deny");
+                    assert_eq!(spec.max_risk_score, None);
+                } else {
+                    assert!(command.reasons.is_empty());
+                    assert!(command.violation.is_none());
+                }
             }
 
             // The domain policy must not treat a domain observed inside a remote
@@ -2945,6 +3340,45 @@ fn property_ssh_remote_command_policy_matches_confirmed_facts() {
             );
         },
     );
+
+    // Nested SSH commands: eight levels are analyzed; nine hit the documented
+    // nesting limit and fail closed through Unknown.
+    for levels in 1..=10 {
+        let script = nested_ssh(levels);
+        let syntax = parse_script(&script, ShellDialect::Bash).expect("nested SSH parses");
+        let program =
+            lower_to_intent_with_hints(&syntax, ShellDialect::Bash, IntentHints::default());
+        assert_eq!(program.intents.len(), 1, "levels={levels}: {script:?}");
+        let intent = &program.intents[0];
+        let expected_unknown = levels > 8;
+        assert_eq!(intent.has_unknown(), expected_unknown, "levels={levels}");
+        if !expected_unknown {
+            assert!(
+                intent.affected_paths().contains(&"/etc/passwd".to_string()),
+                "levels={levels}: {:?}",
+                intent.affected_paths()
+            );
+            assert!(
+                unknown_engine
+                    .check(&script, ShellDialect::Bash)
+                    .unwrap()
+                    .allowed
+            );
+        } else {
+            assert!(
+                !unknown_engine
+                    .check(&script, ShellDialect::Bash)
+                    .unwrap()
+                    .allowed
+            );
+        }
+        assert!(
+            host_engine
+                .check(&script, ShellDialect::Bash)
+                .unwrap()
+                .allowed
+        );
+    }
 }
 
 #[test]
@@ -3165,8 +3599,9 @@ fn property_multiple_rules_and_annotations_are_deterministic() {
 
 #[test]
 fn property_schema_and_entity_builder_surfaces_stay_cedar_spec_errors_or_decisions() {
-    let policy = "permit(principal, action == Abalone::Action::\"execute\", resource);\n";
-    let schema = r#"
+    let policy = r#"permit(principal, action == Abalone::Action::"execute", resource);
+"#;
+    let empty_context_schema = r#"
 namespace Abalone {
   entity Principal;
   entity Command;
@@ -3183,29 +3618,257 @@ namespace Abalone {
   };
 }
 "#;
-    let spec = ValidationSpec::from_policy(policy)
-        .with_schema(schema)
+    let mismatch_spec = ValidationSpec::from_policy(policy)
+        .with_schema(empty_context_schema)
         .with_entities_json("[]")
         .with_principal(r#"Abalone::Principal::"harness""#);
-    match Abalone::new(spec) {
-        Ok(engine) => {
-            let check = engine.check("ls -la", ShellDialect::Bash);
-            let evaluate = engine.evaluate("ls -la", ShellDialect::Bash);
-            match (check, evaluate) {
-                (Ok(c), Ok(e)) => {
-                    assert_eq!(c.allowed, e.allowed);
-                    assert_eq!(c.reasons, e.reasons);
-                    assert_eq!(c.allowed, c.reasons.is_empty());
-                }
-                (Err(AbaloneError::CedarSpec(_)), Err(AbaloneError::CedarSpec(_))) => {}
-                other => panic!("schema/entity check mismatch: {other:?}"),
-            }
+    let mismatch_engine =
+        Abalone::new(mismatch_spec).expect("empty-context schema itself should parse and load");
+    let check_error = mismatch_engine
+        .check("ls -la", ShellDialect::Bash)
+        .expect_err("empty schema context must reject the supplied syntax context");
+    let evaluate_error = mismatch_engine
+        .evaluate("ls -la", ShellDialect::Bash)
+        .expect_err("empty schema context must reject the supplied syntax context");
+    match &check_error {
+        AbaloneError::CedarSpec(message) => {
+            assert!(message.contains("cedar_syntax_request"), "{message}");
+            assert!(message.contains("not valid for"), "{message}");
         }
-        Err(AbaloneError::CedarSpec(_)) => {}
-        Err(other) => panic!("unexpected non-CedarSpec error: {other:?}"),
+        other => panic!("expected CedarSpec request error, got {other:?}"),
     }
+    assert_eq!(check_error, evaluate_error);
+
+    // A matching schema must validate the complete execute and syntax context
+    // and allow the command under the permit-all policy.
+    let matching_schema = r#"
+namespace Abalone {
+  entity Principal;
+  entity Command;
+  entity Shell;
+  action "execute" appliesTo {
+    principal: [Principal],
+    resource: [Command],
+    context: {
+      dialect: String,
+      program: String,
+      effective_program: String,
+      delegated_program: String,
+      remote_hosts: Set<String>,
+      intent: String,
+      intents: Set<String>,
+      tags: Set<String>,
+      verbs: Set<String>,
+      family: String,
+      flavor: String,
+      environment_flavor: String,
+      effects: Set<String>,
+      affected_paths: Set<String>,
+      affected_ports: Set<Long>,
+      network_targets: Set<String>,
+      network_operations: Set<String>,
+      domains: Set<String>,
+      ip_addresses: Set<String>,
+      network_raw_operands: Set<String>,
+      has_network: Bool,
+      has_dns: Bool,
+      has_network_send: Bool,
+      has_network_receive: Bool,
+      has_network_listen: Bool,
+      has_port_bind: Bool,
+      has_file_write: Bool,
+      has_file_delete: Bool,
+      has_unknown: Bool,
+      flags: Set<String>,
+      args: Set<String>,
+      arg_count: Long,
+      variables: Set<String>,
+      env_keys: Set<String>,
+      redirect_targets: Set<String>,
+      has_pipe: Bool,
+      has_conditional: Bool,
+      has_redirect: Bool,
+      has_write_redirect: Bool,
+      has_variable: Bool,
+      has_command_sub: Bool,
+      in_subshell: Bool,
+      in_background: Bool,
+      risk_score: Long
+    }
+  };
+  action "syntax" appliesTo {
+    principal: [Principal],
+    resource: [Shell],
+    context: {
+      dialect: String,
+      statement_count: Long,
+      has_pipe: Bool,
+      has_and_or: Bool,
+      has_if: Bool,
+      has_loop: Bool,
+      has_case: Bool,
+      has_function: Bool,
+      has_arithmetic: Bool,
+      has_extended_test: Bool,
+      has_process_sub: Bool,
+      has_heredoc: Bool,
+      has_subshell: Bool,
+      has_brace_group: Bool,
+      has_background: Bool,
+      has_negation: Bool,
+      has_variable: Bool,
+      has_command_sub: Bool,
+      has_redirect: Bool
+    }
+  };
+}
+"#;
+    let matching_spec = ValidationSpec::from_policy(policy)
+        .with_schema(matching_schema)
+        .with_entities_json("[]")
+        .with_principal(r#"Abalone::Principal::"harness""#);
+    let matching_engine =
+        Abalone::new(matching_spec.clone()).expect("matching schema should parse and load");
+    let checked = matching_engine
+        .check("ls -la", ShellDialect::Bash)
+        .expect("matching schema request should validate");
+    let evaluated = matching_engine
+        .evaluate("ls -la", ShellDialect::Bash)
+        .expect("matching schema request should validate");
+    assert!(checked.allowed);
+    assert!(checked.violations.is_empty());
+    assert!(checked.reasons.is_empty());
+    assert_eq!(checked.allowed, evaluated.allowed);
+    assert_eq!(checked.reasons, evaluated.reasons);
+    assert_decision_invariants(
+        &matching_spec,
+        "ls -la",
+        ShellDialect::Bash,
+        IntentHints::default(),
+    );
 
     let no_entities = ValidationSpec::from_policy(policy).with_entities_json("[]");
     let engine = Abalone::new(no_entities).expect("empty entity list should compile");
     assert!(engine.check("ls -la", ShellDialect::Bash).unwrap().allowed);
+}
+
+#[test]
+fn property_dns_target_facts_preserve_dns_specific_classification() {
+    let queries = [
+        ("_dmarc.example.org", true),
+        ("_sip._tcp.example.org", true),
+        ("_domainkey.example.org", true),
+        ("example.com", true),
+        ("192.0.2.53", false),
+        ("2001:db8::53", false),
+    ];
+    let policy = format!(
+        "{}{}",
+        annotated_rule(
+            "permit",
+            "execute",
+            Some("allow-all"),
+            None,
+            None,
+            None,
+            None
+        ),
+        annotated_rule(
+            "forbid",
+            "execute",
+            Some("deny-dig"),
+            Some("DNS resolution is blocked"),
+            None,
+            None,
+            Some("context.program == \"dig\"")
+        )
+    );
+    let spec = ValidationSpec::from_policy(policy);
+    let engine = spec_engine(&spec);
+    run_property(
+        "property_dns_target_facts_preserve_dns_specific_classification",
+        0xab_a1_0e_0b,
+        90,
+        |rng| {
+            let (query, underscore_domain) = *rng.pick(&queries);
+            let style = rng.below(3);
+            let script = match style {
+                0 => format!("dig {query} TXT"),
+                1 => format!("dig -q {query}"),
+                _ => format!("dig --query={query}"),
+            };
+            (script, query, underscore_domain)
+        },
+        |(script, query, domain_expected)| {
+            let syntax = parse_script(script, ShellDialect::Bash).expect("dig script should parse");
+            let program =
+                lower_to_intent_with_hints(&syntax, ShellDialect::Bash, IntentHints::default());
+            assert_eq!(program.intents.len(), 1, "{script:?}");
+            let intent = &program.intents[0];
+            let mut dns_domains = Vec::new();
+            let mut dns_ips = Vec::new();
+            for kind in &intent.intents {
+                if let IntentKind::DnsResolve {
+                    domains,
+                    ip_addresses,
+                    ..
+                } = kind
+                {
+                    dns_domains.extend(domains.iter().cloned());
+                    dns_ips.extend(ip_addresses.iter().cloned());
+                }
+            }
+            if *domain_expected {
+                assert!(
+                    dns_domains.contains(&query.to_string()),
+                    "{script:?}: DnsResolve domains {dns_domains:?}"
+                );
+                assert!(!dns_ips.contains(&query.to_string()));
+            } else {
+                assert!(
+                    dns_ips.contains(&query.to_string()),
+                    "{script:?}: DnsResolve ips {dns_ips:?}"
+                );
+            }
+            let evaluation = engine
+                .evaluate(script, ShellDialect::Bash)
+                .expect("dig script should evaluate");
+            assert!(!evaluation.allowed);
+            let command = &evaluation.commands[0];
+            let reason = &command.reasons[0];
+            assert_eq!(reason.code, ReasonCode::ExecuteForbid);
+            assert_eq!(reason.matched_policy_ids, vec!["deny-dig".to_string()]);
+            assert_eq!(reason.facts.targets.len(), intent.network_targets().len());
+            for target in &reason.facts.targets {
+                if dns_ips.contains(&target.value) {
+                    assert_eq!(
+                        target.kind,
+                        NetworkTargetKind::IpAddress,
+                        "DNS IP target misclassified: {target:?}"
+                    );
+                } else if dns_domains.contains(&target.value) {
+                    assert_eq!(
+                        target.kind,
+                        NetworkTargetKind::Domain,
+                        "DNS domain target misclassified: {target:?}"
+                    );
+                }
+            }
+            let expected_kind = if *domain_expected {
+                NetworkTargetKind::Domain
+            } else {
+                NetworkTargetKind::IpAddress
+            };
+            assert!(
+                reason
+                    .facts
+                    .targets
+                    .iter()
+                    .any(|target| { target.kind == expected_kind && target.value == *query }),
+                "{script:?}: expected {expected_kind:?} target for {query}, got {:?}",
+                reason.facts.targets
+            );
+            assert_decision_invariants(&spec, script, ShellDialect::Bash, IntentHints::default());
+        },
+    );
 }

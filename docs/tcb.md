@@ -53,9 +53,13 @@ about how a command behaves after an `allowed` decision.
 
 ### Validation scope details
 
-- Every lowered `CommandIntent` is validated by Cedar, including nested command
-  substitutions lowered from command words, environment assignments, and
-  arguments.
+- Every lowered `CommandIntent` in the final `IntentProgram` is validated by
+  Cedar, including nested command substitutions lowered from command words,
+  environment assignments, and arguments. SSH inline remote commands are a
+  deliberate exception to separate per-program intents: their intents/effects
+  are merged into the outer SSH transport `CommandIntent`, so remote programs
+  are not independently submitted to Cedar `Action::"execute"` (policies see the
+  transport command's merged context, `remote_hosts`, and `has_unknown`).
 - Assignment, compound, and trap redirects are represented explicitly.
   Effect-free compound redirects are skipped; redirect-only commands emit
   bounded synthetic `:redirect` intents; effectful container redirects preserve

@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::hash::Hash;
 
 use abalone_intent::intent::{CommandIntent, Effect, IntentKind};
 use abalone_intent::{
@@ -273,12 +274,40 @@ impl DecisionFacts {
             .map(str::to_string)
             .collect();
         let affected_paths = intent.affected_paths();
+        // Preserve DNS-specific classification from `DnsResolve` intents.
+        // Owner names such as `_dmarc.example.org` are valid DNS query
+        // domains, but the generic raw-target classifier treats them as host
+        // aliases.  Lookup the explicit DNS domains/IPs first, then fall back
+        // to generic classification for other raw network targets.
+        let mut dns_domains: HashSet<&str> = HashSet::new();
+        let mut dns_ips: HashSet<&str> = HashSet::new();
+        for kind in &intent.intents {
+            if let IntentKind::DnsResolve {
+                domains,
+                ip_addresses,
+                ..
+            } = kind
+            {
+                for domain in domains {
+                    dns_domains.insert(domain.as_str());
+                }
+                for ip in ip_addresses {
+                    dns_ips.insert(ip.as_str());
+                }
+            }
+        }
         let targets = intent
             .network_targets()
             .into_iter()
-            .map(|value| NetworkTarget {
-                kind: classify_network_target(&value),
-                value,
+            .map(|value| {
+                let kind = if dns_ips.contains(value.as_str()) {
+                    NetworkTargetKind::IpAddress
+                } else if dns_domains.contains(value.as_str()) {
+                    NetworkTargetKind::Domain
+                } else {
+                    classify_network_target(&value)
+                };
+                NetworkTarget { kind, value }
             })
             .collect();
         let affected_ports = intent.affected_ports();
@@ -462,10 +491,11 @@ pub fn normalize_reasons(mut reasons: Vec<DecisionReason>) -> Vec<DecisionReason
     normalized
 }
 
-fn dedup_preserving_order<T: PartialEq>(values: Vec<T>) -> Vec<T> {
+fn dedup_preserving_order<T: Clone + Eq + Hash>(values: Vec<T>) -> Vec<T> {
+    let mut seen = HashSet::with_capacity(values.len());
     let mut deduped = Vec::with_capacity(values.len());
     for value in values {
-        if !deduped.contains(&value) {
+        if seen.insert(value.clone()) {
             deduped.push(value);
         }
     }

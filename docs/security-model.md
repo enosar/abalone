@@ -247,7 +247,11 @@ rationale.
 
 Intent lowering does not emit a separate execute intent for every shell
 construct (for example, static standalone arithmetic, dynamic command names, and
-some nested redirect contexts).
+some nested redirect contexts). SSH inline remote commands are parsed and
+merged into the outer SSH transport `CommandIntent`; their remote programs are
+not separately submitted to Cedar `Action::"execute"`. Policies see the merged
+transport context (`effective_program`, `intents`, `tags`, `effects`,
+`affected_paths`, `domains`, `remote_hosts`, and `has_unknown`) instead.
 
 Compound statement redirections, trap redirects, and assignment redirects are
 represented explicitly:
