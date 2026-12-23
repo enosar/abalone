@@ -320,6 +320,9 @@ top explaining the use case and why the change is proposed, along with tests
 and the checks you ran. AI-assisted contributions are accepted under the same
 expectations; see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
+For vulnerability reporting and the project's security posture, see
+[`SECURITY.md`](SECURITY.md).
+
 ## License
 
 Apache License 2.0 (`Apache-2.0`). See [`LICENSE`](LICENSE).
