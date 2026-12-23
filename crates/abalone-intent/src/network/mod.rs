@@ -1200,7 +1200,7 @@ pub(crate) fn analyze_network(
     let mut bind_ports_seen: HashSet<u16> = HashSet::new();
     let mut ssh_hosts = Vec::new();
     let mut ssh_config_hosts = Vec::new();
-    let mut ssh_jumps = Vec::new();
+    let ssh_jumps = jump_destinations_for(name, effective_raw_args);
     let mut ssh_port_unresolved = false;
     let mut ssh_forward_unresolved = false;
     let transfer_tool = matches!(name, "scp" | "sftp" | "rsync");
@@ -1236,7 +1236,6 @@ pub(crate) fn analyze_network(
             SshTransportPortState::Unresolved => ssh_port_unresolved = true,
         }
         ssh_config_hosts = ssh_config_hostnames(effective_raw_args);
-        ssh_jumps = ssh_jump_destinations(effective_raw_args);
     } else if name == "docker" {
         if let Some(publication) = docker_publication {
             bind_ports = publication.bind;

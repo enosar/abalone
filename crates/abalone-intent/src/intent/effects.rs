@@ -411,6 +411,13 @@ fn next_byte_position(bytes: &[u8], needle: u8) -> Vec<usize> {
     next
 }
 
+fn is_shell_special_parameter(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'*' | b'@' | b'?' | b'!' | b'#' | b'$' | b'-' | b'_' | b'0'..=b'9'
+    )
+}
+
 /// Precomputed token boundaries for dynamic shell fragments scanned by
 /// [`embedded_url_start`]. Building these arrays once keeps repeated boundary
 /// probes with unmatched `$(`, `${`, or backtick fragments linear in input
@@ -492,9 +499,9 @@ impl DynamicTokenTable {
         }
     }
 
-    /// Consume a shell variable token (`$NAME`, `${...}`, `$(...)`, `$1`)
-    /// used as part of a dynamic URL scheme prefix, returning the byte after
-    /// the token.
+    /// Consume a shell variable token (`$NAME`, `${...}`, `$(...)`, `$1`,
+    /// or a special parameter such as `$*`, `$@`, `$?`, `$$`) used as part of
+    /// a dynamic URL scheme prefix, returning the byte after the token.
     fn shell_variable_end(&self, raw: &str, start: usize) -> Option<usize> {
         let bytes = raw.as_bytes();
         let after = start + 1;
@@ -504,6 +511,11 @@ impl DynamicTokenTable {
                 let interior = after + 1;
                 if interior >= bytes.len() || bytes[interior] == b'}' {
                     return None;
+                }
+                if is_shell_special_parameter(bytes[interior])
+                    && bytes.get(interior + 1) == Some(&b'}')
+                {
+                    return Some(interior + 2);
                 }
                 let close = *self.brace_close.get(interior)?;
                 if close == usize::MAX || self.brace_barriers[close] > self.brace_barriers[interior]
@@ -519,6 +531,7 @@ impl DynamicTokenTable {
                 }
                 Some(close + 1)
             }
+            b'*' | b'@' | b'?' | b'!' | b'#' | b'$' | b'-' => Some(after + 1),
             byte if byte.is_ascii_alphabetic() || byte == b'_' => {
                 let mut index = after + 1;
                 while index < bytes.len()

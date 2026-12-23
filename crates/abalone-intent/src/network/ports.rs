@@ -1157,11 +1157,13 @@ fn push_ssh_jump_spec(jumps: &mut Vec<String>, jumps_seen: &mut HashSet<String>,
     }
 }
 
-pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
-    let raw_args = ssh_pre_command_args(raw_args);
-    let value_flags = value_flags_for("ssh");
-    let mut jumps = Vec::new();
-    let mut jumps_seen = HashSet::new();
+fn collect_ssh_jump_destinations(
+    tool: &str,
+    raw_args: &[String],
+    jumps: &mut Vec<String>,
+    jumps_seen: &mut HashSet<String>,
+) {
+    let value_flags = value_flags_for(tool);
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -1181,7 +1183,7 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'J' {
                     if let Some(spec) = raw_args.get(i + 1) {
-                        push_ssh_jump_spec(&mut jumps, &mut jumps_seen, spec);
+                        push_ssh_jump_spec(jumps, jumps_seen, spec);
                     }
                     i += 2;
                     continue;
@@ -1189,13 +1191,13 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                 if ch == 'o' {
                     if let Some(spec) = raw_args.get(i + 1) {
                         if let Some(value) = ssh_option_value(spec, "proxyjump") {
-                            push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &value);
+                            push_ssh_jump_spec(jumps, jumps_seen, &value);
                         }
                     }
                     i += 2;
                     continue;
                 }
-                i += if short_option_takes_arg("ssh", ch) {
+                i += if short_option_takes_arg(tool, ch) {
                     2
                 } else {
                     1
@@ -1210,10 +1212,10 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                     if rest.is_empty() {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
-                            push_ssh_jump_spec(&mut jumps, &mut jumps_seen, spec);
+                            push_ssh_jump_spec(jumps, jumps_seen, spec);
                         }
                     } else {
-                        push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &rest);
+                        push_ssh_jump_spec(jumps, jumps_seen, &rest);
                     }
                     break;
                 }
@@ -1223,15 +1225,107 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                         consumes_next = true;
                         if let Some(spec) = raw_args.get(i + 1) {
                             if let Some(value) = ssh_option_value(spec, "proxyjump") {
-                                push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &value);
+                                push_ssh_jump_spec(jumps, jumps_seen, &value);
                             }
                         }
                     } else if let Some(value) = ssh_option_value(&rest, "proxyjump") {
-                        push_ssh_jump_spec(&mut jumps, &mut jumps_seen, &value);
+                        push_ssh_jump_spec(jumps, jumps_seen, &value);
                     }
                     break;
                 }
-                if short_option_takes_arg("ssh", ch) {
+                if short_option_takes_arg(tool, ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+}
+
+pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
+    let raw_args = ssh_pre_command_args(raw_args);
+    let mut jumps = Vec::new();
+    let mut jumps_seen = HashSet::new();
+    collect_ssh_jump_destinations("ssh", raw_args, &mut jumps, &mut jumps_seen);
+    jumps
+}
+
+fn push_rsync_rsh_jumps(rsh: &str, jumps: &mut Vec<String>, jumps_seen: &mut HashSet<String>) {
+    let tokens = tokenize_ssh_config_value(rsh);
+    if !tokens.is_empty() {
+        collect_ssh_jump_destinations("ssh", &tokens, jumps, jumps_seen);
+    }
+}
+
+/// `rsync` has no `-J`/`ProxyJump` option of its own; jump hops only apply
+/// when carried by the remote shell given to `-e` or `--rsh`.
+fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
+    let value_flags = value_flags_for("rsync");
+    let mut jumps = Vec::new();
+    let mut jumps_seen = HashSet::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(value) = arg.strip_prefix("--rsh=") {
+            push_rsync_rsh_jumps(value, &mut jumps, &mut jumps_seen);
+            i += 1;
+            continue;
+        }
+        if arg == "--rsh" {
+            if let Some(value) = raw_args.get(i + 1) {
+                push_rsync_rsh_jumps(value, &mut jumps, &mut jumps_seen);
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg.len() == 2 {
+                let ch = arg[1..].chars().next().unwrap();
+                if ch == 'e' {
+                    if let Some(value) = raw_args.get(i + 1) {
+                        push_rsync_rsh_jumps(value, &mut jumps, &mut jumps_seen);
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += if short_option_takes_arg("rsync", ch) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == 'e' {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        consumes_next = true;
+                        if let Some(value) = raw_args.get(i + 1) {
+                            push_rsync_rsh_jumps(value, &mut jumps, &mut jumps_seen);
+                        }
+                    } else {
+                        push_rsync_rsh_jumps(&rest, &mut jumps, &mut jumps_seen);
+                    }
+                    break;
+                }
+                if short_option_takes_arg("rsync", ch) {
                     let rest: String = chars.collect();
                     consumes_next = rest.is_empty();
                     break;
@@ -1243,6 +1337,24 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
         i += 1;
     }
     jumps
+}
+
+/// Retain jump destinations for clients that consume OpenSSH jump options:
+/// `ssh`, `scp`, and `sftp` accept `-J`/`-o ProxyJump`; `rsync` only through
+/// its `-e`/`--rsh` command. `scp`/`sftp` have no remote-command boundary, so
+/// their own option arity is scanned across the full command line.
+pub(super) fn jump_destinations_for(name: &str, raw_args: &[String]) -> Vec<String> {
+    match name {
+        "ssh" => ssh_jump_destinations(raw_args),
+        "scp" | "sftp" => {
+            let mut jumps = Vec::new();
+            let mut jumps_seen = HashSet::new();
+            collect_ssh_jump_destinations(name, raw_args, &mut jumps, &mut jumps_seen);
+            jumps
+        }
+        "rsync" => rsync_ssh_jump_destinations(raw_args),
+        _ => Vec::new(),
+    }
 }
 
 pub(super) fn socat_listen_ports(positional: &[String]) -> Vec<u16> {

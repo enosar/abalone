@@ -75,7 +75,121 @@ fn git_archive_long_option_takes_value(flag: &str) -> bool {
     )
 }
 
+struct GitArchiveScan<'a> {
+    outputs: Vec<&'a str>,
+    remotes: Vec<&'a str>,
+    local_targets: Vec<&'a str>,
+    skipped_ranges: Vec<(usize, usize)>,
+}
+
+fn scan_git_archive_args(args: &[String]) -> GitArchiveScan<'_> {
+    let mut scan = GitArchiveScan {
+        outputs: Vec::new(),
+        remotes: Vec::new(),
+        local_targets: Vec::new(),
+        skipped_ranges: Vec::new(),
+    };
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            for value in &args[index + 1..] {
+                scan.local_targets.push(value.as_str());
+            }
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            if let Some(value) = long.strip_prefix("output=") {
+                scan.outputs.push(value);
+                index += 1;
+                continue;
+            }
+            if long == "output" {
+                if let Some(value) = args.get(index + 1) {
+                    scan.outputs.push(value.as_str());
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+                continue;
+            }
+            if let Some(value) = long.strip_prefix("remote=") {
+                scan.remotes.push(value);
+                scan.skipped_ranges.push((index, index + 1));
+                index += 1;
+                continue;
+            }
+            if long == "remote" {
+                if let Some(value) = args.get(index + 1) {
+                    scan.remotes.push(value.as_str());
+                    scan.skipped_ranges.push((index, index + 2));
+                    index += 2;
+                } else {
+                    scan.remotes.push("");
+                    scan.skipped_ranges.push((index, index + 1));
+                    index += 1;
+                }
+                continue;
+            }
+            if long.starts_with("exec=") {
+                scan.skipped_ranges.push((index, index + 1));
+                index += 1;
+                continue;
+            }
+            if long == "exec" {
+                if index + 1 < args.len() {
+                    scan.skipped_ranges.push((index, index + 2));
+                    index += 2;
+                } else {
+                    scan.skipped_ranges.push((index, index + 1));
+                    index += 1;
+                }
+                continue;
+            }
+            let flag = long.split_once('=').map_or(long, |(flag, _)| flag);
+            if !long.contains('=') && git_archive_long_option_takes_value(flag) {
+                index += if index + 1 < args.len() { 2 } else { 1 };
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if arg == "-o" {
+            if let Some(value) = args.get(index + 1) {
+                scan.outputs.push(value.as_str());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("-o").filter(|value| !value.is_empty()) {
+            scan.outputs.push(value);
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        if !looks_remote_target(arg) {
+            scan.local_targets.push(arg.as_str());
+        }
+        index += 1;
+    }
+    scan
+}
+
 pub(super) fn git_output_targets(subcommand: &str, args: &[String]) -> Vec<String> {
+    if subcommand == "archive" {
+        let scan = scan_git_archive_args(args);
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for value in scan.outputs {
+            push_unique_string(&mut targets, &mut seen, value);
+        }
+        return targets;
+    }
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     let short_output = git_short_output_subcommand(subcommand);
@@ -134,59 +248,36 @@ pub(super) fn git_output_targets(subcommand: &str, args: &[String]) -> Vec<Strin
 }
 
 pub(super) fn git_archive_remotes(args: &[String]) -> Vec<String> {
-    let mut remotes = Vec::new();
-    let mut i = 0;
-    let mut end_options = false;
-    while i < args.len() {
-        let arg = &args[i];
-        if end_options {
-            i += 1;
-            continue;
-        }
-        if arg == "--" {
-            end_options = true;
-            i += 1;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--remote=") {
-            remotes.push(value.to_string());
-            i += 1;
-            continue;
-        }
-        if arg == "--remote" {
-            if let Some(value) = args.get(i + 1) {
-                remotes.push(value.clone());
-                i += 2;
-            } else {
-                remotes.push(String::new());
-                i += 1;
-            }
-            continue;
-        }
-        if arg == "--exec" {
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    remotes
+    scan_git_archive_args(args)
+        .remotes
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 pub(super) fn git_archive_network_args(raw_args: &[String], remotes: &[String]) -> Vec<String> {
     let mut args = Vec::with_capacity(raw_args.len() + remotes.len() + 1);
-    let mut i = 0;
-    while i < raw_args.len() {
-        let arg = &raw_args[i];
-        if arg == "--remote" || arg == "--exec" {
-            i += 2;
-            continue;
+    let stripped = strip_git_global_options(raw_args);
+    let offset = raw_args.len().saturating_sub(stripped.len());
+    if offset < raw_args.len() {
+        args.extend(raw_args[..=offset].iter().cloned());
+        let sub_args = &raw_args[offset + 1..];
+        let scan = scan_git_archive_args(sub_args);
+        let mut skipped = scan.skipped_ranges.iter().copied().peekable();
+        for (index, arg) in sub_args.iter().enumerate() {
+            while skipped.peek().is_some_and(|(_, end)| *end <= index) {
+                skipped.next();
+            }
+            if skipped
+                .peek()
+                .is_some_and(|(start, end)| *start <= index && index < *end)
+            {
+                continue;
+            }
+            args.push(arg.clone());
         }
-        if arg.starts_with("--remote=") || arg.starts_with("--exec=") {
-            i += 1;
-            continue;
-        }
-        args.push(arg.clone());
-        i += 1;
+    } else {
+        args.extend(raw_args.iter().cloned());
     }
     args.push("--".to_string());
     args.extend(remotes.iter().cloned());
@@ -194,6 +285,15 @@ pub(super) fn git_archive_network_args(raw_args: &[String], remotes: &[String]) 
 }
 
 pub(super) fn git_local_targets(subcommand: &str, args: &[String], _clone: bool) -> Vec<String> {
+    if subcommand == "archive" {
+        let scan = scan_git_archive_args(args);
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for value in scan.local_targets {
+            push_unique_string(&mut targets, &mut seen, value);
+        }
+        return targets;
+    }
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     let short_output = git_short_output_subcommand(subcommand);
@@ -218,15 +318,6 @@ pub(super) fn git_local_targets(subcommand: &str, args: &[String], _clone: bool)
         if subcommand == "format-patch" && arg == "--output-directory" {
             i += 2;
             continue;
-        }
-        if subcommand == "archive" {
-            if let Some(long) = arg.strip_prefix("--") {
-                let flag = long.split_once('=').map_or(long, |(flag, _)| flag);
-                if git_archive_long_option_takes_value(flag) && !long.contains('=') {
-                    i += 2;
-                    continue;
-                }
-            }
         }
         if arg.starts_with('-') {
             i += 1;

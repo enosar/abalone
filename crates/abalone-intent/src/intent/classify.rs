@@ -550,8 +550,10 @@ pub(super) fn classify_intents(
         register_openssl_s_client_endpoints(&mut analysis, endpoints);
     }
     if matches!(name, "pip" | "pip3" | "pipx") {
+        let mut targets_seen: HashSet<String> = analysis.targets.iter().cloned().collect();
         for value in pip_index_values(raw_args) {
-            if is_dynamic_value(&value) && !analysis.targets.iter().any(|target| target == &value) {
+            let value = pip_sanitized_url(&value);
+            if is_dynamic_value(&value) && targets_seen.insert(value.clone()) {
                 analysis.targets.push(value);
             }
         }
@@ -1450,17 +1452,18 @@ fn git_remote_add_long_option(flag: &str) -> Option<&'static str> {
 
 fn register_git_archive_remote_evidence(analysis: &mut NetworkAnalysis, remotes: &[String]) {
     const UNRESOLVED_ARCHIVE_REMOTE: &str = "unknown.invalid/unresolved";
-    fn push_unique(values: &mut Vec<String>, value: String) {
-        if !value.is_empty() && !values.contains(&value) {
-            values.push(value);
+    let mut targets_seen: HashSet<String> = analysis.targets.iter().cloned().collect();
+    let mut domains_seen: HashSet<String> = analysis.domains.iter().cloned().collect();
+    let mut ip_addresses_seen: HashSet<String> = analysis.ip_addresses.iter().cloned().collect();
+    let mut ports_seen: HashSet<u16> = analysis.ports.iter().copied().collect();
+    let push_unresolved = |analysis: &mut NetworkAnalysis, targets_seen: &mut HashSet<String>| {
+        if targets_seen.insert(UNRESOLVED_ARCHIVE_REMOTE.to_string()) {
+            analysis.targets.push(UNRESOLVED_ARCHIVE_REMOTE.to_string());
         }
-    }
-    fn push_unresolved(analysis: &mut NetworkAnalysis) {
-        push_unique(&mut analysis.targets, UNRESOLVED_ARCHIVE_REMOTE.to_string());
-    }
+    };
     for remote in remotes {
         if remote.is_empty() {
-            push_unresolved(analysis);
+            push_unresolved(analysis, &mut targets_seen);
             continue;
         }
         let has_scheme = crate::network::has_url_scheme(remote);
@@ -1470,28 +1473,38 @@ fn register_git_archive_remote_evidence(analysis: &mut NetworkAnalysis, remotes:
             crate::network::split_scp_remote(remote).map(|(host, _)| host)
         };
         if has_scheme {
-            if !analysis.targets.iter().any(|target| target == remote) {
-                push_unique(&mut analysis.targets, remote.clone());
-                push_unresolved(analysis);
+            if targets_seen.insert(remote.clone()) {
+                analysis.targets.push(remote.clone());
+                push_unresolved(analysis, &mut targets_seen);
             }
             continue;
         }
         if let Some(host) = scp_host {
-            push_unique(&mut analysis.targets, remote.clone());
+            if targets_seen.insert(remote.clone()) {
+                analysis.targets.push(remote.clone());
+            }
             let clean = host.trim_matches(['[', ']']).trim_end_matches('.');
             if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
-                push_unique(&mut analysis.ip_addresses, ip.to_string());
+                let ip = ip.to_string();
+                if ip_addresses_seen.insert(ip.clone()) {
+                    analysis.ip_addresses.push(ip);
+                }
             } else if !clean.is_empty() {
-                push_unique(&mut analysis.domains, clean.to_ascii_lowercase());
+                let domain = clean.to_ascii_lowercase();
+                if domains_seen.insert(domain.clone()) {
+                    analysis.domains.push(domain);
+                }
             }
-            if !analysis.ports.contains(&22) {
+            if ports_seen.insert(22) {
                 analysis.ports.push(22);
             }
             continue;
         }
-        push_unique(&mut analysis.targets, remote.clone());
+        if targets_seen.insert(remote.clone()) {
+            analysis.targets.push(remote.clone());
+        }
         if !is_dynamic_value(remote) {
-            push_unresolved(analysis);
+            push_unresolved(analysis, &mut targets_seen);
         }
     }
 }
@@ -2488,8 +2501,8 @@ fn cargo_subcommand_index(raw_args: &[String]) -> Option<(usize, &str)> {
     None
 }
 
-fn cargo_config_key_is_sensitive(key: &str) -> bool {
-    let leaf = key.rsplit('.').next().unwrap_or(key).trim();
+fn cargo_config_decoded_key_is_sensitive(decoded: &str) -> bool {
+    let leaf = decoded.rsplit('.').next().unwrap_or(decoded).trim();
     let leaf = leaf.trim_matches(|ch| matches!(ch, '"' | '\'' | '[' | ']'));
     let lower = leaf.to_ascii_lowercase();
     lower.contains("token")
@@ -2500,6 +2513,13 @@ fn cargo_config_key_is_sensitive(key: &str) -> bool {
         || lower == "auth"
         || lower.ends_with("_auth")
         || lower.ends_with("-auth")
+}
+
+fn cargo_config_key_is_sensitive(key: &str) -> bool {
+    let Some(decoded) = cargo_toml_key_decode(key) else {
+        return true;
+    };
+    cargo_config_decoded_key_is_sensitive(&decoded)
 }
 
 fn cargo_toml_escape(value: &str, start: usize) -> Option<(char, usize)> {
@@ -2622,11 +2642,130 @@ fn cargo_toml_decode(value: &str) -> Option<String> {
     Some(decoded)
 }
 
-fn cargo_config_value_has_credentials(value: &str) -> bool {
-    let Some(decoded) = cargo_toml_decode(value) else {
-        return true;
-    };
-    if url_value_has_userinfo(&decoded) {
+fn cargo_toml_key_decode(key: &str) -> Option<String> {
+    let bytes = key.as_bytes();
+    let mut decoded = String::with_capacity(key.len());
+    let mut position = 0usize;
+    let mut first = true;
+    loop {
+        while position < bytes.len() && bytes[position].is_ascii_whitespace() {
+            position += 1;
+        }
+        if position >= bytes.len() {
+            return Some(decoded);
+        }
+        if !first {
+            if bytes[position] != b'.' {
+                return None;
+            }
+            position += 1;
+            while position < bytes.len() && bytes[position].is_ascii_whitespace() {
+                position += 1;
+            }
+            if position >= bytes.len() {
+                return None;
+            }
+            decoded.push('.');
+        }
+        match bytes[position] {
+            b'"' => {
+                position += 1;
+                let mut closed = false;
+                while position < bytes.len() {
+                    let ch = key[position..].chars().next()?;
+                    if ch == '"' {
+                        position += 1;
+                        closed = true;
+                        break;
+                    }
+                    if ch == '\\' {
+                        let (decoded_ch, next) = cargo_toml_escape(key, position)?;
+                        decoded.push(decoded_ch);
+                        position = next;
+                    } else {
+                        decoded.push(ch);
+                        position += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'\'' => {
+                position += 1;
+                let relative = key[position..].find('\'')?;
+                decoded.push_str(&key[position..position + relative]);
+                position += relative + 1;
+            }
+            _ => {
+                let start = position;
+                while position < bytes.len()
+                    && !bytes[position].is_ascii_whitespace()
+                    && bytes[position] != b'.'
+                {
+                    if matches!(bytes[position], b'"' | b'\'') {
+                        return None;
+                    }
+                    position += 1;
+                }
+                if position == start {
+                    return None;
+                }
+                let segment = &key[start..position];
+                if segment.contains('\\') {
+                    decoded.push_str(&cargo_toml_decode(segment)?);
+                } else {
+                    decoded.push_str(segment);
+                }
+            }
+        }
+        first = false;
+    }
+}
+
+fn cargo_toml_assignment_split(value: &str) -> Option<(&str, &str)> {
+    let bytes = value.as_bytes();
+    let mut position = 0usize;
+    let mut in_basic = false;
+    let mut in_literal = false;
+    while position < bytes.len() {
+        let byte = bytes[position];
+        if in_basic {
+            if byte == b'\\' {
+                let ch = value[position..].chars().next()?;
+                position += ch.len_utf8();
+                if position < bytes.len() {
+                    let next = value[position..].chars().next()?;
+                    position += next.len_utf8();
+                }
+                continue;
+            }
+            if byte == b'"' {
+                in_basic = false;
+            }
+            position += 1;
+            continue;
+        }
+        if in_literal {
+            if byte == b'\'' {
+                in_literal = false;
+            }
+            position += 1;
+            continue;
+        }
+        match byte {
+            b'"' => in_basic = true,
+            b'\'' => in_literal = true,
+            b'=' => return Some((&value[..position], &value[position + 1..])),
+            _ => {}
+        }
+        position += 1;
+    }
+    None
+}
+
+fn cargo_config_decoded_value_has_credentials(decoded: &str) -> bool {
+    if url_value_has_userinfo(decoded) {
         return true;
     }
     // Also catch credential-bearing query parameters or inline assignments
@@ -2648,6 +2787,13 @@ fn cargo_config_value_has_credentials(value: &str) -> bool {
     cargo_config_segment_is_sensitive(&segment)
 }
 
+fn cargo_config_value_has_credentials(value: &str) -> bool {
+    let Some(decoded) = cargo_toml_decode(value) else {
+        return true;
+    };
+    cargo_config_decoded_value_has_credentials(&decoded)
+}
+
 fn cargo_config_segment_is_sensitive(segment: &str) -> bool {
     let Some((name, setting)) = segment.split_once('=') else {
         return false;
@@ -2657,19 +2803,26 @@ fn cargo_config_segment_is_sensitive(segment: &str) -> bool {
 
 fn cargo_config_assignment_is_sensitive(value: &str) -> bool {
     let trimmed = value.trim();
-    let Some((key, assigned)) = trimmed.split_once('=') else {
-        return false;
+    let Some((key, assigned)) = cargo_toml_assignment_split(trimmed) else {
+        return trimmed.contains('=');
     };
     let key = key.trim();
-    if key.is_empty()
-        || key.starts_with('/')
-        || key.starts_with("./")
-        || key.starts_with("~/")
-        || key.contains('/')
+    let Some(decoded_key) = cargo_toml_key_decode(key) else {
+        return true;
+    };
+    if cargo_config_decoded_value_has_credentials(&decoded_key) {
+        return true;
+    }
+    if decoded_key.is_empty()
+        || decoded_key.starts_with('/')
+        || decoded_key.starts_with("./")
+        || decoded_key.starts_with("~/")
+        || decoded_key.contains('/')
     {
         return false;
     }
-    cargo_config_key_is_sensitive(key) || cargo_config_value_has_credentials(assigned)
+    cargo_config_decoded_key_is_sensitive(&decoded_key)
+        || cargo_config_value_has_credentials(assigned)
 }
 
 fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
@@ -3093,7 +3246,9 @@ const NPM_KNOWN_COMMANDS: &[&str] = &[
 ];
 
 fn npm_known_command(value: &str) -> bool {
-    NPM_KNOWN_COMMANDS.contains(&value.to_ascii_lowercase().as_str())
+    NPM_KNOWN_COMMANDS
+        .iter()
+        .any(|command| value.eq_ignore_ascii_case(command))
 }
 
 fn npm_option_takes_value(arg: &str) -> bool {
@@ -3136,7 +3291,11 @@ fn npm_option_takes_boolean_value(args: &[String], index: usize) -> bool {
     false
 }
 
-fn npm_unknown_option_takes_value(args: &[String], index: usize) -> bool {
+fn npm_unknown_option_takes_value(
+    args: &[String],
+    index: usize,
+    last_known_command: Option<usize>,
+) -> bool {
     let arg = &args[index];
     let Some(long) = arg.strip_prefix("--") else {
         return false;
@@ -3157,12 +3316,13 @@ fn npm_unknown_option_takes_value(args: &[String], index: usize) -> bool {
     if next == "--" || (next.starts_with('-') && next != "-") || npm_known_command(next) {
         return false;
     }
-    args[index + 2..]
-        .iter()
-        .any(|token| !token.starts_with('-') && npm_known_command(token))
+    last_known_command.is_some_and(|known| known >= index.saturating_add(2))
 }
 
 fn npm_operand_indices(args: &[String]) -> Vec<usize> {
+    let last_known_command = args.iter().enumerate().rev().find_map(|(index, token)| {
+        (!token.starts_with('-') && npm_known_command(token)).then_some(index)
+    });
     let mut operands = Vec::new();
     let mut index = 0usize;
     let mut end_options = false;
@@ -3177,7 +3337,7 @@ fn npm_operand_indices(args: &[String]) -> Vec<usize> {
             if arg.starts_with('-') && arg != "-" {
                 let takes_next = npm_option_takes_value(arg)
                     || npm_option_takes_boolean_value(args, index)
-                    || npm_unknown_option_takes_value(args, index);
+                    || npm_unknown_option_takes_value(args, index, last_known_command);
                 index += if takes_next { 2 } else { 1 };
                 continue;
             }
@@ -3233,7 +3393,10 @@ fn strip_npm_token_revoke_operands(args: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn strip_npm_config_url_credentials(raw_args: &[String]) -> Vec<String> {
+fn strip_npm_config_url_credentials(
+    raw_args: &[String],
+    preserve_url_operands: bool,
+) -> Vec<String> {
     let operands = npm_operand_indices(raw_args);
     if operands.is_empty() {
         return raw_args.to_vec();
@@ -3244,7 +3407,9 @@ fn strip_npm_config_url_credentials(raw_args: &[String]) -> Vec<String> {
         .map(|&index| (index, raw_args[index].as_str()))
         .collect();
     for &(index, value) in &operand_values {
-        if npm_config_url_assignment_is_sensitive(value) || url_value_has_userinfo(value) {
+        if npm_config_url_assignment_is_sensitive(value)
+            || (!preserve_url_operands && url_value_has_userinfo(value))
+        {
             remove.insert(index);
         }
     }
@@ -3273,8 +3438,11 @@ fn strip_npm_config_url_credentials(raw_args: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
-    let prefiltered = strip_npm_config_url_credentials(raw_args);
+fn strip_npm_sensitive_raw_args_with_mode(
+    raw_args: &[String],
+    preserve_url_operands: bool,
+) -> Vec<String> {
+    let prefiltered = strip_npm_config_url_credentials(raw_args, preserve_url_operands);
     let mut filtered = Vec::new();
     let mut index = 0usize;
     while index < prefiltered.len() {
@@ -3300,6 +3468,10 @@ fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
     strip_npm_token_revoke_operands(filtered)
 }
 
+fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
+    strip_npm_sensitive_raw_args_with_mode(raw_args, true)
+}
+
 fn npm_config_url_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     let leaf = lower.rsplit(['.', ':']).next().unwrap_or(lower.as_str());
@@ -3314,7 +3486,7 @@ fn npm_config_url_assignment_is_sensitive(arg: &str) -> bool {
 }
 
 fn strip_npm_sensitive_operands(raw_args: &[String]) -> Vec<String> {
-    let filtered = strip_npm_sensitive_raw_args(raw_args);
+    let filtered = strip_npm_sensitive_raw_args_with_mode(raw_args, false);
     non_option_operands(&filtered)
 }
 fn pylint_init_hook(raw_args: &[String]) -> bool {
