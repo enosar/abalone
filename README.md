@@ -228,6 +228,20 @@ the reason on stderr. See the
 
 </details>
 
+## Caveats
+
+- **Binary names are assumptions.** `abalone` classifies commands by the binary
+  name it sees (for example `curl`, `rm`, `sed`, `tar`) and assumes the common
+  GNU/BSD/BusyBox behavior and option semantics for that name. Different
+  versions, vendor builds, wrappers, aliases, functions, or Lookalike binaries
+  may interpret flags or subcommands differently, so the analysis may not match
+  your environment.
+- **Be careful about `PATH`.** Policies do not verify which executable actually
+  resolves for a bare command name. When running analyzed commands, keep `PATH`
+  clean and trusted, avoid untrusted directories or user-writable binaries ahead
+  of system paths, and consider requiring trusted absolute paths in policies for
+  security-sensitive tools.
+
 ## Development
 
 ```sh
