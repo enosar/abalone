@@ -1419,6 +1419,105 @@ fn redirects_wrappers_git_and_multi_actions_survive_lowering() {
 }
 
 #[test]
+fn dialect_builtin_fallback_prevents_builtin_intent_bypass() {
+    let lower = |script: &str, dialect: ShellDialect| {
+        let syntax = parse_script(script, dialect).unwrap();
+        lower_to_intent(&syntax, dialect)
+    };
+
+    let bash_print = lower("print hi", ShellDialect::Bash);
+    let command = &bash_print.intents[0];
+    assert_eq!(command.family, CoreutilFamily::External);
+    assert_eq!(command.primary_intent_name(), "external_command");
+    assert!(command
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ExternalCommand)));
+    assert!(!command
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::TextOutput)));
+    assert!(command.has_unknown());
+    assert!(command
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Unknown { reason } if reason.contains("print"))));
+    assert!(abalone::score_intent_program(&bash_print).score() >= 40);
+
+    let zsh_print = lower("print hi", ShellDialect::Zsh);
+    let command = &zsh_print.intents[0];
+    assert_eq!(command.family, CoreutilFamily::ShellBuiltin);
+    assert_eq!(command.primary_intent_name(), "text_output");
+    assert!(command
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::TextOutput)));
+    assert!(!command.has_unknown());
+
+    let bash_printf = lower("printf hi", ShellDialect::Bash);
+    assert_eq!(bash_printf.intents[0].family, CoreutilFamily::ShellBuiltin);
+    assert_eq!(bash_printf.intents[0].primary_intent_name(), "text_output");
+    assert!(!bash_printf.intents[0].has_unknown());
+
+    let external_echo = lower("/bin/echo hi", ShellDialect::Sh);
+    let command = &external_echo.intents[0];
+    assert_eq!(command.family, CoreutilFamily::External);
+    assert!(command
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::TextOutput)));
+    assert!(!command
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ExternalCommand)));
+    assert!(!command.has_unknown());
+
+    for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
+        let env_print = lower("env print hi", dialect);
+        let command = &env_print.intents[0];
+        assert_eq!(command.delegated_program.as_deref(), Some("print"));
+        assert!(command
+            .intents
+            .iter()
+            .any(|kind| matches!(kind, IntentKind::ExternalCommand)));
+        assert!(!command
+            .intents
+            .iter()
+            .any(|kind| matches!(kind, IntentKind::TextOutput)));
+        assert!(command.has_unknown());
+        assert!(abalone::score_intent_program(&env_print).score() >= 40);
+    }
+    let env_echo = lower("env echo hi", ShellDialect::Sh);
+    let command = &env_echo.intents[0];
+    assert_eq!(command.delegated_program.as_deref(), Some("echo"));
+    assert!(command
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::TextOutput)));
+    assert!(!command.has_unknown());
+
+    let text_only = r#"
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            ["text_output"].containsAll(context.intents)
+        };
+    "#;
+    let engine = Abalone::from_cedar_policy(text_only).unwrap();
+    assert!(
+        !engine
+            .check("print hi", ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+    assert!(engine.check("print hi", ShellDialect::Zsh).unwrap().allowed);
+    assert!(
+        engine
+            .check("printf hi", ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+}
+
+#[test]
 fn dialect_builtin_resolution_and_catalog_metadata_are_precise() {
     let lower = |script: &str, dialect: ShellDialect| {
         let syntax = parse_script(script, dialect).unwrap();

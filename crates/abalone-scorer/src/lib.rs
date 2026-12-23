@@ -1,6 +1,6 @@
 //! Deterministic risk scoring for `abalone` Intent IR.
 
-use abalone_intent::coreutils::{classify_command, CoreutilFamily};
+use abalone_intent::coreutils::{classify_command, unmodeled_external_profile, CoreutilFamily};
 use abalone_intent::intent::{CommandIntent, IntentKind, IntentProgram};
 
 /// Qualitative risk tier corresponding to a 0–99 numeric score.
@@ -169,7 +169,17 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
             dangerous_flags: &[],
         }
     } else {
-        classify_command(scoring_program)
+        let profile = classify_command(scoring_program);
+        if profile.family == CoreutilFamily::ShellBuiltin
+            && intent
+                .intents
+                .iter()
+                .any(|kind| matches!(kind, IntentKind::ExternalCommand))
+        {
+            unmodeled_external_profile()
+        } else {
+            profile
+        }
     };
     let mut risk = u16::from(profile.base_risk);
 

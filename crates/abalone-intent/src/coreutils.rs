@@ -58,10 +58,17 @@ pub fn classify_command(program: &str) -> CommandProfile {
             dangerous_flags: entry.dangerous_flags,
         }
     } else {
-        CommandProfile {
-            family: CoreutilFamily::External,
-            base_risk: 40,
-            dangerous_flags: &["-f", "--force", "-r", "-R", "--recursive"],
-        }
+        unmodeled_external_profile()
+    }
+}
+
+/// Return the conservative profile for an external command without a modeled
+/// catalog entry.
+#[must_use]
+pub fn unmodeled_external_profile() -> CommandProfile {
+    CommandProfile {
+        family: CoreutilFamily::External,
+        base_risk: 40,
+        dangerous_flags: &["-f", "--force", "-r", "-R", "--recursive"],
     }
 }

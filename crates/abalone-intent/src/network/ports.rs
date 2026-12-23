@@ -30,6 +30,9 @@ pub(super) struct DockerPublication {
     /// True when range expansion was compacted by the aggregate budget or the
     /// compact endpoint limit, so omitted interior ports remain unresolved.
     pub(super) truncated: bool,
+    /// True when a publication specification contains a dynamic field whose
+    /// ports could not be determined statically.
+    pub(super) unresolved: bool,
 }
 
 pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
@@ -142,6 +145,15 @@ pub(super) const DOCKER_RUN_VALUE_FLAGS: &[&str] = &[
     "-c",
     "--cpu-shares",
 ];
+
+fn is_dynamic_target_text(value: &str) -> bool {
+    value.contains('$')
+        || value.contains('`')
+        || value.contains("{{")
+        || value.contains("}}")
+        || value.contains("<(")
+        || value.contains(">(")
+}
 
 /// Split a colon-separated spec into at most the four required fields,
 /// recording whether each field was terminated by a delimiter and whether the
@@ -547,6 +559,9 @@ pub(super) fn docker_run_publication(raw_args: &[String]) -> DockerPublication {
     let mut remote_ranges = Vec::new();
     for spec in specs {
         let spec = spec.split('/').next().unwrap_or(&spec);
+        if is_dynamic_target_text(spec) {
+            publication.unresolved = true;
+        }
         let (fields, len, has_tail) = split_colon_fields(spec);
         if has_tail {
             continue;
@@ -1500,7 +1515,7 @@ pub(super) fn extract_ports(
             }
             continue;
         }
-        if name == "git" && super::split_scp_remote(arg).is_some() {
+        if matches!(name, "git" | "scp") && super::split_scp_remote(arg).is_some() {
             continue;
         }
         if let Some(value) = arg

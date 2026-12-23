@@ -1872,6 +1872,19 @@ pub(super) fn bare_url_port(
     }
 }
 
+/// Recognize npm/pnpm registry options, including scoped configuration keys
+/// such as `--@scope:registry`. Credentials (`--//host/:_auth`) do not match.
+fn is_npm_registry_flag(flag: &str) -> bool {
+    let Some(rest) = flag.strip_prefix("--") else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+    lower == "registry"
+        || (lower.starts_with('@')
+            && lower.len() > ":registry".len()
+            && lower.ends_with(":registry"))
+}
+
 pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> Vec<&'a str> {
     let value_flags = if name == "docker" {
         docker_value_flags(raw_args)
@@ -1894,6 +1907,27 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
                 out.push(value.as_str());
             }
             break;
+        }
+        if matches!(name, "npm" | "pnpm") {
+            if let Some((flag, value)) = raw_arg.split_once('=') {
+                if is_npm_registry_flag(flag) {
+                    if !value.is_empty() {
+                        out.push(value);
+                    }
+                    i += 1;
+                    continue;
+                }
+            } else if is_npm_registry_flag(raw_arg) {
+                if let Some(value) = raw_args.get(i + 1) {
+                    if !value.is_empty() && (!value.starts_with('-') || value == "-") {
+                        out.push(value.as_str());
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
         }
         if arg.starts_with('-') && arg != "-" {
             let takes_next = if arg.starts_with("--") {
@@ -1944,6 +1978,17 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
         };
         if arg == "--" {
             break;
+        }
+        if matches!(name, "npm" | "pnpm") && is_npm_registry_flag(arg) {
+            if let Some(value) = raw_args.get(i + 1) {
+                if !value.is_empty() && (!value.starts_with('-') || value == "-") {
+                    values.push(value.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
         }
         if name == "curl" && observe_curl_variables(&mut variables, raw_args, &mut i, raw_arg) {
             continue;
@@ -2000,6 +2045,9 @@ pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<
                 ("kubectl", "--server") => Some(value),
                 ("docker", "--host") => Some(value),
                 ("svn", "--old" | "--new") => Some(value),
+                ("npm" | "pnpm", flag) if is_npm_registry_flag(flag) && !value.is_empty() => {
+                    Some(value)
+                }
                 ("dig" | "host" | "nslookup", "--query") => Some(value),
                 _ => None,
             };

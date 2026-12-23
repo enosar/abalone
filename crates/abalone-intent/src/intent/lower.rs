@@ -324,7 +324,7 @@ impl LowerCtx {
         }
 
         let mut unresolved_network_targets = Vec::new();
-        let (mut intents, mut family, flavor) = if cmd.program.is_none() {
+        let (mut intents, family, flavor) = if cmd.program.is_none() {
             (
                 apply_redirect_intents(vec![IntentKind::VariableAssignment], &redirects),
                 CoreutilFamily::ShellBuiltin,
@@ -332,7 +332,15 @@ impl LowerCtx {
             )
         } else {
             let name = base_name.as_str();
-            let entry = catalog::lookup_catalog_entry_with_flavor(name, self.hints.flavor);
+            let mut entry = catalog::lookup_catalog_entry_with_flavor(name, self.hints.flavor);
+            if let Some(current) = entry.as_ref() {
+                if current.family == CoreutilFamily::ShellBuiltin
+                    && (program.contains('/') || !is_builtin_for_dialect(name, self.dialect))
+                {
+                    entry =
+                        catalog::lookup_external_catalog_entry_with_flavor(name, self.hints.flavor);
+                }
+            }
             let family = entry
                 .as_ref()
                 .map(|e| e.family)
@@ -343,7 +351,18 @@ impl LowerCtx {
                 .unwrap_or(EnvironmentFlavor::Auto);
             let class_name = delegated_program.as_deref().unwrap_or(name);
             let delegated_entry = if class_name != name {
-                catalog::lookup_catalog_entry_with_flavor(class_name, self.hints.flavor)
+                let delegated =
+                    catalog::lookup_catalog_entry_with_flavor(class_name, self.hints.flavor);
+                match delegated {
+                    Some(current) if current.family == CoreutilFamily::ShellBuiltin => {
+                        // Wrappers execute an external program, never a shell builtin.
+                        catalog::lookup_external_catalog_entry_with_flavor(
+                            class_name,
+                            self.hints.flavor,
+                        )
+                    }
+                    other => other,
+                }
             } else {
                 None
             };
@@ -401,13 +420,6 @@ impl LowerCtx {
         {
             intents.push(IntentKind::VariableAssignment);
         }
-        if cmd.program.is_some() && family == CoreutilFamily::ShellBuiltin {
-            let name = base_name.as_str();
-            if program.contains('/') || !is_builtin_for_dialect(name, self.dialect) {
-                family = CoreutilFamily::External;
-            }
-        }
-
         let effects = effects_from_intents(
             &program,
             delegated_program.as_deref(),

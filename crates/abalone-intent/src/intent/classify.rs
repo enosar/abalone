@@ -101,6 +101,14 @@ pub(super) fn classify_intents(
         }
     }
 
+    // `trap` arguments are `[action] signal_spec ...` rather than simple
+    // positional operands: a command action schedules shell execution, `-` or
+    // an absent action resets, an empty action ignores, and `-p`/`-l`/`-P`/`-L`
+    // inspect existing handlers.
+    if name == "trap" {
+        return classify_trap_intents(raw_args, redirects);
+    }
+
     // Command-specific dynamic intent overrides.
     if name == "find" {
         let mut intents = Vec::new();
@@ -735,6 +743,73 @@ pub(super) fn classify_intents(
         intents.insert(0, IntentKind::ArbitraryExec { runner });
     }
     intents
+}
+
+fn trap_inspection_option(arg: &str) -> bool {
+    let Some(short) = arg.strip_prefix('-') else {
+        return false;
+    };
+    !short.is_empty() && short.chars().all(|ch| matches!(ch, 'p' | 'P' | 'l' | 'L'))
+}
+
+fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> Vec<IntentKind> {
+    let mut index = 0;
+    let mut inspection = false;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                index += 1;
+                continue;
+            }
+            if trap_inspection_option(arg) {
+                inspection = true;
+                index += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if inspection {
+        return apply_redirect_intents(vec![IntentKind::SystemInspect], redirects);
+    }
+    let args = &raw_args[index..];
+    if args.is_empty() {
+        return apply_redirect_intents(vec![IntentKind::SystemInspect], redirects);
+    }
+    let action = args[0].as_str();
+    if action == "-" || action.is_empty() {
+        return apply_redirect_intents(
+            vec![IntentKind::ProcessControl {
+                targets: args[1..].to_vec(),
+                signal: None,
+            }],
+            redirects,
+        );
+    }
+    if args.len() == 1 {
+        // A lone operand without an action is a signal reset, not a handler.
+        return apply_redirect_intents(
+            vec![IntentKind::ProcessControl {
+                targets: args.to_vec(),
+                signal: None,
+            }],
+            redirects,
+        );
+    }
+    let mut intents = vec![IntentKind::ArbitraryExec {
+        runner: "trap".to_string(),
+    }];
+    let signals = args[1..].to_vec();
+    if !signals.is_empty() {
+        intents.push(IntentKind::ProcessControl {
+            targets: signals,
+            signal: None,
+        });
+    }
+    apply_redirect_intents(intents, redirects)
 }
 
 fn sed_option_flags(raw_args: &[String]) -> (bool, bool) {

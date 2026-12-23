@@ -138,6 +138,87 @@ fn truncated_docker_ranges_keep_explicit_ports_and_fresh_budget_is_full() {
 }
 
 #[test]
+fn dynamic_docker_publication_fields_emit_unknown_while_retaining_known_ports() {
+    for script in [
+        r#"docker run --publish="$PORT:8080" nginx"#,
+        r#"docker run --publish "$PORT:8080" nginx"#,
+        r#"docker run -p="$PORT:8080" nginx"#,
+        r#"docker run -p "$PORT:8080" nginx"#,
+    ] {
+        let lowered = lower(script);
+        let command = &lowered.intents[0];
+        assert!(
+            command.has_network_listen(),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(command.has_unknown(), "{script}: {:?}", command.effects);
+        assert!(
+            command.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("unresolved")
+            )),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(
+            command
+                .network_targets()
+                .iter()
+                .any(|target| target.contains("unresolved") || target.contains("unknown.invalid")),
+            "{script}: {:?}",
+            command.network_targets()
+        );
+        let ports = command.affected_ports();
+        assert!(ports.contains(&8080), "{script}: {ports:?}");
+        assert!(
+            command.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Network { ports, .. } if ports.contains(&8080)
+            )),
+            "{script}: {:?}",
+            command.effects
+        );
+        assert!(!command.has_port_bind(), "{script}: {:?}", command.effects);
+    }
+
+    let dynamic_container = lower(r#"docker run -p 8080:"$PORT" nginx"#);
+    let command = &dynamic_container.intents[0];
+    assert!(command.has_unknown(), "{:?}", command.effects);
+    assert!(command.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PortBind { ports } if ports == &vec![8080]
+    )));
+    let ports = command.affected_ports();
+    assert!(ports.contains(&8080), "{ports:?}");
+
+    for script in [
+        "docker run --publish=8080:80 nginx",
+        "docker run --publish 8080:80 nginx",
+        "docker run -p=8080:80 nginx",
+        "docker run -p 8080:80 nginx",
+        "docker run -p 127.0.0.1:8080:80 nginx",
+    ] {
+        let lowered = lower(script);
+        let command = &lowered.intents[0];
+        assert!(!command.has_unknown(), "{script}: {:?}", command.effects);
+        assert!(command.has_network_listen(), "{script}");
+        assert!(command.has_port_bind(), "{script}");
+        let ports = command.affected_ports();
+        assert!(ports.contains(&8080), "{script}: {ports:?}");
+        assert!(ports.contains(&80), "{script}: {ports:?}");
+        assert!(
+            command
+                .network_targets()
+                .iter()
+                .all(|target| !target.contains("unresolved") && !target.contains("unknown.invalid")),
+            "{script}: {:?}",
+            command.network_targets()
+        );
+    }
+}
+
+#[test]
 fn compact_docker_endpoint_limit_omissions_are_unknown() {
     const RANGES: u16 = 160;
     let mut script = String::from("docker run -p 1-65535:1-65535 nginx; docker run ");

@@ -955,9 +955,9 @@ pub(crate) fn analyze_network(
     } else {
         None
     };
-    let docker_ranges_truncated = docker_publication
+    let docker_publication_unresolved = docker_publication
         .as_ref()
-        .is_some_and(|publication| publication.truncated);
+        .is_some_and(|publication| publication.truncated || publication.unresolved);
     let computed_listen = match &docker_publication {
         Some(publication) => publication.listen,
         None => detect_listen(name, flags, positional, raw_args),
@@ -1172,6 +1172,10 @@ pub(crate) fn analyze_network(
     }
 
     for jump in &ssh_jumps {
+        if is_dynamic_target_text(jump) {
+            collector.add_target(jump);
+            continue;
+        }
         collector.add_argument(jump);
         let has_explicit_port = if has_url_scheme(jump) {
             parse_url_host_port(jump).is_some_and(|(_, port)| port.is_some())
@@ -1209,6 +1213,13 @@ pub(crate) fn analyze_network(
                     .split_once(':')
                     .is_some_and(|(before, _)| before.contains('/'));
                 if split_scp_remote(arg).is_some() || slash_before_colon {
+                    continue;
+                }
+            }
+            if name == "scp" {
+                if let Some((host, _path)) = split_scp_remote(arg) {
+                    collector.add_target(arg);
+                    collector.add_host(host);
                     continue;
                 }
             }
@@ -1357,6 +1368,7 @@ pub(crate) fn analyze_network(
                 if has_url_scheme(arg)
                     || has_userinfo_prefix(arg)
                     || parse_ip_literal(arg).is_some()
+                    || (name == "scp" && split_scp_remote(arg).is_some())
                 {
                     continue;
                 }
@@ -1425,11 +1437,11 @@ pub(crate) fn analyze_network(
             .retain(|port| !bind_ports_seen.contains(port));
     }
 
-    if docker_ranges_truncated {
-        // Range compaction omitted interior ports. Retain an unresolved target
-        // so effects analysis emits a policy-visible `Effect::Unknown` while
-        // the retained endpoints, explicit ports, and listener evidence stay
-        // intact.
+    if docker_publication_unresolved {
+        // Range compaction or dynamic publication fields left some ports
+        // unresolved. Retain an unresolved target so effects analysis emits a
+        // policy-visible `Effect::Unknown` while the retained endpoints,
+        // explicit ports, and listener evidence stay intact.
         collector.add_target(DOCKER_TRUNCATED_PORT_RANGE_MARKER);
     }
 

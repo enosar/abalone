@@ -640,6 +640,74 @@ fn network_denying_policy_covers_remote_vcs_but_allows_local_status() {
 }
 
 #[test]
+fn scp_numeric_remote_path_is_not_a_transport_port() {
+    for (script, remote) in [
+        (
+            "scp user@files.example:2026/report.txt local.txt",
+            "user@files.example:2026/report.txt",
+        ),
+        (
+            "scp files.example:2026/report.txt local.txt",
+            "files.example:2026/report.txt",
+        ),
+        (
+            "scp user@files.example:2026 local.txt",
+            "user@files.example:2026",
+        ),
+    ] {
+        let command = lower(script);
+        assert!(
+            command
+                .network_domains()
+                .contains(&"files.example".to_string()),
+            "{script}: {:?}",
+            command.network_domains()
+        );
+        assert!(
+            command.network_targets().contains(&remote.to_string()),
+            "{script}: {:?}",
+            command.network_targets()
+        );
+        let ports = command.affected_ports();
+        assert!(ports.contains(&22), "{script}: {ports:?}");
+        assert!(!ports.contains(&2026), "{script}: {ports:?}");
+    }
+
+    let explicit = lower("scp -P 2222 user@files.example:2026/report.txt local.txt");
+    assert!(
+        explicit
+            .network_domains()
+            .contains(&"files.example".to_string()),
+        "{:?}",
+        explicit.network_domains()
+    );
+    let ports = explicit.affected_ports();
+    assert!(ports.contains(&2222), "{ports:?}");
+    assert!(!ports.contains(&22), "{ports:?}");
+    assert!(!ports.contains(&2026), "{ports:?}");
+
+    for (script, expected_port) in [
+        (
+            "scp scp://files.example:2222/2026/report.txt local.txt",
+            2222,
+        ),
+        ("scp scp://files.example/2026/report.txt local.txt", 22),
+    ] {
+        let command = lower(script);
+        assert!(
+            command
+                .network_domains()
+                .contains(&"files.example".to_string()),
+            "{script}: {:?}",
+            command.network_domains()
+        );
+        let ports = command.affected_ports();
+        assert!(ports.contains(&expected_port), "{script}: {ports:?}");
+        assert!(!ports.contains(&2026), "{script}: {ports:?}");
+    }
+}
+
+#[test]
 fn install_directory_mode_writes_every_operand_without_reading_sources() {
     for script in [
         "install -d first second",

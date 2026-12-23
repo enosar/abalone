@@ -8,8 +8,11 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
         "zsh",
     ),
     entries!(40, &[CatalogIntent::ModifyFiles], None, DANGER_NONE;
-        "acpid", "adjtimex", "chpasswd", "cryptpw", "delgroup",
-        "deluser", "dpkg", "mkpasswd", "rpm",
+        "acpid", "adjtimex", "chpasswd", "delgroup",
+        "deluser", "dpkg", "rpm",
+    ),
+    entries!(40, &[CatalogIntent::TextOutput], None, DANGER_NONE;
+        "cryptpw", "mkpasswd",
     ),
     entries!(40, &[CatalogIntent::ModifyFiles, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
         "apk", "apt", "apt-get",
