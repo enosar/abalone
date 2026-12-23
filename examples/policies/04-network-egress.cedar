@@ -1,42 +1,39 @@
-// Restrict outbound network use while still allowing plain downloads.
-// Demonstrates: combining network flags, pipes/command substitution, port
-// evidence, and file effects into a practical exfiltration-oriented deny rule.
-// Note: GET requests may carry both network_send and network_receive intents;
-// this policy denies outward *payload-shaped* combinations rather than all sends.
+// Deny all network-capable activity except plain `curl` invocations that do not
+// carry curl upload/body/config flags.
+// Demonstrates: default-deny by capability, a narrowly-scoped tool exception,
+// flag-set matching, and wrapper delegation (`env curl ...`).
 permit(
     principal,
     action == Abalone::Action::"execute",
     resource
-);
-
-forbid(
-    principal,
-    action == Abalone::Action::"execute",
-    resource
 ) when {
-    context.has_network_send &&
-    (
-        context.has_file_write ||
-        context.has_pipe ||
-        context.has_command_sub ||
-        context.flags.contains("-d") ||
-        context.flags.contains("--data") ||
-        context.flags.contains("-F") ||
-        context.flags.contains("--form") ||
-        context.flags.contains("-T") ||
-        context.flags.contains("--upload-file")
-    )
+    !context.has_network &&
+    !context.has_dns &&
+    !context.has_network_send &&
+    !context.has_network_receive &&
+    !context.has_network_listen &&
+    !context.has_port_bind
 };
 
-forbid(
+permit(
     principal,
     action == Abalone::Action::"execute",
     resource
 ) when {
-    context.has_network &&
-    (
-        context.affected_ports.contains(22) ||
-        context.affected_ports.contains(23) ||
-        context.affected_ports.contains(3389)
-    )
+    (context.program == "curl" || context.delegated_program == "curl") &&
+    !context.has_port_bind &&
+    !context.flags.contains("-d") &&
+    !context.flags.contains("--data") &&
+    !context.flags.contains("--data-ascii") &&
+    !context.flags.contains("--data-binary") &&
+    !context.flags.contains("--data-raw") &&
+    !context.flags.contains("--data-urlencode") &&
+    !context.flags.contains("-F") &&
+    !context.flags.contains("--form") &&
+    !context.flags.contains("--form-string") &&
+    !context.flags.contains("-T") &&
+    !context.flags.contains("--upload-file") &&
+    !context.flags.contains("--json") &&
+    !context.flags.contains("-K") &&
+    !context.flags.contains("--config")
 };

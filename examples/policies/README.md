@@ -9,7 +9,7 @@ example via `include_str!`) and adapt them to your harness.
 | `01-deny-dangerous-and-unknown.cedar` | Basic | Broad permit plus denylist for dangerous intents and unmodeled analysis (`context.has_unknown`). |
 | `02-readonly-allowlist.cedar` | Basic | Default-deny read-only allowlist using `containsAll(context.intents)`, explicit effect booleans, risk score, and tag exclusions. |
 | `03-protect-sensitive-paths.cedar` | Intermediate | Correlates file operations with exact `context.affected_paths` values from redirects and arguments. |
-| `04-network-egress.cedar` | Intermediate | Blocks outward payload-shaped network combinations (pipes, command substitution, upload flags, file writes) and sensitive ports. |
+| `04-network-egress.cedar` | Intermediate | Denies all network-capable activity except `curl` invocations without upload/body/config flags (using the tool's flag set and wrapper delegation). |
 | `05-tag-denylist.cedar` | Intermediate | Blocks whole tool categories via `context.tags` without listing binaries; recognized wrappers keep delegated tags. |
 | `06-syntax-sandbox.cedar` | Advanced | Uses Layer 1 `Action::"syntax"` checks for shell constructs plus Layer 2 execute checks. |
 | `07-strict-read-only-sandbox.cedar` | Advanced | Combines syntax restrictions, intent allowlist, environment flavor, risk threshold, effects, tags, and unknown-analysis rejection. |
