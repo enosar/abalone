@@ -647,11 +647,7 @@ pub(super) fn lower_redirect(r: &IrRedirect, dialect: ShellDialect) -> RedirectI
     lower_redirect_with_target(r, dialect, target)
 }
 
-pub(super) fn lower_redirect_with_target(
-    r: &IrRedirect,
-    dialect: ShellDialect,
-    target: String,
-) -> RedirectIntent {
+fn lowered_redirect_kind(r: &IrRedirect, dialect: ShellDialect) -> RedirectKind {
     let mut kind = r.kind;
     if kind == RedirectKind::DupOut
         && (r.fd.is_none() || r.fd == Some(1))
@@ -659,6 +655,29 @@ pub(super) fn lower_redirect_with_target(
     {
         kind = RedirectKind::StdoutStderrTruncate;
     }
+    kind
+}
+
+/// Classify an `IrRedirect` as effect-free without rendering its target, so
+/// deferred metadata selection can route redirects before any allocation or
+/// budget charge.
+pub(super) fn redirect_is_effect_free_ir(r: &IrRedirect, dialect: ShellDialect) -> bool {
+    matches!(
+        lowered_redirect_kind(r, dialect),
+        RedirectKind::DupIn
+            | RedirectKind::DupOut
+            | RedirectKind::HereString
+            | RedirectKind::HereDoc
+            | RedirectKind::HereDocStrip
+    )
+}
+
+pub(super) fn lower_redirect_with_target(
+    r: &IrRedirect,
+    dialect: ShellDialect,
+    target: String,
+) -> RedirectIntent {
+    let kind = lowered_redirect_kind(r, dialect);
     let is_write = matches!(
         kind,
         RedirectKind::StdoutTruncate

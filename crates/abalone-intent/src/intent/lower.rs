@@ -26,6 +26,11 @@ const REDIRECT_TARGET_MAX_BYTES: usize = TRAP_EVIDENCE_MAX_BYTES / 2;
 // full target.
 const REDIRECT_TARGET_CLASSIFY_PREFIX_BYTES: usize = 16;
 const TRUNCATED_REDIRECT_TARGET: &str = "<truncated redirect target>";
+// Overflow representatives are keyed by effect/kind signature and reserved
+// separately from the shared target budgets, so they cannot consume capacity
+// needed by subsequent known targets. The signature space is finite; this cap
+// keeps the retained fallback set explicitly bounded.
+const REDIRECT_OVERFLOW_REPRESENTATIVE_MAX_ENTRIES: usize = 128;
 
 struct TrapEnvEvidence {
     env_keys: Vec<String>,
@@ -87,6 +92,9 @@ impl RedirectEvidenceLimits {
     }
 
     fn charge(&mut self, target_len: usize) -> bool {
+        // Apply local caps and the shared aggregate budget atomically: a
+        // failed aggregate charge must not burn local capacity that a later
+        // smaller entry could use.
         let Some(copy_bytes) = self.reserve_local(target_len) else {
             return false;
         };
@@ -95,36 +103,22 @@ impl RedirectEvidenceLimits {
             return false;
         }
         self.commit_local(copy_bytes);
-        true
-    }
-
-    fn charge_local(&mut self, target_len: usize) -> bool {
-        let Some(copy_bytes) = self.reserve_local(target_len) else {
-            return false;
-        };
-        self.commit_local(copy_bytes);
-        true
-    }
-
-    fn charge_global(&mut self, target_len: usize) -> bool {
-        let Some(copy_bytes) = target_len.checked_mul(2) else {
-            self.overflow = true;
-            return false;
-        };
-        if !crate::budget::try_consume_synthesis_budget(copy_bytes) {
-            self.overflow = true;
-            return false;
-        }
         true
     }
 }
 
-// One coherent redirect-evidence bucket. Records stay in source order and are
-// bounded by entry count, expanded target bytes, and the program synthesis
-// budget; the first record of a nonempty bucket is always retained so policy
+// One coherent redirect-evidence bucket. Effectful targets charge local caps
+// and the shared synthesis budget first; deferred metadata (targets and
+// variable names) is then selected in source order, charging both local and
+// aggregate limits atomically so a failed large entry does not block later
+// smaller ones. Records are merged back into source order and bounded by entry
+// count, expanded target bytes, and the program synthesis budget; the first
+// record of a nonempty bucket is retained as a bounded marker so policy
 // `has_redirect`/write/kind visibility survives truncation with `Unknown`.
 struct RedirectGroup {
     redirects: Vec<RedirectIntent>,
+    effectful_records: Vec<(usize, RedirectIntent)>,
+    metadata_records: Vec<(usize, RedirectIntent)>,
     variables_used: Vec<String>,
     variables_seen: HashSet<String>,
     has_variable: bool,
@@ -137,13 +131,12 @@ struct RedirectGroup {
     metadata_target_limits: RedirectEvidenceLimits,
     effectful_target_limits: RedirectEvidenceLimits,
     variable_limits: RedirectEvidenceLimits,
-    // Combined compound redirects retain metadata only when the compound also
-    // emits effectful evidence or overflows. Charge metadata against the
-    // aggregate budget after effectful records have claimed their share, and
-    // skip aggregate charges entirely when the collected evidence is discarded.
-    defer_metadata_budget: bool,
-    // Constant-size fallback representatives retained only after the metadata
-    // budget/caps are exhausted, keyed by effect/kind signature.
+    // First source index observed by this group, used to preserve one bounded
+    // overflow marker for metadata-only first records.
+    first_index: Option<usize>,
+    finalized: bool,
+    // Constant-size fallback representatives reserved separately from shared
+    // target budgets, keyed by effect/kind signature.
     overflow_signatures: Vec<(RedirectKind, bool, Option<NetworkOperation>)>,
 }
 
@@ -151,6 +144,8 @@ impl RedirectGroup {
     fn new() -> Self {
         Self {
             redirects: Vec::new(),
+            effectful_records: Vec::new(),
+            metadata_records: Vec::new(),
             variables_used: Vec::new(),
             variables_seen: HashSet::new(),
             has_variable: false,
@@ -159,24 +154,20 @@ impl RedirectGroup {
             metadata_target_limits: RedirectEvidenceLimits::new(),
             effectful_target_limits: RedirectEvidenceLimits::new(),
             variable_limits: RedirectEvidenceLimits::new(),
-            defer_metadata_budget: false,
+            first_index: None,
+            finalized: false,
             overflow_signatures: Vec::new(),
         }
     }
 
-    fn new_deferred_metadata() -> Self {
-        Self {
-            defer_metadata_budget: true,
-            ..Self::new()
+    fn observe_index(&mut self, index: usize) {
+        if self.first_index.is_none() {
+            self.first_index = Some(index);
         }
     }
 
-    fn target_limits(&mut self, effect_free: bool) -> &mut RedirectEvidenceLimits {
-        if effect_free {
-            &mut self.metadata_target_limits
-        } else {
-            &mut self.effectful_target_limits
-        }
+    fn has_effectful_records(&self) -> bool {
+        !self.effectful_records.is_empty()
     }
 
     fn collect_word_effects(&mut self, word: &IrWord) {
@@ -191,12 +182,7 @@ impl RedirectGroup {
             IrWordPart::Variable(variable) => {
                 self.has_variable = true;
                 if !self.variables_seen.contains(variable.name.as_str()) {
-                    let fits = if self.defer_metadata_budget {
-                        self.variable_limits.charge_local(variable.name.len())
-                    } else {
-                        self.variable_limits.charge(variable.name.len())
-                    };
-                    if fits {
+                    if self.variable_limits.charge(variable.name.len()) {
                         self.variables_seen.insert(variable.name.clone());
                         self.variables_used.push(variable.name.clone());
                     } else {
@@ -224,102 +210,92 @@ impl RedirectGroup {
         }
     }
 
-    fn record(&mut self, word: &IrWord, redirect: RedirectIntent, target_truncated: bool) {
-        self.collect_word_effects(word);
-        let effect_free = redirect_is_effect_free(&redirect);
-        let deferred_metadata = self.defer_metadata_budget && effect_free;
+    fn record_effectful(&mut self, index: usize, redirect: RedirectIntent, target_truncated: bool) {
         let fits = if target_truncated {
-            self.target_limits(effect_free).overflow = true;
+            self.effectful_target_limits.overflow = true;
             false
-        } else if deferred_metadata {
-            self.target_limits(effect_free)
-                .charge_local(redirect.target.len())
         } else {
-            self.target_limits(effect_free)
-                .charge(redirect.target.len())
+            self.effectful_target_limits.charge(redirect.target.len())
         };
         if fits {
-            self.redirects.push(redirect);
+            self.effectful_records.push((index, redirect));
             return;
         }
         self.overflow = true;
-        // Always preserve effectful redirects and the first record of a
-        // bucket; overflow metadata is bounded to a marker with `Unknown`.
-        let preserve = self.redirects.is_empty() || !effect_free;
-        if preserve {
-            self.record_bounded_overflow(redirect, effect_free);
-        }
+        self.record_effectful_overflow(index, redirect);
     }
 
-    fn record_bounded_overflow(&mut self, mut redirect: RedirectIntent, effect_free: bool) {
+    fn record_effectful_overflow(&mut self, index: usize, mut redirect: RedirectIntent) {
         redirect.target = TRUNCATED_REDIRECT_TARGET.to_string();
-        let deferred_metadata = self.defer_metadata_budget && effect_free;
-        let fits = if deferred_metadata {
-            self.target_limits(effect_free)
-                .charge_local(redirect.target.len())
+        let signature = (redirect.kind, redirect.is_write, redirect.network_operation);
+        if self.overflow_signatures.contains(&signature)
+            || self.overflow_signatures.len() >= REDIRECT_OVERFLOW_REPRESENTATIVE_MAX_ENTRIES
+        {
+            return;
+        }
+        self.overflow_signatures.push(signature);
+        self.effectful_records.push((index, redirect));
+    }
+
+    fn record_metadata(
+        &mut self,
+        index: usize,
+        mut redirect: RedirectIntent,
+        target_truncated: bool,
+    ) {
+        let fits = if target_truncated {
+            self.metadata_target_limits.overflow = true;
+            false
         } else {
-            self.target_limits(effect_free)
-                .charge(redirect.target.len())
+            self.metadata_target_limits.charge(redirect.target.len())
         };
         if fits {
-            self.redirects.push(redirect);
+            self.metadata_records.push((index, redirect));
             return;
         }
-        // The metadata budget/caps are exhausted; retain at most one
-        // constant-size representative per effect/kind signature so effectful
-        // redirects stay policy-visible without unbounded entries.
-        if !effect_free {
-            let signature = (redirect.kind, redirect.is_write, redirect.network_operation);
-            if !self.overflow_signatures.contains(&signature) {
-                self.overflow_signatures.push(signature);
-                self.redirects.push(redirect);
-            }
-        } else if self.redirects.is_empty() {
-            self.redirects.push(redirect);
+        self.overflow = true;
+        // Keep one bounded marker for the first record of the bucket; later
+        // overflowed metadata is represented by the bucket's `Unknown`.
+        if self.first_index == Some(index) {
+            redirect.target = TRUNCATED_REDIRECT_TARGET.to_string();
+            self.metadata_records.push((index, redirect));
         }
     }
 
-    // Charge aggregate budget for deferred metadata only once the combined
-    // compound evidence is actually retained. Effectful records already
-    // claimed their budget while recording, so metadata cannot starve known
-    // writes/reads/network evidence; metadata that does not fit is dropped (or
-    // collapsed to the bounded first-record marker).
-    fn finalize_deferred_metadata_budget(&mut self) {
-        if !self.defer_metadata_budget {
+    // Merge effectful and metadata records back into source order. Callers
+    // finalize only when the collected evidence is actually retained (or
+    // overflowed and must fail closed).
+    fn finalize(&mut self) {
+        if self.finalized {
             return;
         }
-        let variables = std::mem::take(&mut self.variables_used);
-        for name in variables {
-            if self.variable_limits.charge_global(name.len()) {
-                self.variables_used.push(name);
+        let mut effectful = std::mem::take(&mut self.effectful_records)
+            .into_iter()
+            .peekable();
+        let mut metadata = std::mem::take(&mut self.metadata_records)
+            .into_iter()
+            .peekable();
+        let mut redirects = Vec::with_capacity(effectful.len() + metadata.len());
+        loop {
+            let take_effectful = match (effectful.peek(), metadata.peek()) {
+                (Some((effect_index, _)), Some((metadata_index, _))) => {
+                    effect_index <= metadata_index
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let next = if take_effectful {
+                effectful.next()
             } else {
-                self.overflow = true;
+                metadata.next()
+            };
+            if let Some((_, redirect)) = next {
+                redirects.push(redirect);
             }
         }
-        let redirects = std::mem::take(&mut self.redirects);
-        let mut kept = Vec::with_capacity(redirects.len());
-        for mut redirect in redirects {
-            if !redirect_is_effect_free(&redirect) {
-                kept.push(redirect);
-                continue;
-            }
-            if self
-                .metadata_target_limits
-                .charge_global(redirect.target.len())
-            {
-                kept.push(redirect);
-                continue;
-            }
-            self.overflow = true;
-            if kept.is_empty() {
-                redirect.target = TRUNCATED_REDIRECT_TARGET.to_string();
-                let _ = self
-                    .metadata_target_limits
-                    .charge_global(redirect.target.len());
-                kept.push(redirect);
-            }
-        }
-        self.redirects = kept;
+        self.redirects = redirects;
+        self.finalized = true;
     }
 
     fn has_overflow(&self) -> bool {
@@ -465,18 +441,34 @@ fn merge_unique_strings(target: &mut Vec<String>, additions: &[String]) {
     target.extend(missing.into_iter().cloned());
 }
 
-// Redirects that create no file/network intent. Their metadata is carried as
-// trap-handler evidence rather than a synthetic executable redirect command.
-fn redirect_is_effect_free(redirect: &RedirectIntent) -> bool {
-    redirect.network_operation.is_none()
-        && matches!(
-            redirect.kind,
-            RedirectKind::DupIn
-                | RedirectKind::DupOut
-                | RedirectKind::HereString
-                | RedirectKind::HereDoc
-                | RedirectKind::HereDocStrip
-        )
+// Probe whether an all-metadata redirect list would exceed the per-bucket
+// local target limits without touching the shared synthesis budget. This lets
+// metadata-only compounds that are discarded skip aggregate charges entirely,
+// while overflowing metadata still emits a bounded fail-closed intent.
+fn redirect_metadata_exceeds_local_limits(redirects: &[IrRedirect]) -> bool {
+    let mut bytes = 0usize;
+    let mut entries = 0usize;
+    for redirect in redirects {
+        let target_len = display_text_len(&redirect.target);
+        if target_len > REDIRECT_TARGET_MAX_BYTES {
+            return true;
+        }
+        let Some(copy_bytes) = target_len.checked_mul(2) else {
+            return true;
+        };
+        let Some(next_bytes) = bytes.checked_add(copy_bytes) else {
+            return true;
+        };
+        let Some(next_entries) = entries.checked_add(1) else {
+            return true;
+        };
+        if next_bytes > TRAP_EVIDENCE_MAX_BYTES || next_entries > TRAP_EVIDENCE_MAX_ENTRIES {
+            return true;
+        }
+        bytes = next_bytes;
+        entries = next_entries;
+    }
+    false
 }
 
 // Render a redirect target within the evidence budget. An oversized target is
@@ -489,6 +481,38 @@ fn bounded_redirect_target(word: &IrWord) -> (String, bool) {
         (prefix, true)
     } else {
         display_text_bounded(word, REDIRECT_TARGET_MAX_BYTES)
+    }
+}
+
+// Second redirect-evidence phase: effectful targets have already claimed their
+// local/aggregate budget, so deferred metadata (variable names and effect-free
+// targets) is selected in source order against both local caps and the shared
+// aggregate budget. Failed entries consume neither, allowing later entries
+// that fit to be reconsidered.
+fn finish_redirect_evidence(
+    redirects: &[IrRedirect],
+    dialect: ShellDialect,
+    split_effect_free: bool,
+    primary: &mut RedirectGroup,
+    effectful: &mut RedirectGroup,
+) {
+    for (index, r) in redirects.iter().enumerate() {
+        let is_effect_free = redirect_is_effect_free_ir(r, dialect);
+        let group: &mut RedirectGroup = if split_effect_free {
+            if is_effect_free {
+                primary
+            } else {
+                effectful
+            }
+        } else {
+            primary
+        };
+        group.collect_word_effects(&r.target);
+        if is_effect_free {
+            let (target, target_truncated) = bounded_redirect_target(&r.target);
+            let lowered = lower_redirect_with_target(r, dialect, target);
+            group.record_metadata(index, lowered, target_truncated);
+        }
     }
 }
 
@@ -824,6 +848,38 @@ impl LowerCtx {
         }
     }
 
+    // First redirect-evidence phase: lower nested substitutions in source
+    // order and charge effectful targets immediately. Metadata targets and
+    // variable names are deferred so effectful targets (and any nested
+    // substitution effects) claim the shared budget first.
+    fn begin_redirect_evidence(
+        &mut self,
+        redirects: &[IrRedirect],
+        split_effect_free: bool,
+        nested_subs: Option<(bool, bool, bool)>,
+    ) -> (RedirectGroup, RedirectGroup) {
+        let mut primary = RedirectGroup::new();
+        let mut effectful = RedirectGroup::new();
+        for (index, r) in redirects.iter().enumerate() {
+            if let Some((in_cond, in_sub, in_bg)) = nested_subs {
+                self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
+            }
+            let is_effect_free = redirect_is_effect_free_ir(r, self.dialect);
+            let group: &mut RedirectGroup = if split_effect_free && !is_effect_free {
+                &mut effectful
+            } else {
+                &mut primary
+            };
+            group.observe_index(index);
+            if !is_effect_free {
+                let (target, target_truncated) = bounded_redirect_target(&r.target);
+                let lowered = lower_redirect_with_target(r, self.dialect, target);
+                group.record_effectful(index, lowered, target_truncated);
+            }
+        }
+        (primary, effectful)
+    }
+
     // Lower redirects attached to a compound statement or trap builtin.
     // Effectful redirects produce one synthetic `:redirect` intent. For traps
     // (`split_effect_free`), effect-free descriptor/here-string/here-document
@@ -842,30 +898,15 @@ impl LowerCtx {
         if redirects.is_empty() {
             return None;
         }
-        // Defer metadata (targets and variables) until effectful targets
-        // have claimed the shared synthesis budget, so saturating here-strings
-        // or variable names cannot evict known write/read/network targets.
-        // Effectful targets themselves still charge immediately.
-        let mut effect_free = RedirectGroup::new_deferred_metadata();
-        let mut effectful = RedirectGroup::new_deferred_metadata();
-        let mut combined = RedirectGroup::new_deferred_metadata();
-        for r in redirects {
-            let (target, target_truncated) = bounded_redirect_target(&r.target);
-            let lowered = lower_redirect_with_target(r, self.dialect, target);
-            self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
-            if split_effect_free {
-                if redirect_is_effect_free(&lowered) {
-                    effect_free.record(&r.target, lowered, target_truncated);
-                } else {
-                    effectful.record(&r.target, lowered, target_truncated);
-                }
-            } else {
-                combined.record(&r.target, lowered, target_truncated);
-            }
-        }
+        let (mut primary, mut effectful) = self.begin_redirect_evidence(
+            redirects,
+            split_effect_free,
+            Some((in_cond, in_sub, in_bg)),
+        );
         if split_effect_free {
-            effectful.finalize_deferred_metadata_budget();
-            effect_free.finalize_deferred_metadata_budget();
+            finish_redirect_evidence(redirects, self.dialect, true, &mut primary, &mut effectful);
+            effectful.finalize();
+            primary.finalize();
             let effectful = effectful.into_evidence();
             if !effectful.redirects.is_empty() || effectful.overflow {
                 let mut intents = redirect_intents_only(&effectful.redirects);
@@ -883,22 +924,27 @@ impl LowerCtx {
                     );
                 }
             }
-            let effect_free = effect_free.into_evidence();
+            let effect_free = primary.into_evidence();
             if effect_free.redirects.is_empty() && !effect_free.overflow {
                 return None;
             }
             return Some(effect_free);
         }
-        if combined.redirects.is_empty() && !combined.has_overflow() {
+        // Metadata-only compounds are discarded unless they would exceed the
+        // local caps or contain truncated targets; probe those bounds before
+        // spending aggregate metadata budget.
+        let has_effectful = primary.has_effectful_records() || primary.has_overflow();
+        if !has_effectful && !redirect_metadata_exceeds_local_limits(redirects) {
             return None;
         }
-        let mut intents = redirect_intents_only(&combined.redirects);
-        if !intents.is_empty() || combined.has_overflow() {
-            combined.finalize_deferred_metadata_budget();
+        finish_redirect_evidence(redirects, self.dialect, false, &mut primary, &mut effectful);
+        primary.finalize();
+        let mut intents = redirect_intents_only(&primary.redirects);
+        if !intents.is_empty() || primary.has_overflow() {
             if intents.is_empty() {
                 intents.push(IntentKind::ControlFlowCheck);
             }
-            let combined = combined.into_evidence();
+            let combined = primary.into_evidence();
             self.push_synthetic_redirect_intent(
                 intents,
                 combined,
@@ -909,7 +955,7 @@ impl LowerCtx {
             );
             return None;
         }
-        Some(combined.into_evidence())
+        Some(primary.into_evidence())
     }
 
     fn push_synthetic_redirect_intent(
@@ -1434,14 +1480,17 @@ impl LowerCtx {
             // Redirect-only commands have no program/args/env words; collect
             // redirect targets and variable evidence through the bounded
             // redirect collector instead of retaining unbounded strings.
-            let mut group = RedirectGroup::new_deferred_metadata();
-            for r in &cmd.redirects {
-                let (target, target_truncated) = bounded_redirect_target(&r.target);
-                let lowered = lower_redirect_with_target(r, self.dialect, target);
-                group.record(&r.target, lowered, target_truncated);
-            }
-            group.finalize_deferred_metadata_budget();
-            let evidence = group.into_evidence();
+            let (mut primary, mut effectful) =
+                self.begin_redirect_evidence(&cmd.redirects, false, None);
+            finish_redirect_evidence(
+                &cmd.redirects,
+                self.dialect,
+                false,
+                &mut primary,
+                &mut effectful,
+            );
+            primary.finalize();
+            let evidence = primary.into_evidence();
             redirects = evidence.redirects;
             variables_used = evidence.variables_used;
             has_command_sub = evidence.has_command_sub;

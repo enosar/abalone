@@ -5784,3 +5784,334 @@ fn trap_prefix_oversized_key_keeps_subsequent_valid_keys() {
         );
     }
 }
+
+#[test]
+fn deferred_redirect_metadata_releases_local_capacity_after_aggregate_failure() {
+    let wide = "😀".repeat(131_072);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+
+    let mut script = String::new();
+    for _ in 0..7 {
+        script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+    }
+    script.push_str(&format!("trap - EXIT <<< \"{wide}\" <<< ok >out"));
+    let program = parse_script(&script, ShellDialect::Bash)
+        .expect("aggregate metadata overflow script should parse");
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let final_trap = lowered
+        .intents
+        .iter()
+        .rev()
+        .find(|intent| intent.program == "trap")
+        .expect("final trap redirect metadata must lower");
+    let targets: Vec<&str> = final_trap
+        .redirects
+        .iter()
+        .map(|redirect| redirect.target.as_str())
+        .collect();
+    assert_eq!(
+        final_trap.redirects.len(),
+        2,
+        "final trap must retain one bounded marker plus the later bounded target: {targets:?}"
+    );
+    assert!(
+        final_trap.redirects[0].target.contains("truncated"),
+        "first failed here-string must collapse to a bounded marker: {targets:?}"
+    );
+    assert_eq!(
+        final_trap.redirects[1].target, "ok",
+        "later bounded here-string must be reconsidered after the failed large entry: {targets:?}"
+    );
+    assert!(
+        final_trap.has_unknown(),
+        "dropped aggregate metadata must still fail closed: {final_trap:?}"
+    );
+    assert!(
+        final_trap.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("redirect evidence")
+        )),
+        "dropped metadata must keep its overflow reason: {final_trap:?}"
+    );
+    let write_intent = lowered
+        .intents
+        .iter()
+        .find(|intent| {
+            intent.program == ":redirect"
+                && intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+        })
+        .expect("known write redirect must survive deferred metadata charging");
+    assert!(
+        write_intent
+            .affected_paths()
+            .iter()
+            .any(|path| path == "out"),
+        "known write path must remain visible: {:?}",
+        write_intent.effects
+    );
+    let retained: usize = lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.redirects.iter())
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert!(
+        retained < 4 * 1024 * 1024,
+        "deferred metadata retention must stay bounded: {retained}"
+    );
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            (context.program == "trap" && context.has_unknown &&
+                !context.redirect_targets.contains("ok")) ||
+            (context.program == ":redirect" && context.has_write_redirect &&
+                !context.affected_paths.contains("out"))
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    let result = engine
+        .check(&script, ShellDialect::Bash)
+        .expect("deferred metadata Cedar check must complete");
+    assert!(
+        result.allowed,
+        "Cedar must see bounded ok target and out path after aggregate metadata failure: {:?}",
+        result.violations
+    );
+
+    // Combined redirect-only lowering must also expose both known affected
+    // paths beside an overflowed metadata marker.
+    let mut combined_script = String::new();
+    for _ in 0..7 {
+        combined_script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+    }
+    combined_script.push_str(&format!("<<< \"{wide}\" <<< ok >ok >out"));
+    let combined_program = parse_script(&combined_script, ShellDialect::Bash)
+        .expect("combined aggregate metadata overflow script should parse");
+    let combined_lowered = lower_to_intent(&combined_program, ShellDialect::Bash);
+    let combined_redirect = combined_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("redirect-only combined overflow must emit a synthetic intent");
+    let combined_paths = combined_redirect.affected_paths();
+    assert!(
+        combined_paths.iter().any(|path| path == "ok")
+            && combined_paths.iter().any(|path| path == "out"),
+        "known write paths must survive combined deferred metadata failure: {combined_paths:?}"
+    );
+    assert!(
+        combined_redirect
+            .redirects
+            .iter()
+            .any(|redirect| redirect.target == "ok" && !redirect.is_write),
+        "bounded here-string target must survive beside effectful paths: {:?}",
+        combined_redirect.redirects
+    );
+    assert!(
+        combined_redirect
+            .redirects
+            .iter()
+            .any(|redirect| redirect.target.contains("truncated")),
+        "combined metadata overflow must keep a bounded marker: {:?}",
+        combined_redirect.redirects
+    );
+    assert!(combined_redirect.has_unknown());
+
+    let combined_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_write_redirect &&
+                (!context.affected_paths.contains("ok") ||
+                 !context.affected_paths.contains("out") ||
+                 !context.redirect_targets.contains("ok"))
+        };
+    "#;
+    let combined_engine = Abalone::new(ValidationSpec::from_policy(combined_policy)).unwrap();
+    let combined_result = combined_engine
+        .check(&combined_script, ShellDialect::Bash)
+        .expect("combined deferred metadata Cedar check must complete");
+    assert!(
+        combined_result.allowed,
+        "Cedar must see ok/out paths and bounded ok target: {:?}",
+        combined_result.violations
+    );
+}
+
+#[test]
+fn deferred_redirect_variables_release_local_capacity_after_aggregate_failure() {
+    let wide = "😀".repeat(131_072);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+    let huge_name = "A".repeat(524_288);
+
+    let mut script = String::new();
+    for _ in 0..7 {
+        script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+    }
+    script.push_str(&format!("trap - EXIT >out <<< \"${{{huge_name}}}$X\""));
+    let program = parse_script(&script, ShellDialect::Bash)
+        .expect("aggregate variable overflow script should parse");
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let trap = lowered
+        .intents
+        .iter()
+        .rev()
+        .find(|intent| intent.program == "trap")
+        .expect("final trap with variable redirect metadata must lower");
+    assert!(
+        trap.has_variable,
+        "variable presence must survive aggregate failure: {trap:?}"
+    );
+    assert!(
+        trap.variables_used.iter().any(|name| name == "X"),
+        "later bounded variable must be reconsidered after the failed large name: {trap:?}"
+    );
+    assert!(
+        trap.variables_used.iter().all(|name| name.len() < 1024),
+        "oversized variable name must not be retained: {trap:?}"
+    );
+    assert!(
+        trap.has_unknown(),
+        "dropped variable metadata must fail closed: {trap:?}"
+    );
+    assert!(
+        trap.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("redirect evidence")
+        )),
+        "dropped variable metadata must keep its overflow reason: {trap:?}"
+    );
+    assert!(
+        trap.redirects
+            .iter()
+            .any(|redirect| redirect.target.contains("truncated")),
+        "oversized metadata target must remain a bounded marker: {:?}",
+        trap.redirects
+    );
+    let write_intent = lowered
+        .intents
+        .iter()
+        .find(|intent| {
+            intent.program == ":redirect"
+                && intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+        })
+        .expect("known write redirect must survive deferred variable charging");
+    assert!(
+        write_intent
+            .affected_paths()
+            .iter()
+            .any(|path| path == "out"),
+        "known write path must remain visible: {:?}",
+        write_intent.effects
+    );
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            (context.program == "trap" && context.has_unknown &&
+                !context.variables.contains("X")) ||
+            (context.program == ":redirect" && context.has_write_redirect &&
+                !context.affected_paths.contains("out"))
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    let result = engine
+        .check(&script, ShellDialect::Bash)
+        .expect("deferred variable Cedar check must complete");
+    assert!(
+        result.allowed,
+        "Cedar must observe bounded X variable and out path after aggregate variable failure: {:?}",
+        result.violations
+    );
+}
+
+#[test]
+fn redirect_overflow_markers_do_not_starve_known_effectful_targets() {
+    let a = "a".repeat(524_261);
+    let b = "b".repeat(28);
+    let c = "c".repeat(524_200);
+    let huge = "x".repeat(524_289);
+    let cases = [
+        format!("trap - EXIT >{a} >{b} >out"),
+        format!("trap - EXIT >{a} >{c} >{b} >out"),
+        format!("trap - EXIT >{huge} >{a} >{b} >out"),
+        format!(">{a} >{b} >out"),
+        format!("{{ echo ok; }} >{a} >{b} >out"),
+    ];
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_write_redirect && !context.affected_paths.contains("out")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    for script in cases {
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("overflow-marker budget script should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let redirect = lowered
+            .intents
+            .iter()
+            .find(|intent| {
+                intent.program == ":redirect"
+                    && intent
+                        .redirects
+                        .iter()
+                        .any(|record| record.is_write && record.target == "out")
+            })
+            .unwrap_or_else(|| panic!("known out target must survive overflow markers: {script}"));
+        assert!(
+            redirect.affected_paths().iter().any(|path| path == "out"),
+            "known write path must remain visible: {:?}",
+            redirect.effects
+        );
+        assert!(
+            redirect.has_unknown(),
+            "overflow markers must still fail closed: {redirect:?}"
+        );
+        assert!(
+            redirect.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("redirect evidence")
+            )),
+            "overflow markers must surface their reason: {redirect:?}"
+        );
+        let markers = redirect
+            .redirects
+            .iter()
+            .filter(|record| record.target.contains("truncated"))
+            .count();
+        assert_eq!(
+            markers, 1,
+            "overflow representatives must stay bounded per signature: {:?}",
+            redirect.redirects
+        );
+        assert!(
+            redirect
+                .redirects
+                .iter()
+                .filter(|record| record.target.contains("truncated"))
+                .all(|record| record.target.len() < 1024),
+            "overflow markers must stay bounded: {:?}",
+            redirect.redirects
+        );
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .expect("overflow-marker Cedar check must complete");
+        assert!(
+            result.allowed,
+            "Cedar must observe known out path beside overflow markers: {script}: {:?}",
+            result.violations
+        );
+    }
+}
