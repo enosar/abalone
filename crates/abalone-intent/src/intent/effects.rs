@@ -194,17 +194,43 @@ impl Effect {
             }
             Effect::ProcessExec { runner } => format!("execute subcommand via `{runner}`"),
             Effect::PrivilegeChange => "elevate or switch privileges".to_string(),
-            Effect::EnvMutation { keys } => {
-                if keys.is_empty() {
-                    "inherit environment variable mutation from prior assignment".to_string()
-                } else {
-                    format!("set/unset environment variable(s): {}", keys.join(", "))
-                }
-            }
+            Effect::EnvMutation { keys } => describe_env_mutation(keys, false),
             Effect::SystemRead => "inspect system/process state".to_string(),
             Effect::Unknown { reason } => format!("unknown/unsupported analysis: {reason}"),
         }
     }
+}
+
+pub(super) const TRAP_EVIDENCE_OVERFLOW_REASON: &str =
+    "trap prefix assignment evidence exceeded the bounded synthesis budget";
+
+/// Describe an environment mutation effect. Key-free markers either inherit a
+/// prior assignment's mutation or represent an assignment whose original key
+/// evidence was omitted by the bounded synthesis budget; callers that can see
+/// the paired overflow evidence distinguish the two, while a bare key-free
+/// marker keeps the generic inherited description.
+pub(super) fn describe_env_mutation(keys: &[String], keys_truncated: bool) -> String {
+    if keys.is_empty() {
+        if keys_truncated {
+            "environment variable mutation from assignment with truncated key evidence".to_string()
+        } else {
+            "inherit environment variable mutation from prior assignment".to_string()
+        }
+    } else {
+        format!("set/unset environment variable(s): {}", keys.join(", "))
+    }
+}
+
+/// Return `true` when an intent carries the bounded trap-prefix overflow marker
+/// paired with a key-free `EnvMutation` created from the original assignment
+/// rather than from key-free inheritance on a later handler command.
+pub(super) fn env_mutation_keys_truncated(effects: &[Effect]) -> bool {
+    effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Unknown { reason } if reason == TRAP_EVIDENCE_OVERFLOW_REASON
+        )
+    })
 }
 
 fn scheme_looks_like_host(scheme: &str) -> bool {
@@ -539,16 +565,76 @@ fn is_scheme_continuation(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'$' | b'`')
 }
 
+fn is_here_payload_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte < 0x20 || byte == 0x7f
+}
+
 fn here_payload_token_end(bytes: &[u8], start: usize) -> usize {
     let mut end = start;
-    while end < bytes.len() {
-        let byte = bytes[end];
-        if byte.is_ascii_whitespace() || byte < 0x20 || byte == 0x7f {
-            break;
-        }
+    while end < bytes.len() && !is_here_payload_delimiter(bytes[end]) {
         end += 1;
     }
     end
+}
+
+/// Per-token delimiter positions reused across embedded URL candidates in one
+/// whitespace-free payload token. Searches only move forward, so the first
+/// query/fragment delimiter and first slash are each inspected at most once per
+/// token instead of rescanning the remaining token for every embedded scheme.
+struct PayloadTokenScan<'a> {
+    bytes: &'a [u8],
+    token_end: usize,
+    query_from: usize,
+    query_pos: usize,
+    slash_from: usize,
+    slash_pos: usize,
+}
+
+impl<'a> PayloadTokenScan<'a> {
+    fn new(bytes: &'a [u8], token_start: usize, token_end: usize) -> Self {
+        let mut query_pos = token_start;
+        while query_pos < token_end && !matches!(bytes[query_pos], b'?' | b'#') {
+            query_pos += 1;
+        }
+        let mut slash_pos = token_start;
+        while slash_pos < token_end && bytes[slash_pos] != b'/' {
+            slash_pos += 1;
+        }
+        Self {
+            bytes,
+            token_end,
+            query_from: token_start,
+            query_pos,
+            slash_from: token_start,
+            slash_pos,
+        }
+    }
+
+    fn next_query(&mut self, from: usize) -> usize {
+        if from >= self.query_from && from <= self.query_pos {
+            return self.query_pos;
+        }
+        let mut pos = from;
+        while pos < self.token_end && !matches!(self.bytes[pos], b'?' | b'#') {
+            pos += 1;
+        }
+        self.query_from = from;
+        self.query_pos = pos;
+        pos
+    }
+
+    fn next_slash(&mut self, from: usize) -> usize {
+        if from >= self.slash_from && from <= self.slash_pos {
+            return self.slash_pos;
+        }
+        let mut pos = from;
+        while pos < self.token_end && self.bytes[pos] != b'/' {
+            pos += 1;
+        }
+        self.slash_from = from;
+        self.slash_pos = pos;
+        pos
+    }
 }
 
 /// Sanitize arbitrary here-string or here-document payload text for human
@@ -556,8 +642,10 @@ fn here_payload_token_end(bytes: &[u8], start: usize) -> usize {
 /// prefixes (`url=https://user:pass@host/path?token=...`). Embedded URLs with
 /// userinfo or query/fragment data are normalized to `scheme://host/path` so
 /// credentials and tokens are omitted while surrounding ordinary payload text
-/// (and non-URL payloads) is preserved. Structured redirect targets are never
-/// modified.
+/// (and non-URL payloads) is preserved. Nested URL starts are recognized before
+/// advancing past an outer pseudo-scheme's authority, so adjacent URL
+/// components are sanitized independently. Structured redirect targets are
+/// never modified.
 pub(super) fn sanitize_redirect_payload(raw: &str) -> String {
     let bytes = raw.as_bytes();
     if bytes.is_empty() {
@@ -571,57 +659,87 @@ pub(super) fn sanitize_redirect_payload(raw: &str) -> String {
     };
     let mut output: Option<String> = None;
     let mut last_copy = 0usize;
-    let mut index = 0usize;
-    let mut cut: Option<(usize, usize)> = None;
-    while index < bytes.len() {
-        if let Some((cut_start, cut_end)) = cut {
-            if index >= cut_start {
-                let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
-                buffer.push_str(&raw[last_copy..cut_start]);
-                last_copy = cut_end;
-                index = cut_end;
-                cut = None;
-                continue;
-            }
+    let mut token_start = 0usize;
+    while token_start < bytes.len() {
+        if is_here_payload_delimiter(bytes[token_start]) {
+            token_start += 1;
+            continue;
         }
-        let previous_is_scheme = index > 0 && is_scheme_continuation(bytes[index - 1]);
-        if !previous_is_scheme {
-            if let Some((colon, rest_start)) = embedded_url_start(raw, index, &ends, &prefix) {
-                let token_end = here_payload_token_end(bytes, rest_start);
-                if token_end > rest_start {
-                    let query_start = raw[rest_start..token_end]
-                        .find(['?', '#'])
-                        .map(|offset| rest_start + offset);
-                    let authority_limit = query_start.unwrap_or(token_end);
-                    let authority_end = raw[rest_start..authority_limit]
-                        .find('/')
-                        .map_or(authority_limit, |offset| rest_start + offset);
-                    let authority = &raw[rest_start..authority_end];
-                    if authority.contains('@') || query_start.is_some() {
-                        let host = authority
-                            .rsplit_once('@')
-                            .map_or(authority, |(_, host)| host);
-                        let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
-                        buffer.push_str(&raw[last_copy..index]);
-                        buffer.push_str(&raw[index..colon]);
-                        buffer.push_str("://");
-                        buffer.push_str(host);
-                        last_copy = authority_end;
-                        index = authority_end;
-                        if let Some(query_start) = query_start {
-                            cut = Some((query_start, token_end));
+        let token_end = here_payload_token_end(bytes, token_start);
+        let mut scan = PayloadTokenScan::new(bytes, token_start, token_end);
+        let mut index = token_start;
+        let mut cut: Option<usize> = None;
+        while index < token_end {
+            if let Some(cut_start) = cut {
+                if index >= cut_start {
+                    let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
+                    buffer.push_str(&raw[last_copy..cut_start]);
+                    last_copy = token_end;
+                    cut = None;
+                    break;
+                }
+            }
+            let previous_is_scheme =
+                index > token_start && is_scheme_continuation(bytes[index - 1]);
+            if !previous_is_scheme {
+                if let Some((colon, rest_start)) = embedded_url_start(raw, index, &ends, &prefix) {
+                    if rest_start < token_end {
+                        let mut nested_url = false;
+                        if let Some((nested_colon, nested_rest)) =
+                            embedded_url_start(raw, rest_start, &ends, &prefix)
+                        {
+                            if nested_rest < token_end {
+                                let nested_scheme = &raw[rest_start..nested_colon];
+                                let nested_slashes = nested_rest - nested_colon - 1;
+                                if !(scheme_looks_like_host(nested_scheme) && nested_slashes == 1) {
+                                    nested_url = true;
+                                }
+                            }
                         }
-                        continue;
+                        if nested_url {
+                            index = rest_start;
+                            continue;
+                        }
+                        let query_start = {
+                            let pos = scan.next_query(rest_start);
+                            (pos < token_end).then_some(pos)
+                        };
+                        let authority_limit = query_start.unwrap_or(token_end);
+                        let slash = scan.next_slash(rest_start);
+                        let authority_end = if slash < authority_limit {
+                            slash
+                        } else {
+                            authority_limit
+                        };
+                        let authority = &raw[rest_start..authority_end];
+                        if authority.contains('@') || query_start.is_some() {
+                            let host = authority
+                                .rsplit_once('@')
+                                .map_or(authority, |(_, host)| host);
+                            let buffer =
+                                output.get_or_insert_with(|| String::with_capacity(raw.len()));
+                            buffer.push_str(&raw[last_copy..index]);
+                            buffer.push_str(&raw[index..colon]);
+                            buffer.push_str("://");
+                            buffer.push_str(host);
+                            last_copy = authority_end;
+                            index = authority_end;
+                            if let Some(query_start) = query_start {
+                                cut = Some(query_start);
+                            }
+                            continue;
+                        }
                     }
                 }
             }
+            index += 1;
         }
-        index += 1;
-    }
-    if let Some((cut_start, cut_end)) = cut {
-        let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
-        buffer.push_str(&raw[last_copy..cut_start.min(raw.len())]);
-        last_copy = cut_end.min(raw.len());
+        if let Some(cut_start) = cut {
+            let buffer = output.get_or_insert_with(|| String::with_capacity(raw.len()));
+            buffer.push_str(&raw[last_copy..cut_start.min(raw.len())]);
+            last_copy = token_end.min(raw.len());
+        }
+        token_start = token_end;
     }
     if let Some(mut buffer) = output {
         buffer.push_str(&raw[last_copy..]);

@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use super::effects::{sanitize_file_target, sanitize_redirect_payload};
+use super::effects::{
+    describe_env_mutation, env_mutation_keys_truncated, sanitize_file_target,
+    sanitize_redirect_payload,
+};
 use super::*;
 
 /// Layer 2 IR: Semantic intent representation lowered from Layer 1 syntax IR (`IrProgram`).
@@ -425,7 +428,17 @@ impl CommandIntent {
     /// Return human-readable descriptions of all actions this command will take.
     #[must_use]
     pub fn describe_actions(&self) -> Vec<String> {
-        let mut actions: Vec<String> = self.effects.iter().map(Effect::describe).collect();
+        let env_keys_truncated = env_mutation_keys_truncated(&self.effects);
+        let mut actions: Vec<String> = self
+            .effects
+            .iter()
+            .map(|effect| match effect {
+                Effect::EnvMutation { keys } if keys.is_empty() && env_keys_truncated => {
+                    describe_env_mutation(keys, true)
+                }
+                _ => effect.describe(),
+            })
+            .collect();
         if self.is_synthetic_redirect_marker() {
             let redirect_action = if actions.is_empty() {
                 Some(self.describe_synthetic_redirect_action())

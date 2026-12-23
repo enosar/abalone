@@ -6801,6 +6801,38 @@ fn redirect_payload_descriptions_redact_embedded_url_credentials() {
             "nested https://alice:password@files.example/https://bob:other@mirror.example/report",
             "nested https://files.example/https://mirror.example/report",
         ),
+        (
+            "cache:/https://alice:password@example.org/report?token=secret",
+            "cache:/https://example.org/report",
+        ),
+        (
+            "cache:/https://alice:password@example.org/report#fragment",
+            "cache:/https://example.org/report",
+        ),
+        (
+            "cache://https://alice:password@example.org/report?token=secret",
+            "cache://https://example.org/report",
+        ),
+        (
+            "cache:/ftp://alice:password@example.org/report?token=secret",
+            "cache:/ftp://example.org/report",
+        ),
+        (
+            "prefix cache:/https://alice:password@example.org/report?token=secret suffix",
+            "prefix cache:/https://example.org/report suffix",
+        ),
+        (
+            "https://alice:password@files.example/https://bob:other@mirror.example/report?token=secret",
+            "https://files.example/https://mirror.example/report",
+        ),
+        (
+            "adjacent https://alice:password@one.example/report/https://bob:other@two.example/report?token=secret",
+            "adjacent https://one.example/report/https://two.example/report",
+        ),
+        (
+            "q?x=https://alice:password@example.org/report",
+            "q?x=https://example.org/report",
+        ),
     ] {
         let script = format!("<<< '{raw}'");
         let program = parse_script(&script, ShellDialect::Bash)
@@ -7126,4 +7158,288 @@ fn key_free_trap_env_markers_describe_inheritance_and_keep_redirect_actions() {
             lowered.intents
         );
     }
+}
+
+#[test]
+fn repeated_embedded_scheme_payload_sanitization_stays_linear() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    let raw = "https://a/".repeat(50_000);
+    assert_eq!(raw.len(), 500_000, "repeated payload fits the target cap");
+    let script = format!("<<< '{raw}'");
+    let evaluation = engine
+        .evaluate(&script, ShellDialect::Bash)
+        .unwrap_or_else(|err| panic!("repeated URL payload should evaluate: {err}"));
+    let expected = format!("apply redirects: <<< {raw}");
+    assert_eq!(evaluation.commands[0].actions, vec![expected.clone()]);
+    assert_eq!(
+        evaluation.commands[0].affected_paths,
+        Vec::<String>::new(),
+        "here-string metadata must not invent paths"
+    );
+    assert!(
+        evaluation
+            .all_actions
+            .iter()
+            .any(|action| action == &format!(":redirect: {expected}")),
+        "all_actions must retain the bounded payload description"
+    );
+}
+
+#[test]
+fn enclosing_trap_and_compound_writes_reserve_before_body_metadata() {
+    let wide = "😀".repeat(131_072);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+
+    let build = |near_emoji: usize, tail: &str| {
+        let mut script = String::new();
+        for _ in 0..7 {
+            script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+        }
+        let near_target = "😀".repeat(near_emoji);
+        script.push_str(&format!("trap - EXIT <<< \"{near_target}\"; "));
+        script.push_str(tail);
+        script
+    };
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_write_redirect && !context.affected_paths.contains("out")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+
+    for tail in [
+        ">out trap '<<< ok' EXIT",
+        "trap '<<< ok' EXIT >out",
+        "{ <<< ok; } >out",
+        "{ <<< ok; } <<< top >out",
+        "{ <<< ok; } >out <<< top",
+    ] {
+        let script = build(131_071, tail);
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("near-exhausted {tail} script should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let write_index = lowered
+            .intents
+            .iter()
+            .position(|intent| {
+                intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+            })
+            .unwrap_or_else(|| panic!("known enclosing write out must survive: {tail}"));
+        assert!(
+            lowered.intents[write_index]
+                .affected_paths()
+                .iter()
+                .any(|path| path == "out"),
+            "known write path must remain visible: {tail}: {:?}",
+            lowered.intents[write_index].effects
+        );
+        let marker_index = lowered
+            .intents
+            .iter()
+            .position(|intent| {
+                intent.redirects.iter().any(|redirect| {
+                    !redirect.is_write
+                        && redirect.target.contains("truncated")
+                        && redirect.target.len() < 1024
+                })
+            })
+            .unwrap_or_else(|| {
+                panic!("overflowed body metadata must keep a bounded marker: {tail}")
+            });
+        assert!(
+            marker_index < write_index,
+            "body metadata must lower before the enclosing write intent: {tail}"
+        );
+        assert!(
+            lowered.intents.iter().any(|intent| intent.has_unknown()),
+            "overflowed body metadata must fail closed: {tail}"
+        );
+        for intent in &lowered.intents {
+            for effect in &intent.effects {
+                if let Effect::Unknown { reason } = effect {
+                    assert!(
+                        reason.len() < 1024 && reason.contains("redirect evidence"),
+                        "unknown evidence must stay bounded: {tail}: {reason}"
+                    );
+                }
+            }
+        }
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar check for {tail} must complete: {err}"));
+        assert!(
+            result.allowed,
+            "Cedar must observe out path beside body metadata overflow: {tail}: {:?}",
+            result.violations
+        );
+    }
+}
+
+#[test]
+fn truncated_trap_prefix_key_evidence_is_distinguished_from_inheritance() {
+    let huge_key = "A".repeat(524_289);
+    let truncated_action =
+        "environment variable mutation from assignment with truncated key evidence";
+    let inherited_action = "inherit environment variable mutation from prior assignment";
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.effects.contains("env_mutation") && context.env_keys.isEmpty()
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+
+    // Oversized key only: the original assignment evidence was truncated, so
+    // the resulting empty-key marker must not claim inheritance from a prior
+    // assignment while keeping Cedar's empty-key env_mutation marker semantics.
+    let reset_script = format!("{huge_key}=1 trap - EXIT");
+    let reset_program = parse_script(&reset_script, ShellDialect::Bash)
+        .unwrap_or_else(|err| panic!("oversized-key reset trap should parse: {err}"));
+    let reset_lowered = lower_to_intent(&reset_program, ShellDialect::Bash);
+    let reset_trap = reset_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap")
+        .expect("reset trap intent must lower");
+    assert!(reset_trap.env_keys.is_empty());
+    assert!(reset_trap
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::EnvMutation { keys } if keys.is_empty())));
+    assert!(reset_trap.has_unknown());
+    let reset_actions = reset_trap.describe_actions();
+    assert!(
+        reset_actions
+            .iter()
+            .any(|action| action == truncated_action),
+        "truncated original evidence must be described as truncated: {reset_actions:?}"
+    );
+    assert!(
+        reset_actions
+            .iter()
+            .all(|action| !action.contains("inherit")),
+        "truncated original evidence must not claim inheritance: {reset_actions:?}"
+    );
+    let reset_eval = engine.evaluate(&reset_script, ShellDialect::Bash).unwrap();
+    assert!(
+        reset_eval.allowed,
+        "Cedar must still observe empty-key env_mutation marker: {:?}",
+        reset_eval.commands
+    );
+    assert!(
+        !reset_eval
+            .all_actions
+            .iter()
+            .any(|action| action.contains("inherit")),
+        "all_actions must not claim inheritance for truncated evidence: {:?}",
+        reset_eval.all_actions
+    );
+    assert!(
+        reset_eval
+            .all_actions
+            .iter()
+            .any(|action| action.contains(truncated_action)),
+        "all_actions must retain truncated evidence wording: {:?}",
+        reset_eval.all_actions
+    );
+
+    // Handler carrier with oversized key only: first command is truncated
+    // original evidence, later handler commands remain genuinely inherited
+    // key-free markers.
+    let handler_script = format!("{huge_key}=1 trap 'echo first; echo second' EXIT");
+    let handler_eval = engine
+        .evaluate(&handler_script, ShellDialect::Bash)
+        .unwrap();
+    let echoes: Vec<_> = handler_eval
+        .commands
+        .iter()
+        .filter(|command| command.program == "echo")
+        .collect();
+    assert_eq!(echoes.len(), 2);
+    assert!(
+        echoes[0]
+            .actions
+            .iter()
+            .any(|action| action == truncated_action),
+        "first handler intent must describe truncated original evidence: {:?}",
+        echoes[0].actions
+    );
+    assert!(
+        echoes[0]
+            .actions
+            .iter()
+            .all(|action| !action.contains("inherit")),
+        "first handler intent must not claim inheritance: {:?}",
+        echoes[0].actions
+    );
+    assert!(
+        echoes[1]
+            .actions
+            .iter()
+            .any(|action| action == inherited_action),
+        "later handler intent must keep inherited marker wording: {:?}",
+        echoes[1].actions
+    );
+    assert!(
+        echoes[1]
+            .actions
+            .iter()
+            .all(|action| !action.contains("truncated")),
+        "later handler intent must not claim original truncation: {:?}",
+        echoes[1].actions
+    );
+
+    // Mixed oversized plus valid keys: the first intent carries the real key
+    // plus overflow Unknown; later intents inherit with key-free wording.
+    let mixed_script = format!("{huge_key}=1 X=two trap 'echo first; echo second' EXIT");
+    let mixed_eval = engine.evaluate(&mixed_script, ShellDialect::Bash).unwrap();
+    let mixed_echoes: Vec<_> = mixed_eval
+        .commands
+        .iter()
+        .filter(|command| command.program == "echo")
+        .collect();
+    assert_eq!(mixed_echoes.len(), 2);
+    assert!(
+        mixed_echoes[0]
+            .actions
+            .iter()
+            .any(|action| action == "set/unset environment variable(s): X"),
+        "first mixed handler intent must keep the valid key: {:?}",
+        mixed_echoes[0].actions
+    );
+    assert!(
+        mixed_echoes[0]
+            .actions
+            .iter()
+            .all(|action| !action.contains("inherit")),
+        "first mixed handler intent must not claim inheritance: {:?}",
+        mixed_echoes[0].actions
+    );
+    assert!(
+        mixed_echoes[1]
+            .actions
+            .iter()
+            .any(|action| action == inherited_action),
+        "later mixed handler intent must keep inherited wording: {:?}",
+        mixed_echoes[1].actions
+    );
+    assert!(
+        mixed_eval
+            .all_actions
+            .iter()
+            .any(|action| action.contains("truncated key evidence") || action.contains("X")),
+        "mixed actions must retain key and overflow evidence: {:?}",
+        mixed_eval.all_actions
+    );
 }

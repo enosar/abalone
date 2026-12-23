@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use super::effects::TRAP_EVIDENCE_OVERFLOW_REASON;
 use super::*;
 use crate::catalog::CommandTagSet;
 use crate::vocab::CommandTag;
@@ -14,8 +15,7 @@ use crate::vocab::CommandTag;
 // `has_command_sub` and variable presence survive evidence truncation.
 const TRAP_EVIDENCE_MAX_ENTRIES: usize = 65_536;
 const TRAP_EVIDENCE_MAX_BYTES: usize = 1024 * 1024;
-const TRAP_EVIDENCE_OVERFLOW_REASON: &str =
-    "trap prefix assignment evidence exceeded the bounded synthesis budget";
+
 const TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON: &str =
     "trap redirect evidence exceeded the bounded synthesis budget";
 // Redirect records charge two copies of the target (record plus derived
@@ -52,6 +52,12 @@ struct RedirectCarrier {
     start: usize,
     end: usize,
     depth: Option<usize>,
+}
+
+struct RedirectReservation {
+    primary: RedirectGroup,
+    effectful: RedirectGroup,
+    split_effect_free: bool,
 }
 
 struct RedirectEvidenceLimits {
@@ -700,6 +706,7 @@ impl LowerCtx {
             }
             IrStatement::Trap(trap) => {
                 self.has_conditionals = true;
+                let reserved_redirects = self.reserve_redirect_evidence(&trap.redirects, true);
                 for assignment in &trap.env_assignments {
                     self.lower_nested_subs(&assignment.value, true, in_sub, in_bg);
                 }
@@ -776,7 +783,7 @@ impl LowerCtx {
                     true,
                     in_sub,
                     in_bg,
-                    true,
+                    reserved_redirects,
                 );
                 match redirect_evidence {
                     Some(evidence) if handler_without_carrier => {
@@ -884,9 +891,15 @@ impl LowerCtx {
                     self.push_intent(intent);
                 }
                 IrPipelineElement::Compound { stmt, redirects } => {
+                    let reserved_redirects = self.reserve_redirect_evidence(redirects, false);
                     self.lower_statement(stmt, in_cond, in_sub, in_bg, is_pipe);
                     let _ = self.lower_trailing_redirect_intents(
-                        redirects, is_pipe, in_cond, in_sub, in_bg, false,
+                        redirects,
+                        is_pipe,
+                        in_cond,
+                        in_sub,
+                        in_bg,
+                        reserved_redirects,
                     );
                 }
             }
@@ -894,16 +907,16 @@ impl LowerCtx {
     }
 
     // First redirect-evidence phase: reserve effectful targets in source order
-    // before recursively lowering substitutions, so nested metadata charging
-    // cannot starve an enclosing write/read/network target. Nested
-    // substitutions still lower once each, in source order, before deferred
-    // metadata targets and variable names are charged in the second phase.
-    fn begin_redirect_evidence(
+    // before recursively lowering nested substitutions or descending into
+    // enclosing handler/compound bodies, so nested metadata charging cannot
+    // starve an enclosing write/read/network target. Nested substitutions still
+    // lower once each, in source order, before deferred metadata targets and
+    // variable names are charged in the second phase.
+    fn reserve_redirect_evidence(
         &mut self,
         redirects: &[IrRedirect],
         split_effect_free: bool,
-        nested_subs: Option<(bool, bool, bool)>,
-    ) -> (RedirectGroup, RedirectGroup) {
+    ) -> RedirectReservation {
         let mut primary = RedirectGroup::new();
         let mut effectful = RedirectGroup::new();
         for (index, r) in redirects.iter().enumerate() {
@@ -920,10 +933,36 @@ impl LowerCtx {
                 group.record_effectful(index, lowered, target_truncated);
             }
         }
+        RedirectReservation {
+            primary,
+            effectful,
+            split_effect_free,
+        }
+    }
+
+    fn lower_redirect_target_substitutions(
+        &mut self,
+        redirects: &[IrRedirect],
+        in_cond: bool,
+        in_sub: bool,
+        in_bg: bool,
+    ) {
+        for r in redirects {
+            self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
+        }
+    }
+
+    fn begin_redirect_evidence(
+        &mut self,
+        redirects: &[IrRedirect],
+        split_effect_free: bool,
+        nested_subs: Option<(bool, bool, bool)>,
+    ) -> (RedirectGroup, RedirectGroup) {
+        let RedirectReservation {
+            primary, effectful, ..
+        } = self.reserve_redirect_evidence(redirects, split_effect_free);
         if let Some((in_cond, in_sub, in_bg)) = nested_subs {
-            for r in redirects {
-                self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
-            }
+            self.lower_redirect_target_substitutions(redirects, in_cond, in_sub, in_bg);
         }
         (primary, effectful)
     }
@@ -934,6 +973,8 @@ impl LowerCtx {
     // redirects are returned separately so their records and dynamic evidence
     // stay on action carriers even when a write redirect also emits a synthetic
     // intent; compounds keep all redirected records on the synthetic intent.
+    // Effectful targets were already reserved by the caller before descending
+    // into the handler or compound body.
     fn lower_trailing_redirect_intents(
         &mut self,
         redirects: &[IrRedirect],
@@ -941,16 +982,17 @@ impl LowerCtx {
         in_cond: bool,
         in_sub: bool,
         in_bg: bool,
-        split_effect_free: bool,
+        reserved: RedirectReservation,
     ) -> Option<RedirectEvidence> {
         if redirects.is_empty() {
             return None;
         }
-        let (mut primary, mut effectful) = self.begin_redirect_evidence(
-            redirects,
+        let RedirectReservation {
+            mut primary,
+            mut effectful,
             split_effect_free,
-            Some((in_cond, in_sub, in_bg)),
-        );
+        } = reserved;
+        self.lower_redirect_target_substitutions(redirects, in_cond, in_sub, in_bg);
         if split_effect_free {
             finish_redirect_evidence(redirects, self.dialect, true, &mut primary, &mut effectful);
             effectful.finalize();
