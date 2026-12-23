@@ -230,8 +230,8 @@ pub(super) fn classify_intents(
         match subcommand.as_str() {
             "status" | "log" | "diff" | "show" | "blame" | "grep" | "rev-parse" | "ls-files"
             | "describe" => {
-                let output_targets = git_output_targets(&sub_positional);
-                let read_targets = git_local_targets(&sub_positional, false);
+                let output_targets = git_output_targets(&subcommand, &sub_positional);
+                let read_targets = git_local_targets(&subcommand, &sub_positional, false);
                 if !output_targets.is_empty() {
                     intents.push(IntentKind::WriteFiles {
                         targets: output_targets,
@@ -243,7 +243,7 @@ pub(super) fn classify_intents(
                 });
             }
             "rm" => {
-                let targets = git_local_targets(&sub_positional, false);
+                let targets = git_local_targets(&subcommand, &sub_positional, false);
                 intents.push(IntentKind::DeleteFiles {
                     targets: targets.clone(),
                     recursive: true,
@@ -271,7 +271,7 @@ pub(super) fn classify_intents(
                 };
                 if matches!(action, "" | "get-url") {
                     intents.push(IntentKind::ReadFiles {
-                        targets: git_local_targets(&sub_positional, false),
+                        targets: git_local_targets(&subcommand, &sub_positional, false),
                     });
                 } else if matches!(action, "show") {
                     if has_network_ops {
@@ -290,7 +290,7 @@ pub(super) fn classify_intents(
                         ));
                     }
                     intents.push(IntentKind::ReadFiles {
-                        targets: git_local_targets(&sub_positional, false),
+                        targets: git_local_targets(&subcommand, &sub_positional, false),
                     });
                 } else if matches!(action, "update" | "prune") || has_network_ops {
                     let ops = [NetworkOperation::Send, NetworkOperation::Receive];
@@ -385,20 +385,40 @@ pub(super) fn classify_intents(
                 }
             }
             _ => {
+                let archive_remotes = if subcommand == "archive" {
+                    git_archive_remotes(&sub_positional)
+                } else {
+                    Vec::new()
+                };
                 let lfs_remote = subcommand == "lfs"
                     && vcs_subcommand("git-lfs", &sub_positional)
                         .is_some_and(|sub| vcs_subcommand_is_remote("git-lfs", sub));
-                if lfs_remote || sub_positional.iter().any(|arg| looks_remote_target(arg)) {
+                if lfs_remote
+                    || !archive_remotes.is_empty()
+                    || sub_positional.iter().any(|arg| looks_remote_target(arg))
+                {
                     let ops = [NetworkOperation::Send, NetworkOperation::Receive];
-                    let analysis =
-                        analyze_network(name, flags, &sub_positional, raw_args, &ops, default_port);
+                    let archive_args = (!archive_remotes.is_empty())
+                        .then(|| git_archive_network_args(raw_args, &archive_remotes));
+                    let network_args = archive_args.as_deref().unwrap_or(raw_args);
+                    let mut analysis = analyze_network(
+                        name,
+                        flags,
+                        &sub_positional,
+                        network_args,
+                        &ops,
+                        default_port,
+                    );
+                    if !archive_remotes.is_empty() {
+                        register_git_archive_remote_evidence(&mut analysis, &archive_remotes);
+                    }
                     intents.extend(network_intents_for_catalog(
                         &[CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive],
                         &analysis,
                     ));
                 }
-                let output_targets = git_output_targets(&sub_positional);
-                let mut targets = git_local_targets(&sub_positional, false);
+                let output_targets = git_output_targets(&subcommand, &sub_positional);
+                let mut targets = git_local_targets(&subcommand, &sub_positional, false);
                 if targets.is_empty() {
                     targets = output_targets;
                 } else {
@@ -455,6 +475,8 @@ pub(super) fn classify_intents(
             | "readarray"
     ) {
         strip_sensitive_operands(name, raw_args, positional)
+    } else if matches!(name, "scp" | "sftp" | "rsync") {
+        project_transfer_operands(name, raw_args)
     } else {
         positional.to_vec()
     };
@@ -526,6 +548,13 @@ pub(super) fn classify_intents(
     );
     if let Some(endpoints) = openssl_s_client_endpoint_args.as_deref() {
         register_openssl_s_client_endpoints(&mut analysis, endpoints);
+    }
+    if matches!(name, "pip" | "pip3" | "pipx") {
+        for value in pip_index_values(raw_args) {
+            if is_dynamic_value(&value) && !analysis.targets.iter().any(|target| target == &value) {
+                analysis.targets.push(value);
+            }
+        }
     }
     options.unresolved_network_targets.clear();
     options
@@ -1417,6 +1446,54 @@ fn git_remote_add_long_option(flag: &str) -> Option<&'static str> {
         }
     }
     matched
+}
+
+fn register_git_archive_remote_evidence(analysis: &mut NetworkAnalysis, remotes: &[String]) {
+    const UNRESOLVED_ARCHIVE_REMOTE: &str = "unknown.invalid/unresolved";
+    fn push_unique(values: &mut Vec<String>, value: String) {
+        if !value.is_empty() && !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    fn push_unresolved(analysis: &mut NetworkAnalysis) {
+        push_unique(&mut analysis.targets, UNRESOLVED_ARCHIVE_REMOTE.to_string());
+    }
+    for remote in remotes {
+        if remote.is_empty() {
+            push_unresolved(analysis);
+            continue;
+        }
+        let has_scheme = crate::network::has_url_scheme(remote);
+        let scp_host = if has_scheme {
+            None
+        } else {
+            crate::network::split_scp_remote(remote).map(|(host, _)| host)
+        };
+        if has_scheme {
+            if !analysis.targets.iter().any(|target| target == remote) {
+                push_unique(&mut analysis.targets, remote.clone());
+                push_unresolved(analysis);
+            }
+            continue;
+        }
+        if let Some(host) = scp_host {
+            push_unique(&mut analysis.targets, remote.clone());
+            let clean = host.trim_matches(['[', ']']).trim_end_matches('.');
+            if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+                push_unique(&mut analysis.ip_addresses, ip.to_string());
+            } else if !clean.is_empty() {
+                push_unique(&mut analysis.domains, clean.to_ascii_lowercase());
+            }
+            if !analysis.ports.contains(&22) {
+                analysis.ports.push(22);
+            }
+            continue;
+        }
+        push_unique(&mut analysis.targets, remote.clone());
+        if !is_dynamic_value(remote) {
+            push_unresolved(analysis);
+        }
+    }
 }
 
 fn git_remote_add_requests_fetch(args: &[String]) -> bool {
@@ -2467,58 +2544,19 @@ fn cargo_toml_escape(value: &str, start: usize) -> Option<(char, usize)> {
     Some((char::from_u32(code)?, end))
 }
 
-fn cargo_config_value_has_credentials(value: &str) -> bool {
-    // Scan URL userinfo (`scheme://user[:pass]@host`) anywhere in the value,
-    // including inside quoted TOML strings and across TOML escape sequences.
-    // RFC 3986 userinfo may contain sub-delimiters such as `,`, `;`, `:`, `=`
-    // and apostrophes, so only authority delimiters, unescaped outer quotes,
-    // or decoded URL delimiters terminate the authority scan.
-    let active_quote = value
-        .trim_start()
-        .chars()
-        .next()
-        .filter(|ch| matches!(ch, '"' | '\''));
+/// Return true when `value` contains a URL with non-empty userinfo.
+///
+/// The authority runs from `scheme://` to the first `/`, `?`, `#`, or
+/// whitespace per RFC 3986. Userinfo may contain apostrophes and sub-delimiters
+/// such as `!$&'()*+,;=`, so only URL delimiters bound the scan.
+fn url_value_has_userinfo(value: &str) -> bool {
     let mut rest = value;
     while let Some(index) = rest.find("://") {
         let after = &rest[index + 3..];
-        let mut authority = String::new();
-        let mut position = 0usize;
-        let mut malformed_escape = false;
-        while position < after.len() {
-            let ch = after[position..].chars().next().unwrap();
-            if ch == '\\' {
-                match cargo_toml_escape(after, position) {
-                    Some((decoded, next)) => {
-                        if matches!(
-                            decoded,
-                            '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '{' | '}' | ']' | '`'
-                        ) {
-                            break;
-                        }
-                        authority.push(decoded);
-                        position = next;
-                    }
-                    None => {
-                        malformed_escape = true;
-                        break;
-                    }
-                }
-                continue;
-            }
-            if Some(ch) == active_quote
-                || matches!(
-                    ch,
-                    '/' | '?' | '#' | '"' | '\'' | ' ' | '\t' | '\r' | '\n' | '{' | '}' | ']' | '`'
-                )
-            {
-                break;
-            }
-            authority.push(ch);
-            position += ch.len_utf8();
-        }
-        if malformed_escape {
-            return true;
-        }
+        let end = after
+            .find(|ch: char| matches!(ch, '/' | '?' | '#') || ch.is_whitespace())
+            .unwrap_or(after.len());
+        let authority = &after[..end];
         if let Some((userinfo, _host)) = authority.rsplit_once('@') {
             if !userinfo.is_empty() {
                 return true;
@@ -2526,27 +2564,75 @@ fn cargo_config_value_has_credentials(value: &str) -> bool {
         }
         rest = after;
     }
-    // Also catch credential-bearing query parameters or inline assignments
-    // such as `?token=...`, `password=...`, or `secret=...` in a value, with
-    // escaped delimiters treated as value content rather than separators.
-    let mut segment = String::new();
-    let mut position = 0usize;
-    let mut malformed_escape = false;
-    while position < value.len() {
-        let ch = value[position..].chars().next().unwrap();
-        if ch == '\\' {
-            match cargo_toml_escape(value, position) {
-                Some((decoded, next)) => {
-                    segment.push(decoded);
-                    position = next;
-                }
-                None => {
-                    malformed_escape = true;
-                    break;
-                }
+    false
+}
+
+/// Replace the first credential-bearing URL fragment in `arg` with its
+/// sanitized form while preserving any surrounding option/key text.
+fn sanitize_url_userinfo_arg(arg: &str) -> Option<String> {
+    let bytes = arg.as_bytes();
+    let mut search_start = 0usize;
+    while search_start < arg.len() {
+        let relative = arg[search_start..].find("://")?;
+        let colon = search_start + relative;
+        let mut start = colon;
+        while start > 0 {
+            let byte = bytes[start - 1];
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.') {
+                start -= 1;
+            } else {
+                break;
             }
-            continue;
         }
+        let scheme = &arg[start..colon];
+        if !scheme.is_empty() && bytes[start].is_ascii_alphabetic() {
+            let after = colon + 3;
+            let end = arg[after..]
+                .find(char::is_whitespace)
+                .map_or(arg.len(), |offset| after + offset);
+            let url = &arg[start..end];
+            if url_value_has_userinfo(url) {
+                let sanitized = super::effects::sanitize_network_target(url);
+                let mut output = String::with_capacity(arg.len());
+                output.push_str(&arg[..start]);
+                output.push_str(&sanitized);
+                output.push_str(&arg[end..]);
+                return Some(output);
+            }
+        }
+        search_start = colon + 3;
+    }
+    None
+}
+
+fn cargo_toml_decode(value: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(value.len());
+    let mut position = 0usize;
+    while position < value.len() {
+        let ch = value[position..].chars().next()?;
+        if ch == '\\' {
+            let (decoded_ch, next) = cargo_toml_escape(value, position)?;
+            decoded.push(decoded_ch);
+            position = next;
+        } else {
+            decoded.push(ch);
+            position += ch.len_utf8();
+        }
+    }
+    Some(decoded)
+}
+
+fn cargo_config_value_has_credentials(value: &str) -> bool {
+    let Some(decoded) = cargo_toml_decode(value) else {
+        return true;
+    };
+    if url_value_has_userinfo(&decoded) {
+        return true;
+    }
+    // Also catch credential-bearing query parameters or inline assignments
+    // such as `?token=...`, `password=...`, or `secret=...` in a value.
+    let mut segment = String::new();
+    for ch in decoded.chars() {
         if matches!(
             ch,
             '?' | '&' | ';' | ' ' | '\t' | '"' | '\'' | ',' | '{' | '}' | '[' | ']'
@@ -2558,10 +2644,6 @@ fn cargo_config_value_has_credentials(value: &str) -> bool {
         } else {
             segment.push(ch);
         }
-        position += ch.len_utf8();
-    }
-    if malformed_escape {
-        return true;
     }
     cargo_config_segment_is_sensitive(&segment)
 }
@@ -2739,6 +2821,7 @@ fn npm_long_option_takes_value(name: &str) -> bool {
             | "timeout"
             | "proxy"
             | "https-proxy"
+            | "http-proxy"
             | "noproxy"
             | "user-agent"
             | "ca"
@@ -2788,7 +2871,229 @@ fn npm_long_option_takes_value(name: &str) -> bool {
             | "resolution-mode"
             | "config"
             | "package-import-method"
+            | "_auth"
+            | "allow-directory"
+            | "allow-file"
+            | "allow-git"
+            | "allow-remote"
+            | "allow-scripts"
+            | "also"
+            | "cache-max"
+            | "cache-min"
+            | "call"
+            | "diff"
+            | "diff-dst-prefix"
+            | "diff-src-prefix"
+            | "diff-unified"
+            | "editor"
+            | "expect-result-count"
+            | "expires"
+            | "git"
+            | "heading"
+            | "init-author-email"
+            | "init-author-name"
+            | "init-author-url"
+            | "init-license"
+            | "init-module"
+            | "init-type"
+            | "init-version"
+            | "init.author.email"
+            | "init.author.name"
+            | "init.author.url"
+            | "init.license"
+            | "init.module"
+            | "init.version"
+            | "install-strategy"
+            | "lockfile-version"
+            | "message"
+            | "min-release-age"
+            | "min-release-age-exclude"
+            | "name"
+            | "node-gyp"
+            | "orgs"
+            | "pack-destination"
+            | "packages"
+            | "preid"
+            | "provenance-file"
+            | "replace-registry-host"
+            | "sbom-format"
+            | "sbom-type"
+            | "scopes"
+            | "packages-and-scopes-permission"
+            | "orgs-permission"
+            | "token-description"
+            | "searchexclude"
+            | "searchlimit"
+            | "searchopts"
+            | "searchstaleness"
+            | "umask"
+            | "viewer"
+            | "which"
     )
+}
+
+const NPM_BOOLEAN_LONG_OPTIONS: &[&str] = &[
+    "all",
+    "allow-same-version",
+    "audit",
+    "bin-links",
+    "browser",
+    "bypass-2fa",
+    "color",
+    "commit-hooks",
+    "dangerously-allow-all-scripts",
+    "description",
+    "dev",
+    "diff-ignore-all-space",
+    "diff-name-only",
+    "diff-no-prefix",
+    "diff-text",
+    "dry-run",
+    "engine-strict",
+    "expect-results",
+    "force",
+    "foreground-scripts",
+    "format-package-lock",
+    "fund",
+    "git-tag-version",
+    "global",
+    "global-style",
+    "if-present",
+    "ignore-scripts",
+    "include-attestations",
+    "include-staged",
+    "include-workspace-root",
+    "json",
+    "legacy-bundling",
+    "legacy-peer-deps",
+    "link",
+    "long",
+    "offline",
+    "omit-lockfile-registry-resolved",
+    "optional",
+    "package-lock",
+    "package-lock-only",
+    "packages-all",
+    "parseable",
+    "allow-scripts-pending",
+    "allow-scripts-pin",
+    "prefer-dedupe",
+    "prefer-offline",
+    "prefer-online",
+    "production",
+    "progress",
+    "provenance",
+    "read-only",
+    "rebuild-bundle",
+    "save",
+    "save-bundle",
+    "save-dev",
+    "save-exact",
+    "save-optional",
+    "save-peer",
+    "save-prod",
+    "shrinkwrap",
+    "sign-git-commit",
+    "sign-git-tag",
+    "strict-allow-scripts",
+    "strict-peer-deps",
+    "strict-ssl",
+    "timing",
+    "unicode",
+    "update-notifier",
+    "usage",
+    "version",
+    "versions",
+    "workspaces",
+    "workspaces-update",
+    "yes",
+];
+
+fn npm_long_option_is_boolean(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if let Some(base) = lower.strip_prefix("no-") {
+        return NPM_BOOLEAN_LONG_OPTIONS.contains(&base);
+    }
+    NPM_BOOLEAN_LONG_OPTIONS.contains(&lower.as_str())
+}
+
+const NPM_KNOWN_COMMANDS: &[&str] = &[
+    "access",
+    "add-user",
+    "adduser",
+    "audit",
+    "bugs",
+    "cache",
+    "ci",
+    "completion",
+    "config",
+    "dedupe",
+    "deprecate",
+    "diff",
+    "dist-tag",
+    "docs",
+    "doctor",
+    "edit",
+    "exec",
+    "explain",
+    "explore",
+    "find-dupes",
+    "fund",
+    "get",
+    "help",
+    "hook",
+    "init",
+    "install",
+    "install-ci-test",
+    "install-test",
+    "link",
+    "list",
+    "ll",
+    "login",
+    "logout",
+    "ls",
+    "org",
+    "outdated",
+    "owner",
+    "pack",
+    "ping",
+    "prefix",
+    "profile",
+    "prune",
+    "publish",
+    "query",
+    "rebuild",
+    "repo",
+    "restart",
+    "root",
+    "run",
+    "run-script",
+    "sbom",
+    "search",
+    "set",
+    "set-script",
+    "shrinkwrap",
+    "star",
+    "stars",
+    "start",
+    "stop",
+    "team",
+    "test",
+    "token",
+    "uninstall",
+    "unpublish",
+    "unstar",
+    "update",
+    "upgrade",
+    "version",
+    "view",
+    "whoami",
+    "why",
+    "workspace",
+];
+
+fn npm_known_command(value: &str) -> bool {
+    NPM_KNOWN_COMMANDS.contains(&value.to_ascii_lowercase().as_str())
 }
 
 fn npm_option_takes_value(arg: &str) -> bool {
@@ -2806,17 +3111,55 @@ fn npm_option_takes_value(arg: &str) -> bool {
 }
 
 /// Boolean npm options accept a separated `true`/`false` value (`--json true`,
-/// `--color false`, `--no-audit true`), so option discovery consumes it.
+/// `--color false`, `--no-audit true`, `-g false`), so option discovery consumes
+/// it. Options with optional enum values such as `--color always` are handled
+/// separately; unknown long options are also treated conservatively as boolean
+/// unless a later known npm command shows that the next token is a value.
 fn npm_option_takes_boolean_value(args: &[String], index: usize) -> bool {
+    let arg = &args[index];
+    let next = args.get(index + 1).map(String::as_str);
+    if let Some(long) = arg.strip_prefix("--") {
+        if long.is_empty() || long.contains('=') || npm_long_option_takes_value(long) {
+            return false;
+        }
+        let lower = long.to_ascii_lowercase();
+        return next.is_some_and(|value| {
+            matches!(value, "true" | "false") || (lower == "color" && value == "always")
+        });
+    }
+    if arg.starts_with('-') && arg != "-" && !npm_option_takes_value(arg) {
+        let option = &arg[1..];
+        if matches!(option, "g" | "y" | "D" | "P" | "S" | "O" | "E" | "B" | "f") {
+            return next.is_some_and(|value| matches!(value, "true" | "false"));
+        }
+    }
+    false
+}
+
+fn npm_unknown_option_takes_value(args: &[String], index: usize) -> bool {
     let arg = &args[index];
     let Some(long) = arg.strip_prefix("--") else {
         return false;
     };
-    if long.is_empty() || long.contains('=') || npm_long_option_takes_value(long) {
+    if long.is_empty() || long.contains('=') {
         return false;
     }
-    args.get(index + 1)
-        .is_some_and(|value| matches!(value.as_str(), "true" | "false"))
+    let lower = long.to_ascii_lowercase();
+    if npm_long_option_takes_value(&lower)
+        || npm_long_option_is_boolean(&lower)
+        || lower.starts_with("no-")
+    {
+        return false;
+    }
+    let Some(next) = args.get(index + 1) else {
+        return false;
+    };
+    if next == "--" || (next.starts_with('-') && next != "-") || npm_known_command(next) {
+        return false;
+    }
+    args[index + 2..]
+        .iter()
+        .any(|token| !token.starts_with('-') && npm_known_command(token))
 }
 
 fn npm_operand_indices(args: &[String]) -> Vec<usize> {
@@ -2832,8 +3175,9 @@ fn npm_operand_indices(args: &[String]) -> Vec<usize> {
                 continue;
             }
             if arg.starts_with('-') && arg != "-" {
-                let takes_next =
-                    npm_option_takes_value(arg) || npm_option_takes_boolean_value(args, index);
+                let takes_next = npm_option_takes_value(arg)
+                    || npm_option_takes_boolean_value(args, index)
+                    || npm_unknown_option_takes_value(args, index);
                 index += if takes_next { 2 } else { 1 };
                 continue;
             }
@@ -2900,7 +3244,7 @@ fn strip_npm_config_url_credentials(raw_args: &[String]) -> Vec<String> {
         .map(|&index| (index, raw_args[index].as_str()))
         .collect();
     for &(index, value) in &operand_values {
-        if npm_config_url_assignment_is_sensitive(value) {
+        if npm_config_url_assignment_is_sensitive(value) || url_value_has_userinfo(value) {
             remove.insert(index);
         }
     }
@@ -2943,6 +3287,13 @@ fn strip_npm_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
             }
             continue;
         }
+        if url_value_has_userinfo(arg) {
+            if let Some(sanitized) = sanitize_url_userinfo_arg(arg) {
+                filtered.push(sanitized);
+            }
+            index += 1;
+            continue;
+        }
         filtered.push(arg.clone());
         index += 1;
     }
@@ -2953,41 +3304,6 @@ fn npm_config_url_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     let leaf = lower.rsplit(['.', ':']).next().unwrap_or(lower.as_str());
     matches!(leaf, "proxy" | "http-proxy" | "https-proxy" | "registry")
-}
-
-fn url_value_has_userinfo(value: &str) -> bool {
-    let mut rest = value;
-    while let Some(index) = rest.find("://") {
-        let after = &rest[index + 3..];
-        let end = after
-            .find(|ch: char| {
-                matches!(
-                    ch,
-                    '/' | '?'
-                        | '#'
-                        | ' '
-                        | '\t'
-                        | '\r'
-                        | '\n'
-                        | '"'
-                        | '\''
-                        | '{'
-                        | '}'
-                        | ']'
-                        | '`'
-                        | '\\'
-                )
-            })
-            .unwrap_or(after.len());
-        let authority = &after[..end];
-        if let Some((userinfo, _host)) = authority.rsplit_once('@') {
-            if !userinfo.is_empty() {
-                return true;
-            }
-        }
-        rest = after;
-    }
-    false
 }
 
 fn npm_config_url_assignment_is_sensitive(arg: &str) -> bool {
@@ -3189,6 +3505,64 @@ fn svn_destination_and_positional_operands(filtered: &[String]) -> Vec<String> {
     operands
 }
 
+fn pip_index_option_at(args: &[String], index: usize) -> Option<(usize, Option<&str>)> {
+    let arg = &args[index];
+    if let Some(value) = arg
+        .strip_prefix("--index-url=")
+        .or_else(|| arg.strip_prefix("--extra-index-url="))
+    {
+        return Some((1, Some(value)));
+    }
+    if matches!(arg.as_str(), "--index-url" | "--extra-index-url" | "-i") {
+        return match args.get(index + 1) {
+            Some(value) => Some((2, Some(value.as_str()))),
+            None => Some((1, None)),
+        };
+    }
+    if let Some(value) = arg.strip_prefix("-i").filter(|value| !value.is_empty()) {
+        return Some((1, Some(value)));
+    }
+    None
+}
+
+fn pip_scan_operands(raw_args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut operands = Vec::new();
+    let mut index_values = Vec::new();
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if end_options {
+            operands.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_options = true;
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if let Some((consumed, value)) = pip_index_option_at(raw_args, index) {
+                if let Some(value) = value.filter(|value| !value.is_empty()) {
+                    index_values.push(value.to_string());
+                }
+                index += consumed;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        operands.push(arg.clone());
+        index += 1;
+    }
+    (operands, index_values)
+}
+
+fn pip_index_values(raw_args: &[String]) -> Vec<String> {
+    pip_scan_operands(raw_args).1
+}
+
 fn pip_direct_reference_url(arg: &str) -> Option<String> {
     let trimmed = arg.trim();
     if trimmed.is_empty() {
@@ -3317,23 +3691,33 @@ fn pip_network_raw_args(raw_args: &[String]) -> Vec<String> {
     rewritten
 }
 
-pub(super) fn pip_file_operands(positional: &[String]) -> Vec<String> {
-    positional
-        .iter()
-        .filter_map(|arg| match pip_direct_reference_url(arg) {
-            Some(url) if pip_url_is_file(&url) => Some(pip_sanitized_url(&url)),
-            Some(_) => None,
-            None => Some(arg.clone()),
+pub(super) fn pip_file_operands(raw_args: &[String]) -> Vec<String> {
+    pip_scan_operands(raw_args)
+        .0
+        .into_iter()
+        .filter_map(|arg| {
+            if url_value_has_userinfo(&arg) {
+                return None;
+            }
+            match pip_direct_reference_url(&arg) {
+                Some(url) if pip_url_is_file(&url) => Some(pip_sanitized_url(&url)),
+                Some(_) => None,
+                None => Some(arg),
+            }
         })
         .collect()
 }
 
-fn strip_sensitive_operands(name: &str, raw_args: &[String], positional: &[String]) -> Vec<String> {
+pub(super) fn strip_sensitive_operands(
+    name: &str,
+    raw_args: &[String],
+    positional: &[String],
+) -> Vec<String> {
     if name == "mapfile" || name == "readarray" {
         return mapfile_operands(raw_args);
     }
     if matches!(name, "pip" | "pip3" | "pipx") {
-        return pip_file_operands(positional);
+        return pip_file_operands(raw_args);
     }
     if name == "openssl" {
         return strip_openssl_sensitive_operands(raw_args);

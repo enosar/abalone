@@ -1952,6 +1952,16 @@ pub(super) fn candidate_target_args<'a>(name: &str, raw_args: &'a [String]) -> V
     out
 }
 
+/// Project positional operands for transfer clients, excluding values consumed
+/// by transport options (`-P`, `--port`, `-o`, rsync option operands, etc.) so
+/// they cannot leak into file targets or unresolved positional evidence.
+pub(crate) fn transfer_operand_args(name: &str, raw_args: &[String]) -> Vec<String> {
+    candidate_target_args(name, raw_args)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
 pub(super) fn destination_option_values(raw_args: &[String], name: &str) -> Vec<String> {
     let value_flags = if name == "docker" {
         docker_value_flags(raw_args)

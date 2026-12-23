@@ -335,10 +335,10 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
 
 fn placeholder_end_map(raw: &str) -> Vec<Option<usize>> {
     let bytes = raw.as_bytes();
-    let mut ends = vec![None; bytes.len()];
     if !raw.contains("{{") {
-        return ends;
+        return Vec::new();
     }
+    let mut ends = vec![None; bytes.len()];
     let mut stack = Vec::new();
     let mut index = 0usize;
     while index < bytes.len() {
@@ -386,89 +386,168 @@ fn valid_placeholder_end(
     Some(end)
 }
 
-/// Consume a shell variable token (`$NAME`, `${...}`, `$(...)`, `$1`) used as
-/// part of a dynamic URL scheme prefix, returning the byte after the token.
-fn shell_variable_end(raw: &str, start: usize) -> Option<usize> {
-    let bytes = raw.as_bytes();
-    let after = start + 1;
-    let first = *bytes.get(after)?;
-    match first {
-        b'{' => {
-            let mut index = after + 1;
-            if index >= bytes.len() || bytes[index] == b'}' {
-                return None;
-            }
-            while index < bytes.len() {
-                let byte = bytes[index];
-                if byte == b'}' {
-                    return Some(index + 1);
-                }
-                if matches!(
-                    byte,
-                    b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'`'
-                ) {
-                    return None;
-                }
-                index += 1;
-            }
-            None
+fn barrier_prefix(bytes: &[u8], is_barrier: impl Fn(u8) -> bool) -> Vec<usize> {
+    let mut prefix = Vec::with_capacity(bytes.len() + 1);
+    let mut count = 0usize;
+    prefix.push(0);
+    for &byte in bytes {
+        if is_barrier(byte) {
+            count += 1;
         }
-        b'(' => {
-            let mut index = after;
-            let mut depth = 0usize;
-            while index < bytes.len() {
-                match bytes[index] {
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            return Some(index + 1);
-                        }
-                    }
-                    b'/' | b'?' | b'#' | b'\r' | b'\n' => return None,
-                    _ => {}
-                }
-                index += 1;
-            }
-            None
-        }
-        byte if byte.is_ascii_alphabetic() || byte == b'_' => {
-            let mut index = after + 1;
-            while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
-            {
-                index += 1;
-            }
-            Some(index)
-        }
-        byte if byte.is_ascii_digit() => Some(after + 1),
-        _ => None,
+        prefix.push(count);
     }
+    prefix
 }
 
-/// Consume a backtick-delimited command substitution used in a dynamic URL
-/// scheme prefix. Whitespace and URL delimiters bound the scan so malformed
-/// input stays linear and cannot swallow an entire path.
-fn backtick_scheme_end(raw: &str, start: usize) -> Option<usize> {
-    let bytes = raw.as_bytes();
-    let mut index = start + 1;
-    if index >= bytes.len() || bytes[index] == b'`' {
-        return None;
-    }
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == b'`' {
-            return Some(index + 1);
+fn next_byte_position(bytes: &[u8], needle: u8) -> Vec<usize> {
+    let mut next = vec![usize::MAX; bytes.len() + 1];
+    let mut current = usize::MAX;
+    for (index, &byte) in bytes.iter().enumerate().rev() {
+        if byte == needle {
+            current = index;
         }
-        if matches!(
-            byte,
-            b'/' | b'?' | b'#' | b':' | b' ' | b'\t' | b'\r' | b'\n' | b'\\'
-        ) {
+        next[index] = current;
+    }
+    next
+}
+
+/// Precomputed token boundaries for dynamic shell fragments scanned by
+/// [`embedded_url_start`]. Building these arrays once keeps repeated boundary
+/// probes with unmatched `$(`, `${`, or backtick fragments linear in input
+/// length instead of rescanning the remaining suffix at every boundary.
+struct DynamicTokenTable {
+    paren_match: Vec<usize>,
+    paren_barriers: Vec<usize>,
+    brace_close: Vec<usize>,
+    brace_barriers: Vec<usize>,
+    backtick_close: Vec<usize>,
+    backtick_barriers: Vec<usize>,
+}
+
+impl DynamicTokenTable {
+    fn new(raw: &str) -> Self {
+        let bytes = raw.as_bytes();
+        let needs_paren = raw.contains("$(");
+        let needs_brace = raw.contains("${");
+        let needs_backtick = raw.contains('`');
+
+        let mut paren_match = Vec::new();
+        if needs_paren {
+            paren_match = vec![usize::MAX; bytes.len()];
+            let mut stack = Vec::new();
+            for (index, &byte) in bytes.iter().enumerate() {
+                if byte == b'(' {
+                    stack.push(index);
+                } else if byte == b')' {
+                    if let Some(open) = stack.pop() {
+                        paren_match[open] = index;
+                    }
+                }
+            }
+        }
+        let paren_barriers = if needs_paren {
+            barrier_prefix(bytes, |byte| {
+                matches!(byte, b'/' | b'?' | b'#' | b'\r' | b'\n')
+            })
+        } else {
+            Vec::new()
+        };
+        let brace_close = if needs_brace {
+            next_byte_position(bytes, b'}')
+        } else {
+            Vec::new()
+        };
+        let brace_barriers = if needs_brace {
+            barrier_prefix(bytes, |byte| {
+                matches!(
+                    byte,
+                    b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'`'
+                )
+            })
+        } else {
+            Vec::new()
+        };
+        let backtick_close = if needs_backtick {
+            next_byte_position(bytes, b'`')
+        } else {
+            Vec::new()
+        };
+        let backtick_barriers = if needs_backtick {
+            barrier_prefix(bytes, |byte| {
+                matches!(
+                    byte,
+                    b'/' | b'?' | b'#' | b':' | b' ' | b'\t' | b'\r' | b'\n' | b'\\'
+                )
+            })
+        } else {
+            Vec::new()
+        };
+        Self {
+            paren_match,
+            paren_barriers,
+            brace_close,
+            brace_barriers,
+            backtick_close,
+            backtick_barriers,
+        }
+    }
+
+    /// Consume a shell variable token (`$NAME`, `${...}`, `$(...)`, `$1`)
+    /// used as part of a dynamic URL scheme prefix, returning the byte after
+    /// the token.
+    fn shell_variable_end(&self, raw: &str, start: usize) -> Option<usize> {
+        let bytes = raw.as_bytes();
+        let after = start + 1;
+        let first = *bytes.get(after)?;
+        match first {
+            b'{' => {
+                let interior = after + 1;
+                if interior >= bytes.len() || bytes[interior] == b'}' {
+                    return None;
+                }
+                let close = *self.brace_close.get(interior)?;
+                if close == usize::MAX || self.brace_barriers[close] > self.brace_barriers[interior]
+                {
+                    return None;
+                }
+                Some(close + 1)
+            }
+            b'(' => {
+                let close = *self.paren_match.get(after)?;
+                if close == usize::MAX || self.paren_barriers[close] > self.paren_barriers[after] {
+                    return None;
+                }
+                Some(close + 1)
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let mut index = after + 1;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                Some(index)
+            }
+            byte if byte.is_ascii_digit() => Some(after + 1),
+            _ => None,
+        }
+    }
+
+    /// Consume a backtick-delimited command substitution used in a dynamic URL
+    /// scheme prefix. Whitespace and URL delimiters bound the scan so malformed
+    /// input stays linear and cannot swallow an entire path.
+    fn backtick_scheme_end(&self, raw: &str, start: usize) -> Option<usize> {
+        let bytes = raw.as_bytes();
+        let index = start + 1;
+        if index >= bytes.len() || bytes[index] == b'`' {
             return None;
         }
-        index += 1;
+        let close = *self.backtick_close.get(index)?;
+        if close == usize::MAX || self.backtick_barriers[close] > self.backtick_barriers[index] {
+            return None;
+        }
+        Some(close + 1)
     }
-    None
 }
 
 /// Recognize a URL-like scheme at `start`, returning the scheme colon index and
@@ -479,6 +558,7 @@ fn embedded_url_start(
     start: usize,
     ends: &[Option<usize>],
     prefix: &[usize],
+    dynamic: &DynamicTokenTable,
 ) -> Option<(usize, usize)> {
     let bytes = raw.as_bytes();
     if start >= bytes.len() {
@@ -497,13 +577,13 @@ fn embedded_url_start(
             continue;
         }
         if byte == b'$' {
-            index = shell_variable_end(raw, index)?;
+            index = dynamic.shell_variable_end(raw, index)?;
             has_placeholder = true;
             seen_alpha = true;
             continue;
         }
         if byte == b'`' {
-            index = backtick_scheme_end(raw, index)?;
+            index = dynamic.backtick_scheme_end(raw, index)?;
             has_placeholder = true;
             seen_alpha = true;
             continue;
@@ -563,6 +643,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
     } else {
         Vec::new()
     };
+    let dynamic = DynamicTokenTable::new(raw);
     let mut output: Option<String> = None;
     let mut last_copy = 0usize;
     let mut index = 0usize;
@@ -577,9 +658,11 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
             return output.unwrap_or_else(|| raw[..index].to_string());
         }
         if at_boundary {
-            if let Some((colon, rest_start)) = embedded_url_start(raw, index, &ends, &prefix) {
+            if let Some((colon, rest_start)) =
+                embedded_url_start(raw, index, &ends, &prefix, &dynamic)
+            {
                 if let Some((nested_colon, nested_rest)) =
-                    embedded_url_start(raw, rest_start, &ends, &prefix)
+                    embedded_url_start(raw, rest_start, &ends, &prefix, &dynamic)
                 {
                     let nested_scheme = &raw[rest_start..nested_colon];
                     let nested_slashes = nested_rest - nested_colon - 1;
@@ -1090,7 +1173,22 @@ pub(super) fn effects_from_intents(
     let dynamic_network_operand = effects
         .iter()
         .any(|effect| matches!(effect, Effect::Network { .. }))
-        && positional.iter().any(|arg| target_text_is_dynamic(arg));
+        && if matches!(effective_name, "scp" | "sftp" | "rsync") {
+            // Transfer clients classify positional targets from the projected
+            // operand list; check those targets instead of raw positional
+            // tokens so excluded option values never manufacture uncertainty.
+            effects.iter().any(|effect| match effect {
+                Effect::FileRead { paths }
+                | Effect::FileWrite { paths, .. }
+                | Effect::FileDelete { paths, .. }
+                | Effect::FileMetadata { paths } => {
+                    paths.iter().any(|path| target_text_is_dynamic(path))
+                }
+                _ => false,
+            })
+        } else {
+            positional.iter().any(|arg| target_text_is_dynamic(arg))
+        };
     if has_unresolved_network || dynamic_network_operand {
         unknown_reasons.push("unresolved network target".to_string());
     }

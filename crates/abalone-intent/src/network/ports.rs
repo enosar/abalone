@@ -837,6 +837,23 @@ fn ssh_option_port_unresolved(spec: &str) -> bool {
     ssh_option_value(spec, "port").is_some_and(|value| is_dynamic_target_text(&value))
 }
 
+/// Record an OpenSSH `Port` configuration value from `-o` for transfer clients
+/// (`scp`/`sftp`). OpenSSH keeps the first obtained `Port` value from repeated
+/// command-line options, so a dynamic first value consumes the slot as
+/// unresolved rather than letting a later static `-o Port=...` hide it. These
+/// `-o` options are forwarded ahead of the client's own `-P`/port setting, so a
+/// configured port also takes precedence over `-P`.
+fn capture_transfer_config_port(state: &mut TransferTransportPortState, spec: &str) {
+    if !matches!(state, TransferTransportPortState::Unset) {
+        return;
+    }
+    if let Some(port) = ssh_option_port(spec) {
+        *state = TransferTransportPortState::Port(port);
+    } else if ssh_option_port_unresolved(spec) {
+        *state = TransferTransportPortState::Unresolved;
+    }
+}
+
 fn ssh_uri_port_field(arg: &str) -> Option<&str> {
     let (scheme, rest) = split_url_scheme(arg)?;
     if !scheme.eq_ignore_ascii_case("ssh") {
@@ -1650,7 +1667,9 @@ pub(super) fn extract_ports(
     };
     let mut has_port_flag = false;
     let transfer_tool = matches!(name, "rsync" | "scp" | "sftp");
-    let mut transfer_option_port = TransferTransportPortState::Unset;
+    let transfer_config_tool = matches!(name, "scp" | "sftp");
+    let mut transfer_flag_port = TransferTransportPortState::Unset;
+    let mut transfer_config_port = TransferTransportPortState::Unset;
 
     let mut raw_index = 0;
     while raw_index < raw_args.len() {
@@ -1670,12 +1689,12 @@ pub(super) fn extract_ports(
                 has_port_flag = true;
                 if let Some(port) = parse_port_value(value) {
                     if transfer_tool {
-                        transfer_option_port = TransferTransportPortState::Port(port);
+                        transfer_flag_port = TransferTransportPortState::Port(port);
                     } else {
                         push_port(port);
                     }
                 } else if transfer_tool && is_dynamic_target_text(value) {
-                    transfer_option_port = TransferTransportPortState::Unresolved;
+                    transfer_flag_port = TransferTransportPortState::Unresolved;
                 }
                 raw_index += 1;
                 continue;
@@ -1686,12 +1705,12 @@ pub(super) fn extract_ports(
             if let Some(value) = raw_args.get(raw_index + 1) {
                 if let Some(port) = parse_port_value(value) {
                     if transfer_tool {
-                        transfer_option_port = TransferTransportPortState::Port(port);
+                        transfer_flag_port = TransferTransportPortState::Port(port);
                     } else {
                         push_port(port);
                     }
                 } else if transfer_tool && is_dynamic_target_text(value) {
-                    transfer_option_port = TransferTransportPortState::Unresolved;
+                    transfer_flag_port = TransferTransportPortState::Unresolved;
                 }
             }
             raw_index += 2;
@@ -1719,13 +1738,17 @@ pub(super) fn extract_ports(
                         if let Some(value) = raw_args.get(raw_index + 1) {
                             if let Some(port) = parse_port_value(value) {
                                 if transfer_tool {
-                                    transfer_option_port = TransferTransportPortState::Port(port);
+                                    transfer_flag_port = TransferTransportPortState::Port(port);
                                 } else {
                                     push_port(port);
                                 }
                             } else if transfer_tool && is_dynamic_target_text(value) {
-                                transfer_option_port = TransferTransportPortState::Unresolved;
+                                transfer_flag_port = TransferTransportPortState::Unresolved;
                             }
+                        }
+                    } else if transfer_config_tool && ch == 'o' {
+                        if let Some(value) = raw_args.get(raw_index + 1) {
+                            capture_transfer_config_port(&mut transfer_config_port, value);
                         }
                     }
                     raw_index += 2;
@@ -1740,6 +1763,7 @@ pub(super) fn extract_ports(
             let mut chars = arg[1..].chars().peekable();
             let mut consumes_next = false;
             let mut port_value = None;
+            let mut config_value = None;
             while let Some(ch) = chars.next() {
                 if short_option_takes_arg(name, ch) {
                     let rest: String = chars.collect();
@@ -1753,6 +1777,15 @@ pub(super) fn extract_ports(
                         } else {
                             port_value = Some(rest);
                         }
+                    } else if transfer_config_tool && ch == 'o' {
+                        if rest.is_empty() {
+                            if let Some(value) = raw_args.get(raw_index + 1) {
+                                config_value = Some(value.clone());
+                            }
+                            consumes_next = true;
+                        } else {
+                            config_value = Some(rest);
+                        }
                     } else if rest.is_empty() {
                         consumes_next = true;
                     }
@@ -1764,13 +1797,16 @@ pub(super) fn extract_ports(
             if let Some(value) = port_value {
                 if let Some(port) = parse_port_value(&value) {
                     if transfer_tool {
-                        transfer_option_port = TransferTransportPortState::Port(port);
+                        transfer_flag_port = TransferTransportPortState::Port(port);
                     } else {
                         push_port(port);
                     }
                 } else if transfer_tool && is_dynamic_target_text(&value) {
-                    transfer_option_port = TransferTransportPortState::Unresolved;
+                    transfer_flag_port = TransferTransportPortState::Unresolved;
                 }
+            }
+            if let Some(value) = config_value {
+                capture_transfer_config_port(&mut transfer_config_port, &value);
             }
             raw_index += if consumes_next { 2 } else { 1 };
             continue;
@@ -1871,6 +1907,14 @@ pub(super) fn extract_ports(
             push_port(port);
         }
     }
+
+    let transfer_option_port = if transfer_config_tool
+        && !matches!(transfer_config_port, TransferTransportPortState::Unset)
+    {
+        transfer_config_port
+    } else {
+        transfer_flag_port
+    };
 
     (ports, transfer_option_port)
 }

@@ -36,6 +36,13 @@ fn looks_like_install_mode(value: &str) -> bool {
     })
 }
 
+/// Project positional operands for transfer clients (`scp`, `sftp`, `rsync`),
+/// excluding values consumed by transport options so they are not reported as
+/// file or network targets or unresolved positional evidence.
+pub(super) fn project_transfer_operands(name: &str, raw_args: &[String]) -> Vec<String> {
+    crate::network::transfer_operand_args(name, raw_args)
+}
+
 /// Operand-aware parsing for GNU `install` options and operands.
 ///
 /// Value-taking options are consumed without exposing their values as
@@ -167,6 +174,34 @@ pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
     }
 }
 
+fn sort_short_option_takes_value(name: &str, ch: char) -> bool {
+    match name {
+        "sort" => matches!(ch, 'k' | 't' | 'S' | 'T' | 'y'),
+        "shuf" => matches!(ch, 'i' | 'n'),
+        _ => false,
+    }
+}
+
+fn sort_long_option_takes_value(name: &str, flag: &str) -> bool {
+    match name {
+        "sort" => matches!(
+            flag,
+            "key"
+                | "field-separator"
+                | "buffer-size"
+                | "temporary-directory"
+                | "batch-size"
+                | "files0-from"
+                | "compress-program"
+                | "random-source"
+                | "parallel"
+                | "sort"
+        ),
+        "shuf" => matches!(flag, "input-range" | "head-count" | "random-source"),
+        _ => false,
+    }
+}
+
 pub(super) fn rewrite_output_targets(
     name: &str,
     raw_args: &[String],
@@ -182,51 +217,60 @@ pub(super) fn rewrite_output_targets(
                 if arg == "--" {
                     break;
                 }
-                if arg == "-o" || arg == "--output" {
-                    if let Some(value) = raw_args.get(i + 1) {
-                        push_unique_string(&mut targets, &mut targets_seen, value);
-                    }
-                    i += 2;
-                    continue;
-                }
-                if let Some(value) = arg.strip_prefix("--output=") {
-                    push_unique_string(&mut targets, &mut targets_seen, value);
-                } else if arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--") {
-                    let value = &arg[2..];
-                    push_unique_string(&mut targets, &mut targets_seen, value);
-                } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
-                    let mut chars = arg[1..].chars();
-                    let mut consumes_next = false;
-                    while let Some(ch) = chars.next() {
-                        if ch == 'o' {
-                            let rest: String = chars.collect();
-                            let value = if rest.is_empty() {
-                                consumes_next = true;
-                                raw_args.get(i + 1).cloned()
-                            } else {
-                                Some(rest)
-                            };
-                            if let Some(value) = value {
-                                push_unique_string(&mut targets, &mut targets_seen, &value);
+                if let Some(long) = arg.strip_prefix("--") {
+                    let (flag, inline) = match long.split_once('=') {
+                        Some((flag, value)) => (flag, Some(value)),
+                        None => (long, None),
+                    };
+                    if flag == "output" {
+                        if let Some(value) = inline {
+                            push_unique_string(&mut targets, &mut targets_seen, value);
+                            i += 1;
+                        } else {
+                            if let Some(value) = raw_args.get(i + 1) {
+                                push_unique_string(&mut targets, &mut targets_seen, value);
                             }
-                            break;
+                            i += 2;
                         }
-                        let takes_arg = match name {
-                            "sort" => matches!(ch, 'k' | 't' | 'S' | 'T' | 'y'),
-                            "shuf" => matches!(ch, 'i' | 'n'),
-                            _ => false,
-                        };
-                        if takes_arg {
-                            let rest: String = chars.collect();
-                            if rest.is_empty() {
-                                consumes_next = true;
-                            }
-                            break;
-                        }
+                        continue;
                     }
-                    if consumes_next {
+                    if inline.is_none() && sort_long_option_takes_value(name, flag) {
+                        i += 2;
+                    } else {
                         i += 1;
                     }
+                    continue;
+                }
+                if arg.starts_with('-') && arg != "-" {
+                    let cluster = &arg[1..];
+                    let mut offset = 0usize;
+                    let mut consumes_next = false;
+                    while offset < cluster.len() {
+                        let ch = cluster[offset..].chars().next().unwrap_or_default();
+                        let next_offset = offset + ch.len_utf8();
+                        if ch == 'o' {
+                            let rest = &cluster[next_offset..];
+                            if rest.is_empty() {
+                                if let Some(value) = raw_args.get(i + 1) {
+                                    push_unique_string(&mut targets, &mut targets_seen, value);
+                                    consumes_next = true;
+                                }
+                            } else {
+                                push_unique_string(&mut targets, &mut targets_seen, rest);
+                            }
+                            break;
+                        }
+                        if sort_short_option_takes_value(name, ch) {
+                            let rest = &cluster[next_offset..];
+                            if rest.is_empty() && raw_args.get(i + 1).is_some() {
+                                consumes_next = true;
+                            }
+                            break;
+                        }
+                        offset = next_offset;
+                    }
+                    i += if consumes_next { 2 } else { 1 };
+                    continue;
                 }
                 i += 1;
             }
