@@ -67,6 +67,151 @@ pub(super) fn collect_part_effects(
 
 // Convert a syntax-level `IrRedirect` into a `RedirectIntent`.
 
+// Return the rendered display length of `word` without allocating, matching
+// `IrWord::display_text` byte-for-byte.
+pub(super) fn display_text_len(word: &IrWord) -> usize {
+    fn part_len(part: &IrWordPart) -> usize {
+        match part {
+            IrWordPart::Literal(text)
+            | IrWordPart::SingleQuoted(text)
+            | IrWordPart::AnsiCQuoted(text) => text.len(),
+            IrWordPart::DoubleQuoted(parts) => parts
+                .iter()
+                .map(part_len)
+                .fold(0usize, usize::saturating_add),
+            IrWordPart::Variable(variable) => 1usize.saturating_add(variable.name.len()),
+            IrWordPart::Arithmetic(expr) => 5usize.saturating_add(expr.len()),
+            IrWordPart::CommandSub(_) | IrWordPart::ProcessSub { .. } => 6,
+        }
+    }
+    word.parts
+        .iter()
+        .map(part_len)
+        .fold(0usize, usize::saturating_add)
+}
+
+// Render `word` like `IrWord::display_text` while retaining at most
+// `max_bytes` (UTF-8 boundary safe). Returns `(text, truncated)` so callers
+// can bound redirect evidence without allocating an oversized target.
+pub(super) fn display_text_bounded(word: &IrWord, max_bytes: usize) -> (String, bool) {
+    struct BoundedText {
+        out: String,
+        max_bytes: usize,
+        truncated: bool,
+    }
+
+    impl BoundedText {
+        fn push(&mut self, text: &str) {
+            if self.truncated || text.is_empty() {
+                return;
+            }
+            let remaining = self.max_bytes - self.out.len();
+            if text.len() <= remaining {
+                self.out.push_str(text);
+                return;
+            }
+            let mut end = remaining;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.out.push_str(&text[..end]);
+            self.truncated = true;
+        }
+    }
+
+    fn push_part(bounded: &mut BoundedText, part: &IrWordPart) {
+        match part {
+            IrWordPart::Literal(text)
+            | IrWordPart::SingleQuoted(text)
+            | IrWordPart::AnsiCQuoted(text) => bounded.push(text),
+            IrWordPart::DoubleQuoted(parts) => {
+                for inner in parts {
+                    push_part(bounded, inner);
+                }
+            }
+            IrWordPart::Variable(variable) => {
+                bounded.push("$");
+                bounded.push(&variable.name);
+            }
+            IrWordPart::Arithmetic(expr) => {
+                bounded.push("$((");
+                bounded.push(expr);
+                bounded.push("))");
+            }
+            IrWordPart::CommandSub(_) => bounded.push("$(...)"),
+            IrWordPart::ProcessSub { is_output, .. } => {
+                bounded.push(if *is_output { ">(...)" } else { "<(...)" });
+            }
+        }
+    }
+
+    let mut bounded = BoundedText {
+        out: String::new(),
+        max_bytes,
+        truncated: false,
+    };
+    for part in &word.parts {
+        push_part(&mut bounded, part);
+    }
+    (bounded.out, bounded.truncated)
+}
+
+fn visit_display_part<'a>(part: &'a IrWordPart, visitor: &mut dyn FnMut(&'a [u8]) -> bool) -> bool {
+    match part {
+        IrWordPart::Literal(text)
+        | IrWordPart::SingleQuoted(text)
+        | IrWordPart::AnsiCQuoted(text) => visitor(text.as_bytes()),
+        IrWordPart::DoubleQuoted(parts) => {
+            for inner in parts {
+                if !visit_display_part(inner, visitor) {
+                    return false;
+                }
+            }
+            true
+        }
+        IrWordPart::Variable(variable) => visitor(b"$") && visitor(variable.name.as_bytes()),
+        IrWordPart::Arithmetic(expr) => {
+            visitor(b"$((") && visitor(expr.as_bytes()) && visitor(b"))")
+        }
+        IrWordPart::CommandSub(_) => visitor(b"$(...)"),
+        IrWordPart::ProcessSub { is_output, .. } => {
+            visitor(if *is_output { b">(...)" } else { b"<(...)" })
+        }
+    }
+}
+
+// Visit rendered display bytes without allocating so descriptor classification
+// can inspect huge targets in bounded memory.
+pub(super) fn visit_display_text<'a>(
+    word: &'a IrWord,
+    visitor: &mut dyn FnMut(&'a [u8]) -> bool,
+) -> bool {
+    for part in &word.parts {
+        if !visit_display_part(part, visitor) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn display_text_equals(word: &IrWord, expected: &str) -> bool {
+    let mut matched = true;
+    let mut offset = 0usize;
+    visit_display_text(word, &mut |piece| {
+        let Some(end) = offset.checked_add(piece.len()) else {
+            matched = false;
+            return false;
+        };
+        if end > expected.len() || &expected.as_bytes()[offset..end] != piece {
+            matched = false;
+            return false;
+        }
+        offset = end;
+        true
+    });
+    matched && offset == expected.len()
+}
+
 /// Append `value` to a small bounded collection unless present.
 ///
 /// Membership is linear, so callers must only use this for collections whose

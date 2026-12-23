@@ -612,18 +612,34 @@ fn has_unquoted_leading_dash(word: &IrWord) -> bool {
 /// a descriptor move/close (`>&-report`, `>&2-`, `>&02-`); Zsh and POSIX
 /// shells keep those targets as file paths.
 fn is_descriptor_dup_target(word: &IrWord, dialect: ShellDialect) -> bool {
-    let target = word.display_text();
-    if target == "-" {
+    if display_text_equals(word, "-") {
         return true;
     }
-    if dialect == ShellDialect::Bash {
-        if has_unquoted_leading_dash(word) {
-            return true;
-        }
-        let digits = target.strip_suffix('-').unwrap_or(&target);
-        return !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    if dialect == ShellDialect::Bash && has_unquoted_leading_dash(word) {
+        return true;
     }
-    !target.is_empty() && target.bytes().all(|byte| byte.is_ascii_digit())
+    let allow_trailing_dash = dialect == ShellDialect::Bash;
+    let mut digits = 0usize;
+    let mut trailing_dash = false;
+    let mut valid = true;
+    visit_display_text(word, &mut |piece| {
+        for &byte in piece {
+            if byte.is_ascii_digit() {
+                if trailing_dash {
+                    valid = false;
+                    return false;
+                }
+                digits += 1;
+            } else if allow_trailing_dash && byte == b'-' && !trailing_dash {
+                trailing_dash = true;
+            } else {
+                valid = false;
+                return false;
+            }
+        }
+        true
+    });
+    valid && digits > 0
 }
 
 pub(super) fn lower_redirect(r: &IrRedirect, dialect: ShellDialect) -> RedirectIntent {

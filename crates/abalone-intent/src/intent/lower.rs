@@ -18,6 +18,14 @@ const TRAP_EVIDENCE_OVERFLOW_REASON: &str =
     "trap prefix assignment evidence exceeded the bounded synthesis budget";
 const TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON: &str =
     "trap redirect evidence exceeded the bounded synthesis budget";
+// Redirect records charge two copies of the target (record plus derived
+// effects/contexts), so the largest retainable target is half the byte cap.
+const REDIRECT_TARGET_MAX_BYTES: usize = TRAP_EVIDENCE_MAX_BYTES / 2;
+// Only the network prefix (`/dev/tcp/`, `/dev/udp/`) needs classification for
+// targets too large to retain; render a tiny bounded prefix instead of the
+// full target.
+const REDIRECT_TARGET_CLASSIFY_PREFIX_BYTES: usize = 16;
+const TRUNCATED_REDIRECT_TARGET: &str = "<truncated redirect target>";
 
 struct TrapEnvEvidence {
     env_keys: Vec<String>,
@@ -51,12 +59,10 @@ impl RedirectEvidenceLimits {
     }
 
     fn charge(&mut self, target_len: usize) -> bool {
-        if self.overflow {
-            return false;
-        }
-        // Redirect records are retained once per carrier/category; charge a
-        // conservative two copies (record plus derived effects/contexts) so
-        // synthetic targets cannot amplify beyond the synthesis budget.
+        // Charge a conservative two copies (record plus derived
+        // effects/contexts) so synthetic targets cannot amplify beyond the
+        // synthesis budget. A failed charge does not consume budget, allowing
+        // later bounded entries to survive an oversized target or variable.
         let Some(copy_bytes) = target_len.checked_mul(2) else {
             self.overflow = true;
             return false;
@@ -93,7 +99,11 @@ struct RedirectGroup {
     has_variable: bool,
     has_command_sub: bool,
     overflow: bool,
-    limits: RedirectEvidenceLimits,
+    target_limits: RedirectEvidenceLimits,
+    variable_limits: RedirectEvidenceLimits,
+    // Constant-size fallback representatives retained only after the metadata
+    // budget/caps are exhausted, keyed by effect/kind signature.
+    overflow_signatures: Vec<(RedirectKind, bool, Option<NetworkOperation>)>,
 }
 
 impl RedirectGroup {
@@ -105,35 +115,101 @@ impl RedirectGroup {
             has_variable: false,
             has_command_sub: false,
             overflow: false,
-            limits: RedirectEvidenceLimits::new(),
+            target_limits: RedirectEvidenceLimits::new(),
+            variable_limits: RedirectEvidenceLimits::new(),
+            overflow_signatures: Vec::new(),
         }
     }
 
-    fn record(&mut self, word: &IrWord, redirect: RedirectIntent) {
-        collect_word_effects(
-            word,
-            &mut self.variables_used,
-            &mut self.variables_seen,
-            &mut self.has_command_sub,
-        );
+    fn collect_word_effects(&mut self, word: &IrWord) {
         self.has_variable |= word.has_variable();
-        let fits = self.limits.charge(redirect.target.len());
-        if fits || self.redirects.is_empty() {
-            self.redirects.push(redirect);
+        for part in &word.parts {
+            self.collect_part_effects(part);
         }
-        if !fits {
-            self.overflow = true;
+    }
+
+    fn collect_part_effects(&mut self, part: &IrWordPart) {
+        match part {
+            IrWordPart::Variable(variable) => {
+                self.has_variable = true;
+                if !self.variables_seen.contains(variable.name.as_str()) {
+                    if self.variable_limits.charge(variable.name.len()) {
+                        self.variables_seen.insert(variable.name.clone());
+                        self.variables_used.push(variable.name.clone());
+                    } else {
+                        self.overflow = true;
+                    }
+                }
+                if let Some(modifier) = &variable.modifier {
+                    for inner in modifier.parts() {
+                        self.collect_part_effects(inner);
+                    }
+                }
+            }
+            IrWordPart::CommandSub(_) | IrWordPart::ProcessSub { .. } => {
+                self.has_command_sub = true;
+            }
+            IrWordPart::DoubleQuoted(parts) => {
+                for inner in parts {
+                    self.collect_part_effects(inner);
+                }
+            }
+            IrWordPart::Literal(_)
+            | IrWordPart::SingleQuoted(_)
+            | IrWordPart::AnsiCQuoted(_)
+            | IrWordPart::Arithmetic(_) => {}
+        }
+    }
+
+    fn record(&mut self, word: &IrWord, redirect: RedirectIntent, target_truncated: bool) {
+        self.collect_word_effects(word);
+        let fits = !target_truncated && self.target_limits.charge(redirect.target.len());
+        if fits {
+            self.redirects.push(redirect);
+            return;
+        }
+        self.overflow = true;
+        if target_truncated {
+            self.target_limits.overflow = true;
+        }
+        // Always preserve effectful redirects and the first record of a
+        // bucket; overflow metadata is bounded to a marker with `Unknown`.
+        let preserve = self.redirects.is_empty() || !redirect_is_effect_free(&redirect);
+        if preserve {
+            self.record_bounded_overflow(redirect);
+        }
+    }
+
+    fn record_bounded_overflow(&mut self, mut redirect: RedirectIntent) {
+        redirect.target = TRUNCATED_REDIRECT_TARGET.to_string();
+        if self.target_limits.charge(redirect.target.len()) {
+            self.redirects.push(redirect);
+            return;
+        }
+        // The metadata budget/caps are exhausted; retain at most one
+        // constant-size representative per effect/kind signature so effectful
+        // redirects stay policy-visible without unbounded entries.
+        if !redirect_is_effect_free(&redirect) {
+            let signature = (redirect.kind, redirect.is_write, redirect.network_operation);
+            if !self.overflow_signatures.contains(&signature) {
+                self.overflow_signatures.push(signature);
+                self.redirects.push(redirect);
+            }
+        } else if self.redirects.is_empty() {
+            self.redirects.push(redirect);
         }
     }
 
     fn into_evidence(self) -> RedirectEvidence {
         let has_variable = self.has_variable || !self.variables_used.is_empty();
+        let overflow =
+            self.overflow || self.target_limits.overflow || self.variable_limits.overflow;
         RedirectEvidence {
             redirects: self.redirects,
             variables_used: self.variables_used,
             has_variable,
             has_command_sub: self.has_command_sub,
-            overflow: self.overflow,
+            overflow,
         }
     }
 }
@@ -272,6 +348,19 @@ fn redirect_is_effect_free(redirect: &RedirectIntent) -> bool {
         )
 }
 
+// Render a redirect target within the evidence budget. An oversized target is
+// reduced to a small classification prefix (enough for `/dev/tcp`/`/dev/udp`
+// detection) and marked truncated so evidence storage can replace it with a
+// bounded unresolved marker instead of retaining the full string.
+fn bounded_redirect_target(word: &IrWord) -> (String, bool) {
+    if display_text_len(word) > REDIRECT_TARGET_MAX_BYTES {
+        let (prefix, _) = display_text_bounded(word, REDIRECT_TARGET_CLASSIFY_PREFIX_BYTES);
+        (prefix, true)
+    } else {
+        display_text_bounded(word, REDIRECT_TARGET_MAX_BYTES)
+    }
+}
+
 pub fn lower_to_intent(program: &IrProgram, dialect: ShellDialect) -> IntentProgram {
     lower_to_intent_with_hints(program, dialect, IntentHints::default())
 }
@@ -398,6 +487,8 @@ impl LowerCtx {
                     self.lower_nested_subs(&assignment.value, true, in_sub, in_bg);
                 }
                 let action_start = self.intents.len();
+                let redirect_carrier_start;
+                let redirect_carrier_end;
                 match &trap.action {
                     abalone_syntax::ir::TrapAction::Handler(prog) => {
                         let before = self.intents.len();
@@ -417,15 +508,22 @@ impl LowerCtx {
                                 );
                             }
                         }
+                        redirect_carrier_start = before;
+                        redirect_carrier_end = self.intents.len();
                     }
                     abalone_syntax::ir::TrapAction::Dynamic(w) => {
-                        self.lower_dynamic_trap_handler(
+                        // Nested substitutions lower before the dynamic trap
+                        // intent; attach redirect evidence to the trap intent
+                        // itself, not to a nested substitution command.
+                        let trap_index = self.lower_dynamic_trap_handler(
                             w,
                             &trap.env_assignments,
                             in_sub,
                             in_bg,
                             in_pipeline,
                         );
+                        redirect_carrier_start = trap_index;
+                        redirect_carrier_end = trap_index + 1;
                     }
                     abalone_syntax::ir::TrapAction::Reset
                     | abalone_syntax::ir::TrapAction::Ignore
@@ -436,9 +534,10 @@ impl LowerCtx {
                             in_sub,
                             in_bg,
                         );
+                        redirect_carrier_start = action_start;
+                        redirect_carrier_end = self.intents.len();
                     }
                 }
-                let action_end = self.intents.len();
                 let redirect_evidence = self.lower_trailing_redirect_intents(
                     &trap.redirects,
                     in_pipeline,
@@ -449,8 +548,8 @@ impl LowerCtx {
                 );
                 if let Some(evidence) = redirect_evidence {
                     self.attach_trap_redirect_evidence(
-                        action_start,
-                        action_end,
+                        redirect_carrier_start,
+                        redirect_carrier_end,
                         evidence,
                         in_pipeline,
                         in_sub,
@@ -562,23 +661,26 @@ impl LowerCtx {
         let mut effectful = RedirectGroup::new();
         let mut combined = RedirectGroup::new();
         for r in redirects {
-            let target = r.target.display_text();
+            let (target, target_truncated) = bounded_redirect_target(&r.target);
             let lowered = lower_redirect_with_target(r, self.dialect, target);
             self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
             if split_effect_free {
                 if redirect_is_effect_free(&lowered) {
-                    effect_free.record(&r.target, lowered);
+                    effect_free.record(&r.target, lowered, target_truncated);
                 } else {
-                    effectful.record(&r.target, lowered);
+                    effectful.record(&r.target, lowered, target_truncated);
                 }
             } else {
-                combined.record(&r.target, lowered);
+                combined.record(&r.target, lowered, target_truncated);
             }
         }
         if split_effect_free {
             let effectful = effectful.into_evidence();
-            if !effectful.redirects.is_empty() {
-                let intents = redirect_intents_only(&effectful.redirects);
+            if !effectful.redirects.is_empty() || effectful.overflow {
+                let mut intents = redirect_intents_only(&effectful.redirects);
+                if intents.is_empty() && effectful.overflow {
+                    intents.push(IntentKind::ControlFlowCheck);
+                }
                 if !intents.is_empty() {
                     self.push_synthetic_redirect_intent(
                         intents,
@@ -591,17 +693,20 @@ impl LowerCtx {
                 }
             }
             let effect_free = effect_free.into_evidence();
-            if effect_free.redirects.is_empty() {
+            if effect_free.redirects.is_empty() && !effect_free.overflow {
                 return None;
             }
             return Some(effect_free);
         }
         let combined = combined.into_evidence();
-        if combined.redirects.is_empty() {
+        if combined.redirects.is_empty() && !combined.overflow {
             return None;
         }
-        let intents = redirect_intents_only(&combined.redirects);
-        if !intents.is_empty() {
+        let mut intents = redirect_intents_only(&combined.redirects);
+        if !intents.is_empty() || combined.overflow {
+            if intents.is_empty() {
+                intents.push(IntentKind::ControlFlowCheck);
+            }
             self.push_synthetic_redirect_intent(
                 intents,
                 combined,
@@ -632,6 +737,11 @@ impl LowerCtx {
             overflow,
         } = evidence;
         let has_variable = has_variable || !variables_used.is_empty();
+        let intents = if intents.is_empty() {
+            vec![IntentKind::ControlFlowCheck]
+        } else {
+            intents
+        };
         let mut effects = effects_from_intents(":redirect", None, false, &intents, &[], &[], &[]);
         if overflow {
             effects.push(Effect::Unknown {
@@ -923,7 +1033,7 @@ impl LowerCtx {
         in_sub: bool,
         in_bg: bool,
         in_pipeline: bool,
-    ) {
+    ) -> usize {
         let TrapEnvEvidence {
             env_keys,
             mut variables_used,
@@ -973,6 +1083,7 @@ impl LowerCtx {
             .as_ref()
             .map(|e| e.tags)
             .unwrap_or(CommandTagSet::EMPTY);
+        let trap_index = self.intents.len();
         self.intents.push(CommandIntent {
             program: "trap".to_string(),
             family,
@@ -993,6 +1104,7 @@ impl LowerCtx {
             in_subshell: in_sub,
             in_background: in_bg,
         });
+        trap_index
     }
 
     // Lower a single `IrCommand` into a `CommandIntent` with standardized intents and effects.

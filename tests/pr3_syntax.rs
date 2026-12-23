@@ -4197,6 +4197,336 @@ fn trap_redirect_evidence_overflow_fails_closed_with_bounded_records() {
 }
 
 #[test]
+fn mixed_redirect_overflow_preserves_effectful_evidence_and_cedar_write_denial() {
+    let huge = "x".repeat(524_289);
+    let scripts = [
+        format!("{{ echo ok; }} 2>&1 <<< \"{huge}\" >out"),
+        format!("trap 'echo ok' EXIT 2>&1 <<< \"{huge}\" >out"),
+    ];
+    for script in scripts {
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("mixed huge redirects should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        assert!(
+            lowered
+                .intents
+                .iter()
+                .any(|intent| intent.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileWrite { paths, append }
+                        if !append && paths == &vec!["out".to_string()]
+                ))),
+            "effectful write redirect must survive metadata overflow: {:?}",
+            lowered.intents
+        );
+        assert!(
+            lowered.intents.iter().any(|intent| intent.has_unknown()
+                && intent.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::Unknown { reason } if reason.contains("redirect evidence")
+                ))),
+            "metadata overflow must surface Unknown on a policy-visible intent: {:?}",
+            lowered.intents
+        );
+        let total_redirect_target_bytes: usize = lowered
+            .intents
+            .iter()
+            .flat_map(|intent| intent.redirects.iter())
+            .map(|redirect| redirect.target.len())
+            .sum();
+        assert!(
+            total_redirect_target_bytes < 1024,
+            "overflowed redirect metadata must remain bounded: {total_redirect_target_bytes}"
+        );
+
+        let write_policy = r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource);
+            forbid(principal, action == Abalone::Action::"execute", resource) when {
+                context.has_file_write || context.has_write_redirect
+            };
+        "#;
+        let write_engine = Abalone::new(ValidationSpec::from_policy(write_policy)).unwrap();
+        let denied = write_engine.check(&script, ShellDialect::Bash).unwrap();
+        assert!(
+            !denied.allowed,
+            "Cedar must catch file write when redirect metadata overflows: {:?}",
+            denied.violations
+        );
+
+        let unknown_policy = r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource);
+            forbid(principal, action == Abalone::Action::"execute", resource) when {
+                context.has_unknown
+            };
+        "#;
+        let unknown_engine = Abalone::new(ValidationSpec::from_policy(unknown_policy)).unwrap();
+        let unknown_denied = unknown_engine.check(&script, ShellDialect::Bash).unwrap();
+        assert!(
+            !unknown_denied.allowed,
+            "Cedar must observe Unknown from truncated redirect metadata: {:?}",
+            unknown_denied.violations
+        );
+    }
+}
+
+#[test]
+fn oversized_redirect_targets_use_bounded_unresolved_evidence() {
+    let huge = "x".repeat(1_100_000);
+    let first_script = format!("trap - EXIT <<< \"{huge}\"");
+    let first_program = parse_script(&first_script, ShellDialect::Bash)
+        .expect("oversized first redirect target should parse");
+    let first_lowered = lower_to_intent(&first_program, ShellDialect::Bash);
+    let trap = first_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap")
+        .expect("reset trap with huge redirect must emit a trap intent");
+    assert_eq!(trap.redirects.len(), 1, "{trap:?}");
+    assert_eq!(trap.redirects[0].kind, RedirectKind::HereString);
+    assert!(!trap.redirects[0].is_write);
+    assert!(
+        trap.redirects[0].target.len() < 1024,
+        "oversized first target must be bounded: {}",
+        trap.redirects[0].target.len()
+    );
+    assert!(trap.has_unknown(), "{trap:?}");
+    assert!(trap.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Unknown { reason } if reason.contains("redirect evidence")
+    )));
+    let first_retained: usize = first_lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.redirects.iter())
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert!(
+        first_retained < 1024,
+        "oversized first target must not be retained: {first_retained}"
+    );
+
+    let large = "y".repeat(600_000);
+    let all_script = format!("trap 'echo cleanup' EXIT > \"{large}\" <<< \"{large}\"");
+    let all_program = parse_script(&all_script, ShellDialect::Bash)
+        .expect("all-huge redirect targets should parse");
+    let all_lowered = lower_to_intent(&all_program, ShellDialect::Bash);
+    let echo = all_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("trap handler echo intent");
+    let redirect_intent = all_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("huge effectful trap redirect must emit a synthetic intent");
+    assert!(
+        echo.redirects
+            .iter()
+            .any(|redirect| redirect.kind == RedirectKind::HereString
+                && !redirect.is_write
+                && redirect.target.len() < 1024),
+        "oversized here-string must stay bounded: {:?}",
+        echo.redirects
+    );
+    assert!(
+        redirect_intent
+            .redirects
+            .iter()
+            .any(|redirect| redirect.kind == RedirectKind::StdoutTruncate
+                && redirect.is_write
+                && redirect.target.len() < 1024),
+        "oversized write redirect must stay bounded: {:?}",
+        redirect_intent.redirects
+    );
+    assert!(echo.has_unknown(), "{echo:?}");
+    assert!(redirect_intent.has_unknown(), "{redirect_intent:?}");
+    let all_retained: usize = all_lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.redirects.iter())
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert!(
+        all_retained < 1024,
+        "all-huge redirect targets must stay bounded: {all_retained}"
+    );
+
+    let write_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_file_write || context.has_write_redirect
+        };
+    "#;
+    let write_engine = Abalone::new(ValidationSpec::from_policy(write_policy)).unwrap();
+    let denied = write_engine
+        .check(&all_script, ShellDialect::Bash)
+        .expect("bounded huge redirect policy check must complete");
+    assert!(
+        !denied.allowed,
+        "Cedar must see effectful huge redirects through bounded evidence: {:?}",
+        denied.violations
+    );
+}
+
+#[test]
+fn redirect_variable_evidence_is_bounded_with_flags_and_cedar() {
+    let huge_name = "A".repeat(524_289);
+    let script = format!("trap - EXIT <<< \"${{X:-${huge_name}}}-$(printf hi)\"");
+    let program = parse_script(&script, ShellDialect::Bash)
+        .expect("huge redirect variable evidence should parse");
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    assert!(
+        lowered
+            .intents
+            .iter()
+            .any(|intent| intent.program == "printf"),
+        "nested substitution must still lower"
+    );
+    let trap = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap")
+        .expect("reset trap with redirect variable evidence must lower");
+    assert!(
+        trap.has_variable,
+        "variable presence must survive overflow: {trap:?}"
+    );
+    assert!(
+        trap.variables_used.iter().any(|name| name == "X"),
+        "bounded variable name must survive oversized sibling evidence: {trap:?}"
+    );
+    assert!(trap.variables_used.iter().all(|name| name.len() < 1024));
+    assert!(
+        trap.has_command_sub,
+        "substitution flag must survive variable overflow: {trap:?}"
+    );
+    assert!(
+        trap.has_unknown(),
+        "variable evidence overflow must fail closed: {trap:?}"
+    );
+    assert!(trap.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Unknown { reason } if reason.contains("redirect evidence")
+    )));
+    let total_variable_bytes: usize = lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.variables_used.iter())
+        .map(String::len)
+        .sum();
+    assert!(
+        total_variable_bytes < 1024,
+        "redirect variable evidence must stay bounded: {total_variable_bytes}"
+    );
+
+    let variable_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.program == "trap" &&
+            (!context.has_variable || !context.variables.contains("X"))
+        };
+    "#;
+    let variable_engine = Abalone::new(ValidationSpec::from_policy(variable_policy)).unwrap();
+    let result = variable_engine
+        .check(&script, ShellDialect::Bash)
+        .expect("bounded variable policy check must complete");
+    assert!(
+        result.allowed,
+        "Cedar must observe bounded trap variable evidence: {:?}",
+        result.violations
+    );
+    assert!(
+        result
+            .risk
+            .factors
+            .iter()
+            .any(|factor| factor.category == "variable"),
+        "risk scoring must include variable evidence: {:?}",
+        result.risk
+    );
+
+    let unknown_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_unknown
+        };
+    "#;
+    let unknown_engine = Abalone::new(ValidationSpec::from_policy(unknown_policy)).unwrap();
+    assert!(
+        !unknown_engine
+            .check(&script, ShellDialect::Bash)
+            .unwrap()
+            .allowed
+    );
+}
+
+#[test]
+fn dynamic_trap_redirect_evidence_attaches_to_trap_intent() {
+    let script = "trap \"$(printf cleanup)\" EXIT <<< \"$VALUE\"";
+    let program = parse_script(script, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let printf = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "printf")
+        .expect("nested dynamic trap substitution must lower");
+    assert!(
+        printf.redirects.is_empty(),
+        "nested substitution must not receive trap redirects: {printf:?}"
+    );
+    assert!(!printf.has_variable, "{printf:?}");
+    assert!(printf.variables_used.is_empty(), "{printf:?}");
+    let trap = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap")
+        .expect("dynamic trap intent must lower");
+    assert!(
+        trap.redirects.iter().any(|redirect| {
+            redirect.kind == RedirectKind::HereString
+                && redirect.target == "$VALUE"
+                && !redirect.is_write
+        }),
+        "dynamic trap intent must carry here-string redirect metadata: {trap:?}"
+    );
+    assert!(
+        trap.variables_used.iter().any(|name| name == "VALUE"),
+        "dynamic trap intent must carry redirect variable evidence: {trap:?}"
+    );
+    assert!(trap.has_variable, "{trap:?}");
+    assert!(trap.has_command_sub, "{trap:?}");
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.program == "trap" &&
+            context.has_redirect &&
+            context.redirect_targets.contains("$VALUE")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    let result = engine
+        .check(script, ShellDialect::Bash)
+        .expect("dynamic trap redirect policy check must complete");
+    assert!(
+        !result.allowed,
+        "Cedar must see redirects on the dynamic trap intent: {:?}",
+        result.violations
+    );
+    assert!(result
+        .violations
+        .iter()
+        .any(|violation| violation.rule == "cedar_deny"));
+}
+
+#[test]
 fn synthetic_redirect_actions_do_not_claim_program_execution() {
     let policy = r#"
         permit(principal, action == Abalone::Action::"syntax", resource);
