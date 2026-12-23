@@ -89,13 +89,13 @@ fn example_07_enforces_strict_bsd_read_only_sandbox() {
 
     assert!(
         engine
-            .check_with_hints("ls -la", ShellDialect::Bash, bsd.clone())
+            .check_with_hints("ls -la", ShellDialect::Bash, bsd)
             .expect("check should run")
             .allowed
     );
     assert!(
         engine
-            .check_with_hints("cat Cargo.toml", ShellDialect::Bash, bsd.clone())
+            .check_with_hints("cat Cargo.toml", ShellDialect::Bash, bsd)
             .expect("check should run")
             .allowed
     );
@@ -103,7 +103,7 @@ fn example_07_enforces_strict_bsd_read_only_sandbox() {
     // Pinned to BSD in both the caller hint and resolved command flavor.
     assert!(
         !engine
-            .check_with_hints("ls -la", ShellDialect::Bash, auto.clone())
+            .check_with_hints("ls -la", ShellDialect::Bash, auto)
             .expect("check should run")
             .allowed
     );
@@ -111,13 +111,13 @@ fn example_07_enforces_strict_bsd_read_only_sandbox() {
     // Syntax and execute restrictions still apply under matching hints.
     assert!(
         !engine
-            .check_with_hints("ls -la > /tmp/out", ShellDialect::Bash, bsd.clone())
+            .check_with_hints("ls -la > /tmp/out", ShellDialect::Bash, bsd)
             .expect("check should run")
             .allowed
     );
     assert!(
         !engine
-            .check_with_hints("rm -rf /tmp/x", ShellDialect::Bash, bsd.clone())
+            .check_with_hints("rm -rf /tmp/x", ShellDialect::Bash, bsd)
             .expect("check should run")
             .allowed
     );
