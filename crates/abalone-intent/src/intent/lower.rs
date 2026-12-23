@@ -131,7 +131,23 @@ impl LowerCtx {
                 }
                 match &trap.action {
                     abalone_syntax::ir::TrapAction::Handler(prog) => {
+                        let before = self.intents.len();
                         self.lower_program(prog, true, in_sub, in_bg, in_pipeline);
+                        if !trap.env_assignments.is_empty() {
+                            if self.intents.len() == before {
+                                self.lower_trap_env_assignment_intent(
+                                    &trap.env_assignments,
+                                    in_pipeline,
+                                    in_sub,
+                                    in_bg,
+                                );
+                            } else {
+                                self.attach_trap_env_assignment_evidence(
+                                    before,
+                                    &trap.env_assignments,
+                                );
+                            }
+                        }
                     }
                     abalone_syntax::ir::TrapAction::Dynamic(w) => {
                         self.lower_dynamic_trap_handler(
@@ -144,7 +160,14 @@ impl LowerCtx {
                     }
                     abalone_syntax::ir::TrapAction::Reset
                     | abalone_syntax::ir::TrapAction::Ignore
-                    | abalone_syntax::ir::TrapAction::List => {}
+                    | abalone_syntax::ir::TrapAction::List => {
+                        self.lower_trap_env_assignment_intent(
+                            &trap.env_assignments,
+                            in_pipeline,
+                            in_sub,
+                            in_bg,
+                        );
+                    }
                 }
                 self.lower_trailing_redirect_intents(
                     &trap.redirects,
@@ -291,6 +314,119 @@ impl LowerCtx {
         }
     }
 
+    // Collect policy-visible evidence for leading trap prefix assignments:
+    // assignment keys, variables referenced by their values, and command
+    // substitution presence. Scalar values themselves are not synthesized.
+    fn trap_env_assignment_evidence(
+        env_assignments: &[abalone_syntax::ir::EnvAssignment],
+    ) -> (Vec<String>, Vec<String>, bool) {
+        let mut env_keys = Vec::with_capacity(env_assignments.len());
+        let mut variables_used = Vec::new();
+        let mut variables_seen = HashSet::new();
+        let mut has_command_sub = false;
+        for assignment in env_assignments {
+            env_keys.push(assignment.key.clone());
+            collect_word_effects(
+                &assignment.value,
+                &mut variables_used,
+                &mut variables_seen,
+                &mut has_command_sub,
+            );
+        }
+        (env_keys, variables_used, has_command_sub)
+    }
+
+    // Attach leading trap prefix assignments to handler command intents so
+    // Cedar sees the environment mutation on every handler invocation intent.
+    fn attach_trap_env_assignment_evidence(
+        &mut self,
+        start: usize,
+        env_assignments: &[abalone_syntax::ir::EnvAssignment],
+    ) {
+        let (env_keys, variables_used, has_command_sub) =
+            Self::trap_env_assignment_evidence(env_assignments);
+        for intent in &mut self.intents[start..] {
+            for key in &env_keys {
+                if !intent.env_keys.contains(key) {
+                    intent.env_keys.push(key.clone());
+                }
+            }
+            if let Some(Effect::EnvMutation { keys }) = intent
+                .effects
+                .iter_mut()
+                .find(|effect| matches!(effect, Effect::EnvMutation { .. }))
+            {
+                for key in &env_keys {
+                    if !keys.contains(key) {
+                        keys.push(key.clone());
+                    }
+                }
+            } else if !env_keys.is_empty() {
+                intent.effects.push(Effect::EnvMutation {
+                    keys: env_keys.clone(),
+                });
+            }
+            for variable in &variables_used {
+                if !intent.variables_used.contains(variable) {
+                    intent.variables_used.push(variable.clone());
+                }
+            }
+            intent.has_command_sub |= has_command_sub;
+        }
+    }
+
+    // Emit a policy-visible `trap` intent carrying leading prefix environment
+    // assignments for actions that have no command intent to carry them.
+    // Assignment keys and variable evidence are preserved without inventing
+    // scalar values or execution effects.
+    fn lower_trap_env_assignment_intent(
+        &mut self,
+        env_assignments: &[abalone_syntax::ir::EnvAssignment],
+        in_pipeline: bool,
+        in_sub: bool,
+        in_bg: bool,
+    ) {
+        if env_assignments.is_empty() {
+            return;
+        }
+        let (env_keys, variables_used, has_command_sub) =
+            Self::trap_env_assignment_evidence(env_assignments);
+        let intents = vec![IntentKind::VariableAssignment];
+        let effects = effects_from_intents("trap", None, false, &intents, &[], &[], &env_keys);
+        let entry = catalog::lookup_catalog_entry_with_flavor("trap", self.hints.flavor);
+        let family = entry
+            .as_ref()
+            .map(|e| e.family)
+            .unwrap_or(CoreutilFamily::ShellBuiltin);
+        let flavor = entry
+            .as_ref()
+            .map(|e| e.flavor)
+            .unwrap_or(EnvironmentFlavor::Auto);
+        let tags = entry
+            .as_ref()
+            .map(|e| e.tags)
+            .unwrap_or(CommandTagSet::EMPTY);
+        self.intents.push(CommandIntent {
+            program: "trap".to_string(),
+            family,
+            intents,
+            flavor,
+            delegated_program: None,
+            tags,
+            effects,
+            flags: Vec::new(),
+            positional_args: Vec::new(),
+            env_keys,
+            redirects: Vec::new(),
+            variables_used,
+            has_command_sub,
+            in_pipeline,
+            in_conditional: true,
+            in_subshell: in_sub,
+            in_background: in_bg,
+        });
+    }
+
     // Lower a dynamic trap handler conservatively: preserve nested substitutions
     // and emit a policy-visible arbitrary-exec + unknown-effect intent.
     fn lower_dynamic_trap_handler(
@@ -325,7 +461,7 @@ impl LowerCtx {
         let intents = vec![IntentKind::ArbitraryExec {
             runner: "dynamic trap handler".to_string(),
         }];
-        let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &[]);
+        let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &env_keys);
         effects.push(Effect::Unknown {
             reason: "dynamic trap handler is not statically resolvable".to_string(),
         });

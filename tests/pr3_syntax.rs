@@ -1963,6 +1963,345 @@ fn trap_handler_source_map_exclusive_spans_end_at_content() {
 }
 
 #[test]
+fn trap_handler_fallback_spans_exclude_closing_quotes() {
+    for (script, expected_raw) in [
+        ("trap 'if true' EXIT", "if true"),
+        ("echo ok; trap \"if true\" EXIT", "if true"),
+        ("trap $'if true' EXIT", "if true"),
+    ] {
+        let err = parse_script(script, ShellDialect::Sh)
+            .expect_err("missing `then` in trap handler must reject");
+        assert!(err.message.contains("expected `then`"), "{script:?}: {err}");
+        let expected_start = script.find(expected_raw).unwrap();
+        assert_eq!(err.position, Some(expected_start), "{script:?}: {err}");
+        let span = err.span.expect("fallback trap handler span");
+        assert_eq!(span.start, expected_start, "{script:?}: {err}");
+        assert_eq!(
+            span.end,
+            expected_start + expected_raw.len(),
+            "{script:?}: {err}"
+        );
+        assert_eq!(
+            &script[span.start..span.end],
+            expected_raw,
+            "{script:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn trap_handler_modifier_spans_preserve_nested_dynamic_signal_ranges() {
+    for script in [
+        "trap 'echo ${x:-$(trap - $SIG)}' EXIT",
+        "trap 'echo ${x:=$(trap - $SIG)}' EXIT",
+        "trap 'echo ${x:?$(trap - $SIG)}' EXIT",
+        "trap 'echo ${x:+$(trap - $SIG)}' EXIT",
+    ] {
+        let err = parse_script(script, ShellDialect::Sh)
+            .expect_err("nested dynamic trap signal must reject");
+        assert!(
+            err.message.contains("dynamic trap signal"),
+            "{script:?}: {err}"
+        );
+        let expected_start = script.find("$SIG").unwrap();
+        assert_eq!(err.position, Some(expected_start), "{script:?}: {err}");
+        let span = err.span.expect("nested modifier diagnostic span");
+        assert_eq!(span.start, expected_start, "{script:?}: {err}");
+        assert_eq!(span.end, expected_start + "$SIG".len(), "{script:?}: {err}");
+        assert_eq!(&script[span.start..span.end], "$SIG", "{script:?}: {err}");
+    }
+}
+
+#[test]
+fn special_dollar_parameters_are_dynamic_trap_operands() {
+    let specials = ["$-", "$_", "$!", "$#", "$?", "$*", "$@", "$$", "$0"];
+    for special in specials {
+        let signal_script = format!("trap - {special}");
+        let err = parse_script(&signal_script, ShellDialect::Sh)
+            .expect_err("special parameter signal operand must reject");
+        assert!(
+            err.message.contains("dynamic trap signal"),
+            "{signal_script:?}: {err}"
+        );
+        let span = err.span.expect("dynamic signal span");
+        assert_eq!(
+            &signal_script[span.start..span.end],
+            special,
+            "{signal_script:?}: {err}"
+        );
+
+        let action_script = format!("trap {special} EXIT");
+        let program = parse_script(&action_script, ShellDialect::Sh)
+            .unwrap_or_else(|err| panic!("{action_script:?} should parse: {err}"));
+        let (action, signals) = trap_parts(&program);
+        assert!(
+            matches!(action, TrapAction::Dynamic(_)),
+            "{action_script:?}: {action:?}"
+        );
+        assert_eq!(signals, vec!["EXIT".to_string()], "{action_script:?}");
+        let lowered = lower_to_intent(&program, ShellDialect::Sh);
+        assert!(
+            lowered.intents.iter().any(|intent| {
+                intent.program == "trap"
+                    && matches!(
+                        intent.primary_intent(),
+                        Some(IntentKind::ArbitraryExec { .. })
+                    )
+                    && intent.has_unknown()
+            }),
+            "{action_script:?}: {lowered:?}"
+        );
+    }
+
+    let err = parse_script("trap - \"$-\"", ShellDialect::Sh)
+        .expect_err("quoted `$-` signal operand must reject");
+    assert!(err.message.contains("dynamic trap signal"), "{err}");
+    let err = parse_script("trap - \"${-:-x}\"", ShellDialect::Sh)
+        .expect_err("braced `$-` modifier signal operand must reject");
+    assert!(err.message.contains("dynamic trap signal"), "{err}");
+
+    let quoted_action = parse_script("trap \"$-\" EXIT", ShellDialect::Sh).unwrap();
+    let (action, signals) = trap_parts(&quoted_action);
+    assert!(
+        matches!(action, TrapAction::Dynamic(_)),
+        "quoted `$-` action must stay dynamic: {action:?}"
+    );
+    assert_eq!(signals, vec!["EXIT".to_string()]);
+    let lowered = lower_to_intent(&quoted_action, ShellDialect::Sh);
+    assert!(
+        lowered.intents.iter().any(|intent| {
+            intent.program == "trap"
+                && matches!(
+                    intent.primary_intent(),
+                    Some(IntentKind::ArbitraryExec { .. })
+                )
+                && intent.has_unknown()
+                && intent.variables_used.iter().any(|var| var == "-")
+        }),
+        "{lowered:?}"
+    );
+}
+
+#[test]
+fn noop_static_trap_handlers_parse_without_empty_acceptance_regression() {
+    for (script, expected_signal) in [
+        ("trap ' ' INT", "INT"),
+        ("trap '\t\n' INT", "INT"),
+        ("trap '# cleanup' EXIT", "EXIT"),
+        ("trap '  # first\n# second' EXIT", "EXIT"),
+        ("trap $' \t' INT", "INT"),
+    ] {
+        let program = parse_script(script, ShellDialect::Sh)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        let (action, signals) = trap_parts(&program);
+        match action {
+            TrapAction::Handler(handler) => {
+                assert!(
+                    handler.statements.is_empty(),
+                    "{script:?}: no-op handler should have no statements"
+                );
+            }
+            other => panic!("{script:?}: expected Handler no-op, got {other:?}"),
+        }
+        assert_eq!(signals, vec![expected_signal.to_string()], "{script:?}");
+        let lowered = lower_to_intent(&program, ShellDialect::Sh);
+        assert!(lowered.has_conditionals, "{script:?}");
+        assert!(
+            lowered.intents.is_empty(),
+            "{script:?}: no-op handler should emit no command intents: {:?}",
+            lowered.intents
+        );
+        round_trip(&program, ShellDialect::Sh);
+    }
+
+    for script in ["trap '' INT", "trap \"\" INT", "trap $'' INT"] {
+        let program = parse_script(script, ShellDialect::Sh)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        let (action, signals) = trap_parts(&program);
+        assert!(
+            matches!(action, TrapAction::Ignore),
+            "{script:?}: empty string action stays Ignore, got {action:?}"
+        );
+        assert_eq!(signals, vec!["INT".to_string()], "{script:?}");
+    }
+
+    for blank in ["", " ", "\t\n", "# comment", "  # comment\n"] {
+        let err = parse_script(blank, ShellDialect::Sh)
+            .expect_err("top-level empty/comment-only script must still reject");
+        assert!(
+            err.message.contains("empty shell script")
+                || err.message.contains("no executable statements"),
+            "{blank:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn trap_prefix_assignments_are_policy_visible_for_all_actions() {
+    let scripts = [
+        "X=one trap 'echo cleanup' EXIT",
+        "X=one trap ' ' EXIT",
+        "X=one trap \"$CMD\" EXIT",
+        "X=one trap - EXIT",
+        "X=one trap '' EXIT",
+        "X=one trap",
+    ];
+    let deny_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.effects.contains("env_mutation")
+        };
+    "#;
+    let allow_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.effects.contains("env_mutation")
+        };
+    "#;
+    let deny_engine = Abalone::new(ValidationSpec::from_policy(deny_policy)).unwrap();
+    let allow_engine = Abalone::new(ValidationSpec::from_policy(allow_policy)).unwrap();
+
+    for script in scripts {
+        let program = parse_script(script, ShellDialect::Sh)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Sh);
+        let mut saw_env_key = false;
+        let mut saw_env_mutation = false;
+        for intent in &lowered.intents {
+            let has_env_key = intent.env_keys.iter().any(|key| key == "X");
+            let env_effects: Vec<&Vec<String>> = intent
+                .effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::EnvMutation { keys } => Some(keys),
+                    _ => None,
+                })
+                .collect();
+            let has_env_mutation = env_effects.iter().any(|keys| keys.iter().any(|k| k == "X"));
+            saw_env_key |= has_env_key;
+            saw_env_mutation |= has_env_mutation;
+            assert!(
+                !intent.flags.iter().any(|arg| arg == "one"),
+                "{script:?}: scalar assignment value leaked into flags: {intent:?}"
+            );
+            assert!(
+                !intent.positional_args.iter().any(|arg| arg == "one"),
+                "{script:?}: scalar assignment value leaked into positional args: {intent:?}"
+            );
+        }
+        assert!(saw_env_key, "{script:?}: env_keys missing X: {lowered:?}");
+        assert!(
+            saw_env_mutation,
+            "{script:?}: EnvMutation missing X: {lowered:?}"
+        );
+
+        let denied = deny_engine.check(script, ShellDialect::Sh).unwrap();
+        assert!(
+            !denied.allowed,
+            "{script:?}: env_mutation deny policy must deny"
+        );
+        assert!(denied
+            .violations
+            .iter()
+            .any(|violation| violation.rule == "cedar_deny"));
+
+        let allowed = allow_engine.check(script, ShellDialect::Sh).unwrap();
+        assert!(
+            allowed.allowed,
+            "{script:?}: env_mutation allow policy must allow: {:?}",
+            allowed.violations
+        );
+    }
+
+    let multi_scripts = [
+        "A=one B=two trap 'echo cleanup' EXIT",
+        "A=one B=two trap ' ' EXIT",
+        "A=one B=two trap \"$CMD\" EXIT",
+        "A=one B=two trap - EXIT",
+        "A=one B=two trap '' EXIT",
+        "A=one B=two trap",
+    ];
+    for script in multi_scripts {
+        let program = parse_script(script, ShellDialect::Sh)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Sh);
+        let mut saw_keys = false;
+        let mut saw_mutation = false;
+        for intent in &lowered.intents {
+            let keys_match: Vec<&String> = intent
+                .env_keys
+                .iter()
+                .filter(|key| key.as_str() == "A" || key.as_str() == "B")
+                .collect();
+            if keys_match.len() == 2 {
+                saw_keys = true;
+            }
+            for effect in &intent.effects {
+                if let Effect::EnvMutation { keys } = effect {
+                    if keys.iter().any(|key| key == "A") && keys.iter().any(|key| key == "B") {
+                        saw_mutation = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_keys, "{script:?}: both env keys missing: {lowered:?}");
+        assert!(
+            saw_mutation,
+            "{script:?}: both EnvMutation keys missing: {lowered:?}"
+        );
+        assert!(
+            !deny_engine.check(script, ShellDialect::Sh).unwrap().allowed,
+            "{script:?}: multi-assignment env_mutation deny policy must deny"
+        );
+        assert!(
+            allow_engine
+                .check(script, ShellDialect::Sh)
+                .unwrap()
+                .allowed,
+            "{script:?}: multi-assignment env_mutation allow policy must allow"
+        );
+    }
+
+    for script in [
+        "X=$FOO trap 'echo cleanup' EXIT",
+        "X=$FOO trap \"$CMD\" EXIT",
+        "X=$FOO trap - EXIT",
+    ] {
+        let program = parse_script(script, ShellDialect::Sh).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Sh);
+        assert!(
+            lowered.intents.iter().any(|intent| {
+                intent.env_keys.iter().any(|key| key == "X")
+                    && intent.variables_used.iter().any(|var| var == "FOO")
+                    && intent.effects.iter().any(|effect| {
+                        matches!(
+                            effect,
+                            Effect::EnvMutation { keys } if keys.iter().any(|key| key == "X")
+                        )
+                    })
+            }),
+            "{script:?}: assignment variable evidence missing: {lowered:?}"
+        );
+    }
+
+    let control_deny = deny_engine
+        .check("trap 'echo cleanup' EXIT", ShellDialect::Sh)
+        .unwrap();
+    assert!(
+        control_deny.allowed,
+        "control without prefix assignment must satisfy `!env_mutation`: {:?}",
+        control_deny.violations
+    );
+    let control_allow = allow_engine
+        .check("trap 'echo cleanup' EXIT", ShellDialect::Sh)
+        .unwrap();
+    assert!(
+        !control_allow.allowed,
+        "control without prefix assignment must fail env_mutation allow policy"
+    );
+}
+
+#[test]
 fn dev_network_redirects_are_bash_zsh_specific() {
     for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
         let program = parse_script("echo hi > /dev/tcp/blocked.example/443", dialect).unwrap();

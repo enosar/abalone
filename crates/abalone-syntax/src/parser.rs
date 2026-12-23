@@ -70,7 +70,6 @@ fn rebase_trap_handler_error(
     input: &str,
     mut err: ParseError,
     source_map: &WordSourceMap,
-    fallback_end: usize,
 ) -> ParseError {
     if let Some(span) = err.span {
         let start = source_map.map_offset(span.start).min(input.len());
@@ -90,7 +89,10 @@ fn rebase_trap_handler_error(
         err.span = Some(crate::ir::SourceSpan::from_offsets(input, shifted, shifted));
     } else {
         let start = source_map.map_offset(0).min(input.len());
-        let end = fallback_end.min(input.len()).max(start);
+        let end = source_map
+            .map_end_offset(source_map.decoded_len)
+            .min(input.len())
+            .max(start);
         err.span = Some(crate::ir::SourceSpan::from_offsets(input, start, end));
         err.position = Some(start);
     }
@@ -273,13 +275,30 @@ impl WordSourceMap {
 /// - Arithmetic (`(( ... ))`, `$(( ... ))`)
 /// - Subshells (`(...)`) and brace groups (`{ ...; }`)
 /// - Coprocesses (`coproc [NAME] command` in bash/zsh/ksh/mksh) and `trap` signal handlers
+///   (recursive static handlers, including valid whitespace/comment-only no-op handlers; dynamic
+///   handlers and `$-`/special-parameter operands lower conservatively)
 /// - Variables (`$VAR`, `${VAR:-default}`, `$?`, etc.), command substitutions (`$(...)`, `` `...` ``),
 ///   process substitutions (`<(...)`, `>(...)`), and ANSI-C quotes (`$'...'`)
 /// - Redirections (`<`, `>`, `>>`, `2>`, `2>&1`, `&>`, `&>>`, `<<<`, `<<`, `<<-`)
 pub fn parse_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, ParseError> {
+    parse_script_with_options(input, dialect, false)
+}
+
+// Parse a statically decoded trap handler program. Valid no-op handlers
+// (whitespace or comments only) parse to an empty program, while ordinary
+// script endpoints still reject empty input.
+fn parse_trap_handler_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, ParseError> {
+    parse_script_with_options(input, dialect, true)
+}
+
+fn parse_script_with_options(
+    input: &str,
+    dialect: ShellDialect,
+    allow_empty: bool,
+) -> Result<IrProgram, ParseError> {
     let _scope = enter_parse_scope()?;
     if dialect == ShellDialect::Fish {
-        return parse_fish_script(input);
+        return parse_fish_script(input, allow_empty);
     }
     let tokens = tokenize(input, dialect).map_err(|mut e| {
         if e.span.is_none() {
@@ -290,6 +309,11 @@ pub fn parse_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, Par
         e
     })?;
     if tokens.is_empty() {
+        if allow_empty {
+            return Ok(IrProgram {
+                statements: Vec::new(),
+            });
+        }
         return Err(ParseError::with_span(
             "empty shell script",
             crate::ir::SourceSpan::from_offsets(input, 0, 0),
@@ -308,7 +332,7 @@ pub fn parse_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, Par
             None,
         ));
     }
-    if prog.statements.is_empty() {
+    if prog.statements.is_empty() && !allow_empty {
         return Err(ParseError::with_span(
             "no executable statements found",
             crate::ir::SourceSpan::from_offsets(input, 0, input.len()),
@@ -915,9 +939,8 @@ impl<'a> Parser<'a> {
                 TrapAction::Reset
             } else {
                 let source_map = self.trap_handler_source_map(action.start, action.end)?;
-                let prog = parse_script(&action_text, self.dialect).map_err(|err| {
-                    rebase_trap_handler_error(self.input, err, &source_map, action.end)
-                })?;
+                let prog = parse_trap_handler_script(&action_text, self.dialect)
+                    .map_err(|err| rebase_trap_handler_error(self.input, err, &source_map))?;
                 TrapAction::Handler(prog)
             }
         } else {
@@ -3897,7 +3920,7 @@ fn read_dollar(
                 return Err(ParseError::new("unterminated `${...}`", Some(i)));
             }
             let body = &input[start..j - 1];
-            let (name, modifier) = parse_braced_var(body, dialect, start, in_double_quotes)?;
+            let (name, modifier) = parse_braced_var(input, body, dialect, start, in_double_quotes)?;
             Ok((
                 IrWordPart::Variable(VarExpansion {
                     name,
@@ -3907,14 +3930,21 @@ fn read_dollar(
                 j,
             ))
         }
-        Some(c) if matches!(c, b'?' | b'#' | b'@' | b'*' | b'$' | b'!' | b'0'..=b'9') => Ok((
-            IrWordPart::Variable(VarExpansion {
-                name: (c as char).to_string(),
-                braced: false,
-                modifier: None,
-            }),
-            look + 1,
-        )),
+        Some(c)
+            if matches!(
+                c,
+                b'?' | b'#' | b'@' | b'*' | b'$' | b'!' | b'-' | b'0'..=b'9'
+            ) =>
+        {
+            Ok((
+                IrWordPart::Variable(VarExpansion {
+                    name: (c as char).to_string(),
+                    braced: false,
+                    modifier: None,
+                }),
+                look + 1,
+            ))
+        }
         Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
             let mut name = String::new();
             name.push(c as char);
@@ -3948,6 +3978,7 @@ fn read_dollar(
 
 // Parse the variable name and optional modifier inside `${...}`.
 fn parse_braced_var(
+    input: &str,
     body: &str,
     dialect: ShellDialect,
     body_offset: usize,
@@ -3986,7 +4017,7 @@ fn parse_braced_var(
             }
         }
         (name, i)
-    } else if matches!(first, '@' | '*' | '#' | '?' | '$' | '!') {
+    } else if matches!(first, '@' | '*' | '#' | '?' | '$' | '!' | '-') {
         (first.to_string(), first.len_utf8())
     } else {
         (String::new(), 0)
@@ -4028,6 +4059,7 @@ fn parse_braced_var(
         ] {
             if let Some(rest) = after_name.strip_prefix(op) {
                 let parts = parse_modifier_parts(
+                    input,
                     rest,
                     dialect,
                     body_offset + after_name_index + op.len(),
@@ -4069,6 +4101,7 @@ fn parse_braced_var(
 // Parse a parameter-expansion modifier operand into structured word parts so
 // nested variables, quotes, arithmetic, and substitutions remain visible.
 fn parse_modifier_parts(
+    input: &str,
     value: &str,
     dialect: ShellDialect,
     base_offset: usize,
@@ -4081,10 +4114,18 @@ fn parse_modifier_parts(
         charge_parse_work(1)?;
         let (word, next_i, _) =
             read_word(value, i, dialect, in_double_quotes).map_err(|mut err| {
-                if let Some(pos) = err.position {
-                    err.position = Some(pos + base_offset);
+                if let Some(span) = err.span {
+                    let start = span.start.saturating_add(base_offset).min(input.len());
+                    let end = span
+                        .end
+                        .saturating_add(base_offset)
+                        .min(input.len())
+                        .max(start);
+                    err.span = Some(crate::ir::SourceSpan::from_offsets(input, start, end));
+                    err.position = Some(start);
+                } else if let Some(pos) = err.position {
+                    err.position = Some(pos.saturating_add(base_offset).min(input.len()));
                 }
-                err.span = None;
                 err
             })?;
         if next_i == i {
@@ -4138,7 +4179,7 @@ fn read_backtick(
 /// redirections (`<`, `>`, `>>`), single/double quotes, and `$VAR` expansions.
 /// Rejects POSIX/Bash-only syntax (`&&`, `||`, `$(...)`, backticks, `(( ... ))`,
 /// `[[ ... ]]`, here-docs) with actionable diagnostics.
-fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
+fn parse_fish_script(input: &str, allow_empty: bool) -> Result<IrProgram, ParseError> {
     if input.contains('\0') {
         return Err(ParseError::with_span(
             "NUL byte is not allowed",
@@ -4179,6 +4220,11 @@ fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
     // Reuse the POSIX tokenizer in strict mode for basic words, pipes, `;`, and `<`/`>`/`>>`.
     let tokens = tokenize(input, ShellDialect::Sh)?;
     if tokens.is_empty() {
+        if allow_empty {
+            return Ok(IrProgram {
+                statements: Vec::new(),
+            });
+        }
         return Err(ParseError::with_span(
             "empty fish script",
             crate::ir::SourceSpan::from_offsets(input, 0, 0),
