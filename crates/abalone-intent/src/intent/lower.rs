@@ -43,6 +43,12 @@ struct RedirectEvidence {
     overflow: bool,
 }
 
+struct RedirectCarrier {
+    start: usize,
+    end: usize,
+    depth: Option<usize>,
+}
+
 struct RedirectEvidenceLimits {
     bytes: usize,
     entries: usize,
@@ -99,7 +105,12 @@ struct RedirectGroup {
     has_variable: bool,
     has_command_sub: bool,
     overflow: bool,
-    target_limits: RedirectEvidenceLimits,
+    // Effect-free metadata (here-strings, here-documents, descriptor-only
+    // redirects) and effectful redirects keep independent target budgets so a
+    // saturating here-string cannot evict a subsequent known write/read/network
+    // target.
+    metadata_target_limits: RedirectEvidenceLimits,
+    effectful_target_limits: RedirectEvidenceLimits,
     variable_limits: RedirectEvidenceLimits,
     // Constant-size fallback representatives retained only after the metadata
     // budget/caps are exhausted, keyed by effect/kind signature.
@@ -115,9 +126,18 @@ impl RedirectGroup {
             has_variable: false,
             has_command_sub: false,
             overflow: false,
-            target_limits: RedirectEvidenceLimits::new(),
+            metadata_target_limits: RedirectEvidenceLimits::new(),
+            effectful_target_limits: RedirectEvidenceLimits::new(),
             variable_limits: RedirectEvidenceLimits::new(),
             overflow_signatures: Vec::new(),
+        }
+    }
+
+    fn target_limits(&mut self, effect_free: bool) -> &mut RedirectEvidenceLimits {
+        if effect_free {
+            &mut self.metadata_target_limits
+        } else {
+            &mut self.effectful_target_limits
         }
     }
 
@@ -163,33 +183,40 @@ impl RedirectGroup {
 
     fn record(&mut self, word: &IrWord, redirect: RedirectIntent, target_truncated: bool) {
         self.collect_word_effects(word);
-        let fits = !target_truncated && self.target_limits.charge(redirect.target.len());
+        let effect_free = redirect_is_effect_free(&redirect);
+        let fits = if target_truncated {
+            self.target_limits(effect_free).overflow = true;
+            false
+        } else {
+            self.target_limits(effect_free)
+                .charge(redirect.target.len())
+        };
         if fits {
             self.redirects.push(redirect);
             return;
         }
         self.overflow = true;
-        if target_truncated {
-            self.target_limits.overflow = true;
-        }
         // Always preserve effectful redirects and the first record of a
         // bucket; overflow metadata is bounded to a marker with `Unknown`.
-        let preserve = self.redirects.is_empty() || !redirect_is_effect_free(&redirect);
+        let preserve = self.redirects.is_empty() || !effect_free;
         if preserve {
-            self.record_bounded_overflow(redirect);
+            self.record_bounded_overflow(redirect, effect_free);
         }
     }
 
-    fn record_bounded_overflow(&mut self, mut redirect: RedirectIntent) {
+    fn record_bounded_overflow(&mut self, mut redirect: RedirectIntent, effect_free: bool) {
         redirect.target = TRUNCATED_REDIRECT_TARGET.to_string();
-        if self.target_limits.charge(redirect.target.len()) {
+        if self
+            .target_limits(effect_free)
+            .charge(redirect.target.len())
+        {
             self.redirects.push(redirect);
             return;
         }
         // The metadata budget/caps are exhausted; retain at most one
         // constant-size representative per effect/kind signature so effectful
         // redirects stay policy-visible without unbounded entries.
-        if !redirect_is_effect_free(&redirect) {
+        if !effect_free {
             let signature = (redirect.kind, redirect.is_write, redirect.network_operation);
             if !self.overflow_signatures.contains(&signature) {
                 self.overflow_signatures.push(signature);
@@ -202,8 +229,10 @@ impl RedirectGroup {
 
     fn into_evidence(self) -> RedirectEvidence {
         let has_variable = self.has_variable || !self.variables_used.is_empty();
-        let overflow =
-            self.overflow || self.target_limits.overflow || self.variable_limits.overflow;
+        let overflow = self.overflow
+            || self.metadata_target_limits.overflow
+            || self.effectful_target_limits.overflow
+            || self.variable_limits.overflow;
         RedirectEvidence {
             redirects: self.redirects,
             variables_used: self.variables_used,
@@ -378,6 +407,8 @@ pub fn lower_to_intent_with_hints(
         dialect,
         hints,
         intents: Vec::new(),
+        intent_substitution_depths: Vec::new(),
+        substitution_depth: 0,
         has_pipes: false,
         has_conditionals: false,
         has_subshells: false,
@@ -399,6 +430,11 @@ pub(super) struct LowerCtx {
     dialect: ShellDialect,
     hints: IntentHints,
     intents: Vec<CommandIntent>,
+    // Parallel to `intents`: the nested-substitution lowering depth at which
+    // each intent was produced. Handler-program commands are lowered at the
+    // trap's depth while substitution commands are lowered one level deeper.
+    intent_substitution_depths: Vec<usize>,
+    substitution_depth: usize,
     has_pipes: bool,
     has_conditionals: bool,
     has_subshells: bool,
@@ -406,6 +442,16 @@ pub(super) struct LowerCtx {
 }
 
 impl LowerCtx {
+    fn push_intent(&mut self, intent: CommandIntent) {
+        self.intent_substitution_depths
+            .push(self.substitution_depth);
+        self.intents.push(intent);
+    }
+
+    fn first_intent_at_depth(&self, start: usize, end: usize, depth: usize) -> Option<usize> {
+        (start..end).find(|&index| self.intent_substitution_depths[index] == depth)
+    }
+
     // Lower all statements in an `IrProgram` into `CommandIntent`s.
     fn lower_program(
         &mut self,
@@ -487,14 +533,14 @@ impl LowerCtx {
                     self.lower_nested_subs(&assignment.value, true, in_sub, in_bg);
                 }
                 let action_start = self.intents.len();
-                let redirect_carrier_start;
-                let redirect_carrier_end;
-                match &trap.action {
+                let redirect_carrier = match &trap.action {
                     abalone_syntax::ir::TrapAction::Handler(prog) => {
+                        let handler_depth = self.substitution_depth;
                         let before = self.intents.len();
                         self.lower_program(prog, true, in_sub, in_bg, in_pipeline);
+                        let handler_end = self.intents.len();
                         if !trap.env_assignments.is_empty() {
-                            if self.intents.len() == before {
+                            if handler_end == before {
                                 self.lower_trap_env_assignment_intent(
                                     &trap.env_assignments,
                                     in_pipeline,
@@ -502,14 +548,20 @@ impl LowerCtx {
                                     in_bg,
                                 );
                             } else {
+                                let carrier = self
+                                    .first_intent_at_depth(before, handler_end, handler_depth)
+                                    .unwrap_or(before);
                                 self.attach_trap_env_assignment_evidence(
-                                    before,
+                                    carrier,
                                     &trap.env_assignments,
                                 );
                             }
                         }
-                        redirect_carrier_start = before;
-                        redirect_carrier_end = self.intents.len();
+                        RedirectCarrier {
+                            start: before,
+                            end: self.intents.len(),
+                            depth: Some(handler_depth),
+                        }
                     }
                     abalone_syntax::ir::TrapAction::Dynamic(w) => {
                         // Nested substitutions lower before the dynamic trap
@@ -522,8 +574,11 @@ impl LowerCtx {
                             in_bg,
                             in_pipeline,
                         );
-                        redirect_carrier_start = trap_index;
-                        redirect_carrier_end = trap_index + 1;
+                        RedirectCarrier {
+                            start: trap_index,
+                            end: trap_index + 1,
+                            depth: None,
+                        }
                     }
                     abalone_syntax::ir::TrapAction::Reset
                     | abalone_syntax::ir::TrapAction::Ignore
@@ -534,10 +589,13 @@ impl LowerCtx {
                             in_sub,
                             in_bg,
                         );
-                        redirect_carrier_start = action_start;
-                        redirect_carrier_end = self.intents.len();
+                        RedirectCarrier {
+                            start: action_start,
+                            end: self.intents.len(),
+                            depth: None,
+                        }
                     }
-                }
+                };
                 let redirect_evidence = self.lower_trailing_redirect_intents(
                     &trap.redirects,
                     in_pipeline,
@@ -548,8 +606,7 @@ impl LowerCtx {
                 );
                 if let Some(evidence) = redirect_evidence {
                     self.attach_trap_redirect_evidence(
-                        redirect_carrier_start,
-                        redirect_carrier_end,
+                        redirect_carrier,
                         evidence,
                         in_pipeline,
                         in_sub,
@@ -627,7 +684,7 @@ impl LowerCtx {
             match elem {
                 IrPipelineElement::Command(cmd) => {
                     let intent = self.lower_command(cmd, is_pipe, in_cond, in_sub, in_bg);
-                    self.intents.push(intent);
+                    self.push_intent(intent);
                 }
                 IrPipelineElement::Compound { stmt, redirects } => {
                     self.lower_statement(stmt, in_cond, in_sub, in_bg, is_pipe);
@@ -748,7 +805,7 @@ impl LowerCtx {
                 reason: TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON.to_string(),
             });
         }
-        self.intents.push(CommandIntent {
+        self.push_intent(CommandIntent {
             program: ":redirect".to_string(),
             family: CoreutilFamily::ShellBuiltin,
             intents,
@@ -859,21 +916,27 @@ impl LowerCtx {
 
     // Attach redirect records and dynamic evidence from effect-free redirects
     // (for example here-strings, here-documents, or descriptor-only redirects)
-    // to the trap statement's action intents. Variable names and redirect
-    // records are attached once to the first action intent (or a synthetic
-    // trap intent when the action produced no command intent), while only
-    // constant-size presence flags reach later action intents so handler size
-    // cannot multiply owned redirect target strings. Overflow fails closed with
-    // a static `Effect::Unknown` reason.
+    // to the trap statement's action intents. For static handlers the carrier
+    // is the first command intent produced by the handler program itself, not a
+    // nested substitution lowered while preparing its arguments; dynamic
+    // handlers attach to the `trap` intent. Variable names and redirect records
+    // attach once, while only constant-size presence flags reach later handler
+    // command intents so handler size cannot multiply owned redirect target
+    // strings and nested substitution intents stay unaffected. Overflow fails
+    // closed with a static `Effect::Unknown` reason.
     fn attach_trap_redirect_evidence(
         &mut self,
-        start: usize,
-        end: usize,
+        carrier_range: RedirectCarrier,
         evidence: RedirectEvidence,
         in_pipeline: bool,
         in_sub: bool,
         in_bg: bool,
     ) {
+        let RedirectCarrier {
+            start,
+            end,
+            depth: carrier_depth,
+        } = carrier_range;
         let RedirectEvidence {
             redirects,
             variables_used,
@@ -882,7 +945,11 @@ impl LowerCtx {
             overflow,
         } = evidence;
         let has_variable = has_variable || !variables_used.is_empty();
-        if start >= end {
+        let carrier = match carrier_depth {
+            Some(depth) => self.first_intent_at_depth(start, end, depth),
+            None => (start < end).then_some(start),
+        };
+        let Some(carrier) = carrier else {
             let intents = vec![IntentKind::ControlFlowCheck];
             let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &[]);
             if overflow {
@@ -903,7 +970,7 @@ impl LowerCtx {
                 .as_ref()
                 .map(|e| e.tags)
                 .unwrap_or(CommandTagSet::EMPTY);
-            self.intents.push(CommandIntent {
+            self.push_intent(CommandIntent {
                 program: "trap".to_string(),
                 family,
                 intents,
@@ -924,9 +991,9 @@ impl LowerCtx {
                 in_background: in_bg,
             });
             return;
-        }
+        };
         {
-            let first = &mut self.intents[start];
+            let first = &mut self.intents[carrier];
             merge_unique_strings(&mut first.variables_used, &variables_used);
             first.has_variable |= has_variable;
             first.has_command_sub |= has_command_sub;
@@ -937,7 +1004,16 @@ impl LowerCtx {
                 });
             }
         }
-        for intent in &mut self.intents[start + 1..end] {
+        for index in start..end {
+            if index == carrier {
+                continue;
+            }
+            let matches_depth =
+                carrier_depth.is_none_or(|depth| self.intent_substitution_depths[index] == depth);
+            if !matches_depth {
+                continue;
+            }
+            let intent = &mut self.intents[index];
             intent.has_variable |= has_variable;
             intent.has_command_sub |= has_command_sub;
         }
@@ -1002,7 +1078,7 @@ impl LowerCtx {
             .as_ref()
             .map(|e| e.tags)
             .unwrap_or(CommandTagSet::EMPTY);
-        self.intents.push(CommandIntent {
+        self.push_intent(CommandIntent {
             program: "trap".to_string(),
             family,
             intents,
@@ -1084,7 +1160,7 @@ impl LowerCtx {
             .map(|e| e.tags)
             .unwrap_or(CommandTagSet::EMPTY);
         let trap_index = self.intents.len();
-        self.intents.push(CommandIntent {
+        self.push_intent(CommandIntent {
             program: "trap".to_string(),
             family,
             intents,
@@ -1175,44 +1251,70 @@ impl LowerCtx {
             }
         }
 
-        let mut variables_used = Vec::new();
-        let mut variables_seen = HashSet::new();
-        let mut has_command_sub = false;
+        let variables_used;
+        let mut has_command_sub;
+        let has_variable;
+        let mut redirects;
+        let mut redirect_only_overflow = false;
 
-        if let Some(prog) = &cmd.program {
-            collect_word_effects(
-                prog,
-                &mut variables_used,
-                &mut variables_seen,
-                &mut has_command_sub,
-            );
-        }
-        for env in &cmd.env_assignments {
-            collect_word_effects(
-                &env.value,
-                &mut variables_used,
-                &mut variables_seen,
-                &mut has_command_sub,
-            );
-        }
-        for arg in &cmd.args {
-            collect_word_effects(
-                arg,
-                &mut variables_used,
-                &mut variables_seen,
-                &mut has_command_sub,
-            );
-        }
+        if redirect_only {
+            // Redirect-only commands have no program/args/env words; collect
+            // redirect targets and variable evidence through the bounded
+            // redirect collector instead of retaining unbounded strings.
+            let mut group = RedirectGroup::new();
+            for r in &cmd.redirects {
+                let (target, target_truncated) = bounded_redirect_target(&r.target);
+                let lowered = lower_redirect_with_target(r, self.dialect, target);
+                group.record(&r.target, lowered, target_truncated);
+            }
+            let evidence = group.into_evidence();
+            redirects = evidence.redirects;
+            variables_used = evidence.variables_used;
+            has_command_sub = evidence.has_command_sub;
+            has_variable = evidence.has_variable;
+            redirect_only_overflow = evidence.overflow;
+        } else {
+            let mut collected_variables = Vec::new();
+            let mut variables_seen = HashSet::new();
+            has_command_sub = false;
 
-        let mut redirects = Vec::with_capacity(cmd.redirects.len());
-        for r in &cmd.redirects {
-            collect_word_effects(
-                &r.target,
-                &mut variables_used,
-                &mut variables_seen,
-                &mut has_command_sub,
-            );
-            redirects.push(lower_redirect(r, self.dialect));
+            if let Some(prog) = &cmd.program {
+                collect_word_effects(
+                    prog,
+                    &mut collected_variables,
+                    &mut variables_seen,
+                    &mut has_command_sub,
+                );
+            }
+            for env in &cmd.env_assignments {
+                collect_word_effects(
+                    &env.value,
+                    &mut collected_variables,
+                    &mut variables_seen,
+                    &mut has_command_sub,
+                );
+            }
+            for arg in &cmd.args {
+                collect_word_effects(
+                    arg,
+                    &mut collected_variables,
+                    &mut variables_seen,
+                    &mut has_command_sub,
+                );
+            }
+
+            redirects = Vec::with_capacity(cmd.redirects.len());
+            for r in &cmd.redirects {
+                collect_word_effects(
+                    &r.target,
+                    &mut collected_variables,
+                    &mut variables_seen,
+                    &mut has_command_sub,
+                );
+                redirects.push(lower_redirect(r, self.dialect));
+            }
+            has_variable = !collected_variables.is_empty();
+            variables_used = collected_variables;
         }
 
         // Also lower any nested command substitutions so their commands are visible in intents.
@@ -1323,7 +1425,7 @@ impl LowerCtx {
             }
         }
 
-        let effects = effects_from_intents(
+        let mut effects = effects_from_intents(
             &program,
             delegated_program.as_deref(),
             wrapper_env_assignments,
@@ -1332,6 +1434,11 @@ impl LowerCtx {
             &positional_args,
             &env_keys,
         );
+        if redirect_only_overflow {
+            effects.push(Effect::Unknown {
+                reason: TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON.to_string(),
+            });
+        }
 
         let mut tags = CommandTagSet::EMPTY;
         let mut cataloged = false;
@@ -1358,7 +1465,6 @@ impl LowerCtx {
             tags = CommandTagSet::from_tag(CommandTag::Utilities);
         }
 
-        let has_variable = !variables_used.is_empty();
         CommandIntent {
             program,
             family,
@@ -1393,7 +1499,9 @@ impl LowerCtx {
         use abalone_syntax::ir::VarModifier;
         match part {
             IrWordPart::CommandSub(prog) | IrWordPart::ProcessSub { program: prog, .. } => {
+                self.substitution_depth += 1;
                 self.lower_program(prog, in_cond, true, in_bg, false);
+                self.substitution_depth -= 1;
             }
             IrWordPart::DoubleQuoted(inner) => {
                 for p in inner {

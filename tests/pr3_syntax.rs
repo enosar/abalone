@@ -4600,3 +4600,401 @@ fn synthetic_redirect_actions_do_not_claim_program_execution() {
     );
     assert!(!literal.all_actions.join(" ").contains("apply redirects"));
 }
+
+#[test]
+fn compound_redirect_metadata_budget_preserves_known_effectful_targets() {
+    let saturating = "x".repeat(524_288);
+    let script = format!("{{ echo ok; }} <<< \"{saturating}\" >out");
+    let program = parse_script(&script, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let redirect_intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("compound redirects must emit a synthetic :redirect intent");
+    assert!(
+        redirect_intent.redirects.iter().any(|redirect| {
+            redirect.kind == RedirectKind::HereString
+                && !redirect.is_write
+                && redirect.target.len() == saturating.len()
+        }),
+        "fitted here-string metadata must be retained"
+    );
+    assert!(
+        redirect_intent.redirects.iter().any(|redirect| {
+            redirect.kind == RedirectKind::StdoutTruncate
+                && redirect.is_write
+                && redirect.target == "out"
+        }),
+        "known write target must survive saturating metadata: {:?}",
+        redirect_intent.redirects
+    );
+    assert!(
+        redirect_intent
+            .affected_paths()
+            .iter()
+            .any(|path| path == "out"),
+        "known write path must remain visible: {:?}",
+        redirect_intent.effects
+    );
+    assert!(
+        !redirect_intent.has_unknown(),
+        "fitted metadata and write must not fail closed: {redirect_intent:?}"
+    );
+    assert!(redirect_intent.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::FileWrite { paths, append } if !append && paths == &vec!["out".to_string()]
+    )));
+
+    let path_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_redirect || context.affected_paths.contains("out")
+        };
+    "#;
+    let path_engine = Abalone::new(ValidationSpec::from_policy(path_policy)).unwrap();
+    let allowed = path_engine.check(&script, ShellDialect::Bash).unwrap();
+    assert!(
+        allowed.allowed,
+        "Cedar must observe known out path beside fitted here-string metadata: {:?}",
+        allowed.violations
+    );
+
+    let multiple = format!("{{ echo ok; }} <<< \"{saturating}\" >a >>b <in");
+    let multiple_program = parse_script(&multiple, ShellDialect::Bash).unwrap();
+    let multiple_lowered = lower_to_intent(&multiple_program, ShellDialect::Bash);
+    let multiple_redirect = multiple_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("multi redirect compound must lower");
+    let write_targets: Vec<&str> = multiple_redirect
+        .redirects
+        .iter()
+        .filter(|redirect| redirect.is_write)
+        .map(|redirect| redirect.target.as_str())
+        .collect();
+    assert_eq!(write_targets, vec!["a", "b"]);
+    assert!(multiple_redirect
+        .redirects
+        .iter()
+        .any(|redirect| redirect.kind == RedirectKind::Stdin && redirect.target == "in"));
+    assert!(!multiple_redirect.has_unknown());
+    let paths = multiple_redirect.affected_paths();
+    for expected in ["a", "b", "in"] {
+        assert!(
+            paths.iter().any(|path| path == expected),
+            "known path {expected} missing: {paths:?}"
+        );
+    }
+
+    let huge_target = "z".repeat(524_289);
+    let oversized = format!("{{ echo ok; }} <<< \"literal\" > \"{huge_target}\"");
+    let oversized_program = parse_script(&oversized, ShellDialect::Bash).unwrap();
+    let oversized_lowered = lower_to_intent(&oversized_program, ShellDialect::Bash);
+    let oversized_redirect = oversized_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("oversized effectful redirect compound must lower");
+    assert!(oversized_redirect.has_unknown());
+    assert!(oversized_redirect.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Unknown { reason } if reason.contains("redirect evidence")
+    )));
+    assert!(oversized_redirect.redirects.iter().any(|redirect| {
+        redirect.kind == RedirectKind::HereString
+            && !redirect.is_write
+            && redirect.target == "literal"
+    }));
+    assert!(oversized_redirect.redirects.iter().any(|redirect| {
+        redirect.kind == RedirectKind::StdoutTruncate
+            && redirect.is_write
+            && redirect.target.len() < 1024
+            && redirect.target != huge_target
+    }));
+    assert!(oversized_redirect.has_file_write());
+    let retained: usize = oversized_redirect
+        .redirects
+        .iter()
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert!(
+        retained < 1024,
+        "oversized effectful target must stay bounded: {retained}"
+    );
+}
+
+#[test]
+fn redirect_only_command_evidence_is_bounded_and_non_executing() {
+    let huge = "x".repeat(524_289);
+    let scripts = [
+        format!("<<< \"{huge}\""),
+        format!("trap '<<< \"{huge}\"' EXIT"),
+    ];
+    for script in scripts {
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("oversized redirect-only command should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let redirect_intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .unwrap_or_else(|| panic!("missing synthetic :redirect intent: {script}"));
+        assert!(redirect_intent.has_unknown(), "{redirect_intent:?}");
+        assert!(redirect_intent.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("redirect evidence")
+        )));
+        assert!(redirect_intent
+            .intents
+            .iter()
+            .all(|kind| matches!(kind, IntentKind::ControlFlowCheck)));
+        assert!(!redirect_intent.intents.iter().any(|kind| matches!(
+            kind,
+            IntentKind::ExternalCommand | IntentKind::ArbitraryExec { .. }
+        )));
+        assert!(!redirect_intent
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ProcessExec { .. })));
+        assert!(redirect_intent.redirects.iter().any(|redirect| {
+            redirect.kind == RedirectKind::HereString
+                && !redirect.is_write
+                && redirect.target.len() < 1024
+                && redirect.target.contains("truncated")
+        }));
+        let retained: usize = redirect_intent
+            .redirects
+            .iter()
+            .map(|redirect| redirect.target.len())
+            .sum();
+        assert!(retained < 1024, "retained target bytes: {retained}");
+        let actions = redirect_intent.describe_actions().join(" ");
+        assert!(
+            actions.len() < 1024,
+            "action description must stay bounded: {}",
+            actions.len()
+        );
+        assert!(!actions.contains(&huge[..64]));
+    }
+
+    let huge_name = "A".repeat(524_289);
+    let variable_script = format!("<<< \"${{X:-${{{huge_name}}}}}\"");
+    let variable_program = parse_script(&variable_script, ShellDialect::Bash).unwrap();
+    let variable_lowered = lower_to_intent(&variable_program, ShellDialect::Bash);
+    let variable_redirect = variable_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("redirect-only variable target must lower");
+    assert!(variable_redirect.has_variable);
+    assert!(variable_redirect
+        .variables_used
+        .iter()
+        .any(|name| name == "X"));
+    assert!(variable_redirect
+        .variables_used
+        .iter()
+        .all(|name| name.len() < 1024));
+    assert!(variable_redirect.has_unknown());
+
+    for (script, expected_target, expected_write, expected_actions) in [
+        (
+            "<<< literal",
+            "literal",
+            false,
+            "apply redirects: <<< literal",
+        ),
+        (">out", "out", true, "write file(s): out"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .unwrap_or_else(|| panic!("small redirect-only command missing intent: {script}"));
+        assert!(!intent.has_unknown(), "{intent:?}");
+        assert!(intent.redirects.iter().any(|redirect| {
+            redirect.target == expected_target && redirect.is_write == expected_write
+        }));
+        assert_eq!(
+            intent.describe_actions(),
+            vec![expected_actions.to_string()]
+        );
+    }
+}
+
+#[test]
+fn static_trap_redirect_evidence_attaches_to_handler_command() {
+    let script = "trap 'echo \"$(printf hi)\"' EXIT <<< \"$VALUE\"";
+    let program = parse_script(script, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let printf = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "printf")
+        .expect("nested handler substitution must lower");
+    assert!(
+        printf.redirects.is_empty(),
+        "nested substitution must not receive trap redirect evidence: {printf:?}"
+    );
+    assert!(!printf.has_variable, "{printf:?}");
+    assert!(
+        printf.variables_used.iter().all(|name| name != "VALUE"),
+        "nested substitution must not receive trap redirect variables: {printf:?}"
+    );
+    let echo = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("handler command must lower");
+    assert!(
+        echo.redirects.iter().any(|redirect| {
+            redirect.kind == RedirectKind::HereString
+                && redirect.target == "$VALUE"
+                && !redirect.is_write
+        }),
+        "handler command must carry here-string redirect metadata: {echo:?}"
+    );
+    assert!(
+        echo.variables_used.iter().any(|name| name == "VALUE"),
+        "handler command must carry redirect variable evidence: {echo:?}"
+    );
+    assert!(echo.has_variable, "{echo:?}");
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !(context.program == "echo" && context.has_redirect)
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    let denied = engine.check(script, ShellDialect::Bash).unwrap();
+    assert!(
+        !denied.allowed,
+        "Cedar must observe redirects on echo instead of the nested substitution: {:?}",
+        denied.violations
+    );
+    assert!(denied
+        .violations
+        .iter()
+        .any(|violation| violation.rule == "cedar_deny"));
+
+    let before_after =
+        "trap 'echo \"$(printf before)\" mid \"$(printf after)\"' EXIT <<< \"$VALUE\"";
+    let before_after_program = parse_script(before_after, ShellDialect::Bash).unwrap();
+    let before_after_lowered = lower_to_intent(&before_after_program, ShellDialect::Bash);
+    let nested_printfs: Vec<_> = before_after_lowered
+        .intents
+        .iter()
+        .filter(|intent| intent.program == "printf")
+        .collect();
+    assert_eq!(nested_printfs.len(), 2);
+    for nested in nested_printfs {
+        assert!(nested.redirects.is_empty(), "{nested:?}");
+        assert!(!nested.has_variable, "{nested:?}");
+        assert!(nested.variables_used.is_empty(), "{nested:?}");
+    }
+    let carrier = before_after_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("handler echo must lower");
+    assert!(carrier
+        .redirects
+        .iter()
+        .any(|redirect| redirect.kind == RedirectKind::HereString));
+    assert!(carrier.variables_used.iter().any(|name| name == "VALUE"));
+
+    let multi = "trap 'echo \"$(printf hi)\"; printf tail' EXIT <<< \"$VALUE\"";
+    let multi_program = parse_script(multi, ShellDialect::Bash).unwrap();
+    let multi_lowered = lower_to_intent(&multi_program, ShellDialect::Bash);
+    let nested = multi_lowered
+        .intents
+        .iter()
+        .find(|intent| {
+            intent.program == "printf" && intent.positional_args == vec!["hi".to_string()]
+        })
+        .expect("nested substitution must lower");
+    assert!(nested.redirects.is_empty(), "{nested:?}");
+    assert!(!nested.has_variable, "{nested:?}");
+    let echo = multi_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("handler echo must lower");
+    assert!(echo
+        .redirects
+        .iter()
+        .any(|redirect| redirect.kind == RedirectKind::HereString));
+    assert!(echo.variables_used.iter().any(|name| name == "VALUE"));
+    let handler_printf = multi_lowered
+        .intents
+        .iter()
+        .find(|intent| {
+            intent.program == "printf" && intent.positional_args == vec!["tail".to_string()]
+        })
+        .expect("later handler command must lower");
+    assert!(
+        handler_printf.redirects.is_empty(),
+        "redirect records attach once: {handler_printf:?}"
+    );
+    assert!(
+        handler_printf.variables_used.is_empty(),
+        "redirect variable names attach once: {handler_printf:?}"
+    );
+    assert!(
+        handler_printf.has_variable,
+        "later handler command should retain presence flags: {handler_printf:?}"
+    );
+
+    let later = "trap 'echo one; echo \"$(printf hi)\"' EXIT <<< \"$VALUE\"";
+    let later_program = parse_script(later, ShellDialect::Bash).unwrap();
+    let later_lowered = lower_to_intent(&later_program, ShellDialect::Bash);
+    let echoes: Vec<_> = later_lowered
+        .intents
+        .iter()
+        .filter(|intent| intent.program == "echo")
+        .collect();
+    assert_eq!(echoes.len(), 2);
+    assert!(echoes[0]
+        .redirects
+        .iter()
+        .any(|redirect| redirect.kind == RedirectKind::HereString));
+    assert!(echoes[0].variables_used.iter().any(|name| name == "VALUE"));
+    assert!(echoes[1].redirects.is_empty(), "{:?}", echoes[1]);
+    assert!(echoes[1].variables_used.is_empty(), "{:?}", echoes[1]);
+    assert!(echoes[1].has_variable, "{:?}", echoes[1]);
+    let later_nested = later_lowered
+        .intents
+        .iter()
+        .find(|intent| {
+            intent.program == "printf" && intent.positional_args == vec!["hi".to_string()]
+        })
+        .expect("nested substitution must lower");
+    assert!(later_nested.redirects.is_empty(), "{later_nested:?}");
+    assert!(!later_nested.has_variable, "{later_nested:?}");
+
+    let dynamic = "trap \"$(printf cleanup)\" EXIT <<< \"$VALUE\"";
+    let dynamic_program = parse_script(dynamic, ShellDialect::Bash).unwrap();
+    let dynamic_lowered = lower_to_intent(&dynamic_program, ShellDialect::Bash);
+    let dynamic_printf = dynamic_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "printf")
+        .expect("dynamic nested substitution must lower");
+    assert!(dynamic_printf.redirects.is_empty(), "{dynamic_printf:?}");
+    assert!(!dynamic_printf.has_variable, "{dynamic_printf:?}");
+    let trap = dynamic_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap")
+        .expect("dynamic trap intent must lower");
+    assert!(trap
+        .redirects
+        .iter()
+        .any(|redirect| redirect.kind == RedirectKind::HereString));
+    assert!(trap.variables_used.iter().any(|name| name == "VALUE"));
+}
