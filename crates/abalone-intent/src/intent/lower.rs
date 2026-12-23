@@ -1016,6 +1016,17 @@ impl LowerCtx {
                 group.record_effectful(index, lowered, target_truncated, reservation);
             }
         }
+        // Enclosing redirect targets may contain nested substitutions with
+        // their own effectful redirects. Pre-reserve those targets before the
+        // caller descends into a compound/trap body so body metadata charging
+        // cannot starve a known nested write/read/network target. Target
+        // substitutions are still lowered later in source order, and the
+        // reservations are consumed without charging the shared budget twice.
+        if !self.redirect_target_prescan_active {
+            for r in redirects {
+                self.pre_reserve_word_subs(&r.target);
+            }
+        }
         RedirectReservation {
             primary,
             effectful,
@@ -1237,6 +1248,12 @@ impl LowerCtx {
         }
     }
 
+    // Callers pre-reserve nested effectful redirect targets reachable through
+    // these target substitutions (`reserve_redirect_evidence` for
+    // compound/trap/redirect-only redirects and `lower_command` for ordinary
+    // commands) before lowering any sibling metadata; this helper only lowers
+    // the substitutions once in emission order while suppressing redundant
+    // nested pre-scans.
     fn lower_redirect_target_substitutions(
         &mut self,
         redirects: &[IrRedirect],
@@ -1244,11 +1261,6 @@ impl LowerCtx {
         in_sub: bool,
         in_bg: bool,
     ) {
-        if !self.redirect_target_prescan_active {
-            for r in redirects {
-                self.pre_reserve_word_subs(&r.target);
-            }
-        }
         let previous_prescan = self.redirect_target_prescan_active;
         self.redirect_target_prescan_active = true;
         for r in redirects {
@@ -1957,6 +1969,17 @@ impl LowerCtx {
             variables_used = collected_variables;
         }
 
+        // Ordinary-command redirect targets may contain nested substitutions
+        // with effectful redirects. Reserve those targets before lowering
+        // command-word substitutions so their metadata cannot starve a known
+        // redirect target, then lower target substitutions once through the
+        // shared helper in emission order. Redirect-only commands already
+        // reserved and lowered target substitutions in `begin_redirect_evidence`.
+        if !redirect_only && !self.redirect_target_prescan_active {
+            for r in &cmd.redirects {
+                self.pre_reserve_word_subs(&r.target);
+            }
+        }
         // Also lower any nested command substitutions so their commands are visible in intents.
         // Redirect-only commands already lowered redirect substitutions in
         // `begin_redirect_evidence` before charging redirect metadata.
@@ -1970,9 +1993,12 @@ impl LowerCtx {
             self.lower_nested_subs(arg, in_conditional, in_subshell, in_background);
         }
         if !redirect_only {
-            for r in &cmd.redirects {
-                self.lower_nested_subs(&r.target, in_conditional, in_subshell, in_background);
-            }
+            self.lower_redirect_target_substitutions(
+                &cmd.redirects,
+                in_conditional,
+                in_subshell,
+                in_background,
+            );
         }
 
         let (mut intents, mut family, flavor) = if redirect_only {

@@ -509,6 +509,30 @@ impl CommandIntent {
     }
 }
 
+// Return whether a descriptor-duplication operand is ordinary descriptor
+// syntax (all-digit duplication, exact `-` close, or digits with a trailing
+// `-` move) rather than an arbitrary payload that display must omit.
+fn is_descriptor_operand_text(target: &str) -> bool {
+    if target == "-" {
+        return true;
+    }
+    let mut digits = 0usize;
+    let mut trailing_dash = false;
+    for byte in target.bytes() {
+        if byte.is_ascii_digit() {
+            if trailing_dash {
+                return false;
+            }
+            digits += 1;
+        } else if byte == b'-' && !trailing_dash {
+            trailing_dash = true;
+        } else {
+            return false;
+        }
+    }
+    digits > 0
+}
+
 fn describe_redirect_list(redirects: &[&RedirectIntent]) -> String {
     if redirects.is_empty() {
         return "apply redirects".to_string();
@@ -541,19 +565,25 @@ fn describe_redirect_list(redirects: &[&RedirectIntent]) -> String {
                 RedirectKind::HereDoc => ("<<", true),
                 RedirectKind::HereDocStrip => ("<<-", true),
             };
-            // Here-string and here-document payloads are arbitrary data that
-            // may embed credential-bearing URLs after any prefix. Omit the
-            // payload from human-readable descriptions instead of trying to
-            // sanitize every embedded URL form; structured redirect records
-            // remain unchanged for policy/IR consumers.
-            let target = match redirect.kind {
-                RedirectKind::HereString => "<here-string payload omitted>".to_string(),
+            // Here-string, here-document, and descriptor payloads are arbitrary
+            // data that may embed credential-bearing URLs after any prefix.
+            // Omit the payload from human-readable descriptions instead of
+            // trying to sanitize every embedded URL form; structured redirect
+            // records remain unchanged for policy/IR consumers. Ordinary
+            // descriptor numbers and close/move syntax stay readable.
+            let (target, omitted) = match redirect.kind {
+                RedirectKind::HereString => ("<here-string payload omitted>".to_string(), true),
                 RedirectKind::HereDoc | RedirectKind::HereDocStrip => {
-                    "<here-document payload omitted>".to_string()
+                    ("<here-document payload omitted>".to_string(), true)
                 }
-                _ => sanitize_file_target(&redirect.target),
+                RedirectKind::DupIn | RedirectKind::DupOut
+                    if !is_descriptor_operand_text(&redirect.target) =>
+                {
+                    ("<descriptor operand omitted>".to_string(), true)
+                }
+                _ => (sanitize_file_target(&redirect.target), false),
             };
-            let separator = if spaced { " " } else { "" };
+            let separator = if spaced || omitted { " " } else { "" };
             if target.is_empty() {
                 format!("{fd}{operator}")
             } else {

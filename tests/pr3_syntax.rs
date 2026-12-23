@@ -8035,6 +8035,524 @@ fn sibling_redirect_substitution_metadata_defers_to_effectful_targets() {
 }
 
 #[test]
+fn ordinary_command_redirect_targets_reserve_before_sibling_metadata() {
+    let wide = "😀".repeat(131_072);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+    let build = |near_target: &str, tail: &str| {
+        let mut script = String::new();
+        for _ in 0..7 {
+            script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+        }
+        script.push_str(&format!("trap - EXIT <<< \"{near_target}\"; "));
+        script.push_str(tail);
+        script
+    };
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_write_redirect && !context.affected_paths.contains("out")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+
+    // Seven saturating here-strings plus 131,071 emoji leave eight synthesis
+    // bytes. The nested write `out` needs six bytes and prefix key `ABC` also
+    // needs six; ordinary-command redirect target substitutions must pre-scan
+    // so the known write survives and prefix evidence overflows.
+    let near_exhausted = "😀".repeat(131_071);
+    for (tail, order) in [
+        (
+            "echo hi <<< \"$(ABC=1 trap - EXIT)$(>out)\"",
+            "prefix_before_out",
+        ),
+        (
+            "echo hi <<< \"$(>out)$(ABC=1 trap - EXIT)\"",
+            "out_before_prefix",
+        ),
+        (
+            "echo \"$(ABC=1 trap - EXIT)\" <<< \"$(>out)\"",
+            "prefix_before_out",
+        ),
+        (
+            "echo hi 2>&1 <<< \"$(ABC=1 trap - EXIT)$(>out)\"",
+            "prefix_before_out",
+        ),
+    ] {
+        let script = build(&near_exhausted, tail);
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("near-exhausted {tail} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let out_intents: Vec<_> = lowered
+            .intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| {
+                intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+            })
+            .collect();
+        assert_eq!(
+            out_intents.len(),
+            1,
+            "nested write out must lower exactly once: {tail}: {:?}",
+            lowered
+                .intents
+                .iter()
+                .map(|intent| intent.program.clone())
+                .collect::<Vec<_>>()
+        );
+        let (out_index, out_intent) = out_intents[0];
+        assert!(
+            out_intent.affected_paths().iter().any(|path| path == "out"),
+            "known nested write path must survive sibling prefix charging: {tail}: {:?}",
+            out_intent.effects
+        );
+        assert!(
+            out_intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileWrite { paths, append } if !append && paths == &vec!["out".to_string()]
+            )),
+            "known nested write effect must remain structured: {tail}: {:?}",
+            out_intent.effects
+        );
+        let prefix_index = lowered
+            .intents
+            .iter()
+            .position(|intent| {
+                intent.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Unknown { reason }
+                            if reason.len() < 1024 && reason.contains("prefix assignment evidence")
+                    )
+                })
+            })
+            .unwrap_or_else(|| panic!("sibling prefix metadata must overflow fail closed: {tail}"));
+        if order == "prefix_before_out" {
+            assert!(
+                prefix_index < out_index,
+                "prefix carrier must emit before later nested write: {tail}: {prefix_index} vs {out_index}"
+            );
+        } else {
+            assert!(
+                out_index < prefix_index,
+                "nested write must emit before later prefix carrier: {tail}: {out_index} vs {prefix_index}"
+            );
+        }
+        let command_index = lowered
+            .intents
+            .iter()
+            .position(|intent| intent.program == "echo")
+            .unwrap_or_else(|| panic!("ordinary command intent missing: {tail}"));
+        assert!(
+            out_index < command_index,
+            "redirect target substitution must emit before its ordinary command intent: {tail}"
+        );
+        for intent in &lowered.intents {
+            for effect in &intent.effects {
+                if let Effect::Unknown { reason } = effect {
+                    assert!(
+                        reason.len() < 1024,
+                        "Unknown reason must stay bounded: {tail}: {reason}"
+                    );
+                }
+            }
+        }
+        let evaluation = engine
+            .evaluate(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar evaluation for {tail} must complete: {err}"));
+        assert!(
+            evaluation.commands.iter().any(|command| {
+                command.program == ":redirect" && command.affected_paths.iter().any(|p| p == "out")
+            }),
+            "Cedar command context must keep affected_paths out: {tail}: {:?}",
+            evaluation
+                .commands
+                .iter()
+                .map(|command| (&command.program, &command.affected_paths))
+                .collect::<Vec<_>>()
+        );
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar check for {tail} must complete: {err}"));
+        assert!(
+            result.allowed,
+            "Cedar must observe out path beside overflowing prefix metadata: {tail}: {:?}",
+            result.violations
+        );
+    }
+
+    // Twelve remaining bytes fit nested `out` (6) plus prefix `ABC` (6) exactly,
+    // proving the redirect target reservation is charged once.
+    let exact_near = format!("{}ab", "😀".repeat(131_070));
+    for tail in [
+        "echo hi <<< \"$(ABC=1 trap - EXIT)$(>out)\"",
+        "echo hi <<< \"$(>out)$(ABC=1 trap - EXIT)\"",
+        "echo \"$(ABC=1 trap - EXIT)\" <<< \"$(>out)\"",
+    ] {
+        let script = build(&exact_near, tail);
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("exact-fit {tail} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        assert!(
+            lowered.intents.iter().all(|intent| !intent.has_unknown()),
+            "exact-fit ordinary redirect target must not overflow or double-charge: {tail}: {:?}",
+            lowered
+                .intents
+                .iter()
+                .filter(|intent| intent.has_unknown())
+                .collect::<Vec<_>>()
+        );
+        let trap = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "trap" && !intent.env_keys.is_empty())
+            .unwrap_or_else(|| panic!("fitted inner trap prefix carrier missing: {tail}"));
+        assert_eq!(trap.env_keys, vec!["ABC".to_string()], "{tail}");
+        assert!(lowered.intents.iter().any(|intent| {
+            intent
+                .redirects
+                .iter()
+                .any(|redirect| redirect.is_write && redirect.target == "out")
+                && intent.affected_paths().iter().any(|path| path == "out")
+        }));
+    }
+}
+
+#[test]
+fn enclosing_redirect_targets_pre_reserve_nested_writes_before_body_metadata() {
+    let wide = "😀".repeat(131_072);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+    let build = |near_target: &str, tail: &str| {
+        let mut script = String::new();
+        for _ in 0..7 {
+            script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+        }
+        script.push_str(&format!("trap - EXIT <<< \"{near_target}\"; "));
+        script.push_str(tail);
+        script
+    };
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_write_redirect && !context.affected_paths.contains("out")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+
+    // Eight remaining bytes: the body here-string `<<< ok` needs four and
+    // nested `>out` needs six. Enclosing redirect targets must pre-reserve
+    // nested writes before descending into compound/trap bodies so `out`
+    // survives and body/enclosing metadata fails closed.
+    let near_exhausted = "😀".repeat(131_071);
+    for tail in [
+        "{ <<< ok; } <<< \"$(>out)\"",
+        "{ <<< ok; } <<< top <<< \"$(>out)\"",
+        "{ <<< ok; } <<< \"$(>out)\" <<< top",
+        "trap '<<< ok' EXIT <<< \"$(>out)\"",
+        "trap '<<< ok' EXIT <<< top <<< \"$(>out)\"",
+        "trap '<<< ok' EXIT <<< \"$(>out)\" <<< top",
+    ] {
+        let script = build(&near_exhausted, tail);
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("near-exhausted {tail} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let out_intents: Vec<_> = lowered
+            .intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| {
+                intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+            })
+            .collect();
+        assert_eq!(
+            out_intents.len(),
+            1,
+            "nested write out must lower exactly once: {tail}: {:?}",
+            lowered
+                .intents
+                .iter()
+                .map(|intent| intent.program.clone())
+                .collect::<Vec<_>>()
+        );
+        let (out_index, out_intent) = out_intents[0];
+        assert!(
+            out_intent.affected_paths().iter().any(|path| path == "out"),
+            "known nested write path must survive body metadata: {tail}: {:?}",
+            out_intent.effects
+        );
+        assert!(
+            out_intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileWrite { paths, append } if !append && paths == &vec!["out".to_string()]
+            )),
+            "known nested write effect must remain structured: {tail}: {:?}",
+            out_intent.effects
+        );
+        let body_index = lowered
+            .intents
+            .iter()
+            .position(|intent| intent.program == ":redirect")
+            .unwrap_or_else(|| panic!("body redirect-only intent missing: {tail}"));
+        assert!(
+            body_index < out_index,
+            "body intent must still emit before enclosing target substitutions: {tail}: {body_index} vs {out_index}"
+        );
+        assert!(
+            lowered
+                .intents
+                .iter()
+                .flat_map(|intent| intent.redirects.iter())
+                .any(|redirect| {
+                    !redirect.is_write
+                        && redirect.target.contains("truncated")
+                        && redirect.target.len() < 1024
+                }),
+            "overflowed body/enclosing metadata must keep a bounded marker: {tail}"
+        );
+        assert!(
+            lowered.intents.iter().any(|intent| intent.has_unknown()),
+            "overflowed metadata must fail closed: {tail}"
+        );
+        for intent in &lowered.intents {
+            for effect in &intent.effects {
+                if let Effect::Unknown { reason } = effect {
+                    assert!(
+                        reason.len() < 1024 && reason.contains("redirect evidence"),
+                        "Unknown evidence must stay bounded: {tail}: {reason}"
+                    );
+                }
+            }
+        }
+        let evaluation = engine
+            .evaluate(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar evaluation for {tail} must complete: {err}"));
+        assert!(
+            evaluation.commands.iter().any(|command| {
+                command.program == ":redirect" && command.affected_paths.iter().any(|p| p == "out")
+            }),
+            "Cedar command context must keep affected_paths out: {tail}: {:?}",
+            evaluation
+                .commands
+                .iter()
+                .map(|command| (&command.program, &command.affected_paths))
+                .collect::<Vec<_>>()
+        );
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar check for {tail} must complete: {err}"));
+        assert!(
+            result.allowed,
+            "Cedar must observe out path beside overflowing body metadata: {tail}: {:?}",
+            result.violations
+        );
+    }
+
+    // Ten remaining bytes fit nested `out` (6) and body `<<< ok` metadata (4)
+    // exactly for metadata-only compounds (their effect-free enclosing
+    // redirect metadata is discarded), while trap metadata survives.
+    let compound_exact_near = format!("{}abcdefghijklmno", "😀".repeat(131_067));
+    // Twenty-two remaining bytes fit nested `out` (6), body `<<< ok` metadata
+    // (4), and enclosing trap `<<< "$(>out)"` normalized display `"$(...)"`
+    // metadata (12) exactly; double-charging the nested target reservation
+    // would overflow.
+    let trap_exact_near = format!("{}abcdefghi", "😀".repeat(131_067));
+    for (near_target, tail, expect_enclosing) in [
+        (
+            compound_exact_near.as_str(),
+            "{ <<< ok; } <<< \"$(>out)\"",
+            false,
+        ),
+        (
+            compound_exact_near.as_str(),
+            "{ <<< ok; } <<< \"$(>out)\" <<< top",
+            false,
+        ),
+        (
+            trap_exact_near.as_str(),
+            "trap '<<< ok' EXIT <<< \"$(>out)\"",
+            true,
+        ),
+    ] {
+        let script = build(near_target, tail);
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("exact-fit {tail} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        assert!(
+            lowered.intents.iter().all(|intent| !intent.has_unknown()),
+            "exact-fit enclosing/body budget must not overflow or double-charge: {tail}: {:?}",
+            lowered
+                .intents
+                .iter()
+                .filter(|intent| intent.has_unknown())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            lowered.intents.iter().any(|intent| {
+                intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+                    && intent.affected_paths().iter().any(|path| path == "out")
+            }),
+            "exact-fit nested write out must remain structured: {tail}"
+        );
+        assert!(
+            lowered
+                .intents
+                .iter()
+                .flat_map(|intent| intent.redirects.iter())
+                .any(|redirect| {
+                    redirect.kind == RedirectKind::HereString && redirect.target == "ok"
+                }),
+            "exact-fit body here-string metadata must be retained: {tail}"
+        );
+        let enclosing_here_string_retained = lowered
+            .intents
+            .iter()
+            .flat_map(|intent| intent.redirects.iter())
+            .any(|redirect| {
+                redirect.kind == RedirectKind::HereString && redirect.target == "$(...)"
+            });
+        if expect_enclosing {
+            assert!(
+                enclosing_here_string_retained,
+                "exact-fit enclosing here-string metadata must be retained: {tail}"
+            );
+        } else {
+            assert!(
+                !enclosing_here_string_retained,
+                "metadata-only compound redirect evidence must stay discarded: {tail}"
+            );
+        }
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar check for {tail} must complete: {err}"));
+        assert!(
+            result.allowed,
+            "Cedar must observe out path in exact-fit enclosing/body budget: {tail}: {:?}",
+            result.violations
+        );
+    }
+}
+
+#[test]
+fn descriptor_redirect_descriptions_omit_arbitrary_operands_and_keep_raw_targets() {
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+
+    for (script, fd, kind, target, expected_action) in [
+        (
+            "2>&'url=https://alice:password@example.org/report?token=secret'",
+            Some(2),
+            RedirectKind::DupOut,
+            "url=https://alice:password@example.org/report?token=secret",
+            "apply redirects: 2>& <descriptor operand omitted>",
+        ),
+        (
+            "3>&\"password@example.org?token=secret\"",
+            Some(3),
+            RedirectKind::DupOut,
+            "password@example.org?token=secret",
+            "apply redirects: 3>& <descriptor operand omitted>",
+        ),
+        (
+            "2<&'url=https://alice:password@example.org/report?token=secret'",
+            Some(2),
+            RedirectKind::DupIn,
+            "url=https://alice:password@example.org/report?token=secret",
+            "apply redirects: 2<& <descriptor operand omitted>",
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap_or_else(|err| {
+            panic!("descriptor operand script should parse: {script}: {err}")
+        });
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let redirect_intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .unwrap_or_else(|| panic!("descriptor redirect must lower to :redirect: {script}"));
+        assert_eq!(redirect_intent.redirects.len(), 1, "{script}");
+        assert_eq!(redirect_intent.redirects[0].fd, fd, "{script}");
+        assert_eq!(redirect_intent.redirects[0].kind, kind, "{script}");
+        assert_eq!(
+            redirect_intent.redirects[0].target, target,
+            "structured descriptor operand must remain raw: {script}"
+        );
+
+        let evaluation = engine
+            .evaluate(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("descriptor script should evaluate: {script}: {err}"));
+        assert_eq!(
+            evaluation.commands[0].actions,
+            vec![expected_action.to_string()],
+            "arbitrary descriptor operand must be omitted from actions: {script}"
+        );
+        assert_eq!(
+            evaluation.all_actions,
+            vec![format!(":redirect: {expected_action}")],
+            "arbitrary descriptor operand must be omitted from all_actions: {script}"
+        );
+        assert!(
+            evaluation
+                .intent_ir
+                .intents
+                .iter()
+                .flat_map(|intent| intent.redirects.iter())
+                .any(|redirect| redirect.kind == kind && redirect.target == target),
+            "structured descriptor target must stay policy-visible: {script}"
+        );
+        let actions = evaluation.all_actions.join(" ");
+        for forbidden in ["alice", "password", "token=secret", "example.org"] {
+            if target.contains(forbidden) {
+                assert!(
+                    !actions.contains(forbidden),
+                    "descriptor description leaked `{forbidden}`: {script}: {actions}"
+                );
+            }
+        }
+    }
+
+    // Ordinary descriptor numbers and close/move syntax remain readable.
+    for (script, expected_action) in [
+        ("2>&1", "apply redirects: 2>&1"),
+        ("2>&01", "apply redirects: 2>&01"),
+        (">&2", "apply redirects: >&2"),
+        (r#">&-"#, "apply redirects: >&-"),
+        ("2>&-", "apply redirects: 2>&-"),
+        ("1>&2-", "apply redirects: 1>&2-"),
+        ("2<&0", "apply redirects: 2<&0"),
+    ] {
+        let evaluation = engine
+            .evaluate(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| {
+                panic!("normal descriptor script should evaluate: {script}: {err}")
+            });
+        assert_eq!(
+            evaluation.commands[0].actions,
+            vec![expected_action.to_string()],
+            "normal descriptor syntax must remain readable: {script}"
+        );
+        assert_eq!(
+            evaluation.all_actions,
+            vec![format!(":redirect: {expected_action}")],
+            "normal descriptor syntax must remain readable in all_actions: {script}"
+        );
+    }
+}
+
+#[test]
 fn redirect_overflow_network_marker_uses_reserved_unknown_evidence() {
     let huge = "a".repeat(524_288);
     let marker = "<truncated redirect target>";
