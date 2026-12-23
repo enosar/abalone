@@ -2852,6 +2852,14 @@ const SSH_OPTION_SPECS: &[SshOptionSpec] = &[
         hosts_prod_example: false,
     },
     SshOptionSpec {
+        text: "-i \"-${PROFILE}.pem\"",
+        unknown_direct: false,
+        unknown_remote: true,
+        suppress_remote: false,
+        hosts_prod: false,
+        hosts_prod_example: false,
+    },
+    SshOptionSpec {
         text: "-J bastion.example",
         unknown_direct: false,
         unknown_remote: false,

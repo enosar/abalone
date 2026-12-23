@@ -134,6 +134,48 @@ fn lowers_inline_ssh_remote_command_effects_and_transport_hosts() {
 }
 
 #[test]
+fn ssh_dynamic_option_operands_do_not_erase_known_transport_evidence() {
+    for (script, host, touches_passwd) in [
+        (
+            "ssh -i \"-${PROFILE}.pem\" prod 'cat /etc/passwd'",
+            "prod",
+            true,
+        ),
+        (
+            "ssh -i \"-${PROFILE}.pem\" dev cat /etc/hosts",
+            "dev",
+            false,
+        ),
+    ] {
+        let command = lower(script);
+        assert!(
+            command.has_unknown(),
+            "{script:?}: dynamic option value should stay policy-visible as Unknown"
+        );
+        assert_eq!(command.remote_hosts, vec![host.to_string()], "{script:?}");
+        assert_eq!(
+            command
+                .affected_paths()
+                .contains(&"/etc/passwd".to_string()),
+            touches_passwd,
+            "{script:?}: {:?}",
+            command.affected_paths()
+        );
+        if touches_passwd {
+            assert!(
+                !check(HOST_PATH_POLICY, script),
+                "{script:?}: known host/path should still be blocked despite dynamic option value"
+            );
+        } else {
+            assert!(
+                check(HOST_PATH_POLICY, script),
+                "{script:?}: unrelated host/path remains allowed under HOST_PATH_POLICY"
+            );
+        }
+    }
+}
+
+#[test]
 fn ssh_remote_host_policy_blocks_listed_host_and_protected_path() {
     // Unquoted and quoted forms produce the same policy-visible remote evidence.
     assert!(!check(HOST_PATH_POLICY, "ssh user@prod cat /etc/passwd"));

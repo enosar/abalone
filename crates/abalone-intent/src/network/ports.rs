@@ -1022,9 +1022,48 @@ fn ssh_has_ambiguous_option(raw_args: &[String], prefix: &[String]) -> bool {
     } else {
         raw_args
     };
-    scope
-        .iter()
-        .any(|arg| ssh_option_has_ambiguous_cluster(arg))
+    let value_flags = value_flags_for("ssh");
+    let mut i = 0;
+    let mut options_ended = false;
+    while i < scope.len() {
+        let arg = &scope[i];
+        if !options_ended && arg == "--" {
+            options_ended = true;
+            i += 1;
+            continue;
+        }
+        if !options_ended && arg.starts_with('-') && arg != "-" {
+            if ssh_option_has_ambiguous_cluster(arg) {
+                return true;
+            }
+            if arg.starts_with("--") {
+                if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == 'o' {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+                if short_option_takes_arg("ssh", ch) {
+                    let rest: String = chars.collect();
+                    consumes_next = rest.is_empty();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn ssh_option_has_ambiguous_cluster(arg: &str) -> bool {
