@@ -3157,3 +3157,810 @@ fn trap_here_string_redirect_evidence_is_policy_visible() {
         .iter()
         .any(|factor| factor.category == "variable"));
 }
+
+#[test]
+fn trap_redirect_records_reach_all_action_carriers_and_cedar() {
+    let allow_here_string = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_redirect &&
+            context.redirect_targets.contains("$VALUE") &&
+            !context.has_write_redirect &&
+            !context.has_file_write &&
+            !context.has_file_delete
+        };
+    "#;
+    let deny_redirect = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_redirect
+        };
+    "#;
+    let allow_engine = Abalone::new(ValidationSpec::from_policy(allow_here_string)).unwrap();
+    let deny_engine = Abalone::new(ValidationSpec::from_policy(deny_redirect)).unwrap();
+
+    for (script, expected_program) in [
+        ("trap 'echo cleanup' EXIT <<< \"$VALUE\"", "echo"),
+        ("trap 'echo one; echo two' EXIT <<< \"$VALUE\"", "echo"),
+        ("trap ' ' EXIT <<< \"$VALUE\"", "trap"),
+        ("trap \"$CMD\" EXIT <<< \"$VALUE\"", "trap"),
+        ("trap - EXIT <<< \"$VALUE\"", "trap"),
+        ("trap '' EXIT <<< \"$VALUE\"", "trap"),
+        ("trap <<< \"$VALUE\"", "trap"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        round_trip(&program, ShellDialect::Bash);
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        assert!(
+            !lowered
+                .intents
+                .iter()
+                .any(|intent| intent.program == ":redirect"),
+            "{script:?}: effect-free here-string must not invent a :redirect command"
+        );
+        let carriers: Vec<_> = lowered
+            .intents
+            .iter()
+            .filter(|intent| intent.program == expected_program)
+            .collect();
+        assert!(
+            !carriers.is_empty(),
+            "{script:?}: missing carrier {expected_program}"
+        );
+        assert!(
+            carriers[0]
+                .variables_used
+                .iter()
+                .any(|name| name == "VALUE"),
+            "{script:?}: first carrier must retain variable name: {:?}",
+            carriers[0]
+        );
+        for carrier in carriers {
+            assert!(
+                carrier.redirects.iter().any(|redirect| {
+                    redirect.kind == RedirectKind::HereString
+                        && redirect.target == "$VALUE"
+                        && !redirect.is_write
+                }),
+                "{script:?}: carrier lost here-string redirect metadata: {carrier:?}"
+            );
+            assert!(carrier.has_variable, "{script:?}: {carrier:?}");
+            assert!(!carrier.has_command_sub, "{script:?}: {carrier:?}");
+            assert!(
+                !carrier.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileRead { .. } | Effect::FileWrite { .. }
+                )),
+                "{script:?}: here-string invented file effects: {carrier:?}"
+            );
+            assert!(
+                !carrier.intents.iter().any(|kind| matches!(
+                    kind,
+                    IntentKind::ReadFiles { .. } | IntentKind::WriteFiles { .. }
+                )),
+                "{script:?}: here-string invented file intents: {carrier:?}"
+            );
+        }
+        let allowed = allow_engine.check(script, ShellDialect::Bash).unwrap();
+        assert!(
+            allowed.allowed,
+            "{script:?}: Cedar redirect context missing: {:?}",
+            allowed.violations
+        );
+        let denied = deny_engine.check(script, ShellDialect::Bash).unwrap();
+        assert!(
+            !denied.allowed,
+            "{script:?}: !has_redirect policy must deny"
+        );
+        assert!(denied
+            .violations
+            .iter()
+            .any(|violation| violation.rule == "cedar_deny"));
+    }
+
+    // Descriptor-only redirects retain metadata without file effects for every
+    // trap action, including when the action has no command intent.
+    let allow_descriptor = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_redirect &&
+            context.redirect_targets.contains("1") &&
+            !context.has_write_redirect &&
+            !context.has_file_write
+        };
+    "#;
+    let allow_descriptor_engine =
+        Abalone::new(ValidationSpec::from_policy(allow_descriptor)).unwrap();
+    for (script, expected_program) in [
+        ("trap 'echo cleanup' EXIT 2>&1", "echo"),
+        ("trap ' ' EXIT 2>&1", "trap"),
+        ("trap \"$CMD\" EXIT 2>&1", "trap"),
+        ("trap - EXIT 2>&1", "trap"),
+        ("trap '' EXIT 2>&1", "trap"),
+        ("trap 2>&1", "trap"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let carriers: Vec<_> = lowered
+            .intents
+            .iter()
+            .filter(|intent| intent.program == expected_program)
+            .collect();
+        assert!(!carriers.is_empty(), "{script:?}: missing carrier");
+        for carrier in carriers {
+            assert!(
+                carrier.redirects.iter().any(|redirect| {
+                    redirect.kind == RedirectKind::DupOut
+                        && redirect.fd == Some(2)
+                        && redirect.target == "1"
+                        && !redirect.is_write
+                }),
+                "{script:?}: carrier lost descriptor redirect metadata: {carrier:?}"
+            );
+            assert!(
+                !carrier.variables_used.iter().any(|name| name == "1"),
+                "{script:?}: descriptor target became variable evidence: {carrier:?}"
+            );
+            assert!(!carrier.has_file_write(), "{script:?}: {carrier:?}");
+        }
+        let allowed = allow_descriptor_engine
+            .check(script, ShellDialect::Bash)
+            .unwrap();
+        assert!(
+            allowed.allowed,
+            "{script:?}: Cedar descriptor redirect context missing: {:?}",
+            allowed.violations
+        );
+    }
+
+    // Here-document redirect metadata is retained too, including for reset.
+    let allow_heredoc = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_redirect &&
+            context.redirect_targets.contains("EOF") &&
+            !context.has_write_redirect
+        };
+    "#;
+    let allow_heredoc_engine = Abalone::new(ValidationSpec::from_policy(allow_heredoc)).unwrap();
+    for (script, expected_program) in [
+        ("trap 'echo cleanup' EXIT <<EOF\nbody\nEOF", "echo"),
+        ("trap - EXIT <<EOF\nbody\nEOF", "trap"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let carrier = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == expected_program)
+            .unwrap_or_else(|| panic!("{script:?}: missing carrier"));
+        assert!(
+            carrier.redirects.iter().any(|redirect| {
+                redirect.kind == RedirectKind::HereDoc
+                    && redirect.target == "EOF"
+                    && !redirect.is_write
+            }),
+            "{script:?}: {carrier:?}"
+        );
+        let allowed = allow_heredoc_engine
+            .check(script, ShellDialect::Bash)
+            .unwrap();
+        assert!(
+            allowed.allowed,
+            "{script:?}: Cedar heredoc redirect context missing: {:?}",
+            allowed.violations
+        );
+    }
+
+    // Static here-string targets still preserve redirect records without
+    // inventing variable evidence or file effects.
+    let deny_variable = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_variable
+        };
+    "#;
+    let deny_variable_engine = Abalone::new(ValidationSpec::from_policy(deny_variable)).unwrap();
+    for (script, expected_program) in [
+        ("trap 'echo cleanup' EXIT <<< \"literal\"", "echo"),
+        ("trap - EXIT <<< \"literal\"", "trap"),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let carrier = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == expected_program)
+            .unwrap_or_else(|| panic!("{script:?}: missing carrier"));
+        assert!(
+            carrier.redirects.iter().any(|redirect| {
+                redirect.kind == RedirectKind::HereString
+                    && redirect.target == "literal"
+                    && !redirect.is_write
+            }),
+            "{script:?}: {carrier:?}"
+        );
+        assert!(!carrier.has_variable, "{script:?}: {carrier:?}");
+        assert!(!carrier.has_file_write(), "{script:?}: {carrier:?}");
+        let allowed = deny_variable_engine
+            .check(script, ShellDialect::Bash)
+            .unwrap();
+        assert!(
+            allowed.allowed,
+            "{script:?}: static literal gained variable evidence: {:?}",
+            allowed.violations
+        );
+    }
+}
+
+#[test]
+fn trap_handler_strict_separators_propagate_into_substitutions() {
+    for script in [
+        "trap 'echo $(echo a && ; echo b)' EXIT",
+        "trap 'echo $(echo a || ; echo b)' EXIT",
+        "trap 'echo $(echo a | ; cat)' EXIT",
+        "trap 'echo $(echo a\n; echo b)' EXIT",
+        "trap 'echo `echo a && ; echo b`' EXIT",
+        "trap 'echo \"$(echo a && ; echo b)\"' EXIT",
+        "trap 'echo ${X:-$(echo a && ; echo b)}' EXIT",
+        "trap 'echo $(trap \"echo a && ; echo b\" EXIT)' EXIT",
+        "trap 'echo $(cat <<EOF\nbody\nEOF\necho a && ; echo b)' EXIT",
+        "trap 'cat <(echo a && ; echo b)' EXIT",
+        "trap '[[ -f <(echo a && ; echo b) ]]' EXIT",
+    ] {
+        let err = parse_script(script, ShellDialect::Bash)
+            .expect_err("malformed nested handler substitution must fail closed");
+        assert!(!err.message.is_empty(), "{script:?}: {err}");
+    }
+
+    for script in [
+        "trap 'echo $(echo a; echo b)' EXIT",
+        "trap 'echo $(echo a && echo b)' EXIT",
+        "trap 'echo $(echo a\necho b)' EXIT",
+        "trap 'echo `echo a; echo b`' EXIT",
+        "trap 'echo \"$(echo a; echo b)\"' EXIT",
+        "trap 'echo ${X:-$(echo a; echo b)}' EXIT",
+        "trap 'echo $(cat <<EOF\nbody\nEOF\necho b)' EXIT",
+        "trap 'cat <(echo a; echo b)' EXIT",
+        "trap '[[ -f <(echo a; echo b) ]]' EXIT",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        assert!(
+            matches!(trap_parts(&program).0, TrapAction::Handler(_)),
+            "{script:?} should remain a static handler"
+        );
+        round_trip(&program, ShellDialect::Bash);
+    }
+
+    // Normal (non-handler) parsing keeps its existing non-strict behavior.
+    parse_script("echo $(echo a && ; echo b)", ShellDialect::Bash)
+        .expect("normal scripts must retain non-strict substitution parsing");
+    parse_script("echo $(echo a; echo b)", ShellDialect::Bash)
+        .expect("normal nested substitutions must still parse");
+}
+
+#[test]
+fn background_commands_accept_compound_terminators() {
+    for (script, dialect, expected_args) in [
+        (
+            "trap '{ echo cleanup & }' EXIT",
+            ShellDialect::Bash,
+            vec!["cleanup"],
+        ),
+        (
+            "trap 'if true; then echo cleanup & fi' EXIT",
+            ShellDialect::Bash,
+            vec!["cleanup"],
+        ),
+        (
+            "trap 'for x in a; do echo cleanup & done' EXIT",
+            ShellDialect::Bash,
+            vec!["cleanup"],
+        ),
+        (
+            "trap 'while true; do echo cleanup & done' EXIT",
+            ShellDialect::Bash,
+            vec!["cleanup"],
+        ),
+        (
+            "trap 'until false; do echo cleanup & done' EXIT",
+            ShellDialect::Bash,
+            vec!["cleanup"],
+        ),
+        (
+            "trap 'case x in x) echo cleanup & esac' EXIT",
+            ShellDialect::Bash,
+            vec!["cleanup"],
+        ),
+        (
+            "trap 'select x in a; do echo cleanup & done' EXIT",
+            ShellDialect::Bash,
+            vec!["cleanup"],
+        ),
+        (
+            "trap 'repeat 2 do echo cleanup & done' EXIT",
+            ShellDialect::Zsh,
+            vec!["cleanup"],
+        ),
+    ] {
+        let program = parse_script(script, dialect)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        assert!(
+            matches!(trap_parts(&program).0, TrapAction::Handler(_)),
+            "{script:?} should remain a static handler"
+        );
+        let lowered = lower_to_intent(&program, dialect);
+        assert!(lowered.has_background, "{script:?}");
+        let echo = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "echo")
+            .unwrap_or_else(|| panic!("{script:?}: missing echo intent"));
+        assert!(echo.in_background, "{script:?}: {echo:?}");
+        assert_eq!(echo.positional_args, expected_args, "{script:?}");
+        round_trip(&program, dialect);
+    }
+
+    // Direct (non-handler) parsing honors the same enclosing terminators.
+    for (script, dialect) in [
+        ("{ echo cleanup & }", ShellDialect::Bash),
+        ("if true; then echo cleanup & fi", ShellDialect::Bash),
+        ("for x in a; do echo cleanup & done", ShellDialect::Bash),
+        ("while true; do echo cleanup & done", ShellDialect::Bash),
+        ("case x in x) echo cleanup & esac", ShellDialect::Bash),
+        ("repeat 2 do echo cleanup & done", ShellDialect::Zsh),
+    ] {
+        let program = parse_script(script, dialect)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        let lowered = lower_to_intent(&program, dialect);
+        assert!(lowered.has_background, "{script:?}");
+        let echo = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "echo")
+            .unwrap_or_else(|| panic!("{script:?}: missing echo intent"));
+        assert!(echo.in_background, "{script:?}: {echo:?}");
+    }
+
+    // Background commands followed by another command or explicit separators
+    // remain accepted.
+    for script in [
+        "trap '{ echo cleanup & echo next; }' EXIT",
+        "trap 'if true; then echo cleanup & echo next; fi' EXIT",
+        "trap 'for x in a; do echo cleanup & echo next; done' EXIT",
+        "trap 'case x in x) echo cleanup & echo next;; esac' EXIT",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        assert!(lowered.has_background, "{script:?}");
+        let next = lowered
+            .intents
+            .iter()
+            .find(|intent| {
+                intent.program == "echo" && intent.positional_args == vec!["next".to_string()]
+            })
+            .unwrap_or_else(|| panic!("{script:?}: missing following echo intent"));
+        assert!(next.in_background, "{script:?}: {next:?}");
+    }
+}
+
+#[test]
+fn compound_bodies_must_be_nonempty_but_case_arms_and_noops_may_be_empty() {
+    for script in [
+        "trap 'if true; then fi' EXIT",
+        "trap 'if then echo ok; fi' EXIT",
+        "trap 'if true; then echo ok; else fi' EXIT",
+        "trap 'if true; then echo ok; elif then echo no; fi' EXIT",
+        "trap '{ }' EXIT",
+        "trap '( )' EXIT",
+        "trap '{ \n }' EXIT",
+        "trap 'for ((;;)); do done' EXIT",
+        "trap 'for x in a; do done' EXIT",
+        "trap 'for x; do done' EXIT",
+        "trap 'while true; do done' EXIT",
+        "trap 'until true; do done' EXIT",
+        "trap 'select x in a; do done' EXIT",
+        "trap 'f() { }' EXIT",
+        "trap 'f() ( )' EXIT",
+        "trap 'function f { }' EXIT",
+        "trap 'coproc { }' EXIT",
+    ] {
+        let err = parse_script(script, ShellDialect::Bash)
+            .expect_err("empty required compound body must reject");
+        assert!(!err.message.is_empty(), "{script:?}: {err}");
+    }
+    assert!(parse_script("trap 'repeat 2 do done' EXIT", ShellDialect::Zsh).is_err());
+
+    for script in [
+        "if true; then fi",
+        "{ }",
+        "( )",
+        "for ((;;)); do done",
+        "for x in a; do done",
+        "while true; do done",
+        "f() { }",
+    ] {
+        assert!(
+            parse_script(script, ShellDialect::Bash).is_err(),
+            "empty compound body must reject outside trap handlers too: {script:?}"
+        );
+    }
+
+    for script in [
+        "trap ' ' EXIT",
+        "trap '# comment' EXIT",
+        "trap '\n' EXIT",
+        "trap 'if true; then :; fi' EXIT",
+        "trap 'for x in; do echo ok; done' EXIT",
+        "trap 'case x in x) ;; esac' EXIT",
+        "trap 'case x in x) esac' EXIT",
+        "trap 'case x in esac' EXIT",
+        "trap 'f() { :; }' EXIT",
+        "trap 'function f { :; }' EXIT",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        if script != "trap '# comment' EXIT" && script != "trap '\n' EXIT" {
+            assert!(
+                matches!(trap_parts(&program).0, TrapAction::Handler(_)),
+                "{script:?} should remain a static handler"
+            );
+        }
+        round_trip(&program, ShellDialect::Bash);
+    }
+    for script in [
+        "if true; then :; fi",
+        "while true; do :; done",
+        "case x in x) ;; esac",
+        "case x in x) esac",
+        "f() { :; }",
+    ] {
+        parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+    }
+}
+
+#[test]
+fn adjacent_statements_require_separators_before_terminators() {
+    for script in [
+        "trap '(echo first) echo second' EXIT",
+        "trap '(echo first) (echo second)' EXIT",
+        "trap '{ echo first; } echo second' EXIT",
+        "trap 'if true; then echo first; fi echo second' EXIT",
+        "trap 'for x in a; do echo first; done echo second' EXIT",
+        "trap 'while true; do echo first; done echo second' EXIT",
+        "trap 'case x in x) echo first;; esac echo second' EXIT",
+        "trap '{ (echo first) echo second; }' EXIT",
+        "trap 'if true; then (echo first) echo second; fi' EXIT",
+        "trap 'for x in a; do (echo first) echo second; done' EXIT",
+        "trap 'f() { echo first; } echo second' EXIT",
+    ] {
+        let err = parse_script(script, ShellDialect::Bash)
+            .expect_err("adjacent statements without separator must reject");
+        assert!(!err.message.is_empty(), "{script:?}: {err}");
+    }
+    for script in [
+        "(echo first) echo second",
+        "{ echo first; } echo second",
+        "if true; then echo first; fi echo second",
+        "for x in a; do echo first; done echo second",
+        "while true; do echo first; done echo second",
+        "case x in x) echo first;; esac echo second",
+    ] {
+        assert!(
+            parse_script(script, ShellDialect::Bash).is_err(),
+            "adjacent statements must reject outside trap handlers too: {script:?}"
+        );
+    }
+
+    for script in [
+        "trap '(echo first); echo second' EXIT",
+        "trap '(echo first)\necho second' EXIT",
+        "trap '{ echo first; }; echo second' EXIT",
+        "trap 'if true; then echo first; fi; echo second' EXIT",
+        "trap 'for x in a; do echo first; done\necho second' EXIT",
+        "trap 'while true; do echo first; done; echo second' EXIT",
+        "trap 'f() { echo first; }; echo second' EXIT",
+        "trap '{ if true; then echo first; fi }' EXIT",
+        "trap 'if true; then (echo first) fi' EXIT",
+        "trap 'for x in a; do { echo first; } done' EXIT",
+        "trap 'case x in x) (echo first) esac' EXIT",
+        "trap '{ { echo first; } }' EXIT",
+        "trap '(echo first; echo second)' EXIT",
+        "trap '{ echo first; echo second; }' EXIT",
+        "trap 'if true; then echo first; echo second; fi' EXIT",
+        "trap 'for x in a; do echo first; echo second; done' EXIT",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        assert!(
+            matches!(trap_parts(&program).0, TrapAction::Handler(_)),
+            "{script:?} should remain a static handler"
+        );
+        round_trip(&program, ShellDialect::Bash);
+    }
+    for script in [
+        "(echo first); echo second",
+        "(echo first)\necho second",
+        "if true; then echo first; fi; echo second",
+        "for x in a; do echo first; done\necho second",
+    ] {
+        parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+    }
+}
+
+#[test]
+fn redirect_only_commands_preserve_writes_without_program_execution() {
+    fn assert_redirect_only_command(
+        program: &IrProgram,
+        expected_target: &str,
+        expected_kind: RedirectKind,
+        expected_fd: Option<u32>,
+    ) {
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected command list, got {:?}", program.statements[0]);
+        };
+        let IrPipelineElement::Command(command) = &list.first.elements[0] else {
+            panic!(
+                "expected simple redirect command, got {:?}",
+                list.first.elements[0]
+            );
+        };
+        assert!(
+            command.program.is_none(),
+            "redirect-only command has no program"
+        );
+        assert!(command.args.is_empty(), "redirect-only command has no args");
+        assert!(command.env_assignments.is_empty());
+        assert_eq!(command.redirects.len(), 1);
+        assert_eq!(command.redirects[0].kind, expected_kind);
+        assert_eq!(command.redirects[0].fd, expected_fd);
+        assert_eq!(command.redirects[0].target.display_text(), expected_target);
+    }
+
+    let deny_write = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_file_write
+        };
+    "#;
+    let deny_unknown = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_unknown
+        };
+    "#;
+    let deny_write_engine = Abalone::new(ValidationSpec::from_policy(deny_write)).unwrap();
+    let deny_unknown_engine = Abalone::new(ValidationSpec::from_policy(deny_unknown)).unwrap();
+
+    let cases = [
+        (
+            "trap '>cleanup.log' EXIT",
+            "cleanup.log",
+            false,
+            None,
+            RedirectKind::StdoutTruncate,
+            false,
+        ),
+        (
+            ">cleanup.log",
+            "cleanup.log",
+            false,
+            None,
+            RedirectKind::StdoutTruncate,
+            false,
+        ),
+        (
+            "trap '>>log' EXIT",
+            "log",
+            true,
+            None,
+            RedirectKind::StdoutAppend,
+            false,
+        ),
+        (
+            ">>log",
+            "log",
+            true,
+            None,
+            RedirectKind::StdoutAppend,
+            false,
+        ),
+        (
+            "trap '2>/dev/null' EXIT",
+            "/dev/null",
+            false,
+            Some(2),
+            RedirectKind::StdoutTruncate,
+            false,
+        ),
+        (
+            "2>/dev/null",
+            "/dev/null",
+            false,
+            Some(2),
+            RedirectKind::StdoutTruncate,
+            false,
+        ),
+        (
+            "trap '>\"$DYNAMIC\"' EXIT",
+            "$DYNAMIC",
+            false,
+            None,
+            RedirectKind::StdoutTruncate,
+            true,
+        ),
+        (
+            ">\"$DYNAMIC\"",
+            "$DYNAMIC",
+            false,
+            None,
+            RedirectKind::StdoutTruncate,
+            true,
+        ),
+    ];
+
+    for (script, target, expected_append, expected_fd, expected_kind, expect_dynamic) in cases {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        if script.starts_with("trap ") {
+            let (action, signals) = trap_parts(&program);
+            assert_eq!(signals, vec!["EXIT".to_string()], "{script:?}");
+            match action {
+                TrapAction::Handler(handler) => {
+                    assert_redirect_only_command(&handler, target, expected_kind, expected_fd)
+                }
+                other => panic!("{script:?}: expected Handler, got {other:?}"),
+            }
+        } else {
+            assert_redirect_only_command(&program, target, expected_kind, expected_fd);
+        }
+        round_trip(&program, ShellDialect::Bash);
+
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let redirect_intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .unwrap_or_else(|| panic!("{script:?}: missing synthetic :redirect intent"));
+        assert_eq!(
+            redirect_intent.primary_intent_name(),
+            "write_files",
+            "{script:?}"
+        );
+        assert!(
+            redirect_intent.intents.iter().any(|kind| matches!(
+                kind,
+                IntentKind::WriteFiles { targets, append }
+                    if targets == &vec![target.to_string()] && *append == expected_append
+            )),
+            "{script:?}: {:?}",
+            redirect_intent.intents
+        );
+        assert!(
+            redirect_intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileWrite { paths, append }
+                    if paths == &vec![target.to_string()] && *append == expected_append
+            )),
+            "{script:?}: {:?}",
+            redirect_intent.effects
+        );
+        assert!(
+            !redirect_intent.intents.iter().any(|kind| matches!(
+                kind,
+                IntentKind::ExternalCommand
+                    | IntentKind::ArbitraryExec { .. }
+                    | IntentKind::PrivilegeEscalation
+            )),
+            "{script:?}: redirect-only command invented execution: {:?}",
+            redirect_intent.intents
+        );
+        assert!(
+            !redirect_intent
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ProcessExec { .. })),
+            "{script:?}: redirect-only command invented program execution: {:?}",
+            redirect_intent.effects
+        );
+        assert_eq!(redirect_intent.has_variable, expect_dynamic, "{script:?}");
+        assert_eq!(redirect_intent.has_unknown(), expect_dynamic, "{script:?}");
+        if expect_dynamic {
+            assert!(redirect_intent
+                .variables_used
+                .iter()
+                .any(|name| name == "DYNAMIC"));
+            assert!(redirect_intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("unresolved file target")
+            )));
+        }
+        assert!(redirect_intent
+            .redirects
+            .iter()
+            .any(|redirect| redirect.kind == expected_kind
+                && redirect.target == target
+                && redirect.fd == expected_fd
+                && redirect.is_write));
+
+        let denied = deny_write_engine.check(script, ShellDialect::Bash).unwrap();
+        assert!(!denied.allowed, "{script:?}: has_file_write deny must deny");
+        assert!(denied
+            .violations
+            .iter()
+            .any(|violation| violation.rule == "cedar_deny"));
+        if expect_dynamic {
+            let unknown_denied = deny_unknown_engine
+                .check(script, ShellDialect::Bash)
+                .unwrap();
+            assert!(
+                !unknown_denied.allowed,
+                "{script:?}: dynamic redirect target must expose Unknown"
+            );
+            assert!(unknown_denied
+                .violations
+                .iter()
+                .any(|violation| violation.rule == "cedar_deny"));
+        } else {
+            let unknown_allowed = deny_unknown_engine
+                .check(script, ShellDialect::Bash)
+                .unwrap();
+            assert!(
+                unknown_allowed.allowed,
+                "{script:?}: static redirect target must not be Unknown: {:?}",
+                unknown_allowed.violations
+            );
+        }
+
+        let allow = format!(
+            r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource) when {{
+                context.has_redirect &&
+                context.has_file_write &&
+                context.redirect_targets.contains("{target}")
+            }};
+            "#
+        );
+        let allow_engine = Abalone::new(ValidationSpec::from_policy(&allow)).unwrap();
+        let allowed = allow_engine.check(script, ShellDialect::Bash).unwrap();
+        assert!(
+            allowed.allowed,
+            "{script:?}: Cedar write redirect context missing: {:?}",
+            allowed.violations
+        );
+    }
+
+    // Descriptor-only command-less redirects keep a non-executing synthetic
+    // marker and redirect metadata without inventing file effects.
+    let program = parse_script("2>&1", ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let redirect_intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("descriptor-only redirect should still produce :redirect");
+    assert!(redirect_intent
+        .redirects
+        .iter()
+        .any(|redirect| redirect.kind == RedirectKind::DupOut
+            && redirect.fd == Some(2)
+            && redirect.target == "1"
+            && !redirect.is_write));
+    assert!(redirect_intent
+        .intents
+        .iter()
+        .all(|kind| matches!(kind, IntentKind::ControlFlowCheck)));
+    assert!(!redirect_intent.has_file_write());
+    assert!(!redirect_intent
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::ProcessExec { .. })));
+}

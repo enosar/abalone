@@ -26,6 +26,7 @@ struct TrapEnvEvidence {
 }
 
 struct RedirectEvidence {
+    redirects: Vec<RedirectIntent>,
     variables_used: Vec<String>,
     has_variable: bool,
     has_command_sub: bool,
@@ -419,9 +420,10 @@ impl LowerCtx {
     }
 
     // Lower redirects attached to a compound statement or trap builtin. Only
-    // effectful redirects produce a synthetic `:redirect` intent; descriptor-only
-    // and here-string redirects emit no pseudo command, but dynamic evidence from
-    // them is returned so trap intents can preserve variable/substitution context.
+    // effectful redirects produce a synthetic `:redirect` intent; descriptor-only,
+    // here-string, and here-document redirects emit no pseudo command, but their
+    // lowered redirect records and dynamic evidence are returned so trap intents
+    // preserve both redirect metadata and variable/substitution context.
     fn lower_trailing_redirect_intents(
         &mut self,
         redirects: &[IrRedirect],
@@ -475,11 +477,9 @@ impl LowerCtx {
             });
             return None;
         }
-        if variables_used.is_empty() && !has_command_sub {
-            return None;
-        }
         let has_variable = !variables_used.is_empty();
         Some(RedirectEvidence {
+            redirects: lowered,
             variables_used,
             has_variable,
             has_command_sub,
@@ -573,9 +573,10 @@ impl LowerCtx {
         }
     }
 
-    // Attach dynamic evidence from effect-free redirects (for example
-    // here-strings) to the trap statement's existing action intents. Variable
-    // names are merged once onto the first action intent while constant-size
+    // Attach redirect records and dynamic evidence from effect-free redirects
+    // (for example here-strings, here-documents, or descriptor-only redirects)
+    // to the trap statement's existing action intents. Variable names are merged
+    // once onto the first action intent while redirect records and constant-size
     // presence flags reach every action intent; a synthetic trap intent carries
     // the evidence when the trap action produced no command intent.
     fn attach_trap_redirect_evidence(
@@ -588,6 +589,7 @@ impl LowerCtx {
         in_bg: bool,
     ) {
         let RedirectEvidence {
+            redirects,
             variables_used,
             has_variable,
             has_command_sub,
@@ -620,7 +622,7 @@ impl LowerCtx {
                 flags: Vec::new(),
                 positional_args: Vec::new(),
                 env_keys: Vec::new(),
-                redirects: Vec::new(),
+                redirects,
                 variables_used,
                 has_variable,
                 has_command_sub,
@@ -640,6 +642,9 @@ impl LowerCtx {
         for intent in &mut self.intents[start + 1..end] {
             intent.has_variable |= has_variable;
             intent.has_command_sub |= has_command_sub;
+        }
+        for intent in &mut self.intents[start..end] {
+            intent.redirects.extend(redirects.iter().cloned());
         }
     }
 
@@ -814,11 +819,19 @@ impl LowerCtx {
         in_subshell: bool,
         in_background: bool,
     ) -> CommandIntent {
+        let redirect_only =
+            cmd.program.is_none() && cmd.env_assignments.is_empty() && !cmd.redirects.is_empty();
         let program = cmd
             .program
             .as_ref()
             .map(|p| p.display_text())
-            .unwrap_or_else(|| ":assign".to_string());
+            .unwrap_or_else(|| {
+                if redirect_only {
+                    ":redirect".to_string()
+                } else {
+                    ":assign".to_string()
+                }
+            });
         let mut flags = cmd.extract_flags();
         let mut positional_args = extract_positional_args(&cmd.args);
         let mut raw_args: Vec<String> = cmd.args.iter().map(IrWord::display_text).collect();
@@ -919,7 +932,19 @@ impl LowerCtx {
             self.lower_nested_subs(&r.target, in_conditional, in_subshell, in_background);
         }
 
-        let (mut intents, mut family, flavor) = if cmd.program.is_none() {
+        let (mut intents, mut family, flavor) = if redirect_only {
+            let mut intents = redirect_intents_only(&redirects);
+            if intents.is_empty() {
+                // Descriptor-only, here-string, or here-document redirects have
+                // no file effects; keep a non-executing synthetic marker.
+                intents.push(IntentKind::ControlFlowCheck);
+            }
+            (
+                intents,
+                CoreutilFamily::ShellBuiltin,
+                EnvironmentFlavor::Auto,
+            )
+        } else if cmd.program.is_none() {
             (
                 apply_redirect_intents(vec![IntentKind::VariableAssignment], &redirects),
                 CoreutilFamily::ShellBuiltin,
