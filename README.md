@@ -1,119 +1,273 @@
 # abalone
 
-> **Experiment Warning:** `abalone` is an early-stage experiment and **cannot be relied upon for security yet**.
+> **Experimental:** `abalone` is early-stage and **should not be relied on for security yet**.
 
-A multi-instance Rust library for coding harnesses that parses `sh`, `bash`, `zsh`, `dash`, `ash`, `ksh`, and `mksh` scripts into a two-layer Intermediate Representation (Syntax IR + Intent IR), attaches standardized semantic intents, per-command effects (files, ports, network, domains/IP addresses), and primary-purpose command tags, scores risk (`0..=99`), and validates commands against [Cedar](https://www.cedarpolicy.com/) policies to determine whether they are safe to execute.
+`abalone` is a Rust library for checking shell commands before a coding
+harness runs them. It parses a command or script, works out what it would do
+(files, network targets, ports, processes, and risk), and asks a
+[Cedar](https://www.cedarpolicy.com/) policy whether the result is allowed.
 
-The library models two independent flavor hints:
+It is a static checker: it does not generate, sandbox, or execute commands.
 
-- **Shell flavor (Layer 1):** `ShellDialect` selects `sh`/`dash`/`ash` POSIX syntax or `bash`/`zsh`/`ksh`/`mksh` extensions (`ksh93` is accepted as a `ksh` alias). Every flavor parses the full syntax tree (functions, variables, conditionals, loops, pipelines, `trap` handlers, redirections, substitutions); bash/zsh/ksh/mksh add `function`, `[[ ... ]]`, `(( ... ))`, arithmetic `for`, process substitutions, here-strings, `select`, and `coproc`; `zsh` alone adds `repeat`.
-- **Environment flavor (Layer 2):** `IntentHints { flavor }` selects `Auto`, `Gnu`, `Bsd`, or `BusyBox` catalog resolution. The resolved command flavor and the hint are exposed to Cedar as `context.flavor` and `context.environment_flavor`.
+## Why
 
-`abalone` is a static safety checker only: it does not generate, escape, assemble, or execute shell commands.
+Agent harnesses often give a model a shell. `abalone` gives the harness a
+policy layer between the model and that shell: readable Cedar rules can allow
+ordinary commands, block writes to sensitive paths, restrict network access,
+or reject anything the analyzer cannot confidently classify.
 
-## Intent
+## What it does
 
-This project is an experiment: I wanted a way to secure shell execution from models in a custom-built agent harness. `abalone` is intended to analyze model-issued shell commands, classify their intents and effects, score risk, and enforce Cedar policies so the harness can decide whether a command is safe to execute.
+1. **Parses** `sh`, `dash`, `ash`, `bash`, `zsh`, `ksh`, and `mksh` into a
+   syntax tree covering pipelines, conditionals, loops, functions, `coproc`,
+   `trap` handlers, substitutions, and redirections.
+2. **Lowers** the tree into semantic intents and effects using catalogs for
+   GNU coreutils, BSD coreutils, BusyBox applets, shell builtins, and a curated
+   set of common developer/network/cloud tools. Each command gets standardized
+   intents, tags, file/network/port evidence, and an `Unknown` marker when
+   analysis is uncertain.
+3. **Scores** the result from `0` to `99` using deterministic risk factors.
+4. **Checks** the syntax and lowered intents against Cedar policies, optionally
+   with a maximum risk score. Policy results include matched policy IDs and
+   author-written `@reason` annotations for human-readable feedback.
 
-## Pipeline
+See [Permissions & Cedar Policy](docs/permissions-spec.md),
+[Command Tags](docs/command-tags.md), and
+[Known Gaps](docs/known-gaps.md) for the details.
 
-1. **Layer 1 — Syntax IR (`abalone::parse_script`)**: Parses scripts for the requested `ShellDialect` into `IrProgram`, covering pipelines (`|`, `|&`, `!`), lists (`;`, `&&`, `||`, `&`), conditionals (`if/elif/else/fi`, `case/in/esac`, `[ ... ]`, and bash/zsh/ksh/mksh `[[ ... ]]`), loops (`for`, `while`, `until`, bash/zsh/ksh/mksh `select` and arithmetic `for (( ... ))`, zsh `repeat`), functions (`name() { ... }` and bash/zsh/ksh/mksh `function`), arithmetic (`(( ... ))` in bash/zsh/ksh/mksh, `$(( ... ))` everywhere), `coproc` (bash/zsh/ksh/mksh; one command/compound body stage), `trap` signal handlers (recursive static programs with rebased diagnostics, valid no-op whitespace/comment handlers, dynamic words including `$-`/special parameters lowered to conservative `ArbitraryExec`/`unknown` evidence, static signal operands, interspersed redirects, numeric/`-` reset, ignore/list, and prefix assignments exposed as `EnvMutation`), variables and assignments (`$VAR`, `${VAR:-default}`, prefixes), command/process substitutions (`$(...)`, backticks, bash/zsh/ksh/mksh `<(...)`/`>(...)`), ANSI-C quotes (`$'...'`), and redirections (`<`, `>`, `>>`, `2>&1`, `&>`, bash/zsh/ksh/mksh `<<<`, `<<`).
-2. **Layer 2 — Intent IR (`abalone::lower_to_intent` / `lower_to_intent_with_hints`)**: Lowers Syntax IR into `IntentProgram` using source-inventory catalogs for GNU coreutils (107), BSD coreutils (321), BusyBox applets (309), shell built-ins (119 unique across `sh`/`bash`/`zsh`/`ash`), plus an additional top-250 external list (`crates/abalone-intent/src/catalog/`) covering cloud/IaC, language toolchains, and developer tooling with standardized catalog intents. Resolves the command's environment flavor from `IntentHints`, attaches a primary-first list of standardized `IntentKind`s and `IntentVerb`s (file `read`/`write`/`modify`/`delete`, network `send`/`receive`/`resolve` DNS/`listen`, process/privilege/exec/inspect/output/check/assign), and annotates structured `Effect`s (`FileRead`, `FileWrite`, `FileDelete`, `FileMetadata`, `Network` with domains/IP addresses/ports/operations, `PortBind`, `ProcessSignal`, `ProcessExec`, `PrivilegeChange`, `EnvMutation`, `SystemRead`, and policy-visible `Unknown` fallbacks). Analysis targets ~90% of common command/CLI use-cases; see [known gaps](docs/known-gaps.md).
-3. **Risk Scoring (`abalone::score_intent_program`)**: Computes a deterministic `0..=99` risk score (`RiskScore`) from intents, flags, effects, variables, substitutions, pipes, and redirections.
-4. **Cedar Validation (`abalone::Abalone`)**: Evaluates Cedar policies against both **Layer 1 Syntax IR** (`Abalone::Action::"syntax"`) and **Layer 2 Intent IR** (`Abalone::Action::"execute"`), plus optional max risk thresholds. Execute context exposes `context.tags` (primary-purpose tool tags such as `cryptography`, `encoding`, `network`, `programming_language_shells`) for tag-based allow/deny rules; see [Command Tags](docs/command-tags.md). `Abalone::check` returns the overall allow/deny decision and violations, `Abalone::evaluate` returns per-command actions, effects, and decisions, and `Abalone::score` returns the risk score alone. `check_with_hints`, `evaluate_with_hints`, and `score_with_hints` accept `IntentHints` for environment flavor resolution.
+## Quick start
 
-## Usage
+Add `abalone` to your project and build an `Abalone` engine from a Cedar
+policy:
 
 ```rust
-use abalone::{Abalone, EnvironmentFlavor, IntentHints, ShellDialect, ValidationSpec};
+use abalone::{Abalone, ShellDialect, ValidationSpec};
 
 let policy = r#"
-    permit(
-        principal,
-        action == Abalone::Action::"execute",
-        resource
-    ) when {
-        ["read_files", "text_output"].containsAll(context.intents) &&
-        context.risk_score < 50
+    @id("allow-read-only")
+    @reason("Only read-only commands below risk 50 are allowed.")
+    permit(principal, action == Abalone::Action::"execute", resource) when {
+        ["read_files", "text_output", "system_inspect"].containsAll(context.intents) &&
+        context.risk_score < 50 &&
+        !context.has_file_write &&
+        !context.has_unknown
     };
-    forbid(
-        principal,
-        action == Abalone::Action::"syntax",
-        resource
-    ) when {
+    forbid(principal, action == Abalone::Action::"syntax", resource) when {
         context.has_subshell || context.has_background
     };
 "#;
 
-let engine = Abalone::new(ValidationSpec::from_policy(policy).with_max_risk_score(49))?;
+let engine = Abalone::new(ValidationSpec::from_policy(policy))?;
 
 let allowed = engine.check("ls -la | grep Cargo", ShellDialect::Bash)?;
 assert!(allowed.allowed);
-assert!(allowed.violations.is_empty());
 
 let denied = engine.check("rm -rf /tmp/x", ShellDialect::Bash)?;
 assert!(!denied.allowed);
-
-// Resolve commands against an explicit environment flavor:
-let bsd = engine.check_with_hints(
-    "ls -la",
-    ShellDialect::Bash,
-    IntentHints::new().with_flavor(EnvironmentFlavor::Bsd),
-)?;
-assert!(bsd.allowed);
-assert_eq!(bsd.intent_ir.intents[0].flavor, EnvironmentFlavor::Bsd);
-
-// Inspect per-command standardized intents, actions & effects:
-let eval = engine.evaluate("ls -la | grep Cargo", ShellDialect::Bash)?;
-assert!(eval.commands[0].actions.iter().any(|a| a.contains("read file(s)")));
+if let Some(violation) = denied.violations.first() {
+    println!("{}: {}", violation.rule, violation.detail);
+}
 # Ok::<(), abalone::AbaloneError>(())
 ```
 
-## Pre-Execution Hook Binary
+Flavor hints are optional:
 
-`abalone-hook` is a small CLI for Bash/shell pre-execution hooks (for example,
-a Claude Code `PreToolUse` hook):
+```rust
+use abalone::{EnvironmentFlavor, IntentHints};
 
-```sh
-cargo build --release --locked
-# Raw command on stdin:
-printf 'rm -rf /tmp/x\n' | target/release/abalone-hook --policy examples/policies/01-deny-dangerous-and-unknown.cedar
-# Claude-style hook JSON on stdin:
-printf '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}' | \
-  target/release/abalone-hook --policy examples/policies/01-deny-dangerous-and-unknown.cedar
+let hints = IntentHints::new().with_flavor(EnvironmentFlavor::Bsd);
+let result = engine.check_with_hints("ls -la", ShellDialect::Bash, hints)?;
+assert_eq!(result.intent_ir.intents[0].flavor, EnvironmentFlavor::Bsd);
+# Ok::<(), abalone::AbaloneError>(())
 ```
 
-Exit status is `0` when allowed and `1` when blocked or when the hook, policy,
-or command analysis fails. Denial details (including matching `@id` and
-`@reason` annotations), parse errors, and policy-loading errors are printed to
-stderr. Non-Bash hook JSON (`tool_name` present and not `Bash`/`shell`) exits
-`0` without evaluating a command. Options: `--policy <file>` (or
-`ABALONE_POLICY`), `--shell <dialect>` (default `bash`; or `ABALONE_SHELL`),
-`--flavor <auto|gnu|bsd|busybox>` (or `ABALONE_FLAVOR`), `--max-risk <0-99>`
-(or `ABALONE_MAX_RISK_SCORE`), `--command <string>`, and `--verbose` (print
-acceptance explanations).
+`engine.evaluate(...)` returns per-command actions, effects, paths, ports,
+network targets, policy IDs, and explanations.
 
-## Repository Layout
+For a selection of runnable policies, from simple denylists to layered
+sandboxes, see [`examples/policies/`](examples/policies/README.md).
 
-- `src/` — Root `abalone` facade crate (`lib.rs` public API/re-exports, `error.rs`, `bin/abalone-hook.rs` pre-execution hook binary, `Abalone` engine)
-- `crates/abalone-syntax/` — Layer 1 Syntax IR (`ir.rs`, `ShellDialect` feature matrix), shell parser (`parser.rs`), and parse errors
-- `crates/abalone-intent/` — Layer 2 Intent IR (`intent/{mod,types,lower,classify,effects,git,options,support,wrappers}.rs`), standardized vocabulary (`vocab.rs`), network analysis (`network/{mod,targets,options,ports}.rs`), source-inventory catalog (`catalog/{mod,specs/,sources/}`), and coreutils classification (`coreutils.rs`)
-- `crates/abalone-scorer/` — Deterministic `0..=99` risk scoring for Intent IR
-- `crates/abalone-policy/` — Cedar policy validation (`cedar_engine.rs`) and validation violations
-- `tests/` — Integration tests (`pipeline.rs`, `edge_cases.rs`, `regressions.rs`, `hook_binary.rs`, `hostile_hook.rs`, `example_policies.rs`, `policy_corpus.rs`, and the 1,000-command/script `corpus_1000.rs`), plus the 250-policy fixture corpus under `tests/fixtures/policies/` (200 environment policies across five host profiles and 50 hostile-behavior policies)
-- `docs/` — Specifications, architecture notes, alpha security model, [decision log](docs/decisions/README.md), [known gaps](docs/known-gaps.md), [command tags](docs/command-tags.md), and [`top-250-commands.md`](docs/top-250-commands.md)
-- `lean/` — Lean 4 formal models and proofs for standardized intents, environment flavor selection, shell flavor features, and retained safety-check rules
+## Pre-execution hook
+
+`abalone-hook` is a small CLI for Bash pre-execution hooks, including Claude
+Code `PreToolUse` hooks. Build it with `cargo build --release --locked`.
+
+```sh
+# Raw command on stdin
+printf 'rm -rf /tmp/x\n' | target/release/abalone-hook \
+  --policy examples/policies/01-deny-dangerous-and-unknown.cedar
+
+# Claude-style hook JSON on stdin
+printf '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}' | \
+  target/release/abalone-hook \
+  --policy examples/policies/01-deny-dangerous-and-unknown.cedar
+```
+
+- Claude Code, Codex, and Gemini CLI hook JSON: exit `0` allows; exit `2`
+  blocks or reports errors with the reason on stderr.
+- Cursor hook JSON: prints Cursor's `{ "permission": "allow" | "deny", ... }`
+  response to stdout and exits `0`.
+- Raw command input: exit `0` allows; exit `1` blocks or reports errors.
+- Non-shell tool JSON exits `0` without analyzing a command.
+- Options: `--policy` (`ABALONE_POLICY`), `--shell` (`ABALONE_SHELL`),
+  `--flavor` (`ABALONE_FLAVOR`), `--max-risk`
+  (`ABALONE_MAX_RISK_SCORE`), `--command`, and `--verbose`.
+
+<details>
+<summary>Claude Code</summary>
+
+Add to `.claude/settings.json` (or `~/.claude/settings.json`):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/abalone-hook --policy /path/to/policy.cedar"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Claude Code treats exit `1` as a non-blocking hook error, so `abalone-hook` uses
+exit `2` with stderr for blocked Claude hook JSON. See the
+[Claude Code hooks reference](https://code.claude.com/docs/en/hooks).
+
+</details>
+
+<details>
+<summary>OpenAI Codex</summary>
+
+Add to `.codex/hooks.json` (project) or `~/.codex/hooks.json` (user):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/abalone-hook --policy /path/to/policy.cedar",
+            "statusMessage": "Checking Bash command"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Codex requires reviewing/trusting new non-managed hooks via `/hooks` before they
+run. It accepts exit `2` with the blocking reason on stderr. See the
+[Codex hooks documentation](https://developers.openai.com/codex/hooks).
+
+</details>
+
+<details>
+<summary>Cursor</summary>
+
+Add to `.cursor/hooks.json` (project) or `~/.cursor/hooks.json` (user):
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "/path/to/abalone-hook --policy /path/to/policy.cedar",
+        "failClosed": true
+      }
+    ]
+  }
+}
+```
+
+Cursor `beforeShellExecution` and `preToolUse` use a different input schema
+(`{"command": ...}`); `abalone-hook` detects it and returns Cursor's JSON
+permission response. `failClosed` keeps hook failures blocking. See the
+[Cursor hooks docs](https://cursor.com/docs/hooks).
+
+</details>
+
+<details>
+<summary>Gemini CLI</summary>
+
+Add to `.gemini/settings.json`:
+
+```json
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "abalone",
+            "command": "/path/to/abalone-hook --policy /path/to/policy.cedar"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Gemini CLI's shell tool is `run_shell_command`; blocked calls use exit `2` with
+the reason on stderr. See the
+[Gemini CLI hooks reference](https://geminicli.com/docs/hooks/reference/).
+
+</details>
 
 ## Development
 
 ```sh
-cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
 ```
 
-If Lean 4 (`elan` / `lake`) is installed:
+If Lean 4 is installed, run the formal models:
 
 ```sh
 cd lean && lake build
 ```
+
+Workspace crates:
+
+- `abalone` — public facade and `abalone-hook` binary; runs the pipeline and
+  exposes the checking/evaluation API.
+- `abalone-syntax` — shell parser and Syntax IR, including shell dialect
+  handling.
+- `abalone-intent` — lowers Syntax IR into semantic intents/effects, command
+  catalogs, tags, and network target analysis.
+- `abalone-scorer` — deterministic `0..=99` risk scoring.
+- `abalone-policy` — Cedar policy compilation, evaluation, and violation
+  reporting.
+
+Design notes and decisions are in [`docs/`](docs/), with the index in
+[`docs/decisions/README.md`](docs/decisions/README.md).
+
+## Contributing
+
+Pull requests are welcome. Please include a short human-written note at the
+top explaining the use case and why the change is proposed, along with tests
+and the checks you ran. AI-assisted contributions are accepted under the same
+expectations; see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## License
+
+Apache License 2.0 (`Apache-2.0`). See [`LICENSE`](LICENSE).
+
+You are free to use, modify, and redistribute `abalone`, including in
+proprietary applications, subject to the Apache-2.0 notice and attribution
+terms. This summary is not legal advice.

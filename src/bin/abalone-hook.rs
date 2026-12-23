@@ -1,12 +1,16 @@
 //! Pre-execution hook binary for Bash/shell tool calls.
 //!
-//! Reads a command (raw text on stdin, `--command`, or Claude-style hook JSON
-//! `{"tool_name":"Bash","tool_input":{"command":"..."}}`), evaluates it with
-//! the configured Cedar policy, and exits:
-//! - `0` when allowed,
-//! - `1` when blocked or when hook/policy/command execution has an error.
+//! Reads a command (raw text on stdin, `--command`, or agent hook JSON) and
+//! evaluates it with the configured Cedar policy, adapting exit/output behavior
+//! to the calling harness:
+//! - Claude Code / Codex / Gemini CLI hook JSON: exit `0` allows; exit `2`
+//!   blocks or reports errors with the reason on stderr.
+//! - Cursor `beforeShellExecution` / `preToolUse` JSON: print Cursor's JSON
+//!   permission response (`allow` or `deny` with messages) and exit `0`.
+//! - Raw command input: exit `0` allows; exit `1` blocks or reports errors.
 //!
-//! Blocking reasons and errors are printed to stderr.
+//! Blocking reasons and errors are written to stderr for exit-code harnesses and
+//! to Cursor's JSON messages for Cursor.
 
 use std::env;
 use std::fs;
@@ -40,18 +44,49 @@ impl Default for Config {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Harness {
+    Raw,
+    HookExit2,
+    Cursor,
+}
+
 enum ParsedInput {
-    Command(String),
+    Command { command: String, harness: Harness },
     NotApplicable,
+}
+
+enum FailureKind {
+    Error(String),
+    Blocked(Vec<String>),
+}
+
+struct Failure {
+    kind: FailureKind,
+    harness: Harness,
+}
+
+impl Failure {
+    fn error(message: impl Into<String>, harness: Harness) -> Self {
+        Self {
+            kind: FailureKind::Error(message.into()),
+            harness,
+        }
+    }
 }
 
 fn usage() -> &'static str {
     "Usage: abalone-hook --policy <file> [options]\n\
      \n\
-     Reads a shell command from stdin (raw command text or agent hook JSON with\n\
-     tool_input.command) or from --command, evaluates it with Cedar, and exits\n\
-     0 if allowed, 1 if blocked or on execution errors. Denial details and errors\n\
-     are written to stderr.\n\
+     Reads a shell command from stdin (raw command text or agent hook JSON) or from\n\
+     --command, evaluates it with Cedar, and reports allowed/blocked.\n\
+     Supported hook JSON: Claude Code PreToolUse, OpenAI Codex PreToolUse, Cursor\n\
+     beforeShellExecution/preToolUse, and Gemini CLI BeforeTool.\n\
+     \n\
+     Exit behavior:\n\
+       - Claude Code / Codex / Gemini hook JSON: 0 allowed, 2 blocked/error (stderr)\n\
+       - Cursor hook JSON: JSON permission response on stdout, exit 0\n\
+       - Raw command input: 0 allowed, 1 blocked/error (stderr)\n\
      \n\
      Options:\n\
        --policy <path>     Cedar policy file (or ABALONE_POLICY env var)\n\
@@ -161,54 +196,99 @@ fn parse_max_risk(value: &str) -> Result<u8, String> {
     Ok(parsed)
 }
 
-fn parse_input(raw: &str) -> Result<ParsedInput, String> {
+fn is_shell_tool(tool: &str) -> bool {
+    matches!(
+        tool.to_ascii_lowercase().as_str(),
+        "bash" | "shell" | "run_shell_command"
+    )
+}
+
+fn parse_input(raw: &str) -> Result<ParsedInput, Failure> {
     let trimmed_start = raw.trim_start();
     if trimmed_start.is_empty() {
-        return Err(
-            "no command provided (expected raw command text or hook JSON on stdin, or --command)"
-                .to_string(),
-        );
+        return Err(Failure::error(
+            "no command provided (expected raw command text or hook JSON on stdin, or --command)",
+            Harness::Raw,
+        ));
     }
     if trimmed_start.starts_with('{') {
-        let value: Value = serde_json::from_str(trimmed_start)
-            .map_err(|e| format!("invalid hook JSON on stdin: {e}"))?;
+        let value: Value = serde_json::from_str(trimmed_start).map_err(|e| {
+            Failure::error(
+                format!("invalid hook JSON on stdin: {e}"),
+                Harness::HookExit2,
+            )
+        })?;
+        let event = value.get("hook_event_name").and_then(Value::as_str);
+        let is_cursor = value.get("cursor_version").is_some()
+            || event.is_some_and(|event| matches!(event, "preToolUse" | "beforeShellExecution"))
+            || (event.is_none() && value.get("command").is_some_and(Value::is_string));
+        let harness = if is_cursor {
+            Harness::Cursor
+        } else if event.is_some()
+            || (value.get("tool_name").is_some() && value.get("tool_input").is_some())
+        {
+            Harness::HookExit2
+        } else {
+            Harness::Raw
+        };
+
         if let Some(tool) = value.get("tool_name").and_then(Value::as_str) {
-            if !tool.eq_ignore_ascii_case("bash") && !tool.eq_ignore_ascii_case("shell") {
+            if !is_shell_tool(tool) {
                 return Ok(ParsedInput::NotApplicable);
             }
         }
         if let Some(command) = value.pointer("/tool_input/command").and_then(Value::as_str) {
-            return Ok(ParsedInput::Command(command.to_string()));
+            return Ok(ParsedInput::Command {
+                command: command.to_string(),
+                harness,
+            });
         }
-        for key in ["command", "cmd"] {
+        if let Some(command) = value.get("command").and_then(Value::as_str) {
+            return Ok(ParsedInput::Command {
+                command: command.to_string(),
+                harness,
+            });
+        }
+        if harness != Harness::Raw {
+            return Err(Failure::error(
+                "hook JSON missing string `tool_input.command` (or `command`)",
+                harness,
+            ));
+        }
+        for key in ["cmd"] {
             if let Some(command) = value.get(key).and_then(Value::as_str) {
-                return Ok(ParsedInput::Command(command.to_string()));
+                return Ok(ParsedInput::Command {
+                    command: command.to_string(),
+                    harness: Harness::Raw,
+                });
             }
         }
-        return Err("hook JSON missing string `tool_input.command`".to_string());
+        return Err(Failure::error(
+            "hook JSON missing string `tool_input.command` or `command`",
+            Harness::Raw,
+        ));
     }
-    Ok(ParsedInput::Command(
-        raw.trim_end_matches(['\r', '\n']).to_string(),
-    ))
+    Ok(ParsedInput::Command {
+        command: raw.trim_end_matches(['\r', '\n']).to_string(),
+        harness: Harness::Raw,
+    })
 }
 
-fn run() -> Result<(), String> {
-    let Some(config) = parse_args()? else {
+fn emit_cursor_deny(message: &str) {
+    let user_message = "Command blocked by abalone policy";
+    let response = serde_json::json!({
+        "permission": "deny",
+        "user_message": user_message,
+        "agent_message": message,
+    });
+    println!("{response}");
+}
+
+fn run() -> Result<(), Failure> {
+    let Some(config) = parse_args().map_err(|message| Failure::error(message, Harness::Raw))?
+    else {
         return Ok(());
     };
-
-    let policy_path = config
-        .policy
-        .as_ref()
-        .ok_or_else(|| "missing --policy <file> (or ABALONE_POLICY)".to_string())?;
-    let policy_src = fs::read_to_string(policy_path)
-        .map_err(|e| format!("failed to read policy `{}`: {e}", policy_path.display()))?;
-
-    let mut spec = ValidationSpec::from_policy(policy_src);
-    if let Some(max) = config.max_risk {
-        spec = spec.with_max_risk_score(max);
-    }
-    let engine = Abalone::new(spec).map_err(|e| format!("failed to load Cedar policy: {e}"))?;
 
     let raw_input = match config.command {
         Some(command) => command,
@@ -216,58 +296,122 @@ fn run() -> Result<(), String> {
             let mut input = String::new();
             io::stdin()
                 .read_to_string(&mut input)
-                .map_err(|e| format!("failed to read stdin: {e}"))?;
+                .map_err(|e| Failure::error(format!("failed to read stdin: {e}"), Harness::Raw))?;
             input
         }
     };
 
-    let command = match parse_input(&raw_input) {
-        Ok(ParsedInput::Command(command)) => command,
-        Ok(ParsedInput::NotApplicable) => {
+    let (command, harness) = match parse_input(&raw_input)? {
+        ParsedInput::Command { command, harness } => (command, harness),
+        ParsedInput::NotApplicable => {
             if config.verbose {
-                eprintln!("abalone-hook: allowed (no applicable Bash hook input)");
+                eprintln!("abalone-hook: allowed (no applicable shell hook input)");
             }
             return Ok(());
         }
-        Err(message) => return Err(message),
     };
+
+    let policy_path = config
+        .policy
+        .as_ref()
+        .ok_or_else(|| Failure::error("missing --policy <file> (or ABALONE_POLICY)", harness))?;
+    let policy_src = fs::read_to_string(policy_path).map_err(|e| {
+        Failure::error(
+            format!("failed to read policy `{}`: {e}", policy_path.display()),
+            harness,
+        )
+    })?;
+
+    let mut spec = ValidationSpec::from_policy(policy_src);
+    if let Some(max) = config.max_risk {
+        spec = spec.with_max_risk_score(max);
+    }
+    let engine = Abalone::new(spec)
+        .map_err(|e| Failure::error(format!("failed to load Cedar policy: {e}"), harness))?;
 
     let hints = IntentHints::new().with_flavor(config.flavor);
     let result = engine
         .check_with_hints(&command, config.shell, hints)
-        .map_err(|e| format!("execution analysis failed: {e}"))?;
+        .map_err(|e| Failure::error(format!("execution analysis failed: {e}"), harness))?;
 
     if result.allowed {
-        if config.verbose {
-            if result.explanations.is_empty() {
-                eprintln!("abalone-hook: allowed");
-            } else {
-                eprintln!("abalone-hook: allowed ({})", result.explanations.join("; "));
+        match harness {
+            Harness::Cursor => println!(r#"{{"permission":"allow"}}"#),
+            Harness::Raw | Harness::HookExit2 => {
+                if config.verbose {
+                    if result.explanations.is_empty() {
+                        eprintln!("abalone-hook: allowed");
+                    } else {
+                        eprintln!("abalone-hook: allowed ({})", result.explanations.join("; "));
+                    }
+                }
             }
         }
         return Ok(());
     }
 
-    for violation in &result.violations {
-        eprintln!(
-            "abalone-hook: blocked [{}]: {}",
-            violation.rule, violation.detail
-        );
+    let mut reasons: Vec<String> = result
+        .violations
+        .iter()
+        .map(|violation| {
+            format!(
+                "abalone-hook: blocked [{}]: {}",
+                violation.rule, violation.detail
+            )
+        })
+        .collect();
+    if reasons.is_empty() {
+        reasons.push("abalone-hook: blocked by policy".to_string());
     }
-    if result.violations.is_empty() {
-        eprintln!("abalone-hook: blocked by policy");
+
+    match harness {
+        Harness::Cursor => {
+            emit_cursor_deny(&reasons.join("\n"));
+            Ok(())
+        }
+        Harness::Raw | Harness::HookExit2 => Err(Failure {
+            kind: FailureKind::Blocked(reasons),
+            harness,
+        }),
     }
-    Err(String::new())
 }
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            if !message.is_empty() {
-                eprintln!("abalone-hook: error: {message}");
-            }
-            ExitCode::from(1)
-        }
+        Err(failure) => match failure.kind {
+            FailureKind::Blocked(lines) => match failure.harness {
+                Harness::Raw => {
+                    for line in lines {
+                        eprintln!("{line}");
+                    }
+                    ExitCode::from(1)
+                }
+                Harness::HookExit2 => {
+                    for line in lines {
+                        eprintln!("{line}");
+                    }
+                    ExitCode::from(2)
+                }
+                Harness::Cursor => {
+                    emit_cursor_deny(&lines.join("\n"));
+                    ExitCode::SUCCESS
+                }
+            },
+            FailureKind::Error(message) => match failure.harness {
+                Harness::Raw => {
+                    eprintln!("abalone-hook: error: {message}");
+                    ExitCode::from(1)
+                }
+                Harness::HookExit2 => {
+                    eprintln!("abalone-hook: error: {message}");
+                    ExitCode::from(2)
+                }
+                Harness::Cursor => {
+                    emit_cursor_deny(&format!("abalone-hook error: {message}"));
+                    ExitCode::SUCCESS
+                }
+            },
+        },
     }
 }
