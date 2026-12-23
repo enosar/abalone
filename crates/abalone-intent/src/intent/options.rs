@@ -481,16 +481,50 @@ fn derive_url_scheme_unresolved(candidate: &str) -> bool {
         // it as a path or derive a filename from its userinfo.
         return true;
     }
-    let Some(colon) = candidate.find(':') else {
+    let bytes = candidate.as_bytes();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    let mut colon = None;
+    while index < bytes.len() {
+        if bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{') {
+            depth += 1;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b'}' && bytes.get(index + 1) == Some(&b'}') && depth > 0 {
+            depth -= 1;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b':' && depth == 0 {
+            colon = Some(index);
+            break;
+        }
+        index += 1;
+    }
+    let Some(colon) = colon else {
         return false;
     };
     let prefix = &candidate[..colon];
     if prefix.contains("{{") {
         return true;
     }
-    !prefix.contains(['/', '?', '#'])
-        && candidate[colon..].starts_with("://")
-        && crate::network::split_url_scheme(candidate).is_none()
+    if prefix.contains(['/', '?', '#']) {
+        return false;
+    }
+    let after_colon = &candidate[colon + 1..];
+    let url_separator =
+        after_colon.starts_with("//") || (after_colon.starts_with('/') && after_colon.len() > 1);
+    if !url_separator {
+        return false;
+    }
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    let valid_scheme = first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'));
+    !valid_scheme
 }
 
 fn derive_download_target_name(candidate: &str) -> String {

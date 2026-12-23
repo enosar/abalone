@@ -2649,7 +2649,7 @@ fn sanitize_url_userinfo_arg(arg: &str) -> Option<String> {
     if !url_value_has_userinfo(arg) {
         return None;
     }
-    let sanitized = super::effects::sanitize_network_target(arg);
+    let sanitized = super::effects::sanitize_network_operand(arg);
     (sanitized != arg).then_some(sanitized)
 }
 
@@ -3982,7 +3982,7 @@ fn pip_url_is_file(url: &str) -> bool {
 }
 
 fn pip_sanitized_url(url: &str) -> String {
-    super::effects::sanitize_network_target(url)
+    super::effects::sanitize_network_operand(url)
 }
 
 /// Extract pip flags while normalizing attached index-URL options, including

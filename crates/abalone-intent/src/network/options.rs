@@ -2733,13 +2733,28 @@ fn split_dns_server_host_port(entry: &str) -> Option<(&str, Option<&str>)> {
 struct CurlDnsServers {
     entries: Vec<String>,
     seen: HashSet<String>,
+    default_ports: HashSet<String>,
 }
 
 impl CurlDnsServers {
-    fn push(&mut self, entry: String) {
-        if !entry.is_empty() && self.seen.insert(entry.clone()) {
+    fn push_with_default(&mut self, entry: String, default_port: bool) {
+        if entry.is_empty() {
+            return;
+        }
+        if default_port {
+            self.default_ports.insert(entry.clone());
+        }
+        if self.seen.insert(entry.clone()) {
             self.entries.push(entry);
         }
+    }
+
+    fn push(&mut self, entry: String) {
+        self.push_with_default(entry, false);
+    }
+
+    fn push_unresolved_marker(&mut self) {
+        self.push("unknown.invalid".to_string());
     }
 }
 
@@ -2748,28 +2763,28 @@ fn push_curl_dns_server_entry(servers: &mut CurlDnsServers, entry: &str, recover
     if entry.is_empty() {
         return;
     }
-    if recover_unresolved && (entry.contains("{{") || entry.contains("}}")) {
-        let Some((host_field, port_field)) = split_dns_server_host_port(entry) else {
-            return;
-        };
-        let host = static_resolve_address(host_field);
-        let port = port_field.and_then(static_connect_to_port);
-        if let Some(host) = host {
-            let mut recovered = format_connect_to_host(Some(&host));
-            if let Some(port) = port {
-                recovered.push(':');
-                recovered.push_str(&port.to_string());
+    let dynamic = recover_unresolved && curl_value_has_dynamic_marker(entry);
+    if dynamic {
+        if let Some((host_field, port_field)) = split_dns_server_host_port(entry) {
+            let host = static_resolve_address(host_field);
+            let port = port_field.and_then(static_connect_to_port);
+            if let Some(host) = host {
+                let mut recovered = format_connect_to_host(Some(&host));
+                if let Some(port) = port {
+                    recovered.push(':');
+                    recovered.push_str(&port.to_string());
+                }
+                servers.push(recovered);
+            } else if let Some(port) = port {
+                servers.push(format!("unknown.invalid:{port}"));
             }
-            servers.push(recovered);
-        } else if let Some(port) = port {
-            servers.push(format!("unknown.invalid:{port}"));
         }
         return;
     }
-    let (host, _) = super::targets::parse_host_port(entry);
+    let (host, port) = super::targets::parse_host_port(entry);
     let host = host.trim_matches(['[', ']']);
     if super::targets::classify_host(host).is_some() {
-        servers.push(entry.to_string());
+        servers.push_with_default(entry.to_string(), port.is_none());
     }
 }
 
@@ -2848,11 +2863,11 @@ fn push_curl_dns_server_expansion(
         push_curl_dns_server_entries(servers, &resolved.value, resolved.unresolved);
     }
     if resolved.unresolved {
-        push_curl_dns_server_entry(servers, "unknown.invalid", false);
+        servers.push_unresolved_marker();
     }
 }
 
-pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
+fn collect_curl_dns_servers(raw_args: &[String]) -> CurlDnsServers {
     let value_flags = value_flags_for("curl");
     let mut servers = CurlDnsServers::default();
     let mut variables = CurlVariables::default();
@@ -2868,14 +2883,22 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
             continue;
         }
         if let Some(value) = arg.strip_prefix("--dns-servers=") {
-            let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+            let resolved = mark_dynamic_unresolved(resolve_curl_value(
+                value,
+                curl_option_expanded(raw_arg),
+                &variables,
+            ));
             push_curl_dns_server_expansion(&mut servers, &resolved, value);
             i += 1;
             continue;
         }
         if arg == "--dns-servers" {
             if let Some(value) = raw_args.get(i + 1) {
-                let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
+                let resolved = mark_dynamic_unresolved(resolve_curl_value(
+                    value,
+                    curl_option_expanded(raw_arg),
+                    &variables,
+                ));
                 push_curl_dns_server_expansion(&mut servers, &resolved, value);
             }
             i += 2;
@@ -2896,7 +2919,24 @@ pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
         }
         i += 1;
     }
-    servers.entries
+    servers
+}
+
+#[cfg(test)]
+pub(super) fn curl_dns_servers(raw_args: &[String]) -> Vec<String> {
+    collect_curl_dns_servers(raw_args).entries
+}
+
+pub(super) fn curl_dns_server_endpoints(raw_args: &[String]) -> Vec<(String, bool)> {
+    let servers = collect_curl_dns_servers(raw_args);
+    servers
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let default_port = servers.default_ports.contains(&entry);
+            (entry, default_port)
+        })
+        .collect()
 }
 
 pub(super) fn aria2c_proxy_endpoints(raw_args: &[String]) -> Vec<String> {

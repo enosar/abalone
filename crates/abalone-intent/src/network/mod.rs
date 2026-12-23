@@ -1409,24 +1409,22 @@ pub(crate) fn analyze_network(
             if let Some(host) = host.as_deref().filter(|host| classify_host(host).is_some()) {
                 collector.add_target(&endpoint.value);
                 collector.add_host(host);
-                match port_state {
-                    AuthorityPortState::Absent => {
-                        if let Some(port) = endpoint.default_port {
-                            collector.add_port(port);
-                        }
+                if matches!(port_state, AuthorityPortState::Absent) {
+                    if let Some(port) = endpoint.default_port {
+                        collector.add_port(port);
                     }
-                    AuthorityPortState::Static(port) => collector.add_port(port),
-                    AuthorityPortState::Unresolved => collector.mark_unresolved_default_port(),
-                    AuthorityPortState::Invalid => {}
                 }
-            } else if matches!(port_state, AuthorityPortState::Unresolved) {
-                collector.mark_unresolved_default_port();
+            }
+            match port_state {
+                AuthorityPortState::Static(port) => collector.add_port(port),
+                AuthorityPortState::Unresolved => collector.mark_unresolved_default_port(),
+                AuthorityPortState::Absent | AuthorityPortState::Invalid => {}
             }
         }
-        for server in curl_dns_servers(raw_args) {
+        for (server, default_port) in curl_dns_server_endpoints(raw_args) {
             let (host, port) = parse_host_port(&server);
             collector.add_argument(&server);
-            if port.is_none() && classify_host(&host).is_some() {
+            if default_port && port.is_none() && classify_host(&host).is_some() {
                 collector.add_port(53);
             }
         }
@@ -1620,9 +1618,11 @@ pub(crate) fn analyze_network(
             }
             if has_url_scheme(arg) {
                 if name == "ssh" {
-                    if let Some((host, _)) = parse_url_host_port(arg) {
+                    if let Some((host, port_state)) = parse_url_host_port_state(arg) {
                         collector.add_target(arg);
-                        collector.add_host(&host);
+                        if !matches!(port_state, AuthorityPortState::Invalid) {
+                            collector.add_host(&host);
+                        }
                     }
                 } else if transfer_tool {
                     if let Some((host, port_state)) = transfer_uri_endpoint(arg) {

@@ -1311,8 +1311,13 @@ fn rsync_rsh_ssh_hostnames(rsh: &str) -> Vec<String> {
     ssh_config_hostnames_for("ssh", &tokens[1..])
 }
 
-fn visit_rsync_rsh_values(raw_args: &[String], mut visit: impl FnMut(&str)) {
+/// Select the effective (last) rsync `-e`/`--rsh` value in one pass over the
+/// command line. Callers parse only that final value so a large superseded
+/// remote-shell option cannot leave retained capacity that is repeatedly
+/// cleared for every later replacement.
+fn rsync_effective_rsh(raw_args: &[String]) -> Option<String> {
     let value_flags = value_flags_for("rsync");
+    let mut effective = None;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -1320,13 +1325,13 @@ fn visit_rsync_rsh_values(raw_args: &[String], mut visit: impl FnMut(&str)) {
             break;
         }
         if let Some(value) = arg.strip_prefix("--rsh=") {
-            visit(value);
+            effective = Some(value.to_string());
             i += 1;
             continue;
         }
         if arg == "--rsh" {
             if let Some(value) = raw_args.get(i + 1) {
-                visit(value);
+                effective = Some(value.clone());
             }
             i += 2;
             continue;
@@ -1344,7 +1349,7 @@ fn visit_rsync_rsh_values(raw_args: &[String], mut visit: impl FnMut(&str)) {
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'e' {
                     if let Some(value) = raw_args.get(i + 1) {
-                        visit(value);
+                        effective = Some(value.clone());
                     }
                     i += 2;
                     continue;
@@ -1364,10 +1369,10 @@ fn visit_rsync_rsh_values(raw_args: &[String], mut visit: impl FnMut(&str)) {
                     if rest.is_empty() {
                         consumes_next = true;
                         if let Some(value) = raw_args.get(i + 1) {
-                            visit(value);
+                            effective = Some(value.clone());
                         }
                     } else {
-                        visit(&rest);
+                        effective = Some(rest);
                     }
                     break;
                 }
@@ -1382,19 +1387,19 @@ fn visit_rsync_rsh_values(raw_args: &[String], mut visit: impl FnMut(&str)) {
         }
         i += 1;
     }
+    effective
 }
 
 /// `rsync` has no `-J`/`ProxyJump` option of its own; jump hops only apply
 /// when carried by the effective (last) `-e`/`--rsh` remote shell, matching
 /// rsync's option semantics.
 fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
+    let Some(rsh) = rsync_effective_rsh(raw_args) else {
+        return Vec::new();
+    };
     let mut jumps = Vec::new();
     let mut jumps_seen = HashSet::new();
-    visit_rsync_rsh_values(raw_args, |rsh| {
-        jumps.clear();
-        jumps_seen.clear();
-        push_rsync_rsh_jumps(rsh, &mut jumps, &mut jumps_seen);
-    });
+    push_rsync_rsh_jumps(&rsh, &mut jumps, &mut jumps_seen);
     jumps
 }
 
@@ -1402,22 +1407,16 @@ fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
 /// The last remote-shell option wins, matching rsync's option semantics; a
 /// dynamic port remains unresolved rather than falling back to 22.
 pub(super) fn rsync_ssh_transport_port_state(raw_args: &[String]) -> TransferTransportPortState {
-    let mut port = TransferTransportPortState::Unset;
-    visit_rsync_rsh_values(raw_args, |rsh| {
-        port = rsync_rsh_ssh_port_state(rsh);
-    });
-    port
+    rsync_effective_rsh(raw_args).map_or(TransferTransportPortState::Unset, |rsh| {
+        rsync_rsh_ssh_port_state(&rsh)
+    })
 }
 
 /// Extract OpenSSH `HostName` overrides configured by rsync's `-e`/`--rsh`
 /// shell. Only the effective (last) remote-shell command contributes, and
 /// non-SSH remote shells leave no SSH hostname evidence.
 pub(super) fn rsync_ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
-    let mut hostnames = Vec::new();
-    visit_rsync_rsh_values(raw_args, |rsh| {
-        hostnames = rsync_rsh_ssh_hostnames(rsh);
-    });
-    hostnames
+    rsync_effective_rsh(raw_args).map_or_else(Vec::new, |rsh| rsync_rsh_ssh_hostnames(&rsh))
 }
 
 /// Retain jump destinations for clients that consume OpenSSH jump options:

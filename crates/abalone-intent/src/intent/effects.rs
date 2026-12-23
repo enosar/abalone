@@ -321,65 +321,92 @@ fn split_sanitized_url(raw: &str) -> Option<(&str, &str)> {
     Some((scheme, rest))
 }
 
-fn sanitize_network_target_single(raw: &str) -> String {
-    let without_fragment = raw.split('#').next().unwrap_or(raw);
-    let without_query = without_fragment
-        .split('?')
-        .next()
-        .unwrap_or(without_fragment);
-    if let Some((scheme, rest)) = split_sanitized_url(without_query) {
-        let authority_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        let host = authority
-            .rsplit_once('@')
-            .map(|(_, host)| host)
-            .unwrap_or(authority);
-        let path = &rest[authority_end..];
-        return format!("{scheme}://{host}{path}");
-    }
-    if !without_query.starts_with('@') {
-        let authority_end = without_query.find('/').unwrap_or(without_query.len());
-        let authority = &without_query[..authority_end];
-        if let Some((user, host)) = authority.rsplit_once('@') {
-            if !user.is_empty() {
-                return host.to_string();
-            }
+fn split_authority_host_port(hostport: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = hostport.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            let host_len = hostport.len() - rest[close + 1..].len();
+            let host = &hostport[..host_len];
+            let after = &hostport[host_len..];
+            return (host, after.strip_prefix(':'));
         }
     }
-    without_query.to_string()
+    let bytes = hostport.as_bytes();
+    let mut last_colon = None;
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{') {
+            depth += 1;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b'}' && bytes.get(index + 1) == Some(&b'}') && depth > 0 {
+            depth -= 1;
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b':' && depth == 0 {
+            last_colon = Some(index);
+        }
+        index += 1;
+    }
+    match last_colon {
+        Some(position) => (&hostport[..position], Some(&hostport[position + 1..])),
+        None => (hostport, None),
+    }
 }
 
-fn strip_network_query_fragment(value: &str) -> &str {
-    let end = value.find(['?', '#']).unwrap_or(value.len());
-    &value[..end]
+fn port_is_dynamic(port: &str) -> bool {
+    port.contains('$')
+        || port.contains('`')
+        || port.contains("{{")
+        || port.contains("}}")
+        || port.contains("<(")
+        || port.contains(">(")
 }
 
-fn schemeless_host_looks_like_url(host: &str, path: &str) -> bool {
+/// Keep a static numeric port (or an explicit empty port marker) while
+/// stripping unresolved or nonnumeric port fields from display strings.
+fn sanitize_display_hostport(hostport: &str) -> String {
+    let (host, port) = split_authority_host_port(hostport);
+    match port {
+        Some(port) if port_is_dynamic(port) => host.to_string(),
+        _ => hostport.to_string(),
+    }
+}
+
+/// Whether a schemeless `userinfo@host` piece identifies a URL-like
+/// destination. Userinfo redaction is independent of port resolution, while
+/// bounded/dynamic hostnames still require host or path evidence.
+fn schemeless_host_looks_like_url(hostport: &str, path: &str) -> bool {
+    let (host, port) = split_authority_host_port(hostport);
     if host.is_empty() {
         return false;
     }
     if host.starts_with('[') {
         return host.ends_with(']') && host.len() > 2;
     }
-    let (hostname, has_port) = match host.rsplit_once(':') {
-        Some((name, port)) => {
-            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-                return false;
-            }
-            (name, true)
+    let has_port = match port {
+        None => false,
+        Some(port)
+            if !port.is_empty()
+                && (port.bytes().all(|byte| byte.is_ascii_digit()) || port_is_dynamic(port)) =>
+        {
+            true
         }
-        None => (host, false),
+        Some(_) => return false,
     };
-    if hostname.is_empty() || hostname.starts_with('.') || hostname.contains("..") {
+    if host.starts_with('.') || host.contains("..") {
         return false;
     }
-    let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
+    let hostname = host.strip_suffix('.').unwrap_or(host);
     if hostname.is_empty() {
         return false;
     }
     hostname.contains('.')
         || has_port
         || hostname.eq_ignore_ascii_case("localhost")
+        || hostname.parse::<std::net::IpAddr>().is_ok()
         || !path.is_empty()
 }
 
@@ -389,39 +416,69 @@ fn redact_schemeless_authority(head: &str) -> Option<String> {
     }
     let authority_end = head.find('/').unwrap_or(head.len());
     let authority = &head[..authority_end];
-    let (userinfo, host) = authority.rsplit_once('@')?;
-    if userinfo.is_empty() || host.is_empty() {
+    let (userinfo, hostport) = authority.rsplit_once('@')?;
+    if userinfo.is_empty() || hostport.is_empty() {
         return None;
     }
     let raw_path = &head[authority_end..];
     let path = raw_path.split('@').next().unwrap_or(raw_path);
-    if !schemeless_host_looks_like_url(host, path) {
+    if !schemeless_host_looks_like_url(hostport, path) {
         return None;
     }
-    let mut redacted = String::with_capacity(host.len() + path.len());
-    redacted.push_str(host);
+    let mut redacted = String::with_capacity(hostport.len() + path.len());
+    redacted.push_str(&sanitize_display_hostport(hostport));
     redacted.push_str(path);
     Some(redacted)
 }
 
-fn schemeless_piece_redacts(raw: &str, start: usize) -> bool {
-    let Some(piece) = raw.get(start..) else {
-        return false;
-    };
-    let mut end = 0usize;
-    for (offset, ch) in piece.char_indices() {
-        if ch.is_whitespace() || matches!(ch, ',' | ';' | '?' | '#') {
-            break;
-        }
-        end = offset + ch.len_utf8();
-    }
-    let head = &piece[..end];
-    !head.is_empty() && redact_schemeless_authority(head).is_some()
+#[derive(Clone, Copy)]
+struct SchemelessPiece {
+    end: usize,
+    head_end: usize,
+    query_at: Option<usize>,
 }
 
-fn sanitize_schemeless_text(raw: &str) -> String {
+/// Find one schemeless authority/path piece, treating comma and semicolon as
+/// list separators only outside RFC 3986 userinfo (before the final `@`).
+fn schemeless_piece(raw: &str, start: usize) -> SchemelessPiece {
+    let bytes = raw.as_bytes();
+    let auth_end = network_authority_end(raw, start);
+    let mut end = start;
+    let mut query_at = None;
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if byte.is_ascii_whitespace() {
+            break;
+        }
+        if matches!(byte, b',' | b';') && end >= auth_end {
+            break;
+        }
+        if query_at.is_none() && matches!(byte, b'?' | b'#') {
+            query_at = Some(end);
+        }
+        end += 1;
+    }
+    SchemelessPiece {
+        end,
+        head_end: query_at.unwrap_or(end),
+        query_at,
+    }
+}
+
+fn schemeless_piece_redacts(raw: &str, start: usize) -> bool {
+    if start >= raw.len() {
+        return false;
+    }
+    let piece = schemeless_piece(raw, start);
+    if piece.head_end <= start {
+        return false;
+    }
+    redact_schemeless_authority(&raw[start..piece.head_end]).is_some()
+}
+
+fn sanitize_schemeless_text_state(raw: &str) -> (String, bool) {
     if raw.is_empty() {
-        return String::new();
+        return (String::new(), false);
     }
     let bytes = raw.as_bytes();
     let len = bytes.len();
@@ -448,76 +505,83 @@ fn sanitize_schemeless_text(raw: &str) -> String {
             continue;
         }
         let start = index;
-        let mut end = index;
-        let mut query_at = None;
-        while end < len {
-            let current = bytes[end];
-            if current == b'?' || current == b'#' {
-                query_at = Some(end);
-                break;
-            }
-            if current.is_ascii_whitespace() || matches!(current, b',' | b';') {
-                break;
-            }
-            end += 1;
-        }
-        let head_end = query_at.unwrap_or(end);
-        let head = &raw[start..head_end];
+        let piece = schemeless_piece(raw, start);
+        let head = &raw[start..piece.head_end];
         if let Some(redacted) = redact_schemeless_authority(head) {
             output.push_str(&redacted);
         } else {
             output.push_str(head);
         }
-        if let Some(marker) = query_at {
+        if let Some(marker) = piece.query_at {
             index = marker;
             in_query = true;
         } else {
-            index = end;
+            index = piece.end;
+            if index == start {
+                index += 1;
+            }
         }
     }
-    output
+    (output, in_query)
 }
 
-fn sanitize_url_slice(slice: &str) -> String {
-    let cut = slice.find(['?', '#']).unwrap_or(slice.len());
-    let prefix = &slice[..cut];
-    let query = &slice[cut..];
+fn sanitize_schemeless_text(raw: &str) -> String {
+    sanitize_schemeless_text_state(raw).0
+}
+
+fn find_redacting_separator(value: &str) -> Option<usize> {
+    for (index, byte) in value.bytes().enumerate() {
+        if matches!(byte, b',' | b';') && schemeless_piece_redacts(value, index + 1) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Sanitize one URL-shaped slice (from a detected URL start up to the next
+/// detected start or list boundary), preserving URL path data while stripping
+/// userinfo, unresolved port fields, and query/fragment text. When the start
+/// lies inside an enclosing query or fragment, `&` and `;` also terminate the
+/// nested destination so trailing outer query parameters cannot leak.
+fn sanitize_url_interval(
+    slice: &str,
+    inside_enclosing_query: bool,
+    preserve_dynamic_ports: bool,
+) -> (String, bool) {
+    let Some((scheme, rest)) = split_sanitized_url(slice) else {
+        return (sanitize_schemeless_text(slice), false);
+    };
+    let rest_offset = slice.len() - rest.len();
+    let authority_len = network_authority_end(rest, 0);
+    let authority = &rest[..authority_len];
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hostport)| hostport);
     let mut output = String::with_capacity(slice.len());
-    let prefix_bytes = prefix.as_bytes();
-    let mut split_at = None;
-    let mut index = 0usize;
-    while index < prefix_bytes.len() {
-        if matches!(prefix_bytes[index], b',' | b';') && schemeless_piece_redacts(prefix, index + 1)
-        {
-            split_at = Some(index);
-            break;
-        }
-        index += 1;
-    }
-    if let Some(position) = split_at {
-        output.push_str(&sanitize_network_target_single(&prefix[..position]));
-        output.push_str(&sanitize_schemeless_text(&prefix[position..]));
+    output.push_str(scheme);
+    output.push_str("://");
+    if preserve_dynamic_ports {
+        output.push_str(hostport);
     } else {
-        output.push_str(&sanitize_network_target_single(prefix));
+        output.push_str(&sanitize_display_hostport(hostport));
     }
-    if !query.is_empty() {
-        let query_bytes = query.as_bytes();
-        let mut boundary = None;
-        let mut index = 1usize;
-        while index < query_bytes.len() {
-            if matches!(query_bytes[index], b',' | b';')
-                && schemeless_piece_redacts(query, index + 1)
-            {
-                boundary = Some(index);
-                break;
-            }
-            index += 1;
-        }
-        if let Some(position) = boundary {
-            output.push_str(&sanitize_schemeless_text(&query[position..]));
-        }
+    let remaining = &slice[rest_offset + authority_len..];
+    if inside_enclosing_query {
+        let stop = remaining
+            .find(|ch: char| matches!(ch, '?' | '#' | '&' | ';') || ch.is_whitespace())
+            .unwrap_or(remaining.len());
+        output.push_str(&remaining[..stop]);
+        return (output, true);
     }
-    output
+    let query_at = remaining.find(['?', '#']);
+    let path = query_at.map_or(remaining, |position| &remaining[..position]);
+    if let Some(position) = find_redacting_separator(path) {
+        output.push_str(&path[..position]);
+        output.push_str(&sanitize_schemeless_text(&remaining[position..]));
+        return (output, query_at.is_some());
+    }
+    output.push_str(path);
+    (output, query_at.is_some())
 }
 
 fn is_scheme_byte(byte: u8) -> bool {
@@ -605,13 +669,21 @@ fn dynamic_network_url_starts(raw: &str) -> Vec<NetworkUrlStart> {
     let embedded = EmbeddedSchemeTable::new(raw, &ends, &prefix, &dynamic);
     let mut starts = Vec::new();
     let mut index = 0usize;
+    let mut covered_scheme_end = 0usize;
     while index < bytes.len() {
+        if index < covered_scheme_end {
+            index += 1;
+            continue;
+        }
         let previous_scheme = index > 0 && is_scheme_byte(bytes[index - 1]);
         let starter = bytes[index] == b'$'
             || bytes[index] == b'`'
             || (bytes[index] == b'{' && bytes.get(index + 1) == Some(&b'{'));
         if index == 0 || !previous_scheme || starter {
             if let Some((colon, rest_start)) = embedded.get(index) {
+                if colon > covered_scheme_end {
+                    covered_scheme_end = colon;
+                }
                 let slashes = rest_start - colon - 1;
                 let scheme = &raw[index..colon];
                 if !scheme.eq_ignore_ascii_case("file")
@@ -704,28 +776,32 @@ pub(super) fn network_target_has_userinfo(raw: &str) -> bool {
         }
     }
     let bytes = raw.as_bytes();
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let mut end = start;
-        while end < bytes.len() {
-            let byte = bytes[end];
-            if byte.is_ascii_whitespace() || matches!(byte, b',' | b';') {
-                break;
-            }
-            end += 1;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_whitespace() || matches!(byte, b',' | b';') {
+            index += 1;
+            continue;
         }
-        if end > start {
-            let head = strip_network_query_fragment(&raw[start..end]);
-            if redact_schemeless_authority(head).is_some() {
-                return true;
-            }
+        let piece = schemeless_piece(raw, index);
+        let head = &raw[index..piece.head_end];
+        if redact_schemeless_authority(head).is_some() {
+            return true;
         }
-        if end >= bytes.len() {
-            break;
-        }
-        start = end + 1;
+        index = if piece.end > index {
+            piece.end
+        } else {
+            index + 1
+        };
     }
     false
+}
+
+/// Sanitize a raw network operand for policy-visible structured evidence:
+/// strip URL userinfo and query/fragment data but preserve unresolved port
+/// fields so network analysis can still record uncertainty.
+pub(super) fn sanitize_network_operand(raw: &str) -> String {
+    sanitize_network_target_mode(raw, true)
 }
 
 /// Sanitize a raw network target for human-readable action descriptions.
@@ -735,6 +811,10 @@ pub(super) fn network_target_has_userinfo(raw: &str) -> bool {
 /// scheme-less authority, or nested destination in a multi-URL argument is
 /// processed in one linear pass.
 pub(super) fn sanitize_network_target(raw: &str) -> String {
+    sanitize_network_target_mode(raw, false)
+}
+
+fn sanitize_network_target_mode(raw: &str, preserve_dynamic_ports: bool) -> String {
     let starts = network_url_starts(raw);
     if starts.is_empty() {
         return sanitize_schemeless_text(raw);
@@ -742,6 +822,7 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut output = String::with_capacity(raw.len());
     let mut cursor = 0usize;
+    let mut inside_enclosing_query = false;
     for (index, entry) in starts.iter().enumerate() {
         let start = entry.start;
         if start < cursor {
@@ -762,12 +843,30 @@ pub(super) fn sanitize_network_target(raw: &str) -> String {
                 content_end -= 1;
             }
         }
-        output.push_str(&sanitize_schemeless_text(&raw[cursor..start]));
-        output.push_str(&sanitize_url_slice(&raw[start..content_end]));
+        if start > cursor {
+            let (sanitized, ends_in_query) = sanitize_schemeless_text_state(&raw[cursor..start]);
+            output.push_str(&sanitized);
+            inside_enclosing_query = ends_in_query;
+        }
+        let (sanitized, ends_in_query) = sanitize_url_interval(
+            &raw[start..content_end],
+            inside_enclosing_query,
+            preserve_dynamic_ports,
+        );
+        output.push_str(&sanitized);
         if has_next {
             output.push_str(&raw[content_end..original_end]);
         }
         cursor = original_end;
+        if next_start > original_end
+            || raw[content_end..original_end]
+                .bytes()
+                .any(|byte| matches!(byte, b',' | b';'))
+        {
+            inside_enclosing_query = false;
+        } else {
+            inside_enclosing_query = ends_in_query;
+        }
     }
     output.push_str(&sanitize_schemeless_text(&raw[cursor..]));
     output
@@ -1122,6 +1221,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
     let mut index = 0usize;
     let mut at_boundary = true;
     let mut saw_url = false;
+    let mut inside_enclosing_query = false;
     while index < bytes.len() {
         let byte = bytes[index];
         if saw_url && (byte == b'?' || byte == b'#') {
@@ -1144,6 +1244,38 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
             }
             if embedded.get(end).is_some() {
                 at_boundary = true;
+                inside_enclosing_query = true;
+            } else {
+                inside_enclosing_query = false;
+            }
+            last_copy = end;
+            index = end;
+            saw_url = false;
+            continue;
+        }
+        if saw_url && inside_enclosing_query && matches!(byte, b'&' | b';') {
+            if let Some(buffer) = output.as_mut() {
+                buffer.push_str(&raw[last_copy..index]);
+            }
+            let mut end = index + 1;
+            while end < bytes.len() {
+                let current = bytes[end];
+                if current.is_ascii_whitespace() {
+                    break;
+                }
+                if matches!(current, b',' | b';') && embedded.get(end + 1).is_some() {
+                    break;
+                }
+                if embedded.get(end).is_some() {
+                    break;
+                }
+                end += 1;
+            }
+            if embedded.get(end).is_some() {
+                at_boundary = true;
+                inside_enclosing_query = true;
+            } else {
+                inside_enclosing_query = false;
             }
             last_copy = end;
             index = end;
@@ -1171,7 +1303,7 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
                     .map_or(authority, |(_, host)| host);
                 buffer.push_str(scheme);
                 buffer.push_str("://");
-                buffer.push_str(host);
+                buffer.push_str(&sanitize_display_hostport(host));
                 last_copy = authority_end;
                 index = authority_end;
                 saw_url = true;
@@ -1191,6 +1323,9 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
             || (matches!(byte, b',' | b';') && embedded.get(index + 1).is_some())
         {
             saw_url = false;
+            if byte.is_ascii_whitespace() {
+                inside_enclosing_query = false;
+            }
         }
         index += 1;
     }

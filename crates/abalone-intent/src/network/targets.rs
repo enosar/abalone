@@ -275,15 +275,8 @@ pub(super) enum AuthorityPortState {
     Invalid,
 }
 
-/// Inspect a scheme-less destination authority (the portion before `/`, `?`,
-/// or `#`) for its host text and explicit port state. Userinfo is stripped;
-/// the host is returned without validating it so callers can keep malformed or
-/// dynamic hosts conservative while still preserving static port evidence.
-pub(super) fn schemeless_authority_host_port_state(
-    raw: &str,
-) -> Option<(String, AuthorityPortState)> {
-    let end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
-    let (host, port_field) = authority_host_port_field(&raw[..end])?;
+fn authority_host_port_state(authority: &str) -> Option<(String, AuthorityPortState)> {
+    let (host, port_field) = authority_host_port_field(authority)?;
     let port = match port_field {
         None | Some("") => AuthorityPortState::Absent,
         Some(field) if url_component_is_dynamic(field) => AuthorityPortState::Unresolved,
@@ -294,6 +287,27 @@ pub(super) fn schemeless_authority_host_port_state(
         Some(_) => AuthorityPortState::Invalid,
     };
     Some((host.to_string(), port))
+}
+
+/// Inspect a URL's authority for its host text and explicit port state using
+/// the same component-aware splitting as scheme-less destinations. Userinfo
+/// is stripped and the host is returned without validating it so callers can
+/// retain known hosts independently from unresolved ports or dynamic hosts.
+pub(super) fn parse_url_host_port_state(raw: &str) -> Option<(String, AuthorityPortState)> {
+    let (_, rest) = split_url_scheme(raw)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority_host_port_state(authority)
+}
+
+/// Inspect a scheme-less destination authority (the portion before `/`, `?`,
+/// or `#`) for its host text and explicit port state. Userinfo is stripped;
+/// the host is returned without validating it so callers can keep malformed or
+/// dynamic hosts conservative while still preserving static port evidence.
+pub(super) fn schemeless_authority_host_port_state(
+    raw: &str,
+) -> Option<(String, AuthorityPortState)> {
+    let end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
+    authority_host_port_state(&raw[..end])
 }
 
 /// Return a URL's explicit port field, including empty or dynamic fields, so
