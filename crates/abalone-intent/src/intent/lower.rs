@@ -761,6 +761,29 @@ impl LowerCtx {
             IrStatement::Trap(trap) => {
                 self.has_conditionals = true;
                 let reserved_redirects = self.reserve_redirect_evidence(&trap.redirects, true);
+                // Prefix assignment substitutions and the trap action lower in
+                // source order, but their metadata and effectful targets share
+                // one synthesis budget. Reserve effectful targets across all
+                // prefix assignment values and the action together before
+                // lowering either, so prefix substitution metadata cannot
+                // starve a later action write/read/network target. Enclosing
+                // pre-scans already reserved these targets and skip here.
+                if !self.redirect_target_prescan_active {
+                    for assignment in &trap.env_assignments {
+                        self.pre_reserve_word_subs(&assignment.value);
+                    }
+                    match &trap.action {
+                        abalone_syntax::ir::TrapAction::Handler(prog) => {
+                            self.pre_reserve_program_effectful(prog);
+                        }
+                        abalone_syntax::ir::TrapAction::Dynamic(word) => {
+                            self.pre_reserve_word_subs(word);
+                        }
+                        abalone_syntax::ir::TrapAction::Reset
+                        | abalone_syntax::ir::TrapAction::Ignore
+                        | abalone_syntax::ir::TrapAction::List => {}
+                    }
+                }
                 for assignment in &trap.env_assignments {
                     self.lower_nested_subs(&assignment.value, true, in_sub, in_bg);
                 }
@@ -1773,14 +1796,9 @@ impl LowerCtx {
             &mut has_command_sub,
         );
         let has_variable = !variables_used.is_empty();
-        // Action-word substitutions lower in source order, but sibling
-        // metadata (for example an effect-free here-string) must not starve a
-        // later effectful redirect target. Pre-reserve effectful targets across
-        // the entire action word before lowering any substitution; enclosing
-        // pre-scans already reserved them and skip here.
-        if !self.redirect_target_prescan_active {
-            self.pre_reserve_word_subs(word);
-        }
+        // Effectful targets across the trap prefix assignment values and this
+        // action word were pre-reserved together before either lowered, so
+        // lowering the action word starts without a second prescan or charge.
         self.lower_nested_subs(word, true, in_sub, in_bg);
 
         let intents = vec![IntentKind::ArbitraryExec {

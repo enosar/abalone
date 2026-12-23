@@ -510,27 +510,24 @@ impl CommandIntent {
 }
 
 // Return whether a descriptor-duplication operand is ordinary descriptor
-// syntax (all-digit duplication, exact `-` close, or digits with a trailing
-// `-` move) rather than an arbitrary payload that display must omit.
+// syntax (bounded all-digit duplication, exact `-` close, or bounded digits
+// with a trailing `-` move) rather than an arbitrary payload that display must
+// omit. `u32::MAX` has ten decimal digits; capping before parsing rejects
+// oversized digit operands in constant time.
+const MAX_DESCRIPTOR_OPERAND_DIGITS: usize = 10;
+
 fn is_descriptor_operand_text(target: &str) -> bool {
     if target == "-" {
         return true;
     }
-    let mut digits = 0usize;
-    let mut trailing_dash = false;
-    for byte in target.bytes() {
-        if byte.is_ascii_digit() {
-            if trailing_dash {
-                return false;
-            }
-            digits += 1;
-        } else if byte == b'-' && !trailing_dash {
-            trailing_dash = true;
-        } else {
-            return false;
-        }
+    let digits = target.strip_suffix('-').unwrap_or(target);
+    if digits.is_empty()
+        || digits.len() > MAX_DESCRIPTOR_OPERAND_DIGITS
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
     }
-    digits > 0
+    digits.parse::<u32>().is_ok()
 }
 
 fn describe_redirect_list(redirects: &[&RedirectIntent]) -> String {

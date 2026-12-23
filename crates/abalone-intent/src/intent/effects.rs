@@ -646,13 +646,14 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
         // normalized host evidence in `domains` instead of silently dropping
         // static policy-visible destinations, while dynamic expressions stay
         // out of DNS domains and fail closed through their raw target text.
-        let alias = host
-            .trim_matches(['[', ']'])
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if !alias.is_empty() {
-            domains.push(alias);
+        // Only hostname-compatible labels qualify: arbitrary redirect text
+        // (queries, credentials, paths, whitespace) must stay unresolved
+        // instead of being republished verbatim as a domain.
+        if !is_static_host_alias(host) {
+            return unresolved_dev_network_intent(operation);
         }
+        let alias = host.trim_end_matches('.').to_ascii_lowercase();
+        domains.push(alias);
     }
     let ports = port.into_iter().collect();
     match operation {
@@ -669,6 +670,26 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
             ports,
         },
     }
+}
+
+// Static `/dev/tcp`/`/dev/udp` fallback aliases are limited to
+// hostname-compatible labels so arbitrary redirect text (queries, fragments,
+// credentials, paths, or whitespace) cannot become a fabricated domain.
+fn is_static_host_alias(host: &str) -> bool {
+    let name = host.trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().any(|byte| byte.is_ascii_alphanumeric())
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
 }
 
 /// Return `true` when the redirect target starts with a lexically unquoted `-`.
