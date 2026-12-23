@@ -7,7 +7,7 @@ use crate::ir::{
     IrWordPart, RedirectKind, ShellDialect, VarExpansion, VarModifier,
 };
 
-const MAX_PARSE_DEPTH: usize = 64;
+pub(crate) const MAX_PARSE_DEPTH: usize = 64;
 const MAX_PARSE_WORK: usize = 2_000_000;
 
 thread_local! {
@@ -64,6 +64,36 @@ fn rebase_parse_error(input: &str, mut err: ParseError, offset: usize) -> ParseE
     err
 }
 
+// Rebase a diagnostic from a decoded static trap handler text onto the
+// enclosing raw source using the decoded-to-raw offset map.
+fn rebase_trap_handler_error(
+    input: &str,
+    mut err: ParseError,
+    source_map: &WordSourceMap,
+    fallback_end: usize,
+) -> ParseError {
+    if let Some(span) = err.span {
+        let start = source_map.map_offset(span.start).min(input.len());
+        let end = if span.end > span.start {
+            source_map.map_offset(span.end).min(input.len()).max(start)
+        } else {
+            start
+        };
+        err.span = Some(crate::ir::SourceSpan::from_offsets(input, start, end));
+        err.position = Some(start);
+    } else if let Some(pos) = err.position {
+        let shifted = source_map.map_offset(pos).min(input.len());
+        err.position = Some(shifted);
+        err.span = Some(crate::ir::SourceSpan::from_offsets(input, shifted, shifted));
+    } else {
+        let start = source_map.map_offset(0).min(input.len());
+        let end = fallback_end.min(input.len()).max(start);
+        err.span = Some(crate::ir::SourceSpan::from_offsets(input, start, end));
+        err.position = Some(start);
+    }
+    err
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Word {
@@ -98,6 +128,103 @@ struct TrapWord {
     word: IrWord,
     start: usize,
     end: usize,
+}
+
+/// One decoded-character segment mapped back to its raw source byte range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WordSourceSegment {
+    decoded_start: usize,
+    decoded_end: usize,
+    raw_start: usize,
+    raw_end: usize,
+}
+
+/// Decoded-byte-offset to raw-source-offset map for a statically decoded word.
+///
+/// Quotes, escapes, ANSI-C decoding, and removed line continuations can all
+/// change byte lengths between a decoded word and its source slice. Static
+/// `trap` handlers are parsed from decoded text, so nested diagnostics need
+/// this map to recover the original source positions.
+#[derive(Debug, Clone)]
+struct WordSourceMap {
+    enabled: bool,
+    decoded_len: usize,
+    raw_start: usize,
+    raw_end: usize,
+    segments: Vec<WordSourceSegment>,
+}
+
+impl WordSourceMap {
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            decoded_len: 0,
+            raw_start: 0,
+            raw_end: 0,
+            segments: Vec::new(),
+        }
+    }
+
+    fn enabled(raw_start: usize, raw_end: usize) -> Self {
+        Self {
+            enabled: true,
+            decoded_len: 0,
+            raw_start,
+            raw_end,
+            segments: Vec::new(),
+        }
+    }
+
+    fn record_char(&mut self, ch: char, raw_start: usize, raw_end: usize) {
+        if !self.enabled {
+            return;
+        }
+        let decoded_start = self.decoded_len;
+        let decoded_end = decoded_start + ch.len_utf8();
+        self.segments.push(WordSourceSegment {
+            decoded_start,
+            decoded_end,
+            raw_start,
+            raw_end,
+        });
+        self.decoded_len = decoded_end;
+    }
+
+    fn record_verbatim(&mut self, text: &str, raw_start: usize) {
+        if !self.enabled {
+            return;
+        }
+        for (offset, ch) in text.char_indices() {
+            let char_start = raw_start + offset;
+            self.record_char(ch, char_start, char_start + ch.len_utf8());
+        }
+    }
+
+    fn map_offset(&self, offset: usize) -> usize {
+        if !self.enabled {
+            return offset;
+        }
+        if self.segments.is_empty() {
+            return self.raw_start;
+        }
+        for segment in &self.segments {
+            if offset < segment.decoded_end {
+                if offset <= segment.decoded_start {
+                    return segment.raw_start;
+                }
+                let relative = offset - segment.decoded_start;
+                if segment.raw_end.saturating_sub(segment.raw_start)
+                    == segment.decoded_end.saturating_sub(segment.decoded_start)
+                {
+                    return segment.raw_start + relative;
+                }
+                return segment.raw_start;
+            }
+        }
+        self.segments
+            .last()
+            .map_or(self.raw_end, |segment| segment.raw_end)
+    }
 }
 
 /// Parse a shell script or command string for `dialect` into Layer 1 syntax IR ([`IrProgram`]).
@@ -555,12 +682,103 @@ impl<'a> Parser<'a> {
         Ok(IrStatement::Function(IrFunction { name, body }))
     }
 
+    // Return the token index of the command word for a `trap` builtin
+    // invocation at the current pipeline-element position, skipping leading
+    // environment assignments and redirections. Only a fully static word that
+    // decodes to bare `trap` counts; qualified paths such as `/tmp/trap` and
+    // `trap()` function definitions do not.
+    fn trap_builtin_word_index(&self) -> Option<usize> {
+        let mut idx = self.pos;
+        loop {
+            match self.tokens.get(idx)? {
+                Token::Redirect { .. } => {
+                    if !matches!(self.tokens.get(idx + 1), Some(Token::Word { .. })) {
+                        return None;
+                    }
+                    idx += 2;
+                    if matches!(self.tokens.get(idx), Some(Token::HereDocBody(_))) {
+                        idx += 1;
+                    }
+                }
+                Token::Word { word, .. } => {
+                    if try_split_env_assignment(word).is_some() {
+                        idx += 1;
+                        continue;
+                    }
+                    if !word.is_fully_static() || word.display_text() != "trap" {
+                        return None;
+                    }
+                    if matches!(self.tokens.get(idx + 1), Some(Token::LParen))
+                        && matches!(self.tokens.get(idx + 2), Some(Token::RParen))
+                    {
+                        return None;
+                    }
+                    return Some(idx);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    // Consume leading redirections (and prefix environment assignments) of a
+    // recognized `trap` invocation, returning the redirections attached to the
+    // trap builtin in source order.
+    fn parse_trap_prefix(&mut self) -> Result<Vec<IrRedirect>, ParseError> {
+        let mut redirects = Vec::new();
+        loop {
+            match self.peek().cloned() {
+                Some(Token::Redirect { fd, kind }) => {
+                    redirects.push(self.parse_redirect_token(fd, kind)?);
+                }
+                Some(Token::Word { word, .. }) if try_split_env_assignment(&word).is_some() => {
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+        Ok(redirects)
+    }
+
+    // Parse one redirect operator token and its target operand.
+    fn parse_redirect_token(
+        &mut self,
+        fd: Option<u32>,
+        kind: RedirectKind,
+    ) -> Result<IrRedirect, ParseError> {
+        self.pos += 1; // consume redirect operator
+        let Some(Token::Word { word: target, .. }) = self.peek().cloned() else {
+            return Err(ParseError::new("expected redirect target", None));
+        };
+        self.pos += 1;
+        let here_doc_body = if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
+            if let Some(Token::HereDocBody(body)) = self.peek().cloned() {
+                self.pos += 1;
+                Some(body)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(IrRedirect {
+            fd,
+            kind,
+            target,
+            here_doc_body,
+        })
+    }
+
     // Parse a `trap [action] [signals...] [redirects...]` signal-handler builtin.
-    fn parse_trap(&mut self) -> Result<IrStatement, ParseError> {
+    fn parse_trap(
+        &mut self,
+        leading_redirects: Vec<IrRedirect>,
+    ) -> Result<IrStatement, ParseError> {
         use crate::ir::{IrTrap, TrapAction};
 
         self.pos += 1; // consume `trap`
-        let (cmd, redirects) = self.parse_trap_tail()?;
+        let (cmd, tail_redirects) = self.parse_trap_tail()?;
+        let mut redirects = leading_redirects;
+        redirects.extend(tail_redirects);
         if cmd.is_empty() {
             return Ok(IrStatement::Trap(IrTrap {
                 action: TrapAction::List,
@@ -614,18 +832,9 @@ impl<'a> Parser<'a> {
             if action_text == "-" {
                 TrapAction::Reset
             } else {
-                let handler_offset = self.handler_source_offset(action_word, action.start);
-                let prog = parse_script(&action_text, self.dialect).map_err(|mut err| {
-                    if err.span.is_none() && err.position.is_none() {
-                        let end = action.end.max(handler_offset).min(self.input.len());
-                        let span =
-                            crate::ir::SourceSpan::from_offsets(self.input, handler_offset, end);
-                        err.span = Some(span);
-                        err.position = Some(handler_offset);
-                        err
-                    } else {
-                        rebase_parse_error(self.input, err, handler_offset)
-                    }
+                let source_map = self.trap_handler_source_map(action.start, action.end)?;
+                let prog = parse_script(&action_text, self.dialect).map_err(|err| {
+                    rebase_trap_handler_error(self.input, err, &source_map, action.end)
                 })?;
                 TrapAction::Handler(prog)
             }
@@ -656,18 +865,17 @@ impl<'a> Parser<'a> {
         Ok(signals)
     }
 
-    // Compute the source offset where a static trap handler's text begins.
-    fn handler_source_offset(&self, word: &IrWord, start: usize) -> usize {
-        let prefix = self.input.get(start..).unwrap_or("");
-        let offset = match word.parts.as_slice() {
-            [IrWordPart::SingleQuoted(_)] => start.saturating_add(1),
-            [IrWordPart::AnsiCQuoted(_)] => start.saturating_add(2),
-            [IrWordPart::DoubleQuoted(_)] => {
-                start.saturating_add(if prefix.starts_with("$\"") { 2 } else { 1 })
-            }
-            _ => start,
-        };
-        offset.min(self.input.len())
+    // Decode a static trap handler word's raw source slice into a
+    // decoded-byte-offset to raw-source-offset map.
+    fn trap_handler_source_map(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Result<WordSourceMap, ParseError> {
+        let mut map = WordSourceMap::enabled(start, end);
+        let (_, next_i, _) = read_word_mapped(self.input, start, self.dialect, false, &mut map)?;
+        debug_assert_eq!(next_i, end);
+        Ok(map)
     }
 
     // Parse trap operands and interspersed redirections until a command
@@ -745,10 +953,12 @@ impl<'a> Parser<'a> {
             if !is_compound_start && is_valid_env_key(&cand) {
                 // `coproc NAME { ... }` or `coproc NAME ( ... )`: only bare
                 // compound keywords or `(` start a named coprocess body.
-                let next_is_compound = matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
-                    || self
-                        .keyword_at(self.pos + 1)
-                        .is_some_and(is_coproc_compound_start);
+                let next_is_compound = matches!(
+                    self.tokens.get(self.pos + 1),
+                    Some(Token::LParen | Token::ArithCmd(_) | Token::ExtendedTest(_))
+                ) || self
+                    .keyword_at(self.pos + 1)
+                    .is_some_and(is_coproc_compound_start);
                 if next_is_compound {
                     self.pos += 1;
                     Some(cand)
@@ -920,6 +1130,12 @@ impl<'a> Parser<'a> {
             let redirects = self.parse_trailing_redirects()?;
             return Ok(IrPipelineElement::Compound { stmt, redirects });
         }
+        if self.trap_builtin_word_index().is_some() {
+            let leading_redirects = self.parse_trap_prefix()?;
+            let stmt = Box::new(self.parse_trap(leading_redirects)?);
+            let redirects = self.parse_trailing_redirects()?;
+            return Ok(IrPipelineElement::Compound { stmt, redirects });
+        }
         if let Some(kw) = self.peek_keyword() {
             return match kw.as_str() {
                 "{" => {
@@ -990,7 +1206,7 @@ impl<'a> Parser<'a> {
                     Ok(IrPipelineElement::Compound { stmt, redirects })
                 }
                 "trap" => {
-                    let stmt = Box::new(self.parse_trap()?);
+                    let stmt = Box::new(self.parse_trap(Vec::new())?);
                     let redirects = self.parse_trailing_redirects()?;
                     Ok(IrPipelineElement::Compound { stmt, redirects })
                 }
@@ -1194,11 +1410,23 @@ impl<'a> Parser<'a> {
 }
 
 // Return true when `keyword` starts a compound command that can follow a
-// coprocess name (`coproc NAME { ... }`, `coproc NAME ( ... )`, etc.).
+// coprocess name (`coproc NAME { ... }`, `coproc NAME ( ... )`, and the
+// compound/loop keyword bodies parsed as pipeline elements). Keep this in sync
+// with the tokenizer lookahead so body headers (`repeat`, `for`, `select`,
+// etc.) establish pipeline-leading tokenization.
 fn is_coproc_compound_start(keyword: &str) -> bool {
     matches!(
         keyword,
-        "{" | "if" | "for" | "select" | "while" | "until" | "case" | "function"
+        "{" | "if"
+            | "for"
+            | "select"
+            | "while"
+            | "until"
+            | "case"
+            | "function"
+            | "repeat"
+            | "trap"
+            | "coproc"
     )
 }
 
@@ -1208,7 +1436,7 @@ fn is_coproc_compound_start(keyword: &str) -> bool {
 fn split_arithmetic_for_clauses(expr: &str) -> Option<(&str, &str, &str)> {
     let bytes = expr.as_bytes();
     let mut i = 0;
-    let mut depth = 0usize;
+    let mut delimiters: Vec<u8> = Vec::new();
     let mut quote: Option<u8> = None;
     let mut splits = [0usize; 2];
     let mut split_count = 0usize;
@@ -1246,15 +1474,25 @@ fn split_arithmetic_for_clauses(expr: &str) -> Option<(&str, &str, &str)> {
                 quote = Some(byte);
                 i += 1;
             }
-            b'(' | b'[' | b'{' => {
-                depth += 1;
+            b'(' => {
+                delimiters.push(b')');
+                i += 1;
+            }
+            b'[' => {
+                delimiters.push(b']');
+                i += 1;
+            }
+            b'{' => {
+                delimiters.push(b'}');
                 i += 1;
             }
             b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
+                if delimiters.pop() != Some(byte) {
+                    return None;
+                }
                 i += 1;
             }
-            b';' if depth == 0 => {
+            b';' if delimiters.is_empty() => {
                 if split_count == 2 {
                     return None;
                 }
@@ -1271,7 +1509,7 @@ fn split_arithmetic_for_clauses(expr: &str) -> Option<(&str, &str, &str)> {
             }
         }
     }
-    if quote.is_some() || split_count != 2 {
+    if quote.is_some() || !delimiters.is_empty() || split_count != 2 {
         return None;
     }
     Some((
@@ -2644,9 +2882,20 @@ fn read_redirect_op(
 // Read a structured shell word (literals, quotes, variables, substitutions).
 fn read_word(
     input: &str,
+    i: usize,
+    dialect: ShellDialect,
+    in_double_quotes: bool,
+) -> Result<(IrWord, usize, bool), ParseError> {
+    let mut map = WordSourceMap::disabled();
+    read_word_mapped(input, i, dialect, in_double_quotes, &mut map)
+}
+
+fn read_word_mapped(
+    input: &str,
     mut i: usize,
     dialect: ShellDialect,
     in_double_quotes: bool,
+    map: &mut WordSourceMap,
 ) -> Result<(IrWord, usize, bool), ParseError> {
     let bytes = input.as_bytes();
     let mut parts = Vec::new();
@@ -2689,11 +2938,13 @@ fn read_word(
             b'\'' if in_double_quotes => {
                 bare = false;
                 lit.push('\'');
+                map.record_char('\'', i, i + 1);
                 i += 1;
             }
             b'"' if in_double_quotes => {
                 bare = false;
                 lit.push('"');
+                map.record_char('"', i, i + 1);
                 i += 1;
             }
             b'\'' => {
@@ -2714,20 +2965,22 @@ fn read_word(
                         Some(start),
                     ));
                 }
-                parts.push(IrWordPart::SingleQuoted(input[start..i].to_string()));
+                let quoted = input[start..i].to_string();
+                map.record_verbatim(&quoted, start);
+                parts.push(IrWordPart::SingleQuoted(quoted));
                 i += 1;
             }
             b'"' => {
                 bare = false;
                 flush_lit(&mut lit, &mut parts);
-                let (dq_parts, next_i) = read_double_quoted(input, i + 1, dialect)?;
+                let (dq_parts, next_i) = read_double_quoted(input, i + 1, dialect, map)?;
                 parts.push(IrWordPart::DoubleQuoted(dq_parts));
                 i = next_i;
             }
             b'$' => {
                 bare = false;
                 flush_lit(&mut lit, &mut parts);
-                let (part, next_i) = read_dollar(input, i, dialect, in_double_quotes)?;
+                let (part, next_i) = read_dollar(input, i, dialect, in_double_quotes, map)?;
                 parts.push(part);
                 i = next_i;
             }
@@ -2744,11 +2997,14 @@ fn read_word(
                     continue;
                 }
                 bare = false;
+                let escape_start = i;
                 i += 1;
                 if i >= bytes.len() {
                     return Err(ParseError::new("trailing backslash", Some(i)));
                 }
                 let ch = input[i..].chars().next().unwrap();
+                let ch_end = i + ch.len_utf8();
+                map.record_char(ch, escape_start, ch_end);
                 if ch == '-' && parts.is_empty() && lit.is_empty() {
                     // Preserve the lexical quoting of an escaped leading dash so
                     // redirect lowering can distinguish `>&\-report` from `>&-report`.
@@ -2756,11 +3012,12 @@ fn read_word(
                 } else {
                     lit.push(ch);
                 }
-                i += ch.len_utf8();
+                i = ch_end;
             }
             _ => {
                 let ch = input[i..].chars().next().unwrap();
                 lit.push(ch);
+                map.record_char(ch, i, i + ch.len_utf8());
                 i += ch.len_utf8();
             }
         }
@@ -3119,6 +3376,7 @@ fn read_double_quoted(
     input: &str,
     mut i: usize,
     dialect: ShellDialect,
+    map: &mut WordSourceMap,
 ) -> Result<(Vec<IrWordPart>, usize), ParseError> {
     let bytes = input.as_bytes();
     let start = i;
@@ -3131,7 +3389,7 @@ fn read_double_quoted(
             b'\0' => return Err(ParseError::new("NUL byte is not allowed", Some(i))),
             b'$' => {
                 flush_lit(&mut lit, &mut parts);
-                let (part, next_i) = read_dollar(input, i, dialect, true)?;
+                let (part, next_i) = read_dollar(input, i, dialect, true, map)?;
                 parts.push(part);
                 i = next_i;
             }
@@ -3142,6 +3400,7 @@ fn read_double_quoted(
                 i = next_i;
             }
             b'\\' => {
+                let escape_start = i;
                 i += 1;
                 if i >= bytes.len() {
                     return Err(ParseError::new(
@@ -3154,15 +3413,22 @@ fn read_double_quoted(
                     continue;
                 }
                 let ch = input[i..].chars().next().unwrap();
+                let ch_start = i;
+                let ch_end = i + ch.len_utf8();
                 if !matches!(ch, '"' | '\\' | '$' | '`' | '\n') {
                     lit.push('\\');
+                    map.record_char('\\', escape_start, escape_start + 1);
+                    map.record_char(ch, ch_start, ch_end);
+                } else {
+                    map.record_char(ch, escape_start, ch_end);
                 }
                 lit.push(ch);
-                i += ch.len_utf8();
+                i = ch_end;
             }
             _ => {
                 let ch = input[i..].chars().next().unwrap();
                 lit.push(ch);
+                map.record_char(ch, i, i + ch.len_utf8());
                 i += ch.len_utf8();
             }
         }
@@ -3179,42 +3445,82 @@ fn read_double_quoted(
 }
 
 fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
+    let mut map = WordSourceMap::disabled();
+    decode_ansi_c_mapped(raw, 0, &mut map)
+}
+
+fn emit_ansi_char(
+    out: &mut String,
+    map: &mut WordSourceMap,
+    raw_base: usize,
+    ch: char,
+    raw_start: usize,
+    raw_end: usize,
+) {
+    out.push(ch);
+    map.record_char(ch, raw_base + raw_start, raw_base + raw_end);
+}
+
+fn decode_ansi_c_mapped(
+    raw: &str,
+    raw_base: usize,
+    map: &mut WordSourceMap,
+) -> Result<String, ParseError> {
     let mut out = String::new();
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut i = 0usize;
+    while i < raw.len() {
+        let ch = raw[i..].chars().next().unwrap();
+        let ch_end = i + ch.len_utf8();
         if ch != '\\' {
-            out.push(ch);
+            emit_ansi_char(&mut out, map, raw_base, ch, i, ch_end);
+            i = ch_end;
             continue;
         }
-        let Some(escaped) = chars.next() else {
-            out.push('\\');
+        let escape_start = i;
+        i = ch_end;
+        if i >= raw.len() {
+            emit_ansi_char(&mut out, map, raw_base, '\\', escape_start, i);
             break;
-        };
+        }
+        let escaped_start = i;
+        let escaped = raw[i..].chars().next().unwrap();
+        let escaped_end = i + escaped.len_utf8();
+        i = escaped_end;
         match escaped {
-            'a' => out.push('\u{07}'),
-            'b' => out.push('\u{08}'),
-            'e' | 'E' => out.push('\u{1b}'),
-            'f' => out.push('\u{0c}'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'v' => out.push('\u{0b}'),
-            '\\' => out.push('\\'),
-            '\'' => out.push('\''),
-            '"' => out.push('"'),
-            '?' => out.push('?'),
+            'a' => emit_ansi_char(&mut out, map, raw_base, '\u{07}', escape_start, escaped_end),
+            'b' => emit_ansi_char(&mut out, map, raw_base, '\u{08}', escape_start, escaped_end),
+            'e' | 'E' => {
+                emit_ansi_char(&mut out, map, raw_base, '\u{1b}', escape_start, escaped_end)
+            }
+            'f' => emit_ansi_char(&mut out, map, raw_base, '\u{0c}', escape_start, escaped_end),
+            'n' => emit_ansi_char(&mut out, map, raw_base, '\n', escape_start, escaped_end),
+            'r' => emit_ansi_char(&mut out, map, raw_base, '\r', escape_start, escaped_end),
+            't' => emit_ansi_char(&mut out, map, raw_base, '\t', escape_start, escaped_end),
+            'v' => emit_ansi_char(&mut out, map, raw_base, '\u{0b}', escape_start, escaped_end),
+            '\\' => emit_ansi_char(&mut out, map, raw_base, '\\', escape_start, escaped_end),
+            '\'' => emit_ansi_char(&mut out, map, raw_base, '\'', escape_start, escaped_end),
+            '"' => emit_ansi_char(&mut out, map, raw_base, '"', escape_start, escaped_end),
+            '?' => emit_ansi_char(&mut out, map, raw_base, '?', escape_start, escaped_end),
             '\n' => {}
             'c' => {
-                let Some(control) = chars.next() else {
-                    out.push('\\');
-                    out.push('c');
+                let Some(control) = raw[i..].chars().next() else {
+                    emit_ansi_char(
+                        &mut out,
+                        map,
+                        raw_base,
+                        '\\',
+                        escape_start,
+                        escape_start + 1,
+                    );
+                    emit_ansi_char(&mut out, map, raw_base, 'c', escaped_start, escaped_end);
                     break;
                 };
+                i += control.len_utf8();
                 // Bash consumes an escaped backslash so `\c\\` uses the
                 // decoded `\\` as its control operand rather than leaving a
                 // literal backslash behind.
-                if control == '\\' && chars.peek() == Some(&'\\') {
-                    chars.next();
+                if control == '\\' && raw[i..].starts_with('\\') {
+                    i += 1;
                 }
                 if !control.is_ascii() {
                     return Err(ParseError::new(
@@ -3232,19 +3538,22 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
                 if value == 0 {
                     break;
                 }
-                out.push(char::from(value));
+                emit_ansi_char(&mut out, map, raw_base, char::from(value), escape_start, i);
             }
             'x' => {
-                if chars.peek() == Some(&'{') {
-                    chars.next();
+                if raw[i..].starts_with('{') {
+                    i += 1;
                     let mut value = 0u32;
                     let mut digits = 0usize;
                     while digits < 6 {
-                        let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                        let Some(digit_ch) = raw[i..].chars().next() else {
                             break;
                         };
+                        let Some(digit) = digit_ch.to_digit(16) else {
+                            break;
+                        };
+                        i += digit_ch.len_utf8();
                         value = value * 16 + digit;
-                        chars.next();
                         digits += 1;
                     }
                     if digits == 0 {
@@ -3253,12 +3562,13 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
                             None,
                         ));
                     }
-                    if chars.next() != Some('}') {
+                    if !raw[i..].starts_with('}') {
                         return Err(ParseError::new(
                             "invalid ANSI-C braced hexadecimal escape",
                             None,
                         ));
                     }
+                    i += 1;
                     // Braced hex escapes are bytes in Bash, so keep only the low
                     // eight bits and apply the same byte policy as `\xHH`.
                     let byte = (value & 0xff) as u8;
@@ -3266,7 +3576,7 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
                         break;
                     }
                     if byte <= 0x7f {
-                        out.push(char::from(byte));
+                        emit_ansi_char(&mut out, map, raw_base, char::from(byte), escape_start, i);
                     } else {
                         return Err(ParseError::new(
                             "non-ASCII ANSI-C byte escape is not supported",
@@ -3277,19 +3587,37 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
                     let mut value = 0u32;
                     let mut digits = 0;
                     while digits < 2 {
-                        let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                        let Some(digit_ch) = raw[i..].chars().next() else {
                             break;
                         };
+                        let Some(digit) = digit_ch.to_digit(16) else {
+                            break;
+                        };
+                        i += digit_ch.len_utf8();
                         value = value * 16 + digit;
-                        chars.next();
                         digits += 1;
                     }
                     if digits == 0 {
-                        out.push_str("\\x");
+                        emit_ansi_char(
+                            &mut out,
+                            map,
+                            raw_base,
+                            '\\',
+                            escape_start,
+                            escape_start + 1,
+                        );
+                        emit_ansi_char(&mut out, map, raw_base, 'x', escaped_start, escaped_end);
                     } else if value == 0 {
                         break;
                     } else if value <= 0x7f {
-                        out.push(char::from_u32(value).unwrap());
+                        emit_ansi_char(
+                            &mut out,
+                            map,
+                            raw_base,
+                            char::from_u32(value).unwrap(),
+                            escape_start,
+                            i,
+                        );
                     } else {
                         return Err(ParseError::new(
                             "non-ASCII ANSI-C byte escape is not supported",
@@ -3303,23 +3631,33 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
                 let mut value = 0u32;
                 let mut digits = 0;
                 while digits < max_digits {
-                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                    let Some(digit_ch) = raw[i..].chars().next() else {
                         break;
                     };
+                    let Some(digit) = digit_ch.to_digit(16) else {
+                        break;
+                    };
+                    i += digit_ch.len_utf8();
                     value = value * 16 + digit;
-                    chars.next();
                     digits += 1;
                 }
                 if digits == 0 {
-                    out.push('\\');
-                    out.push(escaped);
+                    emit_ansi_char(
+                        &mut out,
+                        map,
+                        raw_base,
+                        '\\',
+                        escape_start,
+                        escape_start + 1,
+                    );
+                    emit_ansi_char(&mut out, map, raw_base, escaped, escaped_start, escaped_end);
                     continue;
                 }
                 if value == 0 {
                     break;
                 }
                 if let Some(ch) = char::from_u32(value) {
-                    out.push(ch);
+                    emit_ansi_char(&mut out, map, raw_base, ch, escape_start, i);
                 } else {
                     return Err(ParseError::new("invalid ANSI-C Unicode escape", None));
                 }
@@ -3328,17 +3666,27 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
                 let mut value = escaped.to_digit(8).unwrap();
                 let mut digits = 1;
                 while digits < 3 {
-                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(8)) else {
+                    let Some(digit_ch) = raw[i..].chars().next() else {
                         break;
                     };
+                    let Some(digit) = digit_ch.to_digit(8) else {
+                        break;
+                    };
+                    i += digit_ch.len_utf8();
                     value = value * 8 + digit;
-                    chars.next();
                     digits += 1;
                 }
                 if value == 0 {
                     break;
                 } else if value <= 0x7f {
-                    out.push(char::from_u32(value).unwrap());
+                    emit_ansi_char(
+                        &mut out,
+                        map,
+                        raw_base,
+                        char::from_u32(value).unwrap(),
+                        escape_start,
+                        i,
+                    );
                 } else {
                     return Err(ParseError::new(
                         "non-ASCII ANSI-C byte escape is not supported",
@@ -3347,8 +3695,15 @@ fn decode_ansi_c(raw: &str) -> Result<String, ParseError> {
                 }
             }
             other => {
-                out.push('\\');
-                out.push(other);
+                emit_ansi_char(
+                    &mut out,
+                    map,
+                    raw_base,
+                    '\\',
+                    escape_start,
+                    escape_start + 1,
+                );
+                emit_ansi_char(&mut out, map, raw_base, other, escaped_start, escaped_end);
             }
         }
     }
@@ -3390,6 +3745,7 @@ fn read_dollar(
     i: usize,
     dialect: ShellDialect,
     in_double_quotes: bool,
+    map: &mut WordSourceMap,
 ) -> Result<(IrWordPart, usize), ParseError> {
     let bytes = input.as_bytes();
     let look = skip_line_continuations(input, i + 1)?;
@@ -3408,11 +3764,11 @@ fn read_dollar(
             if j >= bytes.len() {
                 return Err(ParseError::new("unterminated `$'...'` string", Some(i)));
             }
-            let decoded = decode_ansi_c(&input[start..j])?;
+            let decoded = decode_ansi_c_mapped(&input[start..j], start, map)?;
             Ok((IrWordPart::AnsiCQuoted(decoded), j + 1))
         }
         Some(b'"') if !in_double_quotes && dialect.supports_bash_extensions() => {
-            let (parts, next_i) = read_double_quoted(input, look + 1, dialect)?;
+            let (parts, next_i) = read_double_quoted(input, look + 1, dialect, map)?;
             Ok((IrWordPart::DoubleQuoted(parts), next_i))
         }
         Some(b'(') => {
@@ -3481,7 +3837,10 @@ fn read_dollar(
                 j,
             ))
         }
-        _ => Ok((IrWordPart::Literal("$".to_string()), i + 1)),
+        _ => {
+            map.record_char('$', i, i + 1);
+            Ok((IrWordPart::Literal("$".to_string()), i + 1))
+        }
     }
 }
 

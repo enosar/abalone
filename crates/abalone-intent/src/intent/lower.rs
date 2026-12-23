@@ -26,7 +26,7 @@ pub fn lower_to_intent_with_hints(
         has_subshells: false,
         has_background: false,
     };
-    ctx.lower_program(program, false, false, false);
+    ctx.lower_program(program, false, false, false, false);
     IntentProgram {
         dialect: ctx.dialect,
         hints: ctx.hints,
@@ -50,24 +50,38 @@ pub(super) struct LowerCtx {
 
 impl LowerCtx {
     // Lower all statements in an `IrProgram` into `CommandIntent`s.
-    fn lower_program(&mut self, prog: &IrProgram, in_cond: bool, in_sub: bool, in_bg: bool) {
+    fn lower_program(
+        &mut self,
+        prog: &IrProgram,
+        in_cond: bool,
+        in_sub: bool,
+        in_bg: bool,
+        in_pipeline: bool,
+    ) {
         for stmt in &prog.statements {
-            self.lower_statement(stmt, in_cond, in_sub, in_bg);
+            self.lower_statement(stmt, in_cond, in_sub, in_bg, in_pipeline);
         }
     }
 
     // Lower a single `IrStatement` and update structural context flags.
-    fn lower_statement(&mut self, stmt: &IrStatement, in_cond: bool, in_sub: bool, in_bg: bool) {
+    fn lower_statement(
+        &mut self,
+        stmt: &IrStatement,
+        in_cond: bool,
+        in_sub: bool,
+        in_bg: bool,
+        in_pipeline: bool,
+    ) {
         match stmt {
-            IrStatement::List(list) => self.lower_list(list, in_cond, in_sub, in_bg),
+            IrStatement::List(list) => self.lower_list(list, in_cond, in_sub, in_bg, in_pipeline),
             IrStatement::If(ir_if) => {
                 self.has_conditionals = true;
                 for (cond, body) in &ir_if.branches {
-                    self.lower_program(cond, true, in_sub, in_bg);
-                    self.lower_program(body, true, in_sub, in_bg);
+                    self.lower_program(cond, true, in_sub, in_bg, in_pipeline);
+                    self.lower_program(body, true, in_sub, in_bg, in_pipeline);
                 }
                 if let Some(else_b) = &ir_if.else_branch {
-                    self.lower_program(else_b, true, in_sub, in_bg);
+                    self.lower_program(else_b, true, in_sub, in_bg, in_pipeline);
                 }
             }
             IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
@@ -77,21 +91,21 @@ impl LowerCtx {
                         self.lower_nested_subs(item, true, in_sub, in_bg);
                     }
                 }
-                self.lower_program(&ir_for.body, true, in_sub, in_bg);
+                self.lower_program(&ir_for.body, true, in_sub, in_bg, in_pipeline);
             }
             IrStatement::ArithmeticFor { body, .. } => {
                 self.has_conditionals = true;
-                self.lower_program(body, true, in_sub, in_bg);
+                self.lower_program(body, true, in_sub, in_bg, in_pipeline);
             }
             IrStatement::While(lp) | IrStatement::Until(lp) => {
                 self.has_conditionals = true;
-                self.lower_program(&lp.condition, true, in_sub, in_bg);
-                self.lower_program(&lp.body, true, in_sub, in_bg);
+                self.lower_program(&lp.condition, true, in_sub, in_bg, in_pipeline);
+                self.lower_program(&lp.body, true, in_sub, in_bg, in_pipeline);
             }
             IrStatement::Repeat(rep) => {
                 self.has_conditionals = true;
                 self.lower_nested_subs(&rep.count, true, in_sub, in_bg);
-                self.lower_program(&rep.body, true, in_sub, in_bg);
+                self.lower_program(&rep.body, true, in_sub, in_bg, in_pipeline);
             }
             IrStatement::Case(ir_case) => {
                 self.has_conditionals = true;
@@ -100,30 +114,36 @@ impl LowerCtx {
                     for pattern in &arm.patterns {
                         self.lower_nested_subs(pattern, true, in_sub, in_bg);
                     }
-                    self.lower_program(&arm.body, true, in_sub, in_bg);
+                    self.lower_program(&arm.body, true, in_sub, in_bg, in_pipeline);
                 }
             }
             IrStatement::Function(func) => {
-                self.lower_statement(&func.body, in_cond, in_sub, in_bg);
+                self.lower_statement(&func.body, in_cond, in_sub, in_bg, in_pipeline);
             }
             IrStatement::Coproc { body, .. } => {
                 self.has_background = true;
-                self.lower_statement(body, in_cond, true, true);
+                self.lower_statement(body, in_cond, true, true, in_pipeline);
             }
             IrStatement::Trap(trap) => {
                 self.has_conditionals = true;
                 match &trap.action {
                     abalone_syntax::ir::TrapAction::Handler(prog) => {
-                        self.lower_program(prog, true, in_sub, in_bg);
+                        self.lower_program(prog, true, in_sub, in_bg, in_pipeline);
                     }
                     abalone_syntax::ir::TrapAction::Dynamic(w) => {
-                        self.lower_dynamic_trap_handler(w, in_sub, in_bg);
+                        self.lower_dynamic_trap_handler(w, in_sub, in_bg, in_pipeline);
                     }
                     abalone_syntax::ir::TrapAction::Reset
                     | abalone_syntax::ir::TrapAction::Ignore
                     | abalone_syntax::ir::TrapAction::List => {}
                 }
-                self.lower_trailing_redirect_intents(&trap.redirects, false, true, in_sub, in_bg);
+                self.lower_trailing_redirect_intents(
+                    &trap.redirects,
+                    in_pipeline,
+                    true,
+                    in_sub,
+                    in_bg,
+                );
             }
             IrStatement::Arithmetic(_) => {
                 self.has_conditionals = true;
@@ -136,16 +156,23 @@ impl LowerCtx {
             }
             IrStatement::Subshell(prog) => {
                 self.has_subshells = true;
-                self.lower_program(prog, in_cond, true, in_bg);
+                self.lower_program(prog, in_cond, true, in_bg, in_pipeline);
             }
             IrStatement::BraceGroup(prog) => {
-                self.lower_program(prog, in_cond, in_sub, in_bg);
+                self.lower_program(prog, in_cond, in_sub, in_bg, in_pipeline);
             }
         }
     }
 
     // Lower a list of pipelines joined by `&&`, `||`, `;`, or `&`.
-    fn lower_list(&mut self, list: &IrList, in_cond: bool, in_sub: bool, in_bg: bool) {
+    fn lower_list(
+        &mut self,
+        list: &IrList,
+        in_cond: bool,
+        in_sub: bool,
+        in_bg: bool,
+        in_pipeline: bool,
+    ) {
         let list_has_cond = list.rest.iter().any(|(op, _)| {
             matches!(
                 op,
@@ -165,15 +192,22 @@ impl LowerCtx {
 
         let cond = in_cond || list_has_cond;
         let bg = in_bg || list_has_bg;
-        self.lower_pipeline(&list.first, cond, in_sub, bg);
+        self.lower_pipeline(&list.first, cond, in_sub, bg, in_pipeline);
         for (_, pl) in &list.rest {
-            self.lower_pipeline(pl, cond, in_sub, bg);
+            self.lower_pipeline(pl, cond, in_sub, bg, in_pipeline);
         }
     }
 
     // Lower a pipeline of commands and compound statements.
-    fn lower_pipeline(&mut self, pl: &IrPipeline, in_cond: bool, in_sub: bool, in_bg: bool) {
-        let is_pipe = pl.elements.len() > 1;
+    fn lower_pipeline(
+        &mut self,
+        pl: &IrPipeline,
+        in_cond: bool,
+        in_sub: bool,
+        in_bg: bool,
+        in_pipeline: bool,
+    ) {
+        let is_pipe = in_pipeline || pl.elements.len() > 1;
         if is_pipe {
             self.has_pipes = true;
         }
@@ -184,7 +218,7 @@ impl LowerCtx {
                     self.intents.push(intent);
                 }
                 IrPipelineElement::Compound { stmt, redirects } => {
-                    self.lower_statement(stmt, in_cond, in_sub, in_bg);
+                    self.lower_statement(stmt, in_cond, in_sub, in_bg, is_pipe);
                     self.lower_trailing_redirect_intents(
                         redirects, is_pipe, in_cond, in_sub, in_bg,
                     );
@@ -250,7 +284,13 @@ impl LowerCtx {
 
     // Lower a dynamic trap handler conservatively: preserve nested substitutions
     // and emit a policy-visible arbitrary-exec + unknown-effect intent.
-    fn lower_dynamic_trap_handler(&mut self, word: &IrWord, in_sub: bool, in_bg: bool) {
+    fn lower_dynamic_trap_handler(
+        &mut self,
+        word: &IrWord,
+        in_sub: bool,
+        in_bg: bool,
+        in_pipeline: bool,
+    ) {
         let mut variables_used = Vec::new();
         let mut variables_seen = HashSet::new();
         let mut has_command_sub = false;
@@ -296,7 +336,7 @@ impl LowerCtx {
             redirects: Vec::new(),
             variables_used,
             has_command_sub,
-            in_pipeline: false,
+            in_pipeline,
             in_conditional: true,
             in_subshell: in_sub,
             in_background: in_bg,
@@ -567,7 +607,7 @@ impl LowerCtx {
         use abalone_syntax::ir::VarModifier;
         match part {
             IrWordPart::CommandSub(prog) | IrWordPart::ProcessSub { program: prog, .. } => {
-                self.lower_program(prog, in_cond, true, in_bg);
+                self.lower_program(prog, in_cond, true, in_bg, false);
             }
             IrWordPart::DoubleQuoted(inner) => {
                 for p in inner {

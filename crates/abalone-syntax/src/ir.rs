@@ -225,9 +225,23 @@ impl IrProgram {
 
     /// Deserialize an [`IrProgram`] from canonical JSON.
     pub fn from_canonical_json(json: &str) -> Result<Self, crate::error::ParseError> {
-        serde_json::from_str(json).map_err(|e| {
+        if canonical_json_nesting_depth(json) > MAX_CANONICAL_JSON_DEPTH {
+            return Err(crate::error::ParseError::new(
+                format!(
+                    "invalid canonical IR JSON: maximum nesting depth ({MAX_CANONICAL_JSON_DEPTH}) exceeded"
+                ),
+                None,
+            ));
+        }
+        let mut deserializer = serde_json::Deserializer::from_str(json);
+        deserializer.disable_recursion_limit();
+        let program = Self::deserialize(&mut deserializer).map_err(|e| {
             crate::error::ParseError::new(format!("invalid canonical IR JSON: {e}"), None)
-        })
+        })?;
+        deserializer.end().map_err(|e| {
+            crate::error::ParseError::new(format!("invalid canonical IR JSON: {e}"), None)
+        })?;
+        Ok(program)
     }
 
     /// Collect all dynamic / unresolved expressions across all statements in this program.
@@ -239,6 +253,48 @@ impl IrProgram {
         }
         out
     }
+}
+
+/// Canonical IR JSON nesting limit aligned with the parser's scope budget.
+///
+/// Each parser scope can add several serialized wrapper containers (list,
+/// pipeline, compound element, statement), so allow a generous per-scope
+/// multiplier over [`crate::parser::MAX_PARSE_DEPTH`]. The limit is enforced
+/// iteratively before calling `serde_json` with its recursion limit disabled,
+/// keeping decoding stack-bounded by an accepted syntax tree's depth.
+const MAX_CANONICAL_JSON_DEPTH: usize = crate::parser::MAX_PARSE_DEPTH * 12 + 64;
+
+// Compute maximum `{`/`[` nesting depth in JSON text, ignoring brackets inside strings.
+fn canonical_json_nesting_depth(json: &str) -> usize {
+    let bytes = json.as_bytes();
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    max_depth = depth;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max_depth
 }
 
 /// A statement in the shell IR.

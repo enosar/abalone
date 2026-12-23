@@ -817,6 +817,519 @@ fn nested_trap_handler_errors_are_rebased_to_enclosing_input() {
 }
 
 #[test]
+fn trap_builtin_recognizes_quoted_escaped_and_prefixed_invocations() {
+    for script in [
+        "\\trap \"$CMD\" EXIT",
+        "\"trap\" \"$CMD\" EXIT",
+        "'trap' \"$CMD\" EXIT",
+        "'trap' \"$CMD\" EXIT 2>/dev/null",
+        "2>/dev/null trap \"$CMD\" EXIT",
+        "2>/dev/null FOO=bar trap \"$CMD\" EXIT >log",
+        "FOO=bar trap \"$CMD\" EXIT",
+    ] {
+        let program = parse_script(script, ShellDialect::Sh)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let (action, signals) = trap_parts(&program);
+        assert!(
+            matches!(action, TrapAction::Dynamic(_)),
+            "{script:?}: {action:?}"
+        );
+        assert_eq!(signals, vec!["EXIT".to_string()], "{script:?}");
+        let lowered = lower_to_intent(&program, ShellDialect::Sh);
+        let trap = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "trap")
+            .unwrap_or_else(|| panic!("{script:?}: missing dynamic trap intent"));
+        assert!(
+            matches!(
+                trap.primary_intent(),
+                Some(IntentKind::ArbitraryExec { .. })
+            ),
+            "{script:?}: {:?}",
+            trap.intents
+        );
+        assert!(trap.has_unknown(), "{script:?}");
+        assert!(
+            trap.variables_used.contains(&"CMD".to_string()),
+            "{script:?}: {:?}",
+            trap.variables_used
+        );
+        round_trip(&program, ShellDialect::Sh);
+    }
+
+    for script in [
+        "\\trap 'rm file' EXIT",
+        "\"trap\" 'rm file' EXIT",
+        "\"trap\" 'rm file' EXIT 2>/dev/null",
+        "'trap' 'rm file' EXIT",
+        "2>/dev/null trap 'rm file' EXIT",
+        "FOO=bar trap 'rm file' EXIT >log",
+    ] {
+        let program = parse_script(script, ShellDialect::Sh)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let (action, signals) = trap_parts(&program);
+        assert!(
+            matches!(action, TrapAction::Handler(_)),
+            "{script:?}: {action:?}"
+        );
+        assert_eq!(signals, vec!["EXIT".to_string()], "{script:?}");
+        let lowered = lower_to_intent(&program, ShellDialect::Sh);
+        let rm = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "rm")
+            .unwrap_or_else(|| panic!("{script:?}: static handler command not lowered"));
+        assert_eq!(rm.positional_args, vec!["file".to_string()], "{script:?}");
+        assert!(
+            rm.effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::FileDelete { .. })),
+            "{script:?}: handler deletion effect missing: {:?}",
+            rm.effects
+        );
+        round_trip(&program, ShellDialect::Sh);
+    }
+
+    let mixed = parse_script("2>/dev/null trap 'rm file' EXIT >log", ShellDialect::Sh).unwrap();
+    let redirects = trap_redirects(&mixed);
+    assert_eq!(redirects.len(), 2);
+    assert_eq!(redirects[0].fd, Some(2));
+    assert_eq!(redirects[0].target.display_text(), "/dev/null");
+    assert_eq!(redirects[1].fd, None);
+    assert_eq!(redirects[1].target.display_text(), "log");
+    let lowered = lower_to_intent(&mixed, ShellDialect::Sh);
+    let redirect_intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("leading and trailing trap redirects should lower");
+    assert_eq!(redirect_intent.redirects.len(), 2);
+    assert!(redirect_intent.redirects[0].is_write);
+    assert!(redirect_intent.redirects[1].is_write);
+
+    for (script, expected_program) in [
+        ("/tmp/trap 'rm file' EXIT", "/tmp/trap"),
+        ("./trap 'rm file' EXIT", "./trap"),
+    ] {
+        let program = parse_script(script, ShellDialect::Sh)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected list for {script:?}");
+        };
+        let IrPipelineElement::Command(command) = &list.first.elements[0] else {
+            panic!("qualified trap path must stay a command for {script:?}");
+        };
+        assert_eq!(
+            command.program.as_ref().map(|word| word.display_text()),
+            Some(expected_program.to_string()),
+            "{script:?}"
+        );
+        let lowered = lower_to_intent(&program, ShellDialect::Sh);
+        assert!(!lowered
+            .intents
+            .iter()
+            .any(|intent| intent.program == "trap"));
+        assert!(!lowered.intents.iter().any(|intent| intent.program == "rm"));
+    }
+}
+
+#[test]
+fn zsh_coproc_repeat_preserves_negation_and_writes() {
+    for script in [
+        "coproc repeat 2 do ! touch marker; done",
+        "coproc repeat 2 { ! touch marker; }",
+    ] {
+        let program = parse_script(script, ShellDialect::Zsh)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let IrStatement::Coproc { body, .. } = first_compound_statement(&program) else {
+            panic!("{script:?} should produce a coproc");
+        };
+        let IrStatement::List(body_list) = body.as_ref() else {
+            panic!("expected coproc body list for {script:?}");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &body_list.first.elements[0] else {
+            panic!("expected compound coproc body for {script:?}");
+        };
+        let IrStatement::Repeat(repeat) = stmt.as_ref() else {
+            panic!("expected repeat body inside coproc for {script:?}");
+        };
+        assert_eq!(repeat.count.display_text(), "2", "{script:?}");
+        let repeat_body_negated = if script.contains(" do ") {
+            let IrStatement::List(repeat_list) = &repeat.body.statements[0] else {
+                panic!("expected repeat body list for {script:?}");
+            };
+            repeat_list.first.negated
+        } else {
+            let IrStatement::List(repeat_list) = &repeat.body.statements[0] else {
+                panic!("expected repeat body list for {script:?}");
+            };
+            let IrPipelineElement::Compound { stmt, .. } = &repeat_list.first.elements[0] else {
+                panic!("expected brace group repeat body for {script:?}");
+            };
+            let IrStatement::BraceGroup(group) = stmt.as_ref() else {
+                panic!("expected brace group for {script:?}");
+            };
+            let IrStatement::List(inner) = &group.statements[0] else {
+                panic!("expected brace group body list for {script:?}");
+            };
+            inner.first.negated
+        };
+        assert!(repeat_body_negated, "{script:?}");
+
+        let lowered = lower_to_intent(&program, ShellDialect::Zsh);
+        assert!(
+            !lowered.intents.iter().any(|intent| intent.program == "!"),
+            "{script:?}: bang token must not become a command"
+        );
+        let touch = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "touch")
+            .unwrap_or_else(|| panic!("{script:?}: touch intent missing"));
+        assert_eq!(touch.positional_args, vec!["marker".to_string()]);
+        assert!(touch.in_background, "{script:?}");
+        assert!(touch.in_subshell, "{script:?}");
+        assert!(
+            touch.intents.iter().any(|kind| matches!(
+                kind,
+                IntentKind::WriteFiles { targets, .. }
+                    if targets.iter().any(|target| target == "marker")
+            )),
+            "{script:?}: {:?}",
+            touch.intents
+        );
+        assert!(
+            touch.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileWrite { paths, .. } if paths.iter().any(|path| path == "marker")
+            )),
+            "{script:?}: {:?}",
+            touch.effects
+        );
+        round_trip(&program, ShellDialect::Zsh);
+    }
+
+    let normal = parse_script("repeat 2 do ! touch marker; done", ShellDialect::Zsh).unwrap();
+    let IrStatement::List(normal_list) = &normal.statements[0] else {
+        panic!("expected normal repeat list");
+    };
+    let IrPipelineElement::Compound { stmt, .. } = &normal_list.first.elements[0] else {
+        panic!("expected repeat compound statement");
+    };
+    let IrStatement::Repeat(repeat) = stmt.as_ref() else {
+        panic!("expected repeat statement");
+    };
+    let IrStatement::List(repeat_list) = &repeat.body.statements[0] else {
+        panic!("expected repeat body list");
+    };
+    assert!(repeat_list.first.negated);
+    let lowered = lower_to_intent(&normal, ShellDialect::Zsh);
+    let touch = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "touch")
+        .expect("normal repeat body touch intent missing");
+    assert!(!touch.in_background);
+    assert!(!touch.in_subshell);
+    assert!(touch.intents.iter().any(|kind| matches!(
+        kind,
+        IntentKind::WriteFiles { targets, .. }
+            if targets.iter().any(|target| target == "marker")
+    )));
+}
+
+fn assert_trap_handler_error_at(script: &str, expected: usize) {
+    let err = parse_script(script, ShellDialect::Sh)
+        .expect_err("unsupported nested handler test must reject");
+    assert!(err.message.contains("extended test"), "{script:?}: {err}");
+    assert_eq!(err.position, Some(expected), "{script:?}: {err}");
+    let span = err.span.expect("rebased parse error span");
+    assert_eq!(span.start, expected, "{script:?}: {err}");
+    assert_eq!(span.end, expected, "{script:?}: {err}");
+}
+
+#[test]
+fn trap_handler_source_map_maps_decoded_diagnostics_to_raw_text() {
+    let concatenated = "trap 'echo ok; ''[[ -f x ]]' EXIT";
+    assert_trap_handler_error_at(concatenated, concatenated.find("[[ -f x ]]").unwrap());
+
+    let ansi = r#"trap $'echo ok; \x5b\x5b -f x ]]' EXIT"#;
+    assert_trap_handler_error_at(ansi, ansi.find("\\x5b").unwrap());
+
+    let ansi_utf8 = r#"trap $'echo \u00e9; \x5b\x5b -f x ]]' EXIT"#;
+    assert_trap_handler_error_at(ansi_utf8, ansi_utf8.find("\\x5b").unwrap());
+
+    let continued = "trap \"echo ok; \\\n[[ -f x ]]\" EXIT";
+    assert_trap_handler_error_at(continued, continued.find("[[ -f x ]]").unwrap());
+
+    let multibyte = "trap 'echo é; ''[[ -f x ]]' EXIT";
+    assert_trap_handler_error_at(multibyte, multibyte.find("[[ -f x ]]").unwrap());
+
+    let nested_handler = "echo $(trap '[[ -f x ]]' EXIT)";
+    assert_trap_handler_error_at(nested_handler, nested_handler.find("[[ -f x ]]").unwrap());
+
+    let nested_outer_handler = "trap 'echo $(trap \"[[ -f x ]]\" EXIT)' EXIT";
+    assert_trap_handler_error_at(
+        nested_outer_handler,
+        nested_outer_handler.find("[[ -f x ]]").unwrap(),
+    );
+
+    let ordinary_nested = "echo $( [[ -f x ]] )";
+    let err = parse_script(ordinary_nested, ShellDialect::Sh)
+        .expect_err("ordinary nested extended test must reject");
+    let expected = ordinary_nested.find("[[ -f x ]]").unwrap();
+    assert_eq!(err.position, Some(expected), "{err}");
+    let span = err.span.expect("rebased parse error span");
+    assert_eq!(span.start, expected);
+    assert_eq!(span.end, expected);
+}
+
+#[test]
+fn coproc_named_and_unnamed_arithmetic_and_extended_test_bodies() {
+    fn check_body(stmt: &IrStatement, want_arithmetic: bool, script: &str) {
+        let IrStatement::List(body_list) = stmt else {
+            panic!("expected coproc body list for {script:?}");
+        };
+        let IrPipelineElement::Compound { stmt, .. } = &body_list.first.elements[0] else {
+            panic!("expected compound coproc body for {script:?}");
+        };
+        if want_arithmetic {
+            assert!(
+                matches!(stmt.as_ref(), IrStatement::Arithmetic(_)),
+                "{script:?}: {stmt:?}"
+            );
+        } else {
+            assert!(
+                matches!(stmt.as_ref(), IrStatement::ExtendedTest(_)),
+                "{script:?}: {stmt:?}"
+            );
+        }
+    }
+
+    for (script, expected_name, want_arithmetic) in [
+        ("coproc worker ((1))", Some("worker"), true),
+        ("coproc ((1))", None, true),
+        ("coproc worker [[ -n x ]]", Some("worker"), false),
+        ("coproc [[ -n x ]]", None, false),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let IrStatement::Coproc { name, body } = first_compound_statement(&program) else {
+            panic!("expected coproc statement for {script:?}");
+        };
+        assert_eq!(name.as_deref(), expected_name, "{script:?}");
+        check_body(body, want_arithmetic, script);
+        round_trip(&program, ShellDialect::Bash);
+    }
+
+    for (script, expected_name, want_arithmetic) in [
+        ("coproc worker ((1)) | cat", Some("worker"), true),
+        ("coproc ((1)) | cat", None, true),
+        ("coproc worker [[ -n x ]] | cat", Some("worker"), false),
+        ("coproc [[ -n x ]] | cat", None, false),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let IrStatement::List(list) = &program.statements[0] else {
+            panic!("expected list for {script:?}");
+        };
+        assert_eq!(list.first.elements.len(), 2, "{script:?}");
+        let IrPipelineElement::Compound { stmt, .. } = &list.first.elements[0] else {
+            panic!("expected coproc compound element for {script:?}");
+        };
+        let IrStatement::Coproc { name, body } = stmt.as_ref() else {
+            panic!("expected coproc statement for {script:?}");
+        };
+        assert_eq!(name.as_deref(), expected_name, "{script:?}");
+        check_body(body, want_arithmetic, script);
+        let IrPipelineElement::Command(cat) = &list.first.elements[1] else {
+            panic!("expected trailing cat command for {script:?}");
+        };
+        assert_eq!(
+            cat.program
+                .as_ref()
+                .map(|word| word.display_text())
+                .as_deref(),
+            Some("cat"),
+            "{script:?}"
+        );
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let cat_intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "cat")
+            .unwrap_or_else(|| panic!("{script:?}: cat intent missing"));
+        assert!(cat_intent.in_pipeline, "{script:?}");
+        assert!(!cat_intent.in_background, "{script:?}");
+        assert!(!cat_intent.in_subshell, "{script:?}");
+    }
+}
+
+#[test]
+fn arithmetic_for_rejects_unbalanced_delimiters() {
+    for script in [
+        "for ((i=0; i<3; i++[; extra)); do echo ok; done",
+        "for ((i=0; i<3; i++[})); do echo ok; done",
+        "for ((a[0=0; i<3; i++)); do echo ok; done",
+    ] {
+        let err = parse_script(script, ShellDialect::Bash)
+            .expect_err("unbalanced arithmetic for delimiters must reject");
+        assert!(!err.message.is_empty(), "{script:?}");
+    }
+    for script in [
+        "for ((a[0]=0; i<3; i++)); do echo ok; done",
+        "for ((i=0; (i<3); i++)); do echo ok; done",
+    ] {
+        parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("balanced arithmetic for {script:?}: {err}"));
+    }
+}
+
+#[test]
+fn trap_pipeline_context_reaches_intents_redirects_and_cedar() {
+    let script = "trap \"$CMD\" EXIT >log | cat";
+    let program = parse_script(script, ShellDialect::Sh).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Sh);
+    assert!(lowered.has_pipes);
+    let trap_intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap")
+        .expect("dynamic trap intent missing");
+    assert!(trap_intent.in_pipeline, "{:?}", trap_intent);
+    let redirect_intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("trap redirect intent missing");
+    assert!(redirect_intent.in_pipeline, "{:?}", redirect_intent);
+    let cat_intent = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "cat")
+        .expect("cat intent missing");
+    assert!(cat_intent.in_pipeline);
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_pipe
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    let result = engine.check(script, ShellDialect::Sh).unwrap();
+    assert!(result.allowed, "{:?}", result.violations);
+
+    let static_lowered = {
+        let static_program =
+            parse_script("trap 'rm file' EXIT >log | cat", ShellDialect::Sh).unwrap();
+        let lowered = lower_to_intent(&static_program, ShellDialect::Sh);
+        let rm = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "rm")
+            .expect("trap handler rm intent missing");
+        assert!(rm.in_pipeline);
+        let redirect = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .expect("trap redirect intent missing");
+        assert!(redirect.in_pipeline);
+        lowered
+    };
+    assert!(static_lowered.has_pipes);
+
+    for (script, expected_program) in [
+        ("{ echo hi; } | cat", "echo"),
+        ("( echo hi ) | cat", "echo"),
+        ("if true; then echo hi; fi | cat", "echo"),
+        ("for x in a; do echo hi; done | cat", "echo"),
+    ] {
+        let program = parse_script(script, ShellDialect::Sh)
+            .unwrap_or_else(|err| panic!("{script:?}: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Sh);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == expected_program)
+            .unwrap_or_else(|| panic!("{script:?}: missing {expected_program} intent"));
+        assert!(intent.in_pipeline, "{script:?}: {:?}", intent);
+    }
+
+    let standalone = parse_script("trap \"$CMD\" EXIT >log; echo hi", ShellDialect::Sh).unwrap();
+    let lowered = lower_to_intent(&standalone, ShellDialect::Sh);
+    assert!(
+        !lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "trap")
+            .unwrap()
+            .in_pipeline
+    );
+    assert!(
+        !lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .unwrap()
+            .in_pipeline
+    );
+}
+
+#[test]
+fn deep_coproc_ir_round_trips_canonical_json_with_bounded_depth() {
+    fn nested_coproc_braces(depth: usize) -> String {
+        let mut script = "echo hi".to_string();
+        for _ in 0..depth {
+            script = format!("coproc {{ {script}; }}");
+        }
+        script
+    }
+
+    let repro = nested_coproc_braces(16);
+    let program = parse_script(&repro, ShellDialect::Bash).expect("16 nested coprocs parse");
+    round_trip(&program, ShellDialect::Bash);
+
+    let mut max_accepted = 0usize;
+    for depth in 1..=80 {
+        let script = nested_coproc_braces(depth);
+        match parse_script(&script, ShellDialect::Bash) {
+            Ok(program) => {
+                max_accepted = depth;
+                let json = program.canonical_serialize();
+                let decoded = IrProgram::from_canonical_json(&json).unwrap_or_else(|err| {
+                    panic!("accepted depth {depth} failed round-trip: {err}")
+                });
+                assert_eq!(decoded, program, "depth {depth}");
+            }
+            Err(err) => {
+                assert_eq!(depth, max_accepted + 1);
+                assert!(
+                    err.message
+                        .contains("maximum parser nesting depth exceeded"),
+                    "depth {depth}: {err}"
+                );
+                break;
+            }
+        }
+    }
+    assert!(
+        (16..64).contains(&max_accepted),
+        "unexpected accepted nesting boundary {max_accepted}"
+    );
+
+    let too_deep_json = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+    let err = IrProgram::from_canonical_json(&too_deep_json)
+        .expect_err("excessively nested canonical JSON must reject");
+    assert!(
+        err.message.contains("maximum nesting depth"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn dev_network_redirects_are_bash_zsh_specific() {
     for dialect in [ShellDialect::Bash, ShellDialect::Zsh] {
         let program = parse_script("echo hi > /dev/tcp/blocked.example/443", dialect).unwrap();
