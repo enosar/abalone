@@ -1389,6 +1389,9 @@ fn git_execution_override(raw_args: &[String]) -> bool {
     let Some(subcommand) = subcommand else {
         return false;
     };
+    if subcommand == "archive" {
+        return git_archive_exec_override(&raw_args[i..]);
+    }
     if !matches!(
         subcommand,
         "clone" | "fetch" | "ls-remote" | "pull" | "push"
@@ -2564,6 +2567,12 @@ fn cargo_toml_escape(value: &str, start: usize) -> Option<(char, usize)> {
     Some((char::from_u32(code)?, end))
 }
 
+fn authority_has_userinfo(authority: &str) -> bool {
+    authority
+        .rsplit_once('@')
+        .is_some_and(|(userinfo, _host)| !userinfo.is_empty())
+}
+
 /// Return true when `value` contains a URL with non-empty userinfo.
 ///
 /// The authority runs from `scheme://` to the first `/`, `?`, `#`, or
@@ -2576,11 +2585,8 @@ fn url_value_has_userinfo(value: &str) -> bool {
         let end = after
             .find(|ch: char| matches!(ch, '/' | '?' | '#') || ch.is_whitespace())
             .unwrap_or(after.len());
-        let authority = &after[..end];
-        if let Some((userinfo, _host)) = authority.rsplit_once('@') {
-            if !userinfo.is_empty() {
-                return true;
-            }
+        if authority_has_userinfo(&after[..end]) {
+            return true;
         }
         rest = after;
     }
@@ -2589,12 +2595,18 @@ fn url_value_has_userinfo(value: &str) -> bool {
 
 /// Replace the first credential-bearing URL fragment in `arg` with its
 /// sanitized form while preserving any surrounding option/key text.
+///
+/// Each candidate scheme is inspected only for its own authority segment,
+/// without rescanning the rest of the argument. The whitespace boundary is
+/// computed only once a credential-bearing candidate is found, so arguments
+/// containing many URL-like prefixes stay linear in input length.
 fn sanitize_url_userinfo_arg(arg: &str) -> Option<String> {
     let bytes = arg.as_bytes();
     let mut search_start = 0usize;
     while search_start < arg.len() {
         let relative = arg[search_start..].find("://")?;
         let colon = search_start + relative;
+        let after = colon + 3;
         let mut start = colon;
         while start > 0 {
             let byte = bytes[start - 1];
@@ -2606,12 +2618,15 @@ fn sanitize_url_userinfo_arg(arg: &str) -> Option<String> {
         }
         let scheme = &arg[start..colon];
         if !scheme.is_empty() && bytes[start].is_ascii_alphabetic() {
-            let after = colon + 3;
-            let end = arg[after..]
-                .find(char::is_whitespace)
-                .map_or(arg.len(), |offset| after + offset);
-            let url = &arg[start..end];
-            if url_value_has_userinfo(url) {
+            let rest = &arg[after..];
+            let authority_end = rest
+                .find(|ch: char| matches!(ch, '/' | '?' | '#') || ch.is_whitespace())
+                .unwrap_or(rest.len());
+            if authority_has_userinfo(&rest[..authority_end]) {
+                let end = rest
+                    .find(char::is_whitespace)
+                    .map_or(arg.len(), |offset| after + offset);
+                let url = &arg[start..end];
                 let sanitized = super::effects::sanitize_network_target(url);
                 let mut output = String::with_capacity(arg.len());
                 output.push_str(&arg[..start]);
@@ -2620,7 +2635,7 @@ fn sanitize_url_userinfo_arg(arg: &str) -> Option<String> {
                 return Some(output);
             }
         }
-        search_start = colon + 3;
+        search_start = after;
     }
     None
 }
@@ -2813,6 +2828,13 @@ fn cargo_config_assignment_is_sensitive(value: &str) -> bool {
     if cargo_config_decoded_value_has_credentials(&decoded_key) {
         return true;
     }
+    // A decoded key containing `/` is often a quoted URL-like source name,
+    // not a filesystem path key. Always inspect the assigned value before the
+    // path-key exemption so credential-bearing assignments cannot bypass
+    // filtering merely because the key has a slash.
+    if cargo_config_value_has_credentials(assigned) {
+        return true;
+    }
     if decoded_key.is_empty()
         || decoded_key.starts_with('/')
         || decoded_key.starts_with("./")
@@ -2822,7 +2844,6 @@ fn cargo_config_assignment_is_sensitive(value: &str) -> bool {
         return false;
     }
     cargo_config_decoded_key_is_sensitive(&decoded_key)
-        || cargo_config_value_has_credentials(assigned)
 }
 
 fn strip_cargo_sensitive_raw_args(raw_args: &[String]) -> Vec<String> {
@@ -3438,11 +3459,71 @@ fn strip_npm_config_url_credentials(
         .collect()
 }
 
+/// Split an npm package spec `name@URL` or `@scope/name@URL` into its package
+/// name and URL portion. Plain URLs, file/local specs, and ordinary
+/// `name@version` specs are left untouched.
+fn npm_named_package_url(arg: &str) -> Option<(&str, &str)> {
+    if arg.starts_with('-')
+        || arg.starts_with('/')
+        || arg.starts_with("./")
+        || arg.starts_with("../")
+        || arg.starts_with("~/")
+        || arg.starts_with("file:")
+        || crate::network::split_url_scheme(arg).is_some()
+    {
+        return None;
+    }
+    for (index, _) in arg.match_indices('@') {
+        let name = &arg[..index];
+        if name.is_empty()
+            || name.starts_with('.')
+            || name.starts_with('/')
+            || name.starts_with('~')
+            || name.contains('=')
+            || name.contains(char::is_whitespace)
+        {
+            continue;
+        }
+        let rest = &arg[index + 1..];
+        let Some((scheme, _)) = crate::network::split_url_scheme(rest) else {
+            continue;
+        };
+        if scheme.eq_ignore_ascii_case("file") {
+            continue;
+        }
+        return Some((name, rest));
+    }
+    None
+}
+
+fn project_npm_named_package_operands(
+    raw_args: &[String],
+    preserve_url_operands: bool,
+) -> Vec<String> {
+    let operands: HashSet<usize> = npm_operand_indices(raw_args).into_iter().collect();
+    if operands.is_empty() {
+        return raw_args.to_vec();
+    }
+    let mut projected = raw_args.to_vec();
+    for index in operands {
+        let Some((name, url)) = npm_named_package_url(&raw_args[index]) else {
+            continue;
+        };
+        projected[index] = if preserve_url_operands {
+            url.to_string()
+        } else {
+            name.to_string()
+        };
+    }
+    projected
+}
+
 fn strip_npm_sensitive_raw_args_with_mode(
     raw_args: &[String],
     preserve_url_operands: bool,
 ) -> Vec<String> {
-    let prefiltered = strip_npm_config_url_credentials(raw_args, preserve_url_operands);
+    let projected = project_npm_named_package_operands(raw_args, preserve_url_operands);
+    let prefiltered = strip_npm_config_url_credentials(&projected, preserve_url_operands);
     let mut filtered = Vec::new();
     let mut index = 0usize;
     while index < prefiltered.len() {
@@ -3822,6 +3903,72 @@ fn pip_url_is_file(url: &str) -> bool {
 
 fn pip_sanitized_url(url: &str) -> String {
     super::effects::sanitize_network_target(url)
+}
+
+/// Extract pip flags while normalizing attached index-URL options. The raw
+/// attached value is never published; option semantics and a sanitized URL
+/// form are preserved instead.
+pub(super) fn pip_sanitized_flags(raw_args: &[String]) -> Vec<String> {
+    let mut flags = Vec::new();
+    let mut index = 0usize;
+    let mut end_options = false;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if end_options {
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_options = true;
+            index += 1;
+            continue;
+        }
+        let index_option = if arg.starts_with("--index-url=") || arg == "--index-url" {
+            Some("--index-url")
+        } else if arg.starts_with("--extra-index-url=") || arg == "--extra-index-url" {
+            Some("--extra-index-url")
+        } else if arg == "-i" || (arg.starts_with("-i") && arg.len() > 2) {
+            Some("-i")
+        } else {
+            None
+        };
+        if let Some(option) = index_option {
+            flags.push(option.to_string());
+            if let Some((consumed, value)) = pip_index_option_at(raw_args, index) {
+                if option == "-i" && arg.len() > 2 {
+                    if let Some(value) = value {
+                        let mut normalized = String::from("-i");
+                        let raw_value = match value.strip_prefix('=') {
+                            Some(rest) => {
+                                normalized.push('=');
+                                rest
+                            }
+                            None => value,
+                        };
+                        normalized.push_str(&pip_sanitized_url(raw_value));
+                        flags.push(normalized);
+                    }
+                }
+                index += consumed;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("--") && arg.len() > 2 {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            flags.push(name.to_string());
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            flags.push(arg.clone());
+            if arg.len() > 2 {
+                for ch in arg[1..].chars() {
+                    flags.push(format!("-{ch}"));
+                }
+            }
+        }
+        index += 1;
+    }
+    flags
 }
 
 fn pip_network_raw_args(raw_args: &[String]) -> Vec<String> {

@@ -60,6 +60,12 @@ pub(crate) fn git_subcommand(raw_args: &[String]) -> Option<String> {
 /// Split a userless or user-qualified SCP-style remote (`host:path` or
 /// `user@host:path`) while leaving local filesystem paths untouched.
 pub(crate) fn split_scp_remote(raw: &str) -> Option<(&str, &str)> {
+    let (host, path) = split_scp_remote_parts(raw)?;
+    classify_host(host)?;
+    Some((host, path))
+}
+
+fn split_scp_remote_parts(raw: &str) -> Option<(&str, &str)> {
     if raw.is_empty()
         || has_url_scheme(raw)
         || raw.starts_with('/')
@@ -110,8 +116,55 @@ pub(crate) fn split_scp_remote(raw: &str) -> Option<(&str, &str)> {
     {
         return None;
     }
-    classify_host(host)?;
     Some((host, path))
+}
+
+/// Recognize an SCP-style remote whose host contains dynamic shell text, so
+/// its default transport port still resolves independently from jump hops.
+fn split_dynamic_scp_remote(raw: &str) -> Option<(&str, &str)> {
+    if !is_dynamic_target_text(raw) {
+        return None;
+    }
+    let (host, path) = split_scp_remote_parts(raw)?;
+    if classify_host(host).is_some() {
+        return None;
+    }
+    Some((host, path))
+}
+
+fn split_dynamic_rsync_daemon_remote(raw: &str) -> Option<(&str, &str)> {
+    if !is_dynamic_target_text(raw) {
+        return None;
+    }
+    let (host, path) = split_scp_remote_parts(raw)?;
+    if classify_host(host).is_some() {
+        return None;
+    }
+    let module = path.strip_prefix(':')?;
+    Some((host, module))
+}
+
+/// Extract the destination host from a bare SFTP destination operand,
+/// including `[user@]host`, bracketed IPv6 literals, and dynamic host text.
+/// Static SCP-style `host:path` destinations are handled by [`split_scp_remote`].
+fn sftp_destination_host(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw == "-"
+        || raw.starts_with('/')
+        || raw.starts_with('.')
+        || raw.find(['/', '?', '#']).is_some()
+    {
+        return None;
+    }
+    let host = if let Some(authority) = userinfo_authority(raw) {
+        parse_user_host(authority).0
+    } else if raw.starts_with('[') {
+        parse_host_port(raw).0
+    } else {
+        let end = raw.find(':').unwrap_or(raw.len());
+        raw[..end].to_string()
+    };
+    (!host.is_empty()).then_some(host)
 }
 
 /// Recognized rsync daemon default port for `[user@]host::module` remotes.
@@ -1014,15 +1067,17 @@ pub(crate) fn normalize_curl_url(raw: &str) -> Option<String> {
 
 struct TransferPortTracker {
     option: TransferTransportPortState,
+    rsh_option: TransferTransportPortState,
     option_used: bool,
     remote_seen: bool,
     unresolved: bool,
 }
 
 impl TransferPortTracker {
-    fn new(option: TransferTransportPortState) -> Self {
+    fn new(option: TransferTransportPortState, rsh_option: TransferTransportPortState) -> Self {
         Self {
             option,
+            rsh_option,
             option_used: false,
             remote_seen: false,
             unresolved: false,
@@ -1034,6 +1089,7 @@ impl TransferPortTracker {
         collector: &mut TargetCollector,
         uri_port: Option<TransferTransportPortState>,
         default_port: Option<u16>,
+        allow_rsh_port: bool,
     ) {
         self.remote_seen = true;
         match uri_port {
@@ -1045,8 +1101,19 @@ impl TransferPortTracker {
                     TransferTransportPortState::Port(port) => collector.add_port(port),
                     TransferTransportPortState::Unresolved => self.unresolved = true,
                     TransferTransportPortState::Unset => {
-                        if let Some(port) = default_port {
-                            collector.add_port(port);
+                        let fallback = if allow_rsh_port {
+                            self.rsh_option
+                        } else {
+                            TransferTransportPortState::Unset
+                        };
+                        match fallback {
+                            TransferTransportPortState::Port(port) => collector.add_port(port),
+                            TransferTransportPortState::Unresolved => self.unresolved = true,
+                            TransferTransportPortState::Unset => {
+                                if let Some(port) = default_port {
+                                    collector.add_port(port);
+                                }
+                            }
                         }
                     }
                 }
@@ -1204,7 +1271,12 @@ pub(crate) fn analyze_network(
     let mut ssh_port_unresolved = false;
     let mut ssh_forward_unresolved = false;
     let transfer_tool = matches!(name, "scp" | "sftp" | "rsync");
-    let mut transfer_tracker = TransferPortTracker::new(transfer_option_port);
+    let transfer_rsh_port = if name == "rsync" {
+        rsync_ssh_transport_port_state(effective_raw_args)
+    } else {
+        TransferTransportPortState::Unset
+    };
+    let mut transfer_tracker = TransferPortTracker::new(transfer_option_port, transfer_rsh_port);
 
     if name == "socat" {
         bind_ports = socat_listen_ports(positional);
@@ -1436,6 +1508,18 @@ pub(crate) fn analyze_network(
                         &mut collector,
                         None,
                         Some(RSYNC_DAEMON_PORT),
+                        false,
+                    );
+                    continue;
+                }
+                if let Some((host, _module)) = split_dynamic_rsync_daemon_remote(arg) {
+                    collector.add_target(arg);
+                    collector.add_host(host);
+                    transfer_tracker.resolve_endpoint(
+                        &mut collector,
+                        None,
+                        Some(RSYNC_DAEMON_PORT),
+                        false,
                     );
                     continue;
                 }
@@ -1444,7 +1528,15 @@ pub(crate) fn analyze_network(
                 if let Some((host, _path)) = split_scp_remote(arg) {
                     collector.add_target(arg);
                     collector.add_host(host);
-                    transfer_tracker.resolve_endpoint(&mut collector, None, default_port);
+                    transfer_tracker.resolve_endpoint(&mut collector, None, default_port, true);
+                    continue;
+                }
+            }
+            if matches!(name, "scp" | "rsync") {
+                if let Some((host, _path)) = split_dynamic_scp_remote(arg) {
+                    collector.add_target(arg);
+                    collector.add_host(host);
+                    transfer_tracker.resolve_endpoint(&mut collector, None, default_port, true);
                     continue;
                 }
             }
@@ -1464,16 +1556,32 @@ pub(crate) fn analyze_network(
                     if let Some((host, port_state)) = transfer_uri_endpoint(arg) {
                         collector.add_target(arg);
                         collector.add_host(&host);
+                        let rsync_daemon_uri = name == "rsync"
+                            && split_url_scheme(arg)
+                                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("rsync"));
                         transfer_tracker.resolve_endpoint(
                             &mut collector,
                             Some(port_state),
                             url_scheme_port(arg).or(default_port),
+                            !rsync_daemon_uri,
                         );
                     }
                 } else {
                     collector.add_url(arg);
                 }
                 continue;
+            }
+            if name == "sftp" {
+                if let Some(host) = sftp_destination_host(arg) {
+                    let static_host = classify_host(&host).is_some();
+                    let dynamic = is_dynamic_target_text(arg);
+                    if static_host || dynamic {
+                        collector.add_target(arg);
+                        collector.add_host(&host);
+                        transfer_tracker.resolve_endpoint(&mut collector, None, default_port, true);
+                        continue;
+                    }
+                }
             }
             if has_userinfo_prefix(arg) {
                 collector.add_user_host(arg);

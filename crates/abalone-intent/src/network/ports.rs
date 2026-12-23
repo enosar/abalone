@@ -1254,19 +1254,44 @@ pub(super) fn ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
     jumps
 }
 
-fn push_rsync_rsh_jumps(rsh: &str, jumps: &mut Vec<String>, jumps_seen: &mut HashSet<String>) {
+/// Return true when an rsync remote-shell command token names OpenSSH `ssh`,
+/// including absolute, relative, or bare command paths.
+fn is_ssh_command_token(token: &str) -> bool {
+    token.rsplit('/').next() == Some("ssh")
+}
+
+/// Tokenize an rsync remote-shell command and keep it only when it invokes
+/// OpenSSH `ssh`. Non-SSH remote shells such as `rsh` must not have their
+/// option operands interpreted as SSH jump or transport options.
+fn ssh_rsh_tokens(rsh: &str) -> Option<Vec<String>> {
     let tokens = tokenize_ssh_config_value(rsh);
-    if !tokens.is_empty() {
-        collect_ssh_jump_destinations("ssh", &tokens, jumps, jumps_seen);
+    let (command, _) = tokens.split_first()?;
+    if !is_ssh_command_token(command) {
+        return None;
+    }
+    Some(tokens)
+}
+
+fn push_rsync_rsh_jumps(rsh: &str, jumps: &mut Vec<String>, jumps_seen: &mut HashSet<String>) {
+    let Some(tokens) = ssh_rsh_tokens(rsh) else {
+        return;
+    };
+    collect_ssh_jump_destinations("ssh", &tokens[1..], jumps, jumps_seen);
+}
+
+fn rsync_rsh_ssh_port_state(rsh: &str) -> TransferTransportPortState {
+    let Some(tokens) = ssh_rsh_tokens(rsh) else {
+        return TransferTransportPortState::Unset;
+    };
+    match ssh_transport_port_state(&tokens[1..]) {
+        SshTransportPortState::Port(port) => TransferTransportPortState::Port(port),
+        SshTransportPortState::Unresolved => TransferTransportPortState::Unresolved,
+        SshTransportPortState::Unset => TransferTransportPortState::Unset,
     }
 }
 
-/// `rsync` has no `-J`/`ProxyJump` option of its own; jump hops only apply
-/// when carried by the remote shell given to `-e` or `--rsh`.
-fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
+fn visit_rsync_rsh_values(raw_args: &[String], mut visit: impl FnMut(&str)) {
     let value_flags = value_flags_for("rsync");
-    let mut jumps = Vec::new();
-    let mut jumps_seen = HashSet::new();
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
@@ -1274,13 +1299,13 @@ fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
             break;
         }
         if let Some(value) = arg.strip_prefix("--rsh=") {
-            push_rsync_rsh_jumps(value, &mut jumps, &mut jumps_seen);
+            visit(value);
             i += 1;
             continue;
         }
         if arg == "--rsh" {
             if let Some(value) = raw_args.get(i + 1) {
-                push_rsync_rsh_jumps(value, &mut jumps, &mut jumps_seen);
+                visit(value);
             }
             i += 2;
             continue;
@@ -1298,7 +1323,7 @@ fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                 let ch = arg[1..].chars().next().unwrap();
                 if ch == 'e' {
                     if let Some(value) = raw_args.get(i + 1) {
-                        push_rsync_rsh_jumps(value, &mut jumps, &mut jumps_seen);
+                        visit(value);
                     }
                     i += 2;
                     continue;
@@ -1318,10 +1343,10 @@ fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
                     if rest.is_empty() {
                         consumes_next = true;
                         if let Some(value) = raw_args.get(i + 1) {
-                            push_rsync_rsh_jumps(value, &mut jumps, &mut jumps_seen);
+                            visit(value);
                         }
                     } else {
-                        push_rsync_rsh_jumps(&rest, &mut jumps, &mut jumps_seen);
+                        visit(&rest);
                     }
                     break;
                 }
@@ -1336,7 +1361,28 @@ fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
         }
         i += 1;
     }
+}
+
+/// `rsync` has no `-J`/`ProxyJump` option of its own; jump hops only apply
+/// when carried by the remote shell given to `-e` or `--rsh`.
+fn rsync_ssh_jump_destinations(raw_args: &[String]) -> Vec<String> {
+    let mut jumps = Vec::new();
+    let mut jumps_seen = HashSet::new();
+    visit_rsync_rsh_values(raw_args, |rsh| {
+        push_rsync_rsh_jumps(rsh, &mut jumps, &mut jumps_seen);
+    });
     jumps
+}
+
+/// Extract the SSH transport port configured by rsync's `-e`/`--rsh` shell.
+/// The last remote-shell option wins, matching rsync's option semantics; a
+/// dynamic port remains unresolved rather than falling back to 22.
+pub(super) fn rsync_ssh_transport_port_state(raw_args: &[String]) -> TransferTransportPortState {
+    let mut port = TransferTransportPortState::Unset;
+    visit_rsync_rsh_values(raw_args, |rsh| {
+        port = rsync_rsh_ssh_port_state(rsh);
+    });
+    port
 }
 
 /// Retain jump destinations for clients that consume OpenSSH jump options:

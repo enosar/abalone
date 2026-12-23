@@ -399,10 +399,17 @@ impl LowerCtx {
                     None
                 };
                 if matches!(class_name, "pip" | "pip3" | "pipx") {
+                    flags = pip_sanitized_flags(&raw_args);
                     positional_args = pip_file_operands(&raw_args);
                 } else if matches!(class_name, "npm" | "pnpm" | "cargo") {
                     positional_args =
                         strip_sensitive_operands(class_name, &raw_args, &positional_args);
+                } else if matches!(class_name, "scp" | "sftp" | "rsync") {
+                    positional_args = project_transfer_operands(class_name, &raw_args);
+                } else if class_name == "git" {
+                    if let Some(projected) = git_archive_positional_operands(&raw_args) {
+                        positional_args = projected;
+                    }
                 }
                 classify_intents(
                     class_name,

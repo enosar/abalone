@@ -61,24 +61,50 @@ fn git_long_output_subcommand(subcommand: &str) -> bool {
     matches!(subcommand, "diff" | "show" | "log" | "archive")
 }
 
-fn git_archive_long_option_takes_value(flag: &str) -> bool {
-    matches!(
-        flag,
-        "remote"
-            | "exec"
-            | "format"
-            | "prefix"
-            | "add-file"
-            | "add-virtual-file"
-            | "mtime"
-            | "compression-level"
-    )
+const GIT_ARCHIVE_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("format", true),
+    ("prefix", true),
+    ("add-file", true),
+    ("add-virtual-file", true),
+    ("output", true),
+    ("worktree-attributes", false),
+    ("verbose", false),
+    ("mtime", true),
+    ("list", false),
+    ("remote", true),
+    ("exec", true),
+    ("compression-level", true),
+    ("help", false),
+];
+
+fn git_archive_resolve_long_option(flag: &str) -> Option<(&'static str, bool)> {
+    if flag.is_empty() {
+        return None;
+    }
+    if let Some(&(name, takes_value)) = GIT_ARCHIVE_LONG_OPTIONS
+        .iter()
+        .find(|(name, _)| *name == flag)
+    {
+        return Some((name, takes_value));
+    }
+    let mut matched = None;
+    for &(name, takes_value) in GIT_ARCHIVE_LONG_OPTIONS {
+        if name.starts_with(flag) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some((name, takes_value));
+        }
+    }
+    matched
 }
 
 struct GitArchiveScan<'a> {
     outputs: Vec<&'a str>,
     remotes: Vec<&'a str>,
+    execs: Vec<&'a str>,
     local_targets: Vec<&'a str>,
+    positionals: Vec<&'a str>,
     skipped_ranges: Vec<(usize, usize)>,
 }
 
@@ -86,7 +112,9 @@ fn scan_git_archive_args(args: &[String]) -> GitArchiveScan<'_> {
     let mut scan = GitArchiveScan {
         outputs: Vec::new(),
         remotes: Vec::new(),
+        execs: Vec::new(),
         local_targets: Vec::new(),
+        positionals: Vec::new(),
         skipped_ranges: Vec::new(),
     };
     let mut index = 0usize;
@@ -95,64 +123,73 @@ fn scan_git_archive_args(args: &[String]) -> GitArchiveScan<'_> {
         if arg == "--" {
             for value in &args[index + 1..] {
                 scan.local_targets.push(value.as_str());
+                scan.positionals.push(value.as_str());
             }
             break;
         }
         if let Some(long) = arg.strip_prefix("--") {
-            if let Some(value) = long.strip_prefix("output=") {
-                scan.outputs.push(value);
-                index += 1;
-                continue;
-            }
-            if long == "output" {
-                if let Some(value) = args.get(index + 1) {
-                    scan.outputs.push(value.as_str());
-                    index += 2;
-                } else {
-                    index += 1;
+            let (flag, inline_value) = match long.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (long, None),
+            };
+            match git_archive_resolve_long_option(flag) {
+                Some(("output", _)) => {
+                    if let Some(value) = inline_value {
+                        scan.outputs.push(value);
+                        index += 1;
+                    } else if let Some(value) = args.get(index + 1) {
+                        scan.outputs.push(value.as_str());
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if let Some(value) = long.strip_prefix("remote=") {
-                scan.remotes.push(value);
-                scan.skipped_ranges.push((index, index + 1));
-                index += 1;
-                continue;
-            }
-            if long == "remote" {
-                if let Some(value) = args.get(index + 1) {
-                    scan.remotes.push(value.as_str());
-                    scan.skipped_ranges.push((index, index + 2));
-                    index += 2;
-                } else {
-                    scan.remotes.push("");
-                    scan.skipped_ranges.push((index, index + 1));
-                    index += 1;
+                Some(("remote", _)) => {
+                    if let Some(value) = inline_value {
+                        scan.remotes.push(value);
+                        scan.skipped_ranges.push((index, index + 1));
+                        index += 1;
+                    } else if let Some(value) = args.get(index + 1) {
+                        scan.remotes.push(value.as_str());
+                        scan.skipped_ranges.push((index, index + 2));
+                        index += 2;
+                    } else {
+                        scan.remotes.push("");
+                        scan.skipped_ranges.push((index, index + 1));
+                        index += 1;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if long.starts_with("exec=") {
-                scan.skipped_ranges.push((index, index + 1));
-                index += 1;
-                continue;
-            }
-            if long == "exec" {
-                if index + 1 < args.len() {
-                    scan.skipped_ranges.push((index, index + 2));
-                    index += 2;
-                } else {
-                    scan.skipped_ranges.push((index, index + 1));
-                    index += 1;
+                Some(("exec", _)) => {
+                    if let Some(value) = inline_value {
+                        scan.execs.push(value);
+                        scan.skipped_ranges.push((index, index + 1));
+                        index += 1;
+                    } else if let Some(value) = args.get(index + 1) {
+                        scan.execs.push(value.as_str());
+                        scan.skipped_ranges.push((index, index + 2));
+                        index += 2;
+                    } else {
+                        scan.execs.push("");
+                        scan.skipped_ranges.push((index, index + 1));
+                        index += 1;
+                    }
+                    continue;
                 }
-                continue;
+                Some((_, takes_value)) => {
+                    if takes_value && inline_value.is_none() && index + 1 < args.len() {
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    continue;
+                }
+                None => {
+                    index += 1;
+                    continue;
+                }
             }
-            let flag = long.split_once('=').map_or(long, |(flag, _)| flag);
-            if !long.contains('=') && git_archive_long_option_takes_value(flag) {
-                index += if index + 1 < args.len() { 2 } else { 1 };
-                continue;
-            }
-            index += 1;
-            continue;
         }
         if arg == "-o" {
             if let Some(value) = args.get(index + 1) {
@@ -175,9 +212,26 @@ fn scan_git_archive_args(args: &[String]) -> GitArchiveScan<'_> {
         if !looks_remote_target(arg) {
             scan.local_targets.push(arg.as_str());
         }
+        scan.positionals.push(arg.as_str());
         index += 1;
     }
     scan
+}
+
+pub(super) fn git_archive_exec_override(args: &[String]) -> bool {
+    !scan_git_archive_args(args).execs.is_empty()
+}
+
+pub(super) fn git_archive_positional_operands(raw_args: &[String]) -> Option<Vec<String>> {
+    let effective = strip_git_global_options(raw_args);
+    if effective.first().map(String::as_str) != Some("archive") {
+        return None;
+    }
+    let scan = scan_git_archive_args(&effective[1..]);
+    let mut operands = Vec::with_capacity(scan.positionals.len() + 1);
+    operands.push("archive".to_string());
+    operands.extend(scan.positionals.into_iter().map(str::to_string));
+    Some(operands)
 }
 
 pub(super) fn git_output_targets(subcommand: &str, args: &[String]) -> Vec<String> {
