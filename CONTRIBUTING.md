@@ -44,9 +44,6 @@ focused pull requests with tests and a clear explanation of intent.
 
 ## Ground rules
 
-- Keep the project a static checker: do not add command generation, command
-  execution, shell escape/quoting helpers, or execution-engine APIs (see
-  `docs/decisions/0001-safety-checker-only.md`).
 - Follow the repository's existing crate/module boundaries and update relevant
   tests, docs, and decision records (`docs/decisions/`).
 - Do not include secrets, credentials, private URLs, or real customer data in
