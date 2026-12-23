@@ -8463,6 +8463,244 @@ fn ordinary_command_words_reserve_effectful_targets_across_substitutions() {
 }
 
 #[test]
+fn standalone_compound_header_words_reserve_effectful_targets() {
+    let wide = "😀".repeat(131_072);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+    let build = |near_target: &str, tail: &str| {
+        let mut script = String::new();
+        for _ in 0..7 {
+            script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+        }
+        script.push_str(&format!("trap - EXIT <<< \"{near_target}\"; "));
+        script.push_str(tail);
+        script
+    };
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_write_redirect && !context.affected_paths.contains("out")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+
+    // Seven saturating here-strings plus 131,071 emoji leave eight synthesis
+    // bytes. The nested write `out` needs six bytes and the sibling trap prefix
+    // key `ABC` also needs six; standalone extended-test, loop-item, and case
+    // header words must pre-scan sibling effectful targets so the known write
+    // survives and prefix evidence overflows.
+    let near_exhausted = "😀".repeat(131_071);
+    for (tail, order) in [
+        (
+            r#"[[ -n "$(ABC=1 trap - EXIT)$(>out)" ]]"#,
+            "prefix_before_out",
+        ),
+        (
+            r#"[[ -n "$(>out)$(ABC=1 trap - EXIT)" ]]"#,
+            "out_before_prefix",
+        ),
+        (
+            r#"[[ "$(ABC=1 trap - EXIT)" == "$(>out)" ]]"#,
+            "prefix_before_out",
+        ),
+        (
+            r#"for x in "$(ABC=1 trap - EXIT)$(>out)"; do :; done"#,
+            "prefix_before_out",
+        ),
+        (
+            r#"for x in "$(ABC=1 trap - EXIT)" "$(>out)"; do :; done"#,
+            "prefix_before_out",
+        ),
+        (
+            r#"for x in "$(>out)" "$(ABC=1 trap - EXIT)"; do :; done"#,
+            "out_before_prefix",
+        ),
+        (
+            r#"select x in "$(ABC=1 trap - EXIT)" "$(>out)"; do :; done"#,
+            "prefix_before_out",
+        ),
+        (
+            r#"case "$(ABC=1 trap - EXIT)" in "$(>out)") ;; esac"#,
+            "prefix_before_out",
+        ),
+        (
+            r#"case x in "$(ABC=1 trap - EXIT)"|"$(>out)") ;; esac"#,
+            "prefix_before_out",
+        ),
+        (
+            r#"case x in "$(>out)"|"$(ABC=1 trap - EXIT)") ;; esac"#,
+            "out_before_prefix",
+        ),
+    ] {
+        let script = build(&near_exhausted, tail);
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("near-exhausted {tail} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let out_intents: Vec<_> = lowered
+            .intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| {
+                intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+            })
+            .collect();
+        assert_eq!(
+            out_intents.len(),
+            1,
+            "nested write out must lower exactly once: {tail}: {:?}",
+            lowered
+                .intents
+                .iter()
+                .map(|intent| intent.program.clone())
+                .collect::<Vec<_>>()
+        );
+        let (out_index, out_intent) = out_intents[0];
+        assert!(
+            out_intent.affected_paths().iter().any(|path| path == "out"),
+            "known nested write path must survive sibling prefix charging: {tail}: {:?}",
+            out_intent.effects
+        );
+        assert!(
+            out_intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileWrite { paths, append } if !append && paths == &vec!["out".to_string()]
+            )),
+            "known nested write effect must remain structured: {tail}: {:?}",
+            out_intent.effects
+        );
+        let prefix_index = lowered
+            .intents
+            .iter()
+            .position(|intent| {
+                intent.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Unknown { reason }
+                            if reason.len() < 1024 && reason.contains("prefix assignment evidence")
+                    )
+                })
+            })
+            .unwrap_or_else(|| panic!("sibling prefix metadata must overflow fail closed: {tail}"));
+        if order == "prefix_before_out" {
+            assert!(
+                prefix_index < out_index,
+                "prefix carrier must emit before later nested write: {tail}: {prefix_index} vs {out_index}"
+            );
+        } else {
+            assert!(
+                out_index < prefix_index,
+                "nested write must emit before later prefix carrier: {tail}: {out_index} vs {prefix_index}"
+            );
+        }
+        for intent in &lowered.intents {
+            for redirect in &intent.redirects {
+                assert!(
+                    !redirect.target.contains("truncated"),
+                    "effectful write target must not truncate under overflow: {tail}: {:?}",
+                    redirect.target
+                );
+            }
+            for effect in &intent.effects {
+                if let Effect::Unknown { reason } = effect {
+                    assert!(
+                        reason.len() < 1024,
+                        "Unknown reason must stay bounded: {tail}: {reason}"
+                    );
+                }
+            }
+        }
+        let evaluation = engine
+            .evaluate(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar evaluation for {tail} must complete: {err}"));
+        assert!(
+            evaluation.commands.iter().any(|command| {
+                command.program == ":redirect" && command.affected_paths.iter().any(|p| p == "out")
+            }),
+            "Cedar command context must keep affected_paths out: {tail}: {:?}",
+            evaluation
+                .commands
+                .iter()
+                .map(|command| (&command.program, &command.affected_paths))
+                .collect::<Vec<_>>()
+        );
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar check for {tail} must complete: {err}"));
+        assert!(
+            result.allowed,
+            "Cedar must observe out path beside overflowing prefix metadata: {tail}: {:?}",
+            result.violations
+        );
+    }
+
+    // Twelve remaining bytes fit nested `out` (6) plus prefix `ABC` (6)
+    // exactly, proving header word reservations are charged once.
+    let exact_near = format!("{}ab", "😀".repeat(131_070));
+    for tail in [
+        r#"[[ -n "$(ABC=1 trap - EXIT)$(>out)" ]]"#,
+        r#"for x in "$(ABC=1 trap - EXIT)" "$(>out)"; do :; done"#,
+        r#"select x in "$(>out)" "$(ABC=1 trap - EXIT)"; do :; done"#,
+        r#"case "$(ABC=1 trap - EXIT)" in "$(>out)") ;; esac"#,
+        r#"case x in "$(ABC=1 trap - EXIT)"|"$(>out)") ;; esac"#,
+    ] {
+        let script = build(&exact_near, tail);
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("exact-fit {tail} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        assert!(
+            lowered.intents.iter().all(|intent| !intent.has_unknown()),
+            "exact-fit header word targets must not overflow or double-charge: {tail}: {:?}",
+            lowered
+                .intents
+                .iter()
+                .filter(|intent| intent.has_unknown())
+                .collect::<Vec<_>>()
+        );
+        let trap = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "trap" && !intent.env_keys.is_empty())
+            .unwrap_or_else(|| panic!("fitted inner trap prefix carrier missing: {tail}"));
+        assert_eq!(trap.env_keys, vec!["ABC".to_string()], "{tail}");
+        assert!(
+            lowered.intents.iter().any(|intent| {
+                intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+                    && intent.affected_paths().iter().any(|path| path == "out")
+            }),
+            "fitted header word write out missing: {tail}"
+        );
+        let evaluation = engine
+            .evaluate(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar evaluation for exact-fit {tail} failed: {err}"));
+        assert!(
+            evaluation.commands.iter().any(|command| {
+                command.program == ":redirect" && command.affected_paths.iter().any(|p| p == "out")
+            }),
+            "Cedar command context must keep affected_paths out for exact-fit: {tail}: {:?}",
+            evaluation
+                .commands
+                .iter()
+                .map(|command| (&command.program, &command.affected_paths))
+                .collect::<Vec<_>>()
+        );
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar check for exact-fit {tail} failed: {err}"));
+        assert!(
+            result.allowed,
+            "Cedar must observe out path in exact-fit header word budget: {tail}: {:?}",
+            result.violations
+        );
+    }
+}
+
+#[test]
 fn enclosing_redirect_targets_pre_reserve_nested_writes_before_body_metadata() {
     let wide = "😀".repeat(131_072);
     assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
@@ -9961,6 +10199,47 @@ fn dev_network_hosts_validate_complete_ip_and_ipv6_only_zones() {
     // bracketed IPv4 zones) must become reserved unresolved/Unknown evidence
     // instead of resolving a prefix IP.
     for (script, raw_target, forbidden) in [
+        (
+            "> '/dev/tcp/[fe80::1%eth0/443'",
+            "/dev/tcp/[fe80::1%eth0/443",
+            "fe80",
+        ),
+        (
+            "> '/dev/tcp/192.0.2.1 /443'",
+            "/dev/tcp/192.0.2.1 /443",
+            "192.0.2.1",
+        ),
+        (
+            "> '/dev/tcp/ 192.0.2.1/443'",
+            "/dev/tcp/ 192.0.2.1/443",
+            "192.0.2.1",
+        ),
+        (">/dev/tcp/fe80::1]/443", "/dev/tcp/fe80::1]/443", "fe80"),
+        (
+            ">/dev/tcp/[[fe80::1]]/443",
+            "/dev/tcp/[[fe80::1]]/443",
+            "fe80",
+        ),
+        (
+            "> '/dev/tcp/[fe80::1]extra/443'",
+            "/dev/tcp/[fe80::1]extra/443",
+            "fe80",
+        ),
+        (
+            "> '/dev/tcp/[fe80::1%eth0 ]/443'",
+            "/dev/tcp/[fe80::1%eth0 ]/443",
+            "fe80",
+        ),
+        (
+            ">/dev/tcp/[db_service]/443",
+            "/dev/tcp/[db_service]/443",
+            "db_service",
+        ),
+        (
+            "> '/dev/tcp/db_service /443'",
+            "/dev/tcp/db_service /443",
+            "db_service",
+        ),
         (
             "> '/dev/tcp/192.0.2.1%placeholder/443'",
             "/dev/tcp/192.0.2.1%placeholder/443",

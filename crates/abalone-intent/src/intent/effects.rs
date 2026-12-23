@@ -617,6 +617,32 @@ fn unresolved_dev_network_intent(operation: NetworkOperation) -> IntentKind {
     }
 }
 
+// Validate the complete host before `classify_host` normalizes brackets or
+// whitespace. Brackets are only valid as one balanced pair around an IPv6
+// literal (optionally zoned), and neither the host nor bracketed contents may
+// carry surrounding whitespace. Anything else stays unresolved instead of
+// leaking a trimmed IP/domain prefix into policy evidence.
+fn is_valid_dev_network_host(host: &str) -> bool {
+    if host.is_empty() || host.trim() != host {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some(inner) = rest.strip_suffix(']') else {
+            return false;
+        };
+        if inner.is_empty()
+            || inner.trim() != inner
+            || inner.contains(['[', ']'])
+            || !inner.contains(':')
+        {
+            return false;
+        }
+    } else if host.contains(['[', ']']) {
+        return false;
+    }
+    true
+}
+
 fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
     // A truncated redirect target is an analysis marker, not a hostname: keep
     // the network operation observable through the reserved unresolved marker
@@ -632,6 +658,9 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
         .rsplit_once('/')
         .map(|(host, port)| (host, port.parse::<u16>().ok()))
         .unwrap_or((rest, None));
+    if !is_valid_dev_network_host(host) {
+        return unresolved_dev_network_intent(operation);
+    }
     let mut domains = Vec::new();
     let mut ip_addresses = Vec::new();
     if let Some((kind, value)) = crate::network::classify_host(host) {

@@ -721,6 +721,11 @@ impl LowerCtx {
             IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
                 self.has_conditionals = true;
                 if let Some(items) = &ir_for.items {
+                    if !self.redirect_target_prescan_active {
+                        for item in items {
+                            self.pre_reserve_word_subs(item);
+                        }
+                    }
                     for item in items {
                         self.lower_nested_subs(item, true, in_sub, in_bg);
                     }
@@ -738,11 +743,22 @@ impl LowerCtx {
             }
             IrStatement::Repeat(rep) => {
                 self.has_conditionals = true;
+                if !self.redirect_target_prescan_active {
+                    self.pre_reserve_word_subs(&rep.count);
+                }
                 self.lower_nested_subs(&rep.count, true, in_sub, in_bg);
                 self.lower_program(&rep.body, true, in_sub, in_bg, in_pipeline);
             }
             IrStatement::Case(ir_case) => {
                 self.has_conditionals = true;
+                if !self.redirect_target_prescan_active {
+                    self.pre_reserve_word_subs(&ir_case.word);
+                    for arm in &ir_case.arms {
+                        for pattern in &arm.patterns {
+                            self.pre_reserve_word_subs(pattern);
+                        }
+                    }
+                }
                 self.lower_nested_subs(&ir_case.word, true, in_sub, in_bg);
                 for arm in &ir_case.arms {
                     for pattern in &arm.patterns {
@@ -926,6 +942,11 @@ impl LowerCtx {
             }
             IrStatement::ExtendedTest(words) => {
                 self.has_conditionals = true;
+                if !self.redirect_target_prescan_active {
+                    for word in words {
+                        self.pre_reserve_word_subs(word);
+                    }
+                }
                 for w in words {
                     self.lower_nested_subs(w, true, in_sub, in_bg);
                 }
