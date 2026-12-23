@@ -168,7 +168,7 @@ pub(super) fn parse_url_host_port(raw: &str) -> Option<(String, Option<u16>)> {
     Some(parse_host_port(host_part))
 }
 
-pub(super) fn classify_host(host: &str) -> Option<(NetworkTargetKind, String)> {
+pub(crate) fn classify_host(host: &str) -> Option<(NetworkTargetKind, String)> {
     let clean = host.trim_matches(['[', ']']);
     if let Some(ip) = parse_ip_literal(clean) {
         return Some((NetworkTargetKind::IpAddress, ip));

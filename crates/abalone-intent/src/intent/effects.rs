@@ -1,6 +1,14 @@
 use std::collections::HashSet;
 
 use super::*;
+
+// Bounded placeholder kept in redirect records when a target cannot be
+// retained within the synthesis budget. It is an analysis marker, never a real
+// path or hostname, so derived effects must not treat it as network evidence.
+pub(super) const TRUNCATED_REDIRECT_TARGET: &str = "<truncated redirect target>";
+// Reserved unresolved-network marker matching the rest of intent analysis.
+const UNRESOLVED_NETWORK_TARGET: &str = "https://unknown.invalid/unresolved";
+const UNRESOLVED_NETWORK_DOMAIN: &str = "unknown.invalid";
 /// Semantic effect annotated on a [`CommandIntent`] during Layer 2 lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 
@@ -590,7 +598,32 @@ fn dev_network_operation(
     })
 }
 
+fn unresolved_dev_network_intent(operation: NetworkOperation) -> IntentKind {
+    let targets = vec![UNRESOLVED_NETWORK_TARGET.to_string()];
+    let domains = vec![UNRESOLVED_NETWORK_DOMAIN.to_string()];
+    match operation {
+        NetworkOperation::Receive => IntentKind::NetworkReceive {
+            targets,
+            domains,
+            ip_addresses: Vec::new(),
+            ports: Vec::new(),
+        },
+        _ => IntentKind::NetworkSend {
+            targets,
+            domains,
+            ip_addresses: Vec::new(),
+            ports: Vec::new(),
+        },
+    }
+}
+
 fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
+    // A truncated redirect target is an analysis marker, not a hostname: keep
+    // the network operation observable through the reserved unresolved marker
+    // instead of inventing domain/port evidence from the marker text.
+    if target == TRUNCATED_REDIRECT_TARGET {
+        return unresolved_dev_network_intent(operation);
+    }
     let rest = target
         .strip_prefix("/dev/tcp/")
         .or_else(|| target.strip_prefix("/dev/udp/"))
@@ -599,13 +632,14 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
         .rsplit_once('/')
         .map(|(host, port)| (host, port.parse::<u16>().ok()))
         .unwrap_or((rest, None));
-    let clean_host = host.trim_matches(['[', ']']);
     let mut domains = Vec::new();
     let mut ip_addresses = Vec::new();
-    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
-        ip_addresses.push(ip.to_string());
-    } else if !clean_host.is_empty() {
-        domains.push(clean_host.trim_end_matches('.').to_ascii_lowercase());
+    if let Some((kind, value)) = crate::network::classify_host(host) {
+        match kind {
+            crate::vocab::NetworkTargetKind::IpAddress => ip_addresses.push(value),
+            crate::vocab::NetworkTargetKind::Domain => domains.push(value),
+            _ => {}
+        }
     }
     let ports = port.into_iter().collect();
     match operation {

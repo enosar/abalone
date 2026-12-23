@@ -7765,3 +7765,529 @@ fn truncated_trap_prefix_key_evidence_is_distinguished_from_inheritance() {
         mixed_eval.all_actions
     );
 }
+
+#[test]
+fn sibling_redirect_substitution_metadata_defers_to_effectful_targets() {
+    let wide = "😀".repeat(131_072);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+    let build = |near_target: &str, tail: &str| {
+        let mut script = String::new();
+        for _ in 0..7 {
+            script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+        }
+        script.push_str(&format!("trap - EXIT <<< \"{near_target}\"; "));
+        script.push_str(tail);
+        script
+    };
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_write_redirect && !context.affected_paths.contains("out")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+
+    // Seven saturating here-strings plus 131,071 emoji leave eight synthesis
+    // bytes. The nested write `out` needs six bytes, and the sibling prefix key
+    // `ABC` also needs six; nested effectful targets across the enclosing
+    // redirect must reserve first so known writes survive and metadata overflows.
+    let near_exhausted = "😀".repeat(131_071);
+    for (tail, order) in [
+        (
+            "trap - EXIT <<< \"$(ABC=1 trap - EXIT)$(>out)\"",
+            "prefix_before_out",
+        ),
+        (
+            "trap - EXIT <<< \"$(>out)$(ABC=1 trap - EXIT)\"",
+            "out_before_prefix",
+        ),
+        (
+            "trap - EXIT <<< \"$(ABC=1 trap - EXIT)$(XYZ=1 trap - EXIT)$(>out)\"",
+            "prefix_before_out",
+        ),
+        (
+            "trap - EXIT <<< \"$(ABC=1 trap - EXIT)\" <<< \"$(>out)\"",
+            "prefix_before_out",
+        ),
+        (
+            "trap - EXIT <<< \"$(ABC=1 trap - EXIT <<< \"$(>out)\")\"",
+            "prefix_before_out",
+        ),
+    ] {
+        let script = build(&near_exhausted, tail);
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("near-exhausted {tail} should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let out_intents: Vec<_> = lowered
+            .intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| {
+                intent
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.is_write && redirect.target == "out")
+            })
+            .collect();
+        assert_eq!(
+            out_intents.len(),
+            1,
+            "nested write out must lower exactly once: {tail}: {:?}",
+            lowered
+                .intents
+                .iter()
+                .map(|intent| intent.program.clone())
+                .collect::<Vec<_>>()
+        );
+        let (out_index, out_intent) = out_intents[0];
+        assert!(
+            out_intent.affected_paths().iter().any(|path| path == "out"),
+            "known nested write path must survive sibling prefix charging: {tail}: {:?}",
+            out_intent.effects
+        );
+        assert!(
+            out_intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FileWrite { paths, append } if !append && paths == &vec!["out".to_string()]
+            )),
+            "known nested write effect must remain structured: {tail}: {:?}",
+            out_intent.effects
+        );
+        let prefix_index = lowered
+            .intents
+            .iter()
+            .position(|intent| {
+                intent.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Unknown { reason }
+                            if reason.len() < 1024 && reason.contains("prefix assignment evidence")
+                    )
+                })
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "sibling prefix metadata must overflow fail closed: {tail}: {:?}",
+                    lowered.intents
+                )
+            });
+        if order == "prefix_before_out" {
+            assert!(
+                prefix_index < out_index,
+                "prefix carrier must emit before later nested write: {tail}: {prefix_index} vs {out_index}"
+            );
+        } else {
+            assert!(
+                out_index < prefix_index,
+                "nested write must emit before later prefix carrier: {tail}: {out_index} vs {prefix_index}"
+            );
+        }
+        let marker_count = lowered
+            .intents
+            .iter()
+            .flat_map(|intent| intent.redirects.iter())
+            .filter(|redirect| redirect.target.contains("truncated"))
+            .count();
+        assert!(
+            marker_count >= 1,
+            "overflowed enclosing redirect metadata must keep a bounded marker: {tail}"
+        );
+        for intent in &lowered.intents {
+            for redirect in &intent.redirects {
+                if redirect.target.contains("truncated") {
+                    assert!(
+                        redirect.target.len() < 1024,
+                        "overflow marker must stay bounded: {tail}: {:?}",
+                        redirect.target
+                    );
+                }
+            }
+            for effect in &intent.effects {
+                if let Effect::Unknown { reason } = effect {
+                    assert!(
+                        reason.len() < 1024,
+                        "Unknown reason must stay bounded: {tail}: {reason}"
+                    );
+                }
+            }
+        }
+        assert!(
+            lowered.intents.iter().any(|intent| intent.has_unknown()),
+            "overflowed sibling metadata must fail closed: {tail}"
+        );
+        let evaluation = engine
+            .evaluate(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar evaluation for {tail} must complete: {err}"));
+        assert!(
+            evaluation.commands.iter().any(|command| {
+                command.program == ":redirect" && command.affected_paths.iter().any(|p| p == "out")
+            }),
+            "Cedar command context must keep affected_paths out: {tail}: {:?}",
+            evaluation
+                .commands
+                .iter()
+                .map(|command| (&command.program, &command.affected_paths))
+                .collect::<Vec<_>>()
+        );
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("Cedar check for {tail} must complete: {err}"));
+        assert!(
+            result.allowed,
+            "Cedar must observe out path beside sibling prefix/redirect overflow: {tail}: {:?}",
+            result.violations
+        );
+    }
+
+    // Twelve remaining bytes fit nested `out` (6) plus prefix `ABC` (6) but not
+    // the enclosing here-string metadata (24): pre-reservation must not
+    // double-charge `out`, and prefix evidence must survive.
+    let twelve_near = format!("{}ab", "😀".repeat(131_070));
+    let twelve_tail = "trap - EXIT <<< \"$(ABC=1 trap - EXIT)$(>out)\"";
+    let twelve_script = build(&twelve_near, twelve_tail);
+    let twelve_program = parse_script(&twelve_script, ShellDialect::Bash)
+        .expect("twelve-byte near-exhausted sibling redirect script should parse");
+    let twelve_lowered = lower_to_intent(&twelve_program, ShellDialect::Bash);
+    assert!(
+        twelve_lowered.intents.iter().all(|intent| {
+            !intent.effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Unknown { reason } if reason.contains("prefix assignment evidence")
+                )
+            })
+        }),
+        "fitted prefix evidence must not overflow or double-charge: {:?}",
+        twelve_lowered
+            .intents
+            .iter()
+            .filter(|intent| intent.has_unknown())
+            .collect::<Vec<_>>()
+    );
+    let twelve_trap = twelve_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap" && !intent.env_keys.is_empty())
+        .expect("fitted inner trap prefix carrier missing");
+    assert_eq!(twelve_trap.env_keys, vec!["ABC".to_string()]);
+    assert!(twelve_lowered.intents.iter().any(|intent| {
+        intent
+            .redirects
+            .iter()
+            .any(|redirect| redirect.is_write && redirect.target == "out")
+            && intent.affected_paths().iter().any(|path| path == "out")
+    }));
+    assert!(
+        twelve_lowered
+            .intents
+            .iter()
+            .any(|intent| intent.has_unknown()),
+        "enclosing metadata still fails closed within twelve-byte budget"
+    );
+
+    // Thirty-six remaining bytes fit the enclosing here-string (24), prefix
+    // `ABC` (6), and nested `out` (6) exactly, proving each reservation is
+    // charged once.
+    let exact_near = format!("{}ab", "😀".repeat(131_067));
+    let exact_script = build(&exact_near, twelve_tail);
+    let exact_program = parse_script(&exact_script, ShellDialect::Bash)
+        .expect("exact-fit sibling redirect script should parse");
+    let exact_lowered = lower_to_intent(&exact_program, ShellDialect::Bash);
+    assert!(
+        exact_lowered
+            .intents
+            .iter()
+            .all(|intent| !intent.has_unknown()),
+        "exact-fit sibling redirect budget must not overflow: {:?}",
+        exact_lowered
+            .intents
+            .iter()
+            .filter(|intent| intent.has_unknown())
+            .collect::<Vec<_>>()
+    );
+    let exact_trap = exact_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap" && !intent.env_keys.is_empty())
+        .expect("exact-fit inner trap prefix carrier missing");
+    assert_eq!(exact_trap.env_keys, vec!["ABC".to_string()]);
+    assert!(exact_lowered.intents.iter().any(|intent| {
+        intent
+            .redirects
+            .iter()
+            .any(|redirect| redirect.is_write && redirect.target == "out")
+            && intent.affected_paths().iter().any(|path| path == "out")
+    }));
+    assert!(exact_lowered.intents.iter().any(|intent| {
+        intent.redirects.iter().any(|redirect| {
+            redirect.kind == RedirectKind::HereString && redirect.target == "$(...)$(...)"
+        })
+    }));
+    let exact_result = engine
+        .check(&exact_script, ShellDialect::Bash)
+        .expect("exact-fit sibling Cedar check must complete");
+    assert!(
+        exact_result.allowed,
+        "Cedar must observe fitted out path without overflow: {:?}",
+        exact_result.violations
+    );
+}
+
+#[test]
+fn redirect_overflow_network_marker_uses_reserved_unknown_evidence() {
+    let huge = "a".repeat(524_288);
+    let marker = "<truncated redirect target>";
+    let engine = Abalone::new(ValidationSpec::from_policy(
+        r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource);
+            forbid(principal, action == Abalone::Action::"execute", resource) when {
+                context.domains.contains("<truncated redirect target>")
+            };
+            forbid(principal, action == Abalone::Action::"execute", resource) when {
+                !context.has_unknown
+            };
+        "#,
+    ))
+    .unwrap();
+
+    // Exact repro: the first redirect exhausts the effectful target budget and
+    // the second /dev/tcp network redirect overflows to the truncation marker.
+    for (script, expect_send) in [
+        (format!(">{huge} >/dev/tcp/example.org/443"), true),
+        (format!(">{huge} >/dev/udp/example.org/53"), true),
+        (format!(">{huge} < /dev/udp/example.org/53"), false),
+    ] {
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("oversized redirect-only script should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .expect("redirect-only overflow must emit a :redirect intent");
+        assert_eq!(
+            intent.has_network_send(),
+            expect_send,
+            "network send operation must survive truncation: {script}"
+        );
+        assert_eq!(
+            intent.has_network_receive(),
+            !expect_send,
+            "network receive operation must survive truncation: {script}"
+        );
+        assert!(
+            intent.redirects.iter().any(|redirect| {
+                redirect.target == marker && redirect.network_operation.is_some()
+            }),
+            "overflowed network redirect must retain marker plus operation: {:?}",
+            intent.redirects
+        );
+        assert!(
+            intent.has_unknown(),
+            "overflowed network redirect must fail closed: {script}"
+        );
+        assert!(
+            intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.len() < 1024
+            )),
+            "overflow Unknown reason must remain bounded: {script}"
+        );
+        assert!(
+            intent
+                .network_domains()
+                .iter()
+                .all(|domain| domain == "unknown.invalid")
+                && intent
+                    .network_domains()
+                    .iter()
+                    .any(|domain| domain == "unknown.invalid"),
+            "truncation marker must map to reserved unknown domain, not a fake host: {:?}",
+            intent.network_domains()
+        );
+        assert!(
+            intent.network_targets().iter().all(|target| {
+                target == "https://unknown.invalid/unresolved"
+                    && !target.contains("truncated")
+                    && !target.contains('<')
+            }),
+            "truncation marker must map to reserved unknown network target: {:?}",
+            intent.network_targets()
+        );
+        let actions = intent.describe_actions().join(" ");
+        assert!(
+            !actions.contains(marker) && !actions.contains("truncated redirect"),
+            "action descriptions must not classify the marker as a target: {actions}"
+        );
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| {
+                panic!("Cedar check for oversized redirect must complete: {err}")
+            });
+        assert!(
+            result.allowed,
+            "Cedar must see Unknown and reserved domain but no marker-derived domain: {:?}",
+            result.violations
+        );
+    }
+
+    // Oversized targets themselves truncate during classification and must
+    // preserve both send and receive network operations without fake hosts.
+    for (script, expect_send) in [
+        (format!(">/dev/tcp/{huge}/443"), true),
+        (format!(">/dev/udp/{huge}/53"), true),
+        (format!("</dev/tcp/{huge}/443"), false),
+    ] {
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("oversized dev-network target should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .expect("oversized dev-network redirect must emit :redirect");
+        assert_eq!(
+            intent.has_network_send(),
+            expect_send,
+            "oversized target must preserve network operation: {}",
+            &script[..32.min(script.len())]
+        );
+        assert_eq!(
+            intent.has_network_receive(),
+            !expect_send,
+            "oversized target must preserve receive operation: {}",
+            &script[..32.min(script.len())]
+        );
+        assert!(
+            intent.redirects.iter().any(|redirect| {
+                redirect.target == marker && redirect.network_operation.is_some()
+            }),
+            "oversized dev-network target must keep bounded marker: {:?}",
+            intent.redirects
+        );
+        assert!(intent.has_unknown());
+        assert_eq!(
+            intent.network_domains(),
+            vec!["unknown.invalid".to_string()],
+            "oversized dev-network target must not derive marker domain"
+        );
+        assert_eq!(
+            intent.network_targets(),
+            vec!["https://unknown.invalid/unresolved".to_string()],
+            "oversized dev-network target must use reserved unknown marker"
+        );
+    }
+
+    // Dynamic hosts are policy-visible but not valid DNS names, so they must
+    // not synthesize fake domains while still reporting Unknown.
+    for (script, target_text, expect_send) in [
+        (">/dev/tcp/$HOST/443", "/dev/tcp/$HOST/443", true),
+        (">/dev/udp/${HOST}/53", "/dev/udp/$HOST/53", true),
+        ("</dev/tcp/$HOST/443", "/dev/tcp/$HOST/443", false),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("dynamic dev-network target should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .expect("dynamic dev-network redirect must emit :redirect");
+        assert_eq!(
+            intent.has_network_send(),
+            expect_send,
+            "dynamic target must preserve network operation: {script}"
+        );
+        assert_eq!(
+            intent.has_network_receive(),
+            !expect_send,
+            "dynamic target must preserve receive operation: {script}"
+        );
+        assert!(
+            intent
+                .network_targets()
+                .iter()
+                .any(|target| target == target_text),
+            "dynamic target text must remain policy-visible: {script}: {:?}",
+            intent.network_targets()
+        );
+        assert!(
+            intent.network_domains().is_empty(),
+            "dynamic host must not synthesize a fake domain: {script}: {:?}",
+            intent.network_domains()
+        );
+        assert!(
+            intent.has_unknown(),
+            "dynamic network target must fail closed: {script}"
+        );
+        assert!(intent.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("unresolved network target")
+        )));
+    }
+
+    // Static /dev/tcp and /dev/udp targets retain their host/IP, port, and raw
+    // target exactly, with no Unknown fallback.
+    for (script, expect_send, domain, ip, port) in [
+        (
+            ">/dev/tcp/example.org/443",
+            true,
+            Some("example.org"),
+            None,
+            443,
+        ),
+        ("</dev/udp/192.0.2.1/53", false, None, Some("192.0.2.1"), 53),
+        (
+            ">out >/dev/tcp/example.org/443",
+            true,
+            Some("example.org"),
+            None,
+            443,
+        ),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("static dev-network target should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let intent = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == ":redirect")
+            .expect("static dev-network redirect must emit :redirect");
+        assert_eq!(intent.has_network_send(), expect_send, "{script}");
+        assert_eq!(intent.has_network_receive(), !expect_send, "{script}");
+        if let Some(domain) = domain {
+            assert_eq!(
+                intent.network_domains(),
+                vec![domain.to_string()],
+                "{script}"
+            );
+        } else {
+            assert!(intent.network_domains().is_empty(), "{script}");
+        }
+        if let Some(ip) = ip {
+            assert_eq!(
+                intent.network_ip_addresses(),
+                vec![ip.to_string()],
+                "{script}"
+            );
+        }
+        assert!(intent.affected_ports().contains(&port), "{script}");
+        assert!(
+            intent
+                .network_targets()
+                .iter()
+                .any(
+                    |target| target.starts_with("/dev/") && target.contains("/443")
+                        || target.starts_with("/dev/") && target.contains("/53")
+                ),
+            "{script}"
+        );
+        assert!(
+            !intent.has_unknown(),
+            "static network target must not fail closed: {script}: {:?}",
+            intent.effects
+        );
+    }
+}

@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use super::effects::TRAP_EVIDENCE_OVERFLOW_REASON;
+use super::effects::{TRAP_EVIDENCE_OVERFLOW_REASON, TRUNCATED_REDIRECT_TARGET};
 use super::*;
 use crate::catalog::CommandTagSet;
 use crate::vocab::CommandTag;
@@ -25,7 +25,6 @@ const REDIRECT_TARGET_MAX_BYTES: usize = TRAP_EVIDENCE_MAX_BYTES / 2;
 // targets too large to retain; render a tiny bounded prefix instead of the
 // full target.
 const REDIRECT_TARGET_CLASSIFY_PREFIX_BYTES: usize = 16;
-const TRUNCATED_REDIRECT_TARGET: &str = "<truncated redirect target>";
 // Overflow representatives are keyed by effect/kind signature and reserved
 // separately from the shared target budgets, so they cannot consume capacity
 // needed by subsequent known targets. The signature space is finite; this cap
@@ -58,6 +57,17 @@ struct RedirectReservation {
     primary: RedirectGroup,
     effectful: RedirectGroup,
     split_effect_free: bool,
+}
+
+// Outcome of a pre-scan effectful target reservation. The shared synthesis
+// budget charge is made once during pre-scan (before sibling metadata in an
+// enclosing redirect target commits any budget), then reused by the real
+// redirect-evidence phase so no target is lowered or charged twice.
+#[derive(Clone, Copy, Debug)]
+enum EffectfulReservation {
+    Reserved { copy_bytes: usize },
+    BudgetExhausted,
+    LocalOverflow,
 }
 
 struct RedirectEvidenceLimits {
@@ -216,12 +226,50 @@ impl RedirectGroup {
         }
     }
 
-    fn record_effectful(&mut self, index: usize, redirect: RedirectIntent, target_truncated: bool) {
+    fn record_effectful(
+        &mut self,
+        index: usize,
+        redirect: RedirectIntent,
+        target_truncated: bool,
+        reservation: Option<EffectfulReservation>,
+    ) {
         let fits = if target_truncated {
             self.effectful_target_limits.overflow = true;
             false
         } else {
-            self.effectful_target_limits.charge(redirect.target.len())
+            match reservation {
+                Some(EffectfulReservation::Reserved { copy_bytes }) => {
+                    match self
+                        .effectful_target_limits
+                        .reserve_local(redirect.target.len())
+                    {
+                        Some(actual_bytes) => {
+                            debug_assert_eq!(
+                                actual_bytes, copy_bytes,
+                                "pre-reserved effectful target size changed during lowering"
+                            );
+                            self.effectful_target_limits.commit_local(copy_bytes);
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                Some(EffectfulReservation::BudgetExhausted) => {
+                    if self
+                        .effectful_target_limits
+                        .reserve_local(redirect.target.len())
+                        .is_some()
+                    {
+                        self.effectful_target_limits.overflow = true;
+                    }
+                    false
+                }
+                Some(EffectfulReservation::LocalOverflow) => {
+                    self.effectful_target_limits.overflow = true;
+                    false
+                }
+                None => self.effectful_target_limits.charge(redirect.target.len()),
+            }
         };
         if fits {
             self.effectful_records.push((index, redirect));
@@ -586,6 +634,8 @@ pub fn lower_to_intent_with_hints(
         intents: Vec::new(),
         intent_substitution_depths: Vec::new(),
         substitution_depth: 0,
+        reserved_effectful_targets: HashMap::new(),
+        redirect_target_prescan_active: false,
         has_pipes: false,
         has_conditionals: false,
         has_subshells: false,
@@ -612,6 +662,10 @@ pub(super) struct LowerCtx {
     // trap's depth while substitution commands are lowered one level deeper.
     intent_substitution_depths: Vec<usize>,
     substitution_depth: usize,
+    // Pre-reserved effectful redirect targets (keyed by IR address) collected
+    // across sibling nested substitutions of an enclosing redirect target.
+    reserved_effectful_targets: HashMap<usize, EffectfulReservation>,
+    redirect_target_prescan_active: bool,
     has_pipes: bool,
     has_conditionals: bool,
     has_subshells: bool,
@@ -954,15 +1008,232 @@ impl LowerCtx {
             };
             group.observe_index(index);
             if !is_effect_free {
+                let reservation = self
+                    .reserved_effectful_targets
+                    .remove(&Self::redirect_reservation_key(r));
                 let (target, target_truncated) = bounded_redirect_target(&r.target);
                 let lowered = lower_redirect_with_target(r, self.dialect, target);
-                group.record_effectful(index, lowered, target_truncated);
+                group.record_effectful(index, lowered, target_truncated, reservation);
             }
         }
         RedirectReservation {
             primary,
             effectful,
             split_effect_free,
+        }
+    }
+
+    fn redirect_reservation_key(r: &IrRedirect) -> usize {
+        std::ptr::from_ref(r) as usize
+    }
+
+    // Reserve effectful redirect targets reachable through nested substitutions
+    // of an enclosing redirect target, before any sibling substitution commits
+    // metadata budget. The real redirect-evidence phase consumes these
+    // reservations instead of charging the shared budget again.
+    fn pre_reserve_redirects_effectful(&mut self, redirects: &[IrRedirect]) {
+        let mut limits = RedirectEvidenceLimits::new();
+        for r in redirects {
+            if redirect_is_effect_free_ir(r, self.dialect) {
+                continue;
+            }
+            let key = Self::redirect_reservation_key(r);
+            let existing = self.reserved_effectful_targets.get(&key).copied();
+            let target_len = display_text_len(&r.target);
+            let outcome = if target_len > REDIRECT_TARGET_MAX_BYTES {
+                limits.overflow = true;
+                EffectfulReservation::LocalOverflow
+            } else {
+                match limits.reserve_local(target_len) {
+                    Some(copy_bytes) => match existing {
+                        Some(existing @ EffectfulReservation::Reserved { .. }) => {
+                            limits.commit_local(copy_bytes);
+                            existing
+                        }
+                        Some(existing @ EffectfulReservation::BudgetExhausted)
+                        | Some(existing @ EffectfulReservation::LocalOverflow) => {
+                            limits.overflow = true;
+                            existing
+                        }
+                        None => {
+                            if crate::budget::try_consume_synthesis_budget(copy_bytes) {
+                                limits.commit_local(copy_bytes);
+                                EffectfulReservation::Reserved { copy_bytes }
+                            } else {
+                                limits.overflow = true;
+                                EffectfulReservation::BudgetExhausted
+                            }
+                        }
+                    },
+                    None => EffectfulReservation::LocalOverflow,
+                }
+            };
+            if existing.is_none() {
+                self.reserved_effectful_targets.insert(key, outcome);
+            }
+        }
+    }
+
+    fn pre_reserve_word_subs(&mut self, word: &IrWord) {
+        for part in &word.parts {
+            self.pre_reserve_part_subs(part);
+        }
+    }
+
+    fn pre_reserve_part_subs(&mut self, part: &IrWordPart) {
+        use abalone_syntax::ir::VarModifier;
+        match part {
+            IrWordPart::CommandSub(prog) | IrWordPart::ProcessSub { program: prog, .. } => {
+                self.pre_reserve_program_effectful(prog);
+            }
+            IrWordPart::DoubleQuoted(parts) => {
+                for inner in parts {
+                    self.pre_reserve_part_subs(inner);
+                }
+            }
+            IrWordPart::Variable(variable) => {
+                if let Some(modifier) = &variable.modifier {
+                    let parts = match modifier {
+                        VarModifier::Default(parts)
+                        | VarModifier::Assign(parts)
+                        | VarModifier::Error(parts)
+                        | VarModifier::Alt(parts) => parts,
+                    };
+                    for inner in parts {
+                        self.pre_reserve_part_subs(inner);
+                    }
+                }
+            }
+            IrWordPart::Literal(_)
+            | IrWordPart::SingleQuoted(_)
+            | IrWordPart::AnsiCQuoted(_)
+            | IrWordPart::Arithmetic(_) => {}
+        }
+    }
+
+    // Mirror lowering's source-order traversal, reserving only effectful
+    // redirect targets so later sibling metadata cannot starve them.
+    fn pre_reserve_program_effectful(&mut self, prog: &IrProgram) {
+        for stmt in &prog.statements {
+            self.pre_reserve_statement_effectful(stmt);
+        }
+    }
+
+    fn pre_reserve_statement_effectful(&mut self, stmt: &IrStatement) {
+        match stmt {
+            IrStatement::List(list) => self.pre_reserve_list_effectful(list),
+            IrStatement::If(ir_if) => {
+                for (cond, body) in &ir_if.branches {
+                    self.pre_reserve_program_effectful(cond);
+                    self.pre_reserve_program_effectful(body);
+                }
+                if let Some(else_b) = &ir_if.else_branch {
+                    self.pre_reserve_program_effectful(else_b);
+                }
+            }
+            IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
+                if let Some(items) = &ir_for.items {
+                    for item in items {
+                        self.pre_reserve_word_subs(item);
+                    }
+                }
+                self.pre_reserve_program_effectful(&ir_for.body);
+            }
+            IrStatement::ArithmeticFor { body, .. } => self.pre_reserve_program_effectful(body),
+            IrStatement::While(lp) | IrStatement::Until(lp) => {
+                self.pre_reserve_program_effectful(&lp.condition);
+                self.pre_reserve_program_effectful(&lp.body);
+            }
+            IrStatement::Repeat(rep) => {
+                self.pre_reserve_word_subs(&rep.count);
+                self.pre_reserve_program_effectful(&rep.body);
+            }
+            IrStatement::Case(ir_case) => {
+                self.pre_reserve_word_subs(&ir_case.word);
+                for arm in &ir_case.arms {
+                    for pattern in &arm.patterns {
+                        self.pre_reserve_word_subs(pattern);
+                    }
+                    self.pre_reserve_program_effectful(&arm.body);
+                }
+            }
+            IrStatement::Function(func) => self.pre_reserve_statement_effectful(&func.body),
+            IrStatement::Coproc { body, .. } => self.pre_reserve_statement_effectful(body),
+            IrStatement::Trap(trap) => {
+                self.pre_reserve_redirects_effectful(&trap.redirects);
+                for assignment in &trap.env_assignments {
+                    self.pre_reserve_word_subs(&assignment.value);
+                }
+                match &trap.action {
+                    abalone_syntax::ir::TrapAction::Handler(prog) => {
+                        self.pre_reserve_program_effectful(prog);
+                    }
+                    abalone_syntax::ir::TrapAction::Dynamic(word) => {
+                        self.pre_reserve_word_subs(word);
+                    }
+                    abalone_syntax::ir::TrapAction::Reset
+                    | abalone_syntax::ir::TrapAction::Ignore
+                    | abalone_syntax::ir::TrapAction::List => {}
+                }
+                for r in &trap.redirects {
+                    self.pre_reserve_word_subs(&r.target);
+                }
+            }
+            IrStatement::Arithmetic(_) => {}
+            IrStatement::ExtendedTest(words) => {
+                for word in words {
+                    self.pre_reserve_word_subs(word);
+                }
+            }
+            IrStatement::Subshell(prog) | IrStatement::BraceGroup(prog) => {
+                self.pre_reserve_program_effectful(prog);
+            }
+        }
+    }
+
+    fn pre_reserve_list_effectful(&mut self, list: &IrList) {
+        self.pre_reserve_pipeline_effectful(&list.first);
+        for (_, pipeline) in &list.rest {
+            self.pre_reserve_pipeline_effectful(pipeline);
+        }
+    }
+
+    fn pre_reserve_pipeline_effectful(&mut self, pipeline: &IrPipeline) {
+        for elem in &pipeline.elements {
+            match elem {
+                IrPipelineElement::Command(cmd) => self.pre_reserve_command_effectful(cmd),
+                IrPipelineElement::Compound { stmt, redirects } => {
+                    self.pre_reserve_redirects_effectful(redirects);
+                    self.pre_reserve_statement_effectful(stmt);
+                    for r in redirects {
+                        self.pre_reserve_word_subs(&r.target);
+                    }
+                }
+            }
+        }
+    }
+
+    fn pre_reserve_command_effectful(&mut self, cmd: &IrCommand) {
+        let redirect_only =
+            cmd.program.is_none() && cmd.env_assignments.is_empty() && !cmd.redirects.is_empty();
+        if redirect_only {
+            self.pre_reserve_redirects_effectful(&cmd.redirects);
+            for r in &cmd.redirects {
+                self.pre_reserve_word_subs(&r.target);
+            }
+            return;
+        }
+        if let Some(prog) = &cmd.program {
+            self.pre_reserve_word_subs(prog);
+        }
+        for env in &cmd.env_assignments {
+            self.pre_reserve_word_subs(&env.value);
+        }
+        for arg in &cmd.args {
+            self.pre_reserve_word_subs(arg);
+        }
+        for r in &cmd.redirects {
+            self.pre_reserve_word_subs(&r.target);
         }
     }
 
@@ -973,9 +1244,17 @@ impl LowerCtx {
         in_sub: bool,
         in_bg: bool,
     ) {
+        if !self.redirect_target_prescan_active {
+            for r in redirects {
+                self.pre_reserve_word_subs(&r.target);
+            }
+        }
+        let previous_prescan = self.redirect_target_prescan_active;
+        self.redirect_target_prescan_active = true;
         for r in redirects {
             self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
         }
+        self.redirect_target_prescan_active = previous_prescan;
     }
 
     fn begin_redirect_evidence(
