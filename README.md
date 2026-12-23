@@ -75,6 +75,7 @@ assert!(allowed.allowed);
 let denied = engine.check("rm -rf /tmp/x", ShellDialect::Bash)?;
 assert!(!denied.allowed);
 if let Some(violation) = denied.violations.first() {
+    // Legacy compatibility text; `reasons` below carry structured, sanitized summaries.
     println!("{}: {}", violation.rule, violation.detail);
 }
 for reason in &denied.reasons {
@@ -115,11 +116,15 @@ failing check, a generated `summary`, deterministically matched
 `matched_policy_ids`, and separate author `annotations`. Reasons are produced
 only for actual failed checks: allowed decisions have no denial reasons; reasons
 are deterministically ordered and deduplicated; and `Unknown` analysis evidence
-is a supporting fact unless a policy separately denies it. Generated summaries avoid
-embedding raw target credentials; raw structured facts retain policy-visible
-values where existing contracts allow. Parser and Cedar specification errors
-remain `AbaloneError` variants rather than reasons, and `abalone` does not
-suggest replacement commands or execute commands.
+is a supporting fact unless a policy separately denies it. Syntax reasons carry
+structured `SyntaxFacts` (dialect, statement count, and `has_*` feature flags).
+Generated summaries sanitize executable/program labels for URL and credential
+display and omit raw target/path/domain/port details and raw Cedar evaluation
+diagnostic text; raw structured facts retain policy-visible values where
+existing contracts allow. Legacy `ValidationViolation.detail` remains
+compatibility display text and is not a sanitized rendering contract. Parser and
+Cedar specification errors remain `AbaloneError` variants rather than reasons,
+and `abalone` does not suggest replacement commands or execute commands.
 
 For a selection of runnable policies, from simple denylists to layered
 sandboxes, see [`examples/policies/`](examples/policies/README.md).

@@ -24,7 +24,7 @@ pub mod cedar_engine {
 
     pub use abalone_policy::{
         normalize_reasons, AuthorAnnotations, CanonicalEdgeFact, DecisionFacts, DecisionReason,
-        NetworkTarget, ProvenanceFact, ReasonCategory, ReasonCode, ValidationSpec,
+        NetworkTarget, ProvenanceFact, ReasonCategory, ReasonCode, SyntaxFacts, ValidationSpec,
     };
 }
 pub mod error;
@@ -57,7 +57,7 @@ pub use scorer::{score_intent_program, RiskFactor, RiskLevel, RiskScore};
 
 pub use cedar_engine::{
     normalize_reasons, AuthorAnnotations, CanonicalEdgeFact, DecisionFacts, DecisionReason,
-    NetworkTarget, ProvenanceFact, ReasonCategory, ReasonCode, ValidationSpec,
+    NetworkTarget, ProvenanceFact, ReasonCategory, ReasonCode, SyntaxFacts, ValidationSpec,
 };
 
 /// Result of checking a shell command against an [`Abalone`] instance.

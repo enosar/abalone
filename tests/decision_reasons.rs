@@ -1,10 +1,22 @@
 use abalone::{
-    Abalone, AbaloneError, AuthorAnnotations, CommandTag, IntentKind, ReasonCategory, ReasonCode,
-    ShellDialect, ValidationSpec,
+    normalize_reasons, Abalone, AbaloneError, AuthorAnnotations, CommandTag, DecisionFacts,
+    DecisionReason, IntentKind, ReasonCategory, ReasonCode, ShellDialect, ValidationSpec,
 };
 
 fn engine(policy: &str) -> Abalone {
     Abalone::from_cedar_policy(policy).expect("policy should compile")
+}
+
+fn synthetic_reason(code: ReasonCode, program: &str) -> DecisionReason {
+    DecisionReason::new(
+        code,
+        DecisionFacts {
+            program: Some(program.to_string()),
+            ..DecisionFacts::default()
+        },
+        Vec::new(),
+        Vec::new(),
+    )
 }
 
 #[test]
@@ -343,6 +355,16 @@ fn syntax_policy_forbid_and_missing_required_permit_are_distinguished() {
     assert_eq!(reason.code.as_str(), "cedar_syntax_deny");
     assert_eq!(reason.category(), ReasonCategory::SyntaxPolicyViolation);
     assert_eq!(reason.facts.program, None);
+    let syntax = reason
+        .facts
+        .syntax
+        .as_ref()
+        .expect("syntax facts should be populated for syntax denials");
+    assert_eq!(syntax.dialect, ShellDialect::Bash);
+    assert!(syntax.statement_count >= 1);
+    assert!(syntax.has_subshell);
+    assert!(!syntax.has_background);
+    assert!(syntax.active_features().contains(&"has_subshell"));
     assert_eq!(
         reason.matched_policy_ids,
         vec!["forbid-subshell".to_string()]
@@ -389,6 +411,14 @@ fn syntax_policy_forbid_and_missing_required_permit_are_distinguished() {
     assert_eq!(reason.code.as_str(), "cedar_syntax_no_matching_permit");
     assert_eq!(reason.category(), ReasonCategory::SyntaxPolicyViolation);
     assert_eq!(reason.facts.program, None);
+    let syntax = reason
+        .facts
+        .syntax
+        .as_ref()
+        .expect("syntax facts should be populated for missing syntax permit");
+    assert_eq!(syntax.dialect, ShellDialect::Sh);
+    assert_eq!(syntax.statement_count, 1);
+    assert!(syntax.active_features().is_empty());
     assert!(reason.matched_policy_ids.is_empty());
     assert!(reason.annotations.is_empty());
     assert_eq!(
@@ -693,15 +723,16 @@ fn generated_summaries_omit_raw_credentials_while_facts_keep_policy_visible_valu
         .unwrap();
     assert!(!result.allowed);
     let reason = &result.reasons[0];
-    let violation = &result.violations[0];
 
     assert!(reason.summary.contains("curl"));
     assert!(reason.summary.contains("denied by Cedar forbid"));
-    for summary in [&reason.summary, &violation.detail] {
-        assert!(!summary.contains("supersecret"), "{summary}");
-        assert!(!summary.contains("user:"), "{summary}");
-        assert!(!summary.contains("token=abc"), "{summary}");
-    }
+    assert!(
+        !reason.summary.contains("supersecret"),
+        "{}",
+        reason.summary
+    );
+    assert!(!reason.summary.contains("user:"), "{}", reason.summary);
+    assert!(!reason.summary.contains("token=abc"), "{}", reason.summary);
     // Raw structured facts retain the existing policy-visible target evidence.
     assert!(reason
         .facts
@@ -709,4 +740,100 @@ fn generated_summaries_omit_raw_credentials_while_facts_keep_policy_visible_valu
         .iter()
         .any(|target| target.value.contains("supersecret")));
     assert!(reason.facts.domains.contains(&"example.com".to_string()));
+}
+
+#[test]
+fn synthetic_summaries_sanitize_program_labels_and_omit_raw_diagnostics() {
+    for raw_program in [
+        "https://alice:supersecret@example.com/private?token=abc#fragment",
+        "deploy:supersecret@prod.example:8443/script?token=abc",
+    ] {
+        let facts = DecisionFacts {
+            program: Some(raw_program.to_string()),
+            ..DecisionFacts::default()
+        };
+        let reason = DecisionReason::new(ReasonCode::ExecuteForbid, facts, Vec::new(), Vec::new());
+        assert_eq!(reason.facts.program.as_deref(), Some(raw_program));
+        assert!(reason.summary.contains("denied by Cedar forbid"));
+        for secret in ["alice", "supersecret", "token=abc", "fragment", "deploy:"] {
+            assert!(
+                !reason.summary.contains(secret),
+                "summary leaked `{secret}`: {}",
+                reason.summary
+            );
+        }
+    }
+
+    let raw_diagnostic =
+        "entity Abalone::Command::\"https://bob:diagnosticsecret@example.org?token=xyz\" missing"
+            .to_string();
+    let facts = DecisionFacts {
+        program: Some("curl".to_string()),
+        evaluation_diagnostic: Some(raw_diagnostic.clone()),
+        ..DecisionFacts::default()
+    };
+    let reason = DecisionReason::new(
+        ReasonCode::ExecuteEvaluationDiagnostic,
+        facts,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(
+        reason.facts.evaluation_diagnostic.as_deref(),
+        Some(raw_diagnostic.as_str())
+    );
+    assert!(reason
+        .summary
+        .contains("`curl` denied by Cedar evaluation diagnostic"));
+    for secret in ["bob", "diagnosticsecret", "token=xyz", "example.org"] {
+        assert!(
+            !reason.summary.contains(secret),
+            "summary leaked `{secret}`: {}",
+            reason.summary
+        );
+    }
+}
+
+#[test]
+fn normalize_reasons_preserves_stable_order_and_dedups_at_scale() {
+    let ordered = normalize_reasons(vec![
+        synthetic_reason(ReasonCode::ExecuteForbid, "b"),
+        synthetic_reason(ReasonCode::RiskThresholdExceeded, "risk"),
+        synthetic_reason(ReasonCode::SyntaxForbid, "a"),
+        synthetic_reason(ReasonCode::ExecuteForbid, "b"),
+        synthetic_reason(ReasonCode::ExecuteNoMatchingPermit, "c"),
+    ]);
+    assert_eq!(
+        ordered.iter().map(|reason| reason.code).collect::<Vec<_>>(),
+        vec![
+            ReasonCode::SyntaxForbid,
+            ReasonCode::ExecuteForbid,
+            ReasonCode::ExecuteNoMatchingPermit,
+            ReasonCode::RiskThresholdExceeded,
+        ]
+    );
+    assert_eq!(ordered[0].facts.program.as_deref(), Some("a"));
+    assert_eq!(ordered[1].facts.program.as_deref(), Some("b"));
+
+    let mut many = Vec::with_capacity(5000);
+    for index in 0..4000 {
+        let program = format!("command-{index}");
+        let reason = synthetic_reason(ReasonCode::ExecuteForbid, &program);
+        many.push(reason.clone());
+        if index % 7 == 0 {
+            many.push(reason);
+        }
+    }
+    many.push(synthetic_reason(ReasonCode::SyntaxForbid, "syntax"));
+    let normalized = normalize_reasons(many);
+    assert_eq!(normalized.len(), 4001);
+    assert_eq!(normalized[0].code, ReasonCode::SyntaxForbid);
+    assert!(normalized[1..]
+        .iter()
+        .all(|reason| reason.code == ReasonCode::ExecuteForbid));
+    assert_eq!(normalized[1].facts.program.as_deref(), Some("command-0"));
+    assert_eq!(
+        normalized[4000].facts.program.as_deref(),
+        Some("command-3999")
+    );
 }

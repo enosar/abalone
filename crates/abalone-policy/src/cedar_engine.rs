@@ -13,7 +13,7 @@ use abalone_syntax::ir::{
 };
 
 use crate::error::{PolicyError, ValidationViolation};
-use crate::reason::{AuthorAnnotations, DecisionFacts, DecisionReason, ReasonCode};
+use crate::reason::{AuthorAnnotations, DecisionFacts, DecisionReason, ReasonCode, SyntaxFacts};
 
 /// Cedar-based validation specification for an `abalone` `Abalone` instance.
 #[derive(Debug, Clone)]
@@ -720,6 +720,31 @@ impl SyntaxFeatures {
         f
     }
 
+    // Convert collected syntax features into structured decision facts.
+    fn to_facts(&self, dialect: ShellDialect, statement_count: usize) -> SyntaxFacts {
+        SyntaxFacts {
+            dialect,
+            statement_count,
+            has_pipe: self.has_pipe,
+            has_and_or: self.has_and_or,
+            has_if: self.has_if,
+            has_loop: self.has_loop,
+            has_case: self.has_case,
+            has_function: self.has_function,
+            has_arithmetic: self.has_arithmetic,
+            has_extended_test: self.has_extended_test,
+            has_process_sub: self.has_process_sub,
+            has_heredoc: self.has_heredoc,
+            has_subshell: self.has_subshell,
+            has_brace_group: self.has_brace_group,
+            has_background: self.has_background,
+            has_negation: self.has_negation,
+            has_variable: self.has_variable,
+            has_command_sub: self.has_command_sub,
+            has_redirect: self.has_redirect,
+        }
+    }
+
     // Walk all statements in a program to collect syntax features.
     fn visit_program(&mut self, prog: &IrProgram) {
         for s in &prog.statements {
@@ -964,6 +989,7 @@ impl CedarValidator {
         violations: &mut Vec<ValidationViolation>,
     ) -> (Vec<String>, Vec<String>) {
         let features = SyntaxFeatures::from_program(syntax_ir);
+        let syntax_facts = features.to_facts(dialect, syntax_ir.statements.len());
         let action_syntax =
             EntityUid::from_str(r#"Abalone::Action::"syntax""#).expect("valid static action uid");
         let resource = EntityUid::from_str(&format!(r#"Abalone::Shell::"{}""#, dialect.as_str()))
@@ -1089,6 +1115,7 @@ impl CedarValidator {
             let diagnostic = errors.join("; ");
             let facts = DecisionFacts {
                 evaluation_diagnostic: Some(diagnostic.clone()),
+                syntax: Some(syntax_facts.clone()),
                 ..DecisionFacts::default()
             };
             let reason = DecisionReason::new(
@@ -1114,17 +1141,21 @@ impl CedarValidator {
         if response.decision() != Decision::Allow {
             // Always fail if an explicit forbid policy matched, or if require_syntax_permit is true.
             if !policy_ids.is_empty() || self.require_syntax_permit {
+                let facts = DecisionFacts {
+                    syntax: Some(syntax_facts.clone()),
+                    ..DecisionFacts::default()
+                };
                 let reason = if !policy_ids.is_empty() {
                     DecisionReason::new(
                         ReasonCode::SyntaxForbid,
-                        DecisionFacts::default(),
+                        facts,
                         policy_ids.clone(),
                         feedback.annotations.clone(),
                     )
                 } else {
                     DecisionReason::new(
                         ReasonCode::SyntaxNoMatchingPermit,
-                        DecisionFacts::default(),
+                        facts,
                         Vec::new(),
                         Vec::new(),
                     )

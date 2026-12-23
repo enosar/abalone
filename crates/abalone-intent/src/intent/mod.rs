@@ -31,3 +31,10 @@ use wrappers::*;
 pub use effects::Effect;
 pub use lower::{lower_to_intent, lower_to_intent_with_hints};
 pub use types::{CommandIntent, IntentKind, IntentProgram, RedirectIntent};
+
+/// Sanitize arbitrary human-readable label text with the same URL/credential
+/// rules as action descriptions.
+pub(crate) fn sanitize_display_text(raw: &str) -> String {
+    let sanitized = effects::sanitize_network_target(raw);
+    effects::sanitize_file_target(&sanitized)
+}

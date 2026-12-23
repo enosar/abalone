@@ -8,5 +8,5 @@ pub use cedar_engine::{CedarValidator, ValidationSpec};
 pub use error::{PolicyError, ValidationViolation};
 pub use reason::{
     normalize_reasons, AuthorAnnotations, CanonicalEdgeFact, DecisionFacts, DecisionReason,
-    NetworkTarget, ProvenanceFact, ReasonCategory, ReasonCode,
+    NetworkTarget, ProvenanceFact, ReasonCategory, ReasonCode, SyntaxFacts,
 };

@@ -6,12 +6,14 @@
 //! annotations (`@reason`, `@explanation`, `@advice`).  `DecisionReason`
 //! summaries are derived only from generated codes and facts.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use abalone_intent::intent::{CommandIntent, Effect, IntentKind};
 use abalone_intent::{
-    classify_network_target, display_program_label, CommandTag, NetworkTargetKind,
+    classify_network_target, sanitize_program_label, CommandTag, NetworkTargetKind,
 };
+use abalone_syntax::ir::ShellDialect;
 
 /// Generated decision-reason codes.
 ///
@@ -154,7 +156,7 @@ impl fmt::Display for ReasonCategory {
 }
 
 /// Future canonical dataflow edge fact (issue #7 extension point).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CanonicalEdgeFact {
     pub source: String,
     pub relation: String,
@@ -162,27 +164,86 @@ pub struct CanonicalEdgeFact {
 }
 
 /// Provenance fact (issue #7 extension point).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProvenanceFact {
     pub origin: String,
     pub detail: String,
 }
 
 /// A classified network target fact retained for structured reasons.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NetworkTarget {
     pub kind: NetworkTargetKind,
     pub value: String,
 }
 
+/// Structured Layer 1 syntax facts for syntax-policy reasons.
+///
+/// Mirrors the syntax features exposed to Cedar `Action::"syntax"` checks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SyntaxFacts {
+    pub dialect: ShellDialect,
+    pub statement_count: usize,
+    pub has_pipe: bool,
+    pub has_and_or: bool,
+    pub has_if: bool,
+    pub has_loop: bool,
+    pub has_case: bool,
+    pub has_function: bool,
+    pub has_arithmetic: bool,
+    pub has_extended_test: bool,
+    pub has_process_sub: bool,
+    pub has_heredoc: bool,
+    pub has_subshell: bool,
+    pub has_brace_group: bool,
+    pub has_background: bool,
+    pub has_negation: bool,
+    pub has_variable: bool,
+    pub has_command_sub: bool,
+    pub has_redirect: bool,
+}
+
+impl SyntaxFacts {
+    /// Active syntax feature names in Cedar syntax-context order.
+    #[must_use]
+    pub fn active_features(&self) -> Vec<&'static str> {
+        let mut active = Vec::new();
+        for (enabled, name) in [
+            (self.has_pipe, "has_pipe"),
+            (self.has_and_or, "has_and_or"),
+            (self.has_if, "has_if"),
+            (self.has_loop, "has_loop"),
+            (self.has_case, "has_case"),
+            (self.has_function, "has_function"),
+            (self.has_arithmetic, "has_arithmetic"),
+            (self.has_extended_test, "has_extended_test"),
+            (self.has_process_sub, "has_process_sub"),
+            (self.has_heredoc, "has_heredoc"),
+            (self.has_subshell, "has_subshell"),
+            (self.has_brace_group, "has_brace_group"),
+            (self.has_background, "has_background"),
+            (self.has_negation, "has_negation"),
+            (self.has_variable, "has_variable"),
+            (self.has_command_sub, "has_command_sub"),
+            (self.has_redirect, "has_redirect"),
+        ] {
+            if enabled {
+                active.push(name);
+            }
+        }
+        active
+    }
+}
+
 /// Structured facts relevant to a failing check.
 ///
 /// Raw fields intentionally retain the same values exposed by the existing IR
-/// and Cedar context contracts, including raw network targets; generated
-/// summaries avoid embedding raw target/path details.  `canonical_edges` and
-/// `provenance` are reserved extension points for issue #7 and are currently
-/// absent (`None`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// and Cedar context contracts, including raw network targets and raw Cedar
+/// evaluation diagnostics; generated summaries avoid embedding raw details.
+/// `syntax` carries structured Layer 1 syntax facts for syntax reasons, and
+/// `canonical_edges`/`provenance` are reserved extension points for issue #7
+/// and are currently absent (`None`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct DecisionFacts {
     pub program: Option<String>,
     pub delegated_program: Option<String>,
@@ -199,6 +260,7 @@ pub struct DecisionFacts {
     pub risk_score: Option<u8>,
     pub risk_threshold: Option<u8>,
     pub evaluation_diagnostic: Option<String>,
+    pub syntax: Option<SyntaxFacts>,
 }
 
 impl DecisionFacts {
@@ -247,6 +309,7 @@ impl DecisionFacts {
             risk_score: None,
             risk_threshold: None,
             evaluation_diagnostic: None,
+            syntax: None,
         }
     }
 
@@ -262,7 +325,7 @@ impl DecisionFacts {
 ///
 /// These are stored separately from generated codes, facts, summaries, and
 /// deterministically determined matched policy IDs.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct AuthorAnnotations {
     pub reason: Option<String>,
     pub explanation: Option<String>,
@@ -292,7 +355,7 @@ impl AuthorAnnotations {
 }
 
 /// A structured decision reason for one actual failed check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DecisionReason {
     /// Generated code for the failing check.
     pub code: ReasonCode,
@@ -350,9 +413,11 @@ impl DecisionReason {
 
 /// Build the deterministic generated summary for `code` from `facts` only.
 ///
-/// Raw targets, paths, ports, domains, and unknown evidence are intentionally
-/// not embedded in summaries; program labels use the existing bounded display
-/// helper.  Author annotations never alter the generated summary.
+/// Raw targets, paths, ports, domains, unknown evidence, and raw Cedar
+/// evaluation diagnostic text are intentionally not embedded in summaries.
+/// Program labels are sanitized for URL/credential display and bounded via
+/// [`sanitize_program_label`]; raw values remain in `DecisionFacts`.  Author
+/// annotations never alter the generated summary.
 #[must_use]
 pub fn build_summary(code: ReasonCode, facts: &DecisionFacts) -> String {
     match code {
@@ -366,28 +431,31 @@ pub fn build_summary(code: ReasonCode, facts: &DecisionFacts) -> String {
             format!("risk score {score} exceeds maximum allowed {threshold}")
         }
         _ => {
-            let program = facts.program.as_deref().map_or_else(
-                || "<script>".to_string(),
-                |program| display_program_label(program).into_owned(),
-            );
-            let describe = code.describe();
-            match &facts.evaluation_diagnostic {
-                Some(diagnostic) => format!("`{program}` {describe}: {diagnostic}"),
-                None => format!("`{program}` {describe}"),
-            }
+            let program = facts
+                .program
+                .as_deref()
+                .map_or_else(|| "<script>".to_string(), sanitize_program_label);
+            format!("`{program}` {}", code.describe())
         }
     }
 }
 
 /// Collect reasons deterministically: stable sort by generated-code rank, then
-/// order-preserving deduplication.
+/// order-preserving deduplication with hash-backed membership.
 #[must_use]
 pub fn normalize_reasons(mut reasons: Vec<DecisionReason>) -> Vec<DecisionReason> {
     // `sort_by_key` is stable, preserving relative order among equal ranks.
     reasons.sort_by_key(|reason| reason.code.rank());
-    let mut normalized: Vec<DecisionReason> = Vec::with_capacity(reasons.len());
-    for reason in reasons {
-        if !normalized.contains(&reason) {
+    let keep = {
+        let mut seen: HashSet<&DecisionReason> = HashSet::with_capacity(reasons.len());
+        reasons
+            .iter()
+            .map(|reason| seen.insert(reason))
+            .collect::<Vec<_>>()
+    };
+    let mut normalized = Vec::with_capacity(reasons.len());
+    for (reason, keep) in reasons.into_iter().zip(keep) {
+        if keep {
             normalized.push(reason);
         }
     }

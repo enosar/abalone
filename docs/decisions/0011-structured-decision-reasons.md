@@ -38,9 +38,9 @@ contract.
 ## Choice
 
 - **Shared contract:** `abalone-policy::reason` (re-exported from `abalone`)
-  defines `ReasonCode`, `ReasonCategory`, `DecisionFacts`, `NetworkTarget`,
-  `CanonicalEdgeFact`, `ProvenanceFact`, `AuthorAnnotations`, `DecisionReason`,
-  `build_summary`, and `normalize_reasons`.
+  defines `ReasonCode`, `ReasonCategory`, `DecisionFacts`, `SyntaxFacts`,
+  `NetworkTarget`, `CanonicalEdgeFact`, `ProvenanceFact`, `AuthorAnnotations`,
+  `DecisionReason`, `build_summary`, and `normalize_reasons`.
 - **Generated codes/categories/order:** Seven codes distinguish syntax forbid
   (`cedar_syntax_deny`, rank 0), syntax missing required permit
   (`cedar_syntax_no_matching_permit`, rank 1), syntax evaluation diagnostic
@@ -54,14 +54,19 @@ contract.
 - **Facts:** `DecisionFacts` captures `program`, `delegated_program`, `intents`,
   `tags`, effect categories `effects`, `affected_paths`, classified `targets`
   (kind/value), `affected_ports`, `domains`, `unknown_evidence`,
-  `evaluation_diagnostic`, risk score/threshold, and reserved `Option` fields
-  `canonical_edges` and `provenance` for issue #7. Syntax and risk reasons carry
-  the facts relevant to their checks (diagnostic or risk score/threshold).
+  `evaluation_diagnostic`, risk score/threshold, reserved `Option` fields
+  `canonical_edges` and `provenance` for issue #7, and optional `syntax`
+  (`SyntaxFacts`: dialect, statement count, and `has_*` syntax feature flags).
+  Syntax-policy and syntax-evaluation reasons populate structured syntax facts
+  so policies blocking a syntax feature expose the triggering evidence; risk
+  reasons carry risk score/threshold facts.
 - **Summaries:** `DecisionReason.summary` is generated only from code and facts:
-  the bounded program label (or `<script>`) plus the deterministic code
-  description, an optional evaluation diagnostic, or the risk-score/threshold
-  sentence. Author annotations never alter it, and raw target/path/port/domain
-  details are omitted.
+  the sanitized, bounded program label (or `<script>`) plus the deterministic
+  code description, or the risk-score/threshold sentence. Executable/program
+  labels are sanitized with the existing URL/credential display helpers; raw
+  target/path/port/domain details and raw Cedar evaluation diagnostic text are
+  omitted (raw values remain in `DecisionFacts`). Author annotations never alter
+  the summary.
 - **Annotations separate:** `AuthorAnnotations` stores non-empty `@reason`,
   `@explanation`, and `@advice` per matched policy; `explanations` flattens them
   in that order. `DecisionReason.matched_policy_ids` is determined from Cedar
@@ -73,13 +78,15 @@ contract.
   `CommandEvaluation.reasons`, and `ValidationViolation.reason` expose the
   contract. Per-command reasons are scoped to the command; overall reasons
   aggregate syntax, per-command, and risk reasons, then stable-sort by code rank
-  and deduplicate. Allowed decisions have empty reasons.
+  and deduplicate with hash-backed membership preserving encounter order.
+  Allowed decisions have empty reasons.
 - **Errors and pre-decision failures:** Parser failures remain
   `AbaloneError::Parse`; Cedar specification/schema/entities/principal failures
   remain `AbaloneError::CedarSpec`; pre-decision Cedar request/context failures
   from validator internals are surfaced as `AbaloneError::CedarSpec` instead of
   fake policy reasons. Cedar policy evaluation diagnostics remain fail-closed
-  reasons carrying the diagnostic fact.
+  reasons carrying the raw diagnostic fact while generated summaries omit that
+  raw text.
 - **No command rewriting:** The library still never suggests replacement
   commands or returns execution feedback; defense-in-depth remains one layer.
 
@@ -96,20 +103,27 @@ contract reviewable together.
 ## Consequences
 
 - `CheckResult`, `CommandEvaluation`, and `ScriptEvaluation` gained `reasons`;
-  `ValidationViolation` gained `reason: Option<DecisionReason>` and
-  `with_reason`. Existing `violations`, `rule`, `detail`, `policy_ids`, and
-  `explanations` remain available.
+  `ValidationViolation` gained `reason: Option<Box<DecisionReason>>` (boxed to
+  keep the error type small for Clippy) and `with_reason`. Existing
+  `violations`, `rule`, `detail`, `policy_ids`, and `explanations` remain
+  available; `detail` is compatibility display text, not a sanitized rendering
+  contract.
 - `AuthorAnnotations` collects all supplied explanation annotation values in
   `@reason`, `@explanation`, `@advice` order; `explanations` flattens and
   deduplicates those texts across matched policies.
 - Raw structured facts intentionally retain existing policy-visible values,
-  including sensitive network target details; generated summaries omit them.
+  including sensitive network target details and raw evaluation diagnostics;
+  generated summaries sanitize bounded program labels and omit those details.
   Callers must treat raw facts as sensitive where existing policies do.
-- Lean `DecisionReasons.lean` models `riskScore`/`riskThreshold` as bounded
-  `RiskScore` values and `targets` as `List NetworkTarget`; the Rust adapter
-  stores `Option<u8>` risk values and additionally exposes explicit
+- `DecisionFacts.syntax` (`SyntaxFacts`) is an additional Rust fact surface for
+  syntax reasons. Lean `DecisionReasons.lean` models `riskScore`/`riskThreshold`
+  as bounded `RiskScore` values and `targets` as `List NetworkTarget`; the Rust
+  adapter stores `Option<u8>` risk values and additionally exposes explicit
   `affected_paths`, `affected_ports`, and `domains` fact fields, as requested
-  by issue #10. Lean `DecisionResult`/`DecisionOutcome` map to the existing
+  by issue #10. The Lean model's `buildSummary` appends diagnostic text
+  verbatim; the Rust adapter's summary redaction/sanitization is documented as
+  an adapter requirement in `lean/README.md` rather than silently weakening
+  the model. Lean `DecisionResult`/`DecisionOutcome` map to the existing
   `CheckResult`/`ScriptEvaluation`/`CommandEvaluation` surfaces and
   `AbaloneError`; canonical edges/provenance remain reserved for issue #7.
 
@@ -126,9 +140,11 @@ contract reviewable together.
   [`docs/security-model.md`](../security-model.md), [`README.md`](../../README.md).
 - Tests: `tests/decision_reasons.rs` (annotated/unannotated forbids, missing
   permit, evaluation diagnostics, risk threshold vs boundary, syntax forbid and
-  missing required permit, allowed vs policy-denied `Unknown`, parser/spec
-  errors, deterministic ordering/dedup, per-command vs overall aggregation,
-  wrapper/delegated facts, and credential redaction in summaries), plus
+  missing required permit with structured `SyntaxFacts`, allowed vs
+  policy-denied `Unknown`, parser/spec errors, deterministic ordering/dedup with
+  a many-reason scale regression, per-command vs overall aggregation,
+  wrapper/delegated facts, and summary redaction including synthetic
+  credential-bearing program labels and sensitive Cedar diagnostic facts), plus
   `tests/example_policies.rs`.
 - Verification commands: focused `cargo test --test decision_reasons --locked`,
   workspace tests, `cargo fmt`, `cargo clippy -- -D warnings`, and

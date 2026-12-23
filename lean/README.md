@@ -457,8 +457,15 @@ separate from remote-command network domains.
   models the reason-generation contract and its matching/annotation boundary.
   Structured facts are extensible (`canonicalEdges`, `provenance` are optional
   and default absent), and summaries are derived from code plus facts rather
-  than author text.  Credential redaction of fact/summary rendering is a Rust
-  adapter requirement not enforced by this abstract model.
+  than author text.  The Rust adapter additionally populates structured syntax
+  facts (`DecisionFacts.syntax`, covering dialect/statement count/feature
+  flags) for syntax-policy reasons, sanitizes/redacts executable or program
+  labels, and omits raw Cedar diagnostic text from generated summaries while
+  retaining raw diagnostic and target values in `DecisionFacts`.  Those
+  syntax-fact and summary-redaction extensions are Rust adapter requirements
+  not enforced by this abstract model, whose `buildSummary` appends a
+  diagnostic verbatim; credential redaction of fact/summary rendering remains
+  outside the formal model.
 - Mapping paths for decision reasons are the retained Rust surfaces:
   `src/lib.rs` (`CheckResult`, `CommandEvaluation`, `ScriptEvaluation`,
   `evaluate_with_hints`, risk-threshold `ValidationViolation`),

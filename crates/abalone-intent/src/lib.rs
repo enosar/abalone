@@ -41,3 +41,15 @@ pub fn display_program_label(program: &str) -> std::borrow::Cow<'_, str> {
     }
     std::borrow::Cow::Owned(format!("{}…", &program[..end]))
 }
+
+/// Sanitize URL/credential-bearing executable or program label text and bound
+/// its length for human-readable generated output.
+///
+/// Structured command fields and `DecisionFacts.program` retain the raw
+/// program name; only LLM/human-facing summaries and display labels use this
+/// redacted form.
+#[must_use]
+pub fn sanitize_program_label(program: &str) -> String {
+    let sanitized = intent::sanitize_display_text(program);
+    display_program_label(&sanitized).into_owned()
+}
