@@ -64,32 +64,57 @@ impl RedirectEvidenceLimits {
         }
     }
 
-    fn charge(&mut self, target_len: usize) -> bool {
+    fn reserve_local(&mut self, target_len: usize) -> Option<usize> {
         // Charge a conservative two copies (record plus derived
         // effects/contexts) so synthetic targets cannot amplify beyond the
-        // synthesis budget. A failed charge does not consume budget, allowing
-        // later bounded entries to survive an oversized target or variable.
+        // synthesis budget. A failed charge does not consume local state,
+        // allowing later bounded entries to survive an oversized target or
+        // variable.
+        let copy_bytes = target_len.checked_mul(2)?;
+        let next_bytes = self.bytes.checked_add(copy_bytes)?;
+        let next_entries = self.entries.checked_add(1)?;
+        if next_entries > TRAP_EVIDENCE_MAX_ENTRIES || next_bytes > TRAP_EVIDENCE_MAX_BYTES {
+            self.overflow = true;
+            return None;
+        }
+        Some(copy_bytes)
+    }
+
+    fn commit_local(&mut self, copy_bytes: usize) {
+        // `reserve_local` already validated the addition and entry limit.
+        self.bytes += copy_bytes;
+        self.entries += 1;
+    }
+
+    fn charge(&mut self, target_len: usize) -> bool {
+        let Some(copy_bytes) = self.reserve_local(target_len) else {
+            return false;
+        };
+        if !crate::budget::try_consume_synthesis_budget(copy_bytes) {
+            self.overflow = true;
+            return false;
+        }
+        self.commit_local(copy_bytes);
+        true
+    }
+
+    fn charge_local(&mut self, target_len: usize) -> bool {
+        let Some(copy_bytes) = self.reserve_local(target_len) else {
+            return false;
+        };
+        self.commit_local(copy_bytes);
+        true
+    }
+
+    fn charge_global(&mut self, target_len: usize) -> bool {
         let Some(copy_bytes) = target_len.checked_mul(2) else {
             self.overflow = true;
             return false;
         };
-        let Some(next_bytes) = self.bytes.checked_add(copy_bytes) else {
-            self.overflow = true;
-            return false;
-        };
-        let Some(next_entries) = self.entries.checked_add(1) else {
-            self.overflow = true;
-            return false;
-        };
-        if next_entries > TRAP_EVIDENCE_MAX_ENTRIES
-            || next_bytes > TRAP_EVIDENCE_MAX_BYTES
-            || !crate::budget::consume_synthesis_budget(copy_bytes)
-        {
+        if !crate::budget::try_consume_synthesis_budget(copy_bytes) {
             self.overflow = true;
             return false;
         }
-        self.bytes = next_bytes;
-        self.entries = next_entries;
         true
     }
 }
@@ -112,6 +137,11 @@ struct RedirectGroup {
     metadata_target_limits: RedirectEvidenceLimits,
     effectful_target_limits: RedirectEvidenceLimits,
     variable_limits: RedirectEvidenceLimits,
+    // Combined compound redirects retain metadata only when the compound also
+    // emits effectful evidence or overflows. Charge metadata against the
+    // aggregate budget after effectful records have claimed their share, and
+    // skip aggregate charges entirely when the collected evidence is discarded.
+    defer_metadata_budget: bool,
     // Constant-size fallback representatives retained only after the metadata
     // budget/caps are exhausted, keyed by effect/kind signature.
     overflow_signatures: Vec<(RedirectKind, bool, Option<NetworkOperation>)>,
@@ -129,7 +159,15 @@ impl RedirectGroup {
             metadata_target_limits: RedirectEvidenceLimits::new(),
             effectful_target_limits: RedirectEvidenceLimits::new(),
             variable_limits: RedirectEvidenceLimits::new(),
+            defer_metadata_budget: false,
             overflow_signatures: Vec::new(),
+        }
+    }
+
+    fn new_deferred_metadata() -> Self {
+        Self {
+            defer_metadata_budget: true,
+            ..Self::new()
         }
     }
 
@@ -153,7 +191,12 @@ impl RedirectGroup {
             IrWordPart::Variable(variable) => {
                 self.has_variable = true;
                 if !self.variables_seen.contains(variable.name.as_str()) {
-                    if self.variable_limits.charge(variable.name.len()) {
+                    let fits = if self.defer_metadata_budget {
+                        self.variable_limits.charge_local(variable.name.len())
+                    } else {
+                        self.variable_limits.charge(variable.name.len())
+                    };
+                    if fits {
                         self.variables_seen.insert(variable.name.clone());
                         self.variables_used.push(variable.name.clone());
                     } else {
@@ -184,9 +227,13 @@ impl RedirectGroup {
     fn record(&mut self, word: &IrWord, redirect: RedirectIntent, target_truncated: bool) {
         self.collect_word_effects(word);
         let effect_free = redirect_is_effect_free(&redirect);
+        let deferred_metadata = self.defer_metadata_budget && effect_free;
         let fits = if target_truncated {
             self.target_limits(effect_free).overflow = true;
             false
+        } else if deferred_metadata {
+            self.target_limits(effect_free)
+                .charge_local(redirect.target.len())
         } else {
             self.target_limits(effect_free)
                 .charge(redirect.target.len())
@@ -206,10 +253,15 @@ impl RedirectGroup {
 
     fn record_bounded_overflow(&mut self, mut redirect: RedirectIntent, effect_free: bool) {
         redirect.target = TRUNCATED_REDIRECT_TARGET.to_string();
-        if self
-            .target_limits(effect_free)
-            .charge(redirect.target.len())
-        {
+        let deferred_metadata = self.defer_metadata_budget && effect_free;
+        let fits = if deferred_metadata {
+            self.target_limits(effect_free)
+                .charge_local(redirect.target.len())
+        } else {
+            self.target_limits(effect_free)
+                .charge(redirect.target.len())
+        };
+        if fits {
             self.redirects.push(redirect);
             return;
         }
@@ -225,6 +277,56 @@ impl RedirectGroup {
         } else if self.redirects.is_empty() {
             self.redirects.push(redirect);
         }
+    }
+
+    // Charge aggregate budget for deferred metadata only once the combined
+    // compound evidence is actually retained. Effectful records already
+    // claimed their budget while recording, so metadata cannot starve known
+    // writes/reads/network evidence; metadata that does not fit is dropped (or
+    // collapsed to the bounded first-record marker).
+    fn finalize_deferred_metadata_budget(&mut self) {
+        if !self.defer_metadata_budget {
+            return;
+        }
+        let variables = std::mem::take(&mut self.variables_used);
+        for name in variables {
+            if self.variable_limits.charge_global(name.len()) {
+                self.variables_used.push(name);
+            } else {
+                self.overflow = true;
+            }
+        }
+        let redirects = std::mem::take(&mut self.redirects);
+        let mut kept = Vec::with_capacity(redirects.len());
+        for mut redirect in redirects {
+            if !redirect_is_effect_free(&redirect) {
+                kept.push(redirect);
+                continue;
+            }
+            if self
+                .metadata_target_limits
+                .charge_global(redirect.target.len())
+            {
+                kept.push(redirect);
+                continue;
+            }
+            self.overflow = true;
+            if kept.is_empty() {
+                redirect.target = TRUNCATED_REDIRECT_TARGET.to_string();
+                let _ = self
+                    .metadata_target_limits
+                    .charge_global(redirect.target.len());
+                kept.push(redirect);
+            }
+        }
+        self.redirects = kept;
+    }
+
+    fn has_overflow(&self) -> bool {
+        self.overflow
+            || self.metadata_target_limits.overflow
+            || self.effectful_target_limits.overflow
+            || self.variable_limits.overflow
     }
 
     fn into_evidence(self) -> RedirectEvidence {
@@ -533,33 +635,36 @@ impl LowerCtx {
                     self.lower_nested_subs(&assignment.value, true, in_sub, in_bg);
                 }
                 let action_start = self.intents.len();
+                let mut handler_without_carrier = false;
+                let mut deferred_trap_env = None;
                 let redirect_carrier = match &trap.action {
                     abalone_syntax::ir::TrapAction::Handler(prog) => {
                         let handler_depth = self.substitution_depth;
                         let before = self.intents.len();
                         self.lower_program(prog, true, in_sub, in_bg, in_pipeline);
                         let handler_end = self.intents.len();
-                        if !trap.env_assignments.is_empty() {
-                            if handler_end == before {
-                                self.lower_trap_env_assignment_intent(
-                                    &trap.env_assignments,
-                                    in_pipeline,
-                                    in_sub,
-                                    in_bg,
-                                );
-                            } else {
-                                let carrier = self
-                                    .first_intent_at_depth(before, handler_end, handler_depth)
-                                    .unwrap_or(before);
-                                self.attach_trap_env_assignment_evidence(
-                                    carrier,
-                                    &trap.env_assignments,
-                                );
+                        match self.first_intent_at_depth(before, handler_end, handler_depth) {
+                            Some(carrier) => {
+                                if !trap.env_assignments.is_empty() {
+                                    self.attach_trap_env_assignment_evidence(
+                                        carrier,
+                                        handler_depth,
+                                        &trap.env_assignments,
+                                    );
+                                }
+                            }
+                            None => {
+                                handler_without_carrier = true;
+                                if !trap.env_assignments.is_empty() {
+                                    deferred_trap_env = Some(Self::trap_env_assignment_evidence(
+                                        &trap.env_assignments,
+                                    ));
+                                }
                             }
                         }
                         RedirectCarrier {
                             start: before,
-                            end: self.intents.len(),
+                            end: handler_end,
                             depth: Some(handler_depth),
                         }
                     }
@@ -604,14 +709,37 @@ impl LowerCtx {
                     in_bg,
                     true,
                 );
-                if let Some(evidence) = redirect_evidence {
-                    self.attach_trap_redirect_evidence(
-                        redirect_carrier,
-                        evidence,
-                        in_pipeline,
-                        in_sub,
-                        in_bg,
-                    );
+                match redirect_evidence {
+                    Some(evidence) if handler_without_carrier => {
+                        self.push_trap_synthetic_evidence_intent(
+                            deferred_trap_env,
+                            Some(evidence),
+                            in_pipeline,
+                            in_sub,
+                            in_bg,
+                        );
+                    }
+                    Some(evidence) => {
+                        self.attach_trap_redirect_evidence(
+                            redirect_carrier,
+                            evidence,
+                            in_pipeline,
+                            in_sub,
+                            in_bg,
+                        );
+                    }
+                    None if handler_without_carrier => {
+                        if let Some(env) = deferred_trap_env {
+                            self.push_trap_synthetic_evidence_intent(
+                                Some(env),
+                                None,
+                                in_pipeline,
+                                in_sub,
+                                in_bg,
+                            );
+                        }
+                    }
+                    None => {}
                 }
             }
             IrStatement::Arithmetic(_) => {
@@ -716,7 +844,7 @@ impl LowerCtx {
         }
         let mut effect_free = RedirectGroup::new();
         let mut effectful = RedirectGroup::new();
-        let mut combined = RedirectGroup::new();
+        let mut combined = RedirectGroup::new_deferred_metadata();
         for r in redirects {
             let (target, target_truncated) = bounded_redirect_target(&r.target);
             let lowered = lower_redirect_with_target(r, self.dialect, target);
@@ -755,15 +883,16 @@ impl LowerCtx {
             }
             return Some(effect_free);
         }
-        let combined = combined.into_evidence();
-        if combined.redirects.is_empty() && !combined.overflow {
+        if combined.redirects.is_empty() && !combined.has_overflow() {
             return None;
         }
         let mut intents = redirect_intents_only(&combined.redirects);
-        if !intents.is_empty() || combined.overflow {
+        if !intents.is_empty() || combined.has_overflow() {
+            combined.finalize_deferred_metadata_budget();
             if intents.is_empty() {
                 intents.push(IntentKind::ControlFlowCheck);
             }
+            let combined = combined.into_evidence();
             self.push_synthetic_redirect_intent(
                 intents,
                 combined,
@@ -774,7 +903,7 @@ impl LowerCtx {
             );
             return None;
         }
-        Some(combined)
+        Some(combined.into_evidence())
     }
 
     fn push_synthetic_redirect_intent(
@@ -856,14 +985,17 @@ impl LowerCtx {
         evidence
     }
 
-    // Attach leading trap prefix assignments once, to the first handler
+    // Attach leading trap prefix assignments once, to the first handler-depth
     // command intent, merging input-sized key lists through hash-backed
-    // membership. Other handler intents receive only a key-free env_mutation
-    // marker so Cedar env_mutation policies still see the inherited mutation
-    // without multiplying prefix keys across every command.
+    // membership. Other handler-depth intents receive only a key-free
+    // env_mutation marker so Cedar env_mutation policies still see the
+    // inherited mutation without multiplying prefix keys across every command.
+    // Nested substitution intents are lowered at a deeper substitution depth
+    // and never inherit handler prefix evidence.
     fn attach_trap_env_assignment_evidence(
         &mut self,
         start: usize,
+        handler_depth: usize,
         env_assignments: &[abalone_syntax::ir::EnvAssignment],
     ) {
         if start >= self.intents.len() {
@@ -899,7 +1031,11 @@ impl LowerCtx {
             intent.has_variable |= has_variable;
             intent.has_command_sub |= has_command_sub;
         }
-        for intent in &mut self.intents[start + 1..] {
+        for index in start + 1..self.intents.len() {
+            if self.intent_substitution_depths[index] != handler_depth {
+                continue;
+            }
+            let intent = &mut self.intents[index];
             if !intent
                 .effects
                 .iter()
@@ -1034,36 +1170,67 @@ impl LowerCtx {
             return;
         }
         let evidence = Self::trap_env_assignment_evidence(env_assignments);
-        self.push_trap_env_assignment_intent(evidence, in_pipeline, in_sub, in_bg);
+        self.push_trap_synthetic_evidence_intent(Some(evidence), None, in_pipeline, in_sub, in_bg);
     }
 
-    fn push_trap_env_assignment_intent(
+    // Emit one policy-visible `trap` intent carrying prefix environment
+    // assignment evidence and/or effect-free redirect metadata for trap
+    // actions that have no handler-depth command intent to carry them. Both
+    // kinds of evidence stay on the same intent so Cedar sees the inherited
+    // env mutation together with the redirect metadata, with unknown and
+    // presence flags merged coherently.
+    fn push_trap_synthetic_evidence_intent(
         &mut self,
-        evidence: TrapEnvEvidence,
+        env_evidence: Option<TrapEnvEvidence>,
+        redirect_evidence: Option<RedirectEvidence>,
         in_pipeline: bool,
         in_sub: bool,
         in_bg: bool,
     ) {
-        let TrapEnvEvidence {
-            env_keys,
-            variables_used,
-            has_variable,
-            has_command_sub,
-            overflow,
-        } = evidence;
+        if env_evidence.is_none() && redirect_evidence.is_none() {
+            return;
+        }
+        let has_env = env_evidence.is_some();
+        let mut env_keys = Vec::new();
+        let mut variables_used = Vec::new();
+        let mut has_variable = false;
+        let mut has_command_sub = false;
+        let mut redirects = Vec::new();
+        let mut unknown_reasons = Vec::new();
+        if let Some(env) = env_evidence {
+            env_keys = env.env_keys;
+            merge_unique_strings(&mut variables_used, &env.variables_used);
+            has_variable |= env.has_variable;
+            has_command_sub |= env.has_command_sub;
+            if env.overflow {
+                unknown_reasons.push(TRAP_EVIDENCE_OVERFLOW_REASON.to_string());
+            }
+        }
+        if let Some(redirect) = redirect_evidence {
+            merge_unique_strings(&mut variables_used, &redirect.variables_used);
+            has_variable |= redirect.has_variable;
+            has_command_sub |= redirect.has_command_sub;
+            redirects = redirect.redirects;
+            if redirect.overflow {
+                unknown_reasons.push(TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON.to_string());
+            }
+        }
         let has_variable = has_variable || !variables_used.is_empty();
-        let intents = vec![IntentKind::VariableAssignment];
+        let intents = if has_env {
+            vec![IntentKind::VariableAssignment]
+        } else {
+            vec![IntentKind::ControlFlowCheck]
+        };
         let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &env_keys);
-        if !effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::EnvMutation { .. }))
+        if has_env
+            && !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnvMutation { .. }))
         {
             effects.push(Effect::EnvMutation { keys: Vec::new() });
         }
-        if overflow {
-            effects.push(Effect::Unknown {
-                reason: TRAP_EVIDENCE_OVERFLOW_REASON.to_string(),
-            });
+        for reason in unknown_reasons {
+            effects.push(Effect::Unknown { reason });
         }
         let entry = catalog::lookup_catalog_entry_with_flavor("trap", self.hints.flavor);
         let family = entry
@@ -1089,7 +1256,7 @@ impl LowerCtx {
             flags: Vec::new(),
             positional_args: Vec::new(),
             env_keys,
-            redirects: Vec::new(),
+            redirects,
             variables_used,
             has_variable,
             has_command_sub,

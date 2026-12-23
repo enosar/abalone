@@ -4726,6 +4726,185 @@ fn compound_redirect_metadata_budget_preserves_known_effectful_targets() {
 }
 
 #[test]
+fn discarded_compound_redirect_metadata_does_not_consume_synthesis_budget() {
+    let wide = "😀".repeat(131_072);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+
+    let mut script = String::new();
+    for _ in 0..8 {
+        script.push_str(&format!("{{ :; }} <<< \"{wide}\"; "));
+    }
+    script.push_str("{ :; } >out");
+    let program = parse_script(&script, ShellDialect::Bash)
+        .expect("eight discarded metadata compounds plus a write should parse");
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let redirect_intents: Vec<_> = lowered
+        .intents
+        .iter()
+        .filter(|intent| intent.program == ":redirect")
+        .collect();
+    assert_eq!(
+        redirect_intents.len(),
+        1,
+        "only the known write compound should retain redirect evidence"
+    );
+    let redirect_intent = redirect_intents[0];
+    assert!(
+        redirect_intent.redirects.iter().any(|redirect| {
+            redirect.kind == RedirectKind::StdoutTruncate
+                && redirect.is_write
+                && redirect.target == "out"
+        }),
+        "known write target must survive discarded metadata: {:?}",
+        redirect_intent.redirects
+    );
+    assert!(
+        redirect_intent
+            .affected_paths()
+            .iter()
+            .any(|path| path == "out"),
+        "known write path must remain visible: {:?}",
+        redirect_intent.effects
+    );
+    assert!(
+        !redirect_intent.has_unknown(),
+        "discarded metadata must not exhaust the synthesis budget: {redirect_intent:?}"
+    );
+    let total_redirect_target_bytes: usize = lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.redirects.iter())
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert!(
+        total_redirect_target_bytes < 1024,
+        "discarded metadata must not be retained: {total_redirect_target_bytes}"
+    );
+
+    let path_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_redirect || context.affected_paths.contains("out")
+        };
+    "#;
+    let path_engine = Abalone::new(ValidationSpec::from_policy(path_policy)).unwrap();
+    let allowed = path_engine.check(&script, ShellDialect::Bash).unwrap();
+    assert!(
+        allowed.allowed,
+        "Cedar must observe known out path after discarded metadata: {:?}",
+        allowed.violations
+    );
+
+    // Mixed metadata/effectful compounds retain every known write target in
+    // either redirect order while keeping retained metadata bounded.
+    let mut mixed_script = String::new();
+    for index in 0..8 {
+        if index % 2 == 0 {
+            mixed_script.push_str(&format!("{{ :; }} <<< \"{wide}\" >out{index}; "));
+        } else {
+            mixed_script.push_str(&format!("{{ :; }} >out{index} <<< \"{wide}\"; "));
+        }
+    }
+    let mixed_program = parse_script(&mixed_script, ShellDialect::Bash)
+        .expect("mixed metadata and write compounds should parse");
+    let mixed_lowered = lower_to_intent(&mixed_program, ShellDialect::Bash);
+    let mixed_redirects: Vec<_> = mixed_lowered
+        .intents
+        .iter()
+        .filter(|intent| intent.program == ":redirect")
+        .collect();
+    assert_eq!(mixed_redirects.len(), 8);
+    let paths: Vec<String> = mixed_redirects
+        .iter()
+        .flat_map(|intent| intent.affected_paths())
+        .collect();
+    for index in 0..8 {
+        let expected = format!("out{index}");
+        assert!(
+            paths.iter().any(|path| path == &expected),
+            "known write {expected} lost beside metadata: {paths:?}"
+        );
+    }
+    assert!(
+        mixed_lowered
+            .intents
+            .iter()
+            .any(|intent| intent.has_unknown()),
+        "metadata overflow after budget exhaustion must fail closed"
+    );
+    let mixed_retained: usize = mixed_lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.redirects.iter())
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert!(
+        mixed_retained < 4 * 1024 * 1024,
+        "retained mixed metadata must stay bounded: {mixed_retained}"
+    );
+
+    // Oversized metadata-only compound overflows into a retained synthetic
+    // carrier; it must stay bounded, charged, and fail closed.
+    let oversized_wide = "😀".repeat(131_073);
+    let oversized_script = format!("{{ :; }} <<< \"{oversized_wide}\"");
+    let oversized_program = parse_script(&oversized_script, ShellDialect::Bash)
+        .expect("oversized retained metadata compound should parse");
+    let oversized_lowered = lower_to_intent(&oversized_program, ShellDialect::Bash);
+    let oversized_redirect = oversized_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("overflowed metadata compound must retain a synthetic carrier");
+    assert!(oversized_redirect.has_unknown(), "{oversized_redirect:?}");
+    assert!(oversized_redirect.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Unknown { reason } if reason.contains("redirect evidence")
+    )));
+    assert_eq!(oversized_redirect.redirects.len(), 1);
+    assert!(oversized_redirect.redirects[0].target.contains("truncated"));
+    let oversized_retained: usize = oversized_lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.redirects.iter())
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert!(
+        oversized_retained < 1024,
+        "oversized retained metadata must stay bounded: {oversized_retained}"
+    );
+
+    // Oversized metadata beside a known write keeps the known write target.
+    let oversized_mixed_script = format!("{{ :; }} <<< \"{oversized_wide}\" >out");
+    let oversized_mixed_program = parse_script(&oversized_mixed_script, ShellDialect::Bash)
+        .expect("oversized metadata with write compound should parse");
+    let oversized_mixed_lowered = lower_to_intent(&oversized_mixed_program, ShellDialect::Bash);
+    let oversized_mixed = oversized_mixed_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("oversized mixed compound must retain a synthetic carrier");
+    assert!(oversized_mixed.has_unknown(), "{oversized_mixed:?}");
+    assert!(
+        oversized_mixed
+            .affected_paths()
+            .iter()
+            .any(|path| path == "out"),
+        "known write path must survive oversized metadata: {:?}",
+        oversized_mixed.effects
+    );
+    let oversized_mixed_retained: usize = oversized_mixed_lowered
+        .intents
+        .iter()
+        .flat_map(|intent| intent.redirects.iter())
+        .map(|redirect| redirect.target.len())
+        .sum();
+    assert!(
+        oversized_mixed_retained < 1024,
+        "oversized mixed metadata must stay bounded: {oversized_mixed_retained}"
+    );
+}
+
+#[test]
 fn redirect_only_command_evidence_is_bounded_and_non_executing() {
     let huge = "x".repeat(524_289);
     let scripts = [
@@ -4997,4 +5176,206 @@ fn static_trap_redirect_evidence_attaches_to_handler_command() {
         .iter()
         .any(|redirect| redirect.kind == RedirectKind::HereString));
     assert!(trap.variables_used.iter().any(|name| name == "VALUE"));
+}
+
+#[test]
+fn trap_synthetic_carrier_combines_prefix_env_and_redirect_evidence() {
+    let script = r#"X=one trap '[[ "$(printf hi)" ]]' EXIT <<< "$VALUE""#;
+    let program = parse_script(script, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let printf = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "printf")
+        .expect("nested extended-test substitution must lower");
+    assert!(
+        printf.env_keys.is_empty(),
+        "nested substitution must not receive prefix env keys: {printf:?}"
+    );
+    assert!(
+        !printf
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::EnvMutation { .. })),
+        "nested substitution must not receive prefix env mutation: {printf:?}"
+    );
+    assert!(printf.redirects.is_empty(), "{printf:?}");
+    assert!(!printf.has_variable, "{printf:?}");
+    assert!(printf.variables_used.is_empty(), "{printf:?}");
+
+    let trap_intents: Vec<_> = lowered
+        .intents
+        .iter()
+        .filter(|intent| intent.program == "trap")
+        .collect();
+    assert_eq!(
+        trap_intents.len(),
+        1,
+        "env and redirect evidence must share one synthetic trap carrier"
+    );
+    let trap = trap_intents[0];
+    assert!(trap.env_keys.iter().any(|key| key == "X"), "{trap:?}");
+    assert!(
+        trap.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::EnvMutation { keys } if keys.iter().any(|key| key == "X")
+        )),
+        "trap carrier must retain prefix env mutation: {trap:?}"
+    );
+    assert!(
+        trap.redirects.iter().any(|redirect| {
+            redirect.kind == RedirectKind::HereString
+                && redirect.target == "$VALUE"
+                && !redirect.is_write
+        }),
+        "trap carrier must retain redirect metadata: {trap:?}"
+    );
+    assert!(
+        trap.variables_used.iter().any(|name| name == "VALUE"),
+        "trap carrier must retain redirect variables: {trap:?}"
+    );
+    assert!(trap.has_variable, "{trap:?}");
+    assert!(!trap.has_unknown(), "{trap:?}");
+
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.program == "trap" &&
+            context.effects.contains("env_mutation") &&
+            context.env_keys.contains("X") &&
+            context.has_redirect &&
+            context.redirect_targets.contains("$VALUE")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    let result = engine.check(script, ShellDialect::Bash).unwrap();
+    assert!(
+        !result.allowed,
+        "Cedar must see prefix env mutation and redirect together on trap: {:?}",
+        result.violations
+    );
+
+    // Static handlers with a handler-depth carrier keep attaching both kinds
+    // of evidence there, without annotating nested substitutions.
+    let handler_script = r#"X=one trap 'echo "$(printf hi)"' EXIT <<< "$VALUE""#;
+    let handler_program = parse_script(handler_script, ShellDialect::Bash).unwrap();
+    let handler_lowered = lower_to_intent(&handler_program, ShellDialect::Bash);
+    let nested_printf = handler_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "printf")
+        .expect("nested handler substitution must lower");
+    assert!(nested_printf.env_keys.is_empty(), "{nested_printf:?}");
+    assert!(!nested_printf
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::EnvMutation { .. })));
+    assert!(nested_printf.redirects.is_empty(), "{nested_printf:?}");
+    assert!(!nested_printf.has_variable, "{nested_printf:?}");
+    let echo = handler_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("handler command must lower");
+    assert!(echo.env_keys.iter().any(|key| key == "X"), "{echo:?}");
+    assert!(echo.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::EnvMutation { keys } if keys.iter().any(|key| key == "X")
+    )));
+    assert!(echo
+        .redirects
+        .iter()
+        .any(|redirect| redirect.kind == RedirectKind::HereString));
+    assert!(echo.variables_used.iter().any(|name| name == "VALUE"));
+}
+
+#[test]
+fn trap_prefix_env_evidence_skips_nested_handler_substitutions() {
+    let script = r#"X=$OUTER trap 'echo first; echo "$(printf hi)"' EXIT"#;
+    let program = parse_script(script, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let echoes: Vec<_> = lowered
+        .intents
+        .iter()
+        .filter(|intent| intent.program == "echo")
+        .collect();
+    assert_eq!(echoes.len(), 2);
+    assert!(echoes[0].env_keys.iter().any(|key| key == "X"));
+    assert!(echoes[0].effects.iter().any(|effect| matches!(
+        effect,
+        Effect::EnvMutation { keys } if keys.iter().any(|key| key == "X")
+    )));
+    assert!(echoes[0].variables_used.iter().any(|name| name == "OUTER"));
+    assert!(echoes[0].has_variable);
+    assert!(echoes[1].env_keys.is_empty(), "{:?}", echoes[1]);
+    assert!(echoes[1]
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::EnvMutation { keys } if keys.is_empty())));
+    assert!(echoes[1].variables_used.is_empty(), "{:?}", echoes[1]);
+    assert!(echoes[1].has_variable, "{:?}", echoes[1]);
+
+    let nested = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "printf")
+        .expect("nested substitution must lower");
+    assert!(nested.env_keys.is_empty(), "{nested:?}");
+    assert!(
+        !nested
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::EnvMutation { .. })),
+        "nested substitution must not inherit prefix env mutation: {nested:?}"
+    );
+    assert!(nested.variables_used.is_empty(), "{nested:?}");
+    assert!(!nested.has_variable, "{nested:?}");
+
+    // Nested substitutions before, between, and after handler commands stay
+    // unaffected while every handler-depth command inherits presence flags.
+    let positioned_script = r#"X=$OUTER trap 'echo "$(printf before)"; echo one; echo "$(printf between)"; echo two; echo "$(printf after)"' EXIT"#;
+    let positioned_program = parse_script(positioned_script, ShellDialect::Bash).unwrap();
+    let positioned_lowered = lower_to_intent(&positioned_program, ShellDialect::Bash);
+    let printfs: Vec<_> = positioned_lowered
+        .intents
+        .iter()
+        .filter(|intent| intent.program == "printf")
+        .collect();
+    assert_eq!(printfs.len(), 3);
+    for nested in printfs {
+        assert!(nested.env_keys.is_empty(), "{nested:?}");
+        assert!(
+            !nested
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnvMutation { .. })),
+            "{nested:?}"
+        );
+        assert!(nested.variables_used.is_empty(), "{nested:?}");
+        assert!(!nested.has_variable, "{nested:?}");
+    }
+    let positioned_echoes: Vec<_> = positioned_lowered
+        .intents
+        .iter()
+        .filter(|intent| intent.program == "echo")
+        .collect();
+    assert_eq!(positioned_echoes.len(), 5);
+    assert!(positioned_echoes[0].env_keys.iter().any(|key| key == "X"));
+    assert!(positioned_echoes[0]
+        .variables_used
+        .iter()
+        .any(|name| name == "OUTER"));
+    assert!(positioned_echoes[0].has_variable);
+    for echo in &positioned_echoes[1..] {
+        assert!(echo.env_keys.is_empty(), "{echo:?}");
+        assert!(
+            echo.effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::EnvMutation { keys } if keys.is_empty())),
+            "{echo:?}"
+        );
+        assert!(echo.variables_used.is_empty(), "{echo:?}");
+        assert!(echo.has_variable, "{echo:?}");
+    }
 }

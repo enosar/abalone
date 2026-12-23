@@ -47,3 +47,20 @@ pub(crate) fn consume_synthesis_budget(bytes: usize) -> bool {
         }
     })
 }
+
+/// Consume bytes only when the whole request fits, leaving the remaining
+/// budget untouched on failure. Evidence collectors use this so one oversized
+/// entry cannot starve later bounded or effectful evidence.
+pub(crate) fn try_consume_synthesis_budget(bytes: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    SYNTHESIS_BUDGET.with(|budget| match budget.get() {
+        None => true,
+        Some(remaining) if bytes <= remaining => {
+            budget.set(Some(remaining - bytes));
+            true
+        }
+        Some(_) => false,
+    })
+}
