@@ -270,9 +270,12 @@ For each `CommandIntent` in `IntentProgram`:
     destinations, non-shell SSH modes (`-s`, `-G`, `-N`, `-W`, `-O`, `-Q`,
     `-V`, `-Z`, or effective `-o SessionType=none|subsystem` with first-value
     semantics), and network domains contributed only by the remote command.
-    Dynamic/unparseable host attribution, dynamic option names/values, or
-    dynamic/malformed `-o` configuration (including unresolved SessionType
-    precedence) adds `Effect::Unknown` and prevents suppression from hiding it.
+    Dynamic/unparseable host attribution, dynamic option names/values, and
+    malformed or unresolved supported `-o` parsing (tokenization, `SessionType`
+    precedence, and host/jump/port attribution) adds `Effect::Unknown` and
+    prevents suppression from hiding it. Unsupported or invalid option values
+    outside that scope are not exhaustively validated (for example an
+    out-of-range numeric `Port` is not recognized as malformed).
   - `intent`: primary standardized intent name, defaulting to
     `"external_command"`. Values: `"read_files"`, `"write_files"`,
     `"modify_files"`, `"delete_files"`, `"network_send"`, `"network_receive"`,
@@ -383,10 +386,12 @@ forbid(principal, action == Abalone::Action::"execute", resource) when {
 Remote-command network domains remain visible in `context.domains` but never
 enter `context.remote_hosts`. Malformed or dynamic remote commands, unresolved
 host/option configuration, and excessive remote nesting add `Effect::Unknown`.
-OpenSSH option/config/URI parsing is heuristic; ambiguous shell-expanded option
-clusters and malformed configuration fail closed, while exotic or
-version-specific OpenSSH syntax is a known limitation to pair with firewall and
-sandbox controls.
+OpenSSH option/config/URI parsing is heuristic: ambiguous shell-expanded option
+clusters and malformed supported configuration tokens fail closed, while
+unsupported or invalid option values outside the modeled host/jump/port/
+`SessionType` attribution (for example an out-of-range numeric `Port`) and
+exotic or version-specific syntax are documented limitations to pair with
+firewall and sandbox controls.
 
 ### Deny unclassified analysis (recommended default)
 

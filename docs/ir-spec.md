@@ -533,9 +533,11 @@ nested SSH destinations, and remote-command network domains are excluded.
 Remote parse failures, dynamic remote program text, dynamic option names/values,
 unresolved transport host or config attribution, and nesting beyond 8
 remote-command levels add `Effect::Unknown`; local SSH network, forwarding, and
-log behavior is unchanged. OpenSSH option/config/URI parsing remains heuristic;
-ambiguous shell-expanded option clusters and malformed configuration fail
-closed, and exotic/version-specific syntax is a documented limitation.
+log behavior is unchanged. OpenSSH option/config/URI parsing remains heuristic:
+ambiguous shell-expanded option clusters and malformed supported option tokens
+fail closed; validation covers tokenization plus SessionType/host/jump/port
+attribution rather than every OpenSSH option value (for example an out-of-range
+numeric `Port`), and exotic/version-specific syntax is a documented limitation.
 
 #### Dialect resolution
 

@@ -115,9 +115,12 @@ scripts policy-visible.
   ignored.
 - OpenSSH option/config/URI parsing is heuristic after repeated correctness
   passes: common forms are modeled, ambiguous shell-expanded option clusters and
-  malformed/dynamic configuration fail closed with `Unknown`, and uncommon or
-  version-specific OpenSSH syntax is documented as a known limitation to be
-  paired with firewall/sandbox controls rather than treated as exact emulation.
+  malformed/dynamic supported option tokens fail closed with `Unknown`;
+  validation covers tokenization plus SessionType/host/jump/port attribution,
+  not every OpenSSH option value (for example an out-of-range numeric `Port`),
+  and uncommon or version-specific OpenSSH syntax is documented as a known
+  limitation to be paired with firewall/sandbox controls rather than treated as
+  exact emulation.
 
 ## Links and verification
 

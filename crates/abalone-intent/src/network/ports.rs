@@ -1752,10 +1752,63 @@ fn is_ssh_command_token(token: &str) -> bool {
 /// OpenSSH `ssh`. Non-SSH remote shells such as `rsh` must not have their
 /// option operands interpreted as SSH jump or transport options.
 fn ssh_rsh_tokens(rsh: &str) -> Option<Vec<String>> {
-    let tokens = tokenize_ssh_config_value_checked(rsh)?;
+    let tokens = tokenize_rsync_rsh_value(rsh)?;
     let (command, _) = tokens.split_first()?;
     if !is_ssh_command_token(command) {
         return None;
+    }
+    Some(tokens)
+}
+
+/// Tokenize an rsync remote-shell command using rsync's own grammar.
+///
+/// rsync splits only on spaces (not general whitespace), preserves spaces
+/// inside single/double quotes, doubles a quote character to include it in a
+/// quoted token, and treats backslashes literally (unlike OpenSSH config
+/// parsing).  A trailing backslash is therefore an ordinary token character,
+/// not an escape error that would erase transport evidence.
+fn tokenize_rsync_rsh_value(value: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek() == Some(&q) {
+                    current.push(q);
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            ' ' => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '"' | '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            other => {
+                current.push(other);
+                in_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
     }
     Some(tokens)
 }

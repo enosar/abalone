@@ -464,3 +464,37 @@ fn rsync_non_ssh_rsh_and_daemon_transfers_ignore_ssh_options() {
         assert_ports(&command, script, &[873], &[22]);
     }
 }
+
+#[test]
+fn rsync_rsh_literal_backslashes_preserve_transport_evidence() {
+    for script in [
+        r#"rsync -e 'ssh -p 2222 -i key\' files.example:report local"#,
+        r#"rsync --rsh 'ssh -p2222 -i key\' files.example:report local"#,
+    ] {
+        let command = lower(script);
+        assert_no_unknown(&command, script);
+        assert_ports(&command, script, &[2222], &[22]);
+        assert!(
+            command
+                .network_targets()
+                .contains(&"files.example:report".to_string()),
+            "{script}: {:?}",
+            command.network_targets()
+        );
+    }
+
+    let jump = lower(r#"rsync -e 'ssh -J jump.example:2222 -i key\' files.example:report local"#);
+    assert_no_unknown(&jump, "rsync rsh jump with trailing backslash");
+    assert_ports(
+        &jump,
+        "rsync rsh jump with trailing backslash",
+        &[2222],
+        &[],
+    );
+    assert!(
+        jump.network_targets()
+            .contains(&"jump.example:2222".to_string()),
+        "{:?}",
+        jump.network_targets()
+    );
+}

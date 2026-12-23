@@ -37,10 +37,12 @@ contract.
 
 ## Choice
 
-- **Shared contract:** `abalone-policy::reason` (re-exported from `abalone`)
-  defines `ReasonCode`, `ReasonCategory`, `DecisionFacts`, `SyntaxFacts`,
-  `NetworkTarget`, `CanonicalEdgeFact`, `ProvenanceFact`, `AuthorAnnotations`,
-  `DecisionReason`, `build_summary`, and `normalize_reasons`.
+- **Shared contract:** `abalone-policy::reason` defines `ReasonCode`,
+  `ReasonCategory`, `DecisionFacts`, `SyntaxFacts`, `NetworkTarget`,
+  `CanonicalEdgeFact`, `ProvenanceFact`, `AuthorAnnotations`, `DecisionReason`,
+  `normalize_reasons`, and `build_summary`. The facade re-exports all of these
+  except `build_summary`, which remains at
+  `abalone_policy::reason::build_summary`.
 - **Generated codes/categories/order:** Seven codes distinguish syntax forbid
   (`cedar_syntax_deny`, rank 0), syntax missing required permit
   (`cedar_syntax_no_matching_permit`, rank 1), syntax evaluation diagnostic

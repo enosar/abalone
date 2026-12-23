@@ -105,10 +105,13 @@ dynamic/unparseable transport hosts or `-o` config (including unresolved
 SessionType precedence before suppression), and nesting beyond the
 remote-command depth limit add `Effect::Unknown`; policies should deny
 `context.has_unknown` unless intentionally accepting that gap. OpenSSH
-option/config/URI parsing is modeled heuristically: ambiguous shell-expanded
-option clusters and malformed configuration fail closed with `Unknown`, while
-version-specific or exotic OpenSSH syntax not covered by these rules may differ.
-Treat this as a known limitation and keep firewall and OS controls in place.
+option/config/URI parsing is modeled heuristically for tokenization,
+`SessionType`, host/jump attribution, and transport ports: ambiguous
+shell-expanded option clusters and malformed supported tokens fail closed with
+`Unknown`, while unsupported or invalid option values outside that scope (for
+example an out-of-range numeric `Port`) and version-specific or exotic OpenSSH
+syntax not covered by these rules may differ. Treat this as a known limitation
+and keep firewall and OS controls in place.
 
 ### Raw network targets and sanitization
 
