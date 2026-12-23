@@ -870,6 +870,7 @@ fn intent_vocabulary_and_effect_descriptions_cover_all_variants() {
         env_keys: vec!["K".to_string()],
         redirects: Vec::new(),
         variables_used: vec!["V".to_string()],
+        has_variable: true,
         has_command_sub: false,
         in_pipeline: false,
         in_conditional: false,

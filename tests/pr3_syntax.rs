@@ -2850,3 +2850,310 @@ fn dev_network_redirects_are_bash_zsh_specific() {
         );
     }
 }
+
+#[test]
+fn trap_handler_separator_validation_respects_grammar_positions() {
+    for script in [
+        "trap 'echo if; echo cleanup' EXIT",
+        "trap 'echo do;' EXIT",
+        "trap 'echo then; echo elif; echo esac' EXIT",
+        "trap 'case x in (x) echo ok;; esac' EXIT",
+        "trap 'case x in x) ;; esac' EXIT",
+        "trap 'f() { echo ok; }' EXIT",
+        "trap 'f()\n{ echo ok; }' EXIT",
+        "trap 'function f { echo ok; }' EXIT",
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        assert!(
+            matches!(trap_parts(&program).0, TrapAction::Handler(_)),
+            "{script:?} should remain a static handler"
+        );
+        round_trip(&program, ShellDialect::Bash);
+    }
+
+    for script in [
+        "trap 'case x in (x) ; echo ok;; esac' EXIT",
+        "trap 'case x in x) ; echo ok;; esac' EXIT",
+        "trap 'f(); { echo ok; }' EXIT",
+        "trap 'f() ; ( echo ok )' EXIT",
+        "trap 'function f(); { echo ok; }' EXIT",
+    ] {
+        let err = parse_script(script, ShellDialect::Bash)
+            .expect_err("explicit semicolon before required body/arm must reject");
+        assert!(!err.message.is_empty(), "{script:?}");
+    }
+}
+
+#[test]
+fn trap_signal_validation_is_linear_and_error_spans_stay_accurate() {
+    let script = format!("trap -{}", " 1".repeat(100_000));
+    let program = parse_script(&script, ShellDialect::Sh)
+        .expect("large valid trap signal operand list should parse within budget");
+    let (action, signals) = trap_parts(&program);
+    assert!(matches!(action, TrapAction::Reset));
+    assert_eq!(signals.len(), 100_000);
+
+    let bad_script = format!("trap -{} 65", " 1".repeat(100));
+    let err = parse_script(&bad_script, ShellDialect::Sh)
+        .expect_err("out-of-range trailing signal operand must still reject");
+    let span = err.span.expect("validation error must carry a span");
+    let expected_start = bad_script.rfind("65").unwrap();
+    assert_eq!(span.start, expected_start);
+    assert_eq!(span.end, expected_start + 2);
+    assert_eq!(span.line, 1);
+    assert_eq!(span.column, expected_start as u32 + 1);
+}
+
+#[test]
+fn trap_listing_forms_consume_option_terminator() {
+    for (script, expected) in [
+        ("trap -p -- EXIT", vec!["EXIT".to_string()]),
+        ("trap -p EXIT", vec!["EXIT".to_string()]),
+        ("trap -p --", Vec::<String>::new()),
+        ("trap -l -- EXIT", vec!["EXIT".to_string()]),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("{script:?} should parse: {err}"));
+        let (action, signals) = trap_parts(&program);
+        assert!(matches!(action, TrapAction::List), "{script:?}");
+        assert_eq!(signals, expected, "{script:?}");
+    }
+
+    for script in [
+        "trap -p -- 65",
+        "trap -p -- not_a_signal",
+        "trap -p -- \"$SIG\"",
+        "trap -l -- SIGRTMIN+31",
+    ] {
+        parse_script(script, ShellDialect::Bash)
+            .expect_err("invalid listing signal operands must still reject");
+    }
+}
+
+#[test]
+fn trap_prefix_variable_presence_survives_evidence_overflow() {
+    let huge_var = "A".repeat(524_289);
+    for (script, expect_name) in [
+        (format!("X=${{{huge_var}}}-$OK trap - EXIT"), Some("OK")),
+        (format!("X=${{{huge_var}}} trap - EXIT"), None),
+    ] {
+        let program = parse_script(&script, ShellDialect::Sh).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Sh);
+        let trap = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "trap")
+            .expect("reset trap with prefix assignment must emit a trap intent");
+        assert!(
+            trap.has_variable,
+            "variable presence must survive overflow: {trap:?}"
+        );
+        if let Some(name) = expect_name {
+            assert!(
+                trap.variables_used.contains(&name.to_string()),
+                "later bounded variable name must survive oversized evidence: {trap:?}"
+            );
+        } else {
+            assert!(trap.variables_used.is_empty());
+        }
+        assert!(trap.has_unknown(), "overflow must still fail closed");
+
+        let deny_policy = r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource) when {
+                !context.has_variable
+            };
+        "#;
+        let engine = Abalone::new(ValidationSpec::from_policy(deny_policy)).unwrap();
+        let result = engine.check(&script, ShellDialect::Sh).unwrap();
+        assert!(
+            !result.allowed,
+            "Cedar has_variable policy must deny overflowing prefix evidence"
+        );
+        assert!(result
+            .violations
+            .iter()
+            .any(|violation| violation.rule == "cedar_deny"));
+        assert!(result
+            .risk
+            .factors
+            .iter()
+            .any(|factor| factor.category == "variable"));
+    }
+}
+
+#[test]
+fn trap_here_string_redirect_evidence_is_policy_visible() {
+    let deny_variable = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_variable
+        };
+    "#;
+    let allow_variable = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_variable
+        };
+    "#;
+    let deny_command_sub = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_command_sub
+        };
+    "#;
+    let deny_variable_engine = Abalone::new(ValidationSpec::from_policy(deny_variable)).unwrap();
+    let allow_variable_engine = Abalone::new(ValidationSpec::from_policy(allow_variable)).unwrap();
+    let deny_command_sub_engine =
+        Abalone::new(ValidationSpec::from_policy(deny_command_sub)).unwrap();
+
+    for (script, expect_program) in [
+        ("trap 'echo cleanup' EXIT <<< \"$VALUE\"", Some("echo")),
+        ("trap \"$CMD\" EXIT <<< \"$VALUE\"", Some("trap")),
+        ("trap - EXIT <<< \"$VALUE\"", Some("trap")),
+        ("trap ' ' EXIT <<< \"$VALUE\"", Some("trap")),
+    ] {
+        let program = parse_script(script, ShellDialect::Bash).unwrap();
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        assert!(
+            !lowered
+                .intents
+                .iter()
+                .any(|intent| intent.program == ":redirect"),
+            "{script:?}: dynamic here-string must not invent a file-effect redirect intent"
+        );
+        let carrier = lowered
+            .intents
+            .iter()
+            .find(|intent| Some(intent.program.as_str()) == expect_program)
+            .unwrap_or_else(|| panic!("{script:?}: missing evidence carrier intent"));
+        assert!(carrier.has_variable, "{script:?}: {carrier:?}");
+        assert!(
+            carrier.variables_used.iter().any(|name| name == "VALUE"),
+            "{script:?}: {carrier:?}"
+        );
+        assert!(!carrier.has_command_sub, "{script:?}: {carrier:?}");
+        assert!(
+            !carrier
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::FileRead { .. } | Effect::FileWrite { .. })),
+            "{script:?}: here-string must not invent file effects: {carrier:?}"
+        );
+        assert!(
+            !carrier.intents.iter().any(|kind| matches!(
+                kind,
+                IntentKind::ReadFiles { .. } | IntentKind::WriteFiles { .. }
+            )),
+            "{script:?}: here-string must not invent file intents: {carrier:?}"
+        );
+
+        let denied = deny_variable_engine
+            .check(script, ShellDialect::Bash)
+            .unwrap();
+        assert!(
+            !denied.allowed,
+            "{script:?}: has_variable deny policy must deny"
+        );
+        assert!(denied
+            .violations
+            .iter()
+            .any(|violation| violation.rule == "cedar_deny"));
+        assert!(denied
+            .risk
+            .factors
+            .iter()
+            .any(|factor| factor.category == "variable"));
+
+        let allowed = allow_variable_engine
+            .check(script, ShellDialect::Bash)
+            .unwrap();
+        if !script.starts_with("trap \"$CMD\"") && !script.starts_with("trap -") {
+            assert!(
+                allowed.allowed,
+                "{script:?}: single has_variable carrier should satisfy allow policy: {:?}",
+                allowed.violations
+            );
+        }
+    }
+
+    let command_sub_script = "trap 'echo cleanup' EXIT <<< \"$(printf x)\"";
+    let program = parse_script(command_sub_script, ShellDialect::Bash).unwrap();
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    assert!(lowered
+        .intents
+        .iter()
+        .any(|intent| intent.program == "printf"));
+    assert!(
+        !lowered
+            .intents
+            .iter()
+            .any(|intent| intent.program == ":redirect"),
+        "dynamic here-string must not invent a file-effect redirect intent"
+    );
+    let echo = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("handler echo intent must lower");
+    assert!(
+        echo.has_command_sub,
+        "containing trap handler must retain command substitution: {echo:?}"
+    );
+    let denied = deny_command_sub_engine
+        .check(command_sub_script, ShellDialect::Bash)
+        .unwrap();
+    assert!(!denied.allowed, "has_command_sub deny policy must deny");
+    assert!(denied
+        .violations
+        .iter()
+        .any(|violation| violation.rule == "cedar_deny"));
+    assert!(denied
+        .risk
+        .factors
+        .iter()
+        .any(|factor| factor.category == "command_substitution"));
+
+    let dynamic_command_sub_script = "trap \"$CMD\" EXIT <<< \"$(printf x)\"";
+    let dynamic_program = parse_script(dynamic_command_sub_script, ShellDialect::Bash).unwrap();
+    let dynamic_lowered = lower_to_intent(&dynamic_program, ShellDialect::Bash);
+    let trap = dynamic_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "trap")
+        .expect("dynamic trap intent must lower");
+    assert!(trap.has_command_sub, "{trap:?}");
+    assert!(dynamic_lowered
+        .intents
+        .iter()
+        .any(|intent| intent.program == "printf"));
+
+    let static_literal_script = "trap 'echo cleanup' EXIT <<< \"literal\"";
+    let literal_program = parse_script(static_literal_script, ShellDialect::Bash).unwrap();
+    let literal_lowered = lower_to_intent(&literal_program, ShellDialect::Bash);
+    let literal_echo = literal_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == "echo")
+        .expect("handler echo intent must lower");
+    assert!(!literal_echo.has_variable);
+    assert!(!literal_echo.has_command_sub);
+    assert!(!literal_lowered
+        .intents
+        .iter()
+        .any(|intent| intent.program == ":redirect"));
+    let allowed = deny_variable_engine
+        .check(static_literal_script, ShellDialect::Bash)
+        .unwrap();
+    assert!(
+        allowed.allowed,
+        "static literal here-string must not gain variable evidence: {:?}",
+        allowed.violations
+    );
+    assert!(!allowed
+        .risk
+        .factors
+        .iter()
+        .any(|factor| factor.category == "variable"));
+}

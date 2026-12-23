@@ -11,7 +11,7 @@ use crate::vocab::CommandTag;
 // without bound or multiplying keys across handler command intents. Prefix
 // keys and value-derived variable names use independent budgets, and value
 // words are always traversed so constant-size flags such as
-// `has_command_sub` survive evidence truncation.
+// `has_command_sub` and variable presence survive evidence truncation.
 const TRAP_EVIDENCE_MAX_ENTRIES: usize = 65_536;
 const TRAP_EVIDENCE_MAX_BYTES: usize = 1024 * 1024;
 const TRAP_EVIDENCE_OVERFLOW_REASON: &str =
@@ -20,8 +20,15 @@ const TRAP_EVIDENCE_OVERFLOW_REASON: &str =
 struct TrapEnvEvidence {
     env_keys: Vec<String>,
     variables_used: Vec<String>,
+    has_variable: bool,
     has_command_sub: bool,
     overflow: bool,
+}
+
+struct RedirectEvidence {
+    variables_used: Vec<String>,
+    has_variable: bool,
+    has_command_sub: bool,
 }
 
 impl TrapEnvEvidence {
@@ -29,6 +36,7 @@ impl TrapEnvEvidence {
         Self {
             env_keys: Vec::new(),
             variables_used: Vec::new(),
+            has_variable: false,
             has_command_sub: false,
             overflow: false,
         }
@@ -51,9 +59,6 @@ impl TrapEvidenceLimits {
     }
 
     fn charge(&mut self, len: usize) -> bool {
-        if self.overflow {
-            return false;
-        }
         // Evidence is copied into both intent fields and mutation effects.
         let Some(copy_bytes) = len.checked_mul(2) else {
             self.overflow = true;
@@ -99,10 +104,9 @@ fn collect_trap_part_evidence<'a>(
 ) {
     match part {
         IrWordPart::Variable(variable) => {
-            if !limits.overflow
-                && vars_seen.insert(variable.name.as_str())
-                && limits.charge(variable.name.len())
-            {
+            evidence.has_variable = true;
+            if !vars_seen.contains(variable.name.as_str()) && limits.charge(variable.name.len()) {
+                vars_seen.insert(variable.name.as_str());
                 evidence.variables_used.push(variable.name.clone());
             }
             if let Some(modifier) = &variable.modifier {
@@ -272,6 +276,7 @@ impl LowerCtx {
                 for assignment in &trap.env_assignments {
                     self.lower_nested_subs(&assignment.value, true, in_sub, in_bg);
                 }
+                let action_start = self.intents.len();
                 match &trap.action {
                     abalone_syntax::ir::TrapAction::Handler(prog) => {
                         let before = self.intents.len();
@@ -312,13 +317,24 @@ impl LowerCtx {
                         );
                     }
                 }
-                self.lower_trailing_redirect_intents(
+                let action_end = self.intents.len();
+                let redirect_evidence = self.lower_trailing_redirect_intents(
                     &trap.redirects,
                     in_pipeline,
                     true,
                     in_sub,
                     in_bg,
                 );
+                if let Some(evidence) = redirect_evidence {
+                    self.attach_trap_redirect_evidence(
+                        action_start,
+                        action_end,
+                        evidence,
+                        in_pipeline,
+                        in_sub,
+                        in_bg,
+                    );
+                }
             }
             IrStatement::Arithmetic(_) => {
                 self.has_conditionals = true;
@@ -394,7 +410,7 @@ impl LowerCtx {
                 }
                 IrPipelineElement::Compound { stmt, redirects } => {
                     self.lower_statement(stmt, in_cond, in_sub, in_bg, is_pipe);
-                    self.lower_trailing_redirect_intents(
+                    let _ = self.lower_trailing_redirect_intents(
                         redirects, is_pipe, in_cond, in_sub, in_bg,
                     );
                 }
@@ -404,7 +420,8 @@ impl LowerCtx {
 
     // Lower redirects attached to a compound statement or trap builtin. Only
     // effectful redirects produce a synthetic `:redirect` intent; descriptor-only
-    // redirects emit no pseudo command.
+    // and here-string redirects emit no pseudo command, but dynamic evidence from
+    // them is returned so trap intents can preserve variable/substitution context.
     fn lower_trailing_redirect_intents(
         &mut self,
         redirects: &[IrRedirect],
@@ -412,9 +429,9 @@ impl LowerCtx {
         in_cond: bool,
         in_sub: bool,
         in_bg: bool,
-    ) {
+    ) -> Option<RedirectEvidence> {
         if redirects.is_empty() {
-            return;
+            return None;
         }
         let mut variables_used = Vec::new();
         let mut variables_seen = HashSet::new();
@@ -434,6 +451,7 @@ impl LowerCtx {
             .collect();
         let intents = redirect_intents_only(&lowered);
         if !intents.is_empty() {
+            let has_variable = !variables_used.is_empty();
             let effects = effects_from_intents(":redirect", None, false, &intents, &[], &[], &[]);
             self.intents.push(CommandIntent {
                 program: ":redirect".to_string(),
@@ -448,13 +466,24 @@ impl LowerCtx {
                 env_keys: Vec::new(),
                 redirects: lowered,
                 variables_used,
+                has_variable,
                 has_command_sub,
                 in_pipeline,
                 in_conditional: in_cond,
                 in_subshell: in_sub,
                 in_background: in_bg,
             });
+            return None;
         }
+        if variables_used.is_empty() && !has_command_sub {
+            return None;
+        }
+        let has_variable = !variables_used.is_empty();
+        Some(RedirectEvidence {
+            variables_used,
+            has_variable,
+            has_command_sub,
+        })
     }
 
     // Collect policy-visible evidence for leading trap prefix assignments:
@@ -502,6 +531,7 @@ impl LowerCtx {
         let TrapEnvEvidence {
             env_keys,
             variables_used,
+            has_variable,
             has_command_sub,
             overflow,
         } = Self::trap_env_assignment_evidence(env_assignments);
@@ -525,6 +555,7 @@ impl LowerCtx {
                     reason: TRAP_EVIDENCE_OVERFLOW_REASON.to_string(),
                 });
             }
+            intent.has_variable |= has_variable;
             intent.has_command_sub |= has_command_sub;
         }
         for intent in &mut self.intents[start + 1..] {
@@ -537,6 +568,77 @@ impl LowerCtx {
                     .effects
                     .push(Effect::EnvMutation { keys: Vec::new() });
             }
+            intent.has_variable |= has_variable;
+            intent.has_command_sub |= has_command_sub;
+        }
+    }
+
+    // Attach dynamic evidence from effect-free redirects (for example
+    // here-strings) to the trap statement's existing action intents. Variable
+    // names are merged once onto the first action intent while constant-size
+    // presence flags reach every action intent; a synthetic trap intent carries
+    // the evidence when the trap action produced no command intent.
+    fn attach_trap_redirect_evidence(
+        &mut self,
+        start: usize,
+        end: usize,
+        evidence: RedirectEvidence,
+        in_pipeline: bool,
+        in_sub: bool,
+        in_bg: bool,
+    ) {
+        let RedirectEvidence {
+            variables_used,
+            has_variable,
+            has_command_sub,
+        } = evidence;
+        let has_variable = has_variable || !variables_used.is_empty();
+        if start >= end {
+            let intents = vec![IntentKind::ControlFlowCheck];
+            let effects = effects_from_intents("trap", None, false, &intents, &[], &[], &[]);
+            let entry = catalog::lookup_catalog_entry_with_flavor("trap", self.hints.flavor);
+            let family = entry
+                .as_ref()
+                .map(|e| e.family)
+                .unwrap_or(CoreutilFamily::ShellBuiltin);
+            let flavor = entry
+                .as_ref()
+                .map(|e| e.flavor)
+                .unwrap_or(EnvironmentFlavor::Auto);
+            let tags = entry
+                .as_ref()
+                .map(|e| e.tags)
+                .unwrap_or(CommandTagSet::EMPTY);
+            self.intents.push(CommandIntent {
+                program: "trap".to_string(),
+                family,
+                intents,
+                flavor,
+                delegated_program: None,
+                tags,
+                effects,
+                flags: Vec::new(),
+                positional_args: Vec::new(),
+                env_keys: Vec::new(),
+                redirects: Vec::new(),
+                variables_used,
+                has_variable,
+                has_command_sub,
+                in_pipeline,
+                in_conditional: true,
+                in_subshell: in_sub,
+                in_background: in_bg,
+            });
+            return;
+        }
+        {
+            let first = &mut self.intents[start];
+            merge_unique_strings(&mut first.variables_used, &variables_used);
+            first.has_variable |= has_variable;
+            first.has_command_sub |= has_command_sub;
+        }
+        for intent in &mut self.intents[start + 1..end] {
+            intent.has_variable |= has_variable;
             intent.has_command_sub |= has_command_sub;
         }
     }
@@ -569,9 +671,11 @@ impl LowerCtx {
         let TrapEnvEvidence {
             env_keys,
             variables_used,
+            has_variable,
             has_command_sub,
             overflow,
         } = evidence;
+        let has_variable = has_variable || !variables_used.is_empty();
         let intents = vec![IntentKind::VariableAssignment];
         let mut effects = effects_from_intents("trap", None, false, &intents, &[], &[], &env_keys);
         if !effects
@@ -611,6 +715,7 @@ impl LowerCtx {
             env_keys,
             redirects: Vec::new(),
             variables_used,
+            has_variable,
             has_command_sub,
             in_pipeline,
             in_conditional: true,
@@ -632,6 +737,7 @@ impl LowerCtx {
         let TrapEnvEvidence {
             env_keys,
             mut variables_used,
+            has_variable: env_has_variable,
             mut has_command_sub,
             overflow,
         } = Self::trap_env_assignment_evidence(env_assignments);
@@ -642,6 +748,7 @@ impl LowerCtx {
             &mut variables_seen,
             &mut has_command_sub,
         );
+        let has_variable = env_has_variable || !variables_used.is_empty();
         self.lower_nested_subs(word, true, in_sub, in_bg);
 
         let intents = vec![IntentKind::ArbitraryExec {
@@ -689,6 +796,7 @@ impl LowerCtx {
             env_keys,
             redirects: Vec::new(),
             variables_used,
+            has_variable,
             has_command_sub,
             in_pipeline,
             in_conditional: true,
@@ -928,6 +1036,7 @@ impl LowerCtx {
             tags = CommandTagSet::from_tag(CommandTag::Utilities);
         }
 
+        let has_variable = !variables_used.is_empty();
         CommandIntent {
             program,
             family,
@@ -941,6 +1050,7 @@ impl LowerCtx {
             env_keys,
             redirects,
             variables_used,
+            has_variable,
             has_command_sub,
             in_pipeline,
             in_conditional,

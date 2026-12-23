@@ -155,6 +155,9 @@ pub struct CommandIntent {
     pub env_keys: Vec<String>,
     pub redirects: Vec<RedirectIntent>,
     pub variables_used: Vec<String>,
+    /// True when any variable expansion was observed, even if bounded
+    /// evidence storage omitted the variable names.
+    pub has_variable: bool,
     pub has_command_sub: bool,
     pub in_pipeline: bool,
     pub in_conditional: bool,
@@ -451,6 +454,7 @@ mod tests {
             env_keys: Vec::new(),
             redirects: Vec::new(),
             variables_used: Vec::new(),
+            has_variable: false,
             has_command_sub: false,
             in_pipeline: false,
             in_conditional: false,

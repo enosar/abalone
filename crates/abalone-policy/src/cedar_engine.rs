@@ -554,7 +554,9 @@ fn build_command_context(
         ),
         (
             "has_variable".to_string(),
-            RestrictedExpression::new_bool(!intent.variables_used.is_empty()),
+            RestrictedExpression::new_bool(
+                intent.has_variable || !intent.variables_used.is_empty(),
+            ),
         ),
         (
             "has_command_sub".to_string(),

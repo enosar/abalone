@@ -313,100 +313,17 @@ fn parse_trap_handler_script(input: &str, dialect: ShellDialect) -> Result<IrPro
             statements: Vec::new(),
         });
     }
-    if !tokens
-        .iter()
-        .all(|token| matches!(token, Token::Semi { .. }))
-    {
-        validate_trap_handler_semicolons(&tokens)?;
-    }
-    parse_tokenized_script(input, dialect, &tokens)
+    parse_tokenized_script(input, dialect, &tokens, true)
 }
 
-// Reject explicit `;` separators where a static trap handler statement is
-// required: leading/consecutive `;`, after list/pipeline/background
-// connectors (`&&`, `||`, `|`, `|&`, `&`), after compound openers (`{`,
-// `(`), and after control keywords that introduce a command or body (`if`,
-// `then`, `elif`, `else`, `while`, `until`, `do`, `for`, `select`, `case`,
-// `function`, `coproc`, `repeat`). Newlines remain ordinary separators, and
-// a trailing `;` after a real command stays accepted.
-fn validate_trap_handler_semicolons(tokens: &[Token]) -> Result<(), ParseError> {
-    let mut expecting_command = true;
-    let mut paren_depth = 0usize;
-    // Track whether the next `in` header belongs to `case` (which requires a
-    // pattern) or `for`/`select` (where `in; do` may have an empty word list).
-    let mut pending_in_header: Option<bool> = None;
-    for token in tokens {
-        match token {
-            Token::Semi { explicit: false } => {
-                expecting_command = true;
-            }
-            Token::Semi { explicit: true } | Token::DoubleSemi => {
-                if expecting_command {
-                    return Err(ParseError::new(
-                        "unexpected `;` separator where a trap handler command is required",
-                        None,
-                    ));
-                }
-                expecting_command = true;
-            }
-            Token::AndIf
-            | Token::OrIf
-            | Token::Pipe
-            | Token::PipeBoth
-            | Token::Amp
-            | Token::Bang => {
-                expecting_command = true;
-            }
-            Token::LParen => {
-                paren_depth += 1;
-                expecting_command = true;
-            }
-            Token::RParen => {
-                if paren_depth > 0 {
-                    paren_depth -= 1;
-                    expecting_command = false;
-                } else {
-                    // A `)` closing a case arm pattern or function parameter
-                    // list still requires the following arm/body command.
-                    expecting_command = true;
-                }
-            }
-            Token::Word { word, bare, .. } => {
-                let keyword = if *bare && word.parts.len() == 1 {
-                    match &word.parts[0] {
-                        IrWordPart::Literal(text) => Some(text.as_str()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                match keyword {
-                    Some(
-                        "{" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
-                        | "function" | "coproc" | "repeat",
-                    ) => expecting_command = true,
-                    Some("for" | "select") => {
-                        expecting_command = true;
-                        pending_in_header = Some(false);
-                    }
-                    Some("case") => {
-                        expecting_command = true;
-                        pending_in_header = Some(true);
-                    }
-                    Some("in") => {
-                        expecting_command = pending_in_header.take() == Some(true);
-                    }
-                    Some("}" | "fi" | "done" | "esac") => expecting_command = false,
-                    _ => expecting_command = false,
-                }
-            }
-            Token::ArithCmd(_) | Token::ExtendedTest(_) => {
-                expecting_command = false;
-            }
-            Token::Redirect { .. } | Token::HereDocBody(_) => {}
-        }
-    }
-    Ok(())
+// Build the diagnostic used when an explicit `;` appears where a trap-handler
+// statement is required. Newlines remain ordinary separators and a trailing
+// `;` after a real command stays accepted.
+fn trap_handler_semicolon_error() -> ParseError {
+    ParseError::new(
+        "unexpected `;` separator where a trap handler command is required",
+        None,
+    )
 }
 
 fn tokenize_script(input: &str, dialect: ShellDialect) -> Result<Vec<Token>, ParseError> {
@@ -432,19 +349,21 @@ fn parse_script_inner(input: &str, dialect: ShellDialect) -> Result<IrProgram, P
             crate::ir::SourceSpan::from_offsets(input, 0, 0),
         ));
     }
-    parse_tokenized_script(input, dialect, &tokens)
+    parse_tokenized_script(input, dialect, &tokens, false)
 }
 
 fn parse_tokenized_script(
     input: &str,
     dialect: ShellDialect,
     tokens: &[Token],
+    strict_semicolons: bool,
 ) -> Result<IrProgram, ParseError> {
     let mut parser = Parser {
         tokens,
         pos: 0,
         dialect,
         input,
+        strict_semicolons,
     };
     let prog = parser.parse_program(&[])?;
     if parser.pos < parser.tokens.len() {
@@ -486,6 +405,9 @@ struct Parser<'a> {
     pos: usize,
     dialect: ShellDialect,
     input: &'a str,
+    // Trap handler programs reject explicit `;` where a statement is required
+    // while keeping newline separators and a single trailing `;` valid.
+    strict_semicolons: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -514,6 +436,43 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // Skip consecutive newline-derived separators only.
+    fn skip_newline_semis(&mut self) {
+        while matches!(self.peek(), Some(Token::Semi { explicit: false })) {
+            self.pos += 1;
+        }
+    }
+
+    // Skip separators after a complete statement or header. In strict
+    // trap-handler mode a single explicit `;` is accepted only before any
+    // newline separator; newline-then-`;` and consecutive `;` are rejected
+    // because they place an empty command in the list.
+    fn skip_separators_after_complete(&mut self) -> Result<(), ParseError> {
+        if !self.strict_semicolons {
+            self.skip_semis();
+            return Ok(());
+        }
+        let mut saw_separator = false;
+        while let Some(Token::Semi { explicit }) = self.peek() {
+            let explicit = *explicit;
+            if explicit && saw_separator {
+                return Err(trap_handler_semicolon_error());
+            }
+            saw_separator = true;
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    // Reject an explicit `;` when a statement must begin immediately after the
+    // current position in a strict trap-handler program.
+    fn reject_explicit_semi_where_command_required(&self) -> Result<(), ParseError> {
+        if self.strict_semicolons && matches!(self.peek(), Some(Token::Semi { explicit: true })) {
+            return Err(trap_handler_semicolon_error());
+        }
+        Ok(())
+    }
+
     // Return true if the current token matches any of `stop_keywords`.
     fn at_stop_keyword(&self, stop_keywords: &[&str]) -> bool {
         if let Some(kw) = self.peek_keyword() {
@@ -528,7 +487,16 @@ impl<'a> Parser<'a> {
         let mut statements = Vec::new();
         loop {
             charge_parse_work(1)?;
-            self.skip_semis();
+            if self.strict_semicolons {
+                if statements.is_empty() {
+                    self.skip_newline_semis();
+                    self.reject_explicit_semi_where_command_required()?;
+                } else {
+                    self.skip_separators_after_complete()?;
+                }
+            } else {
+                self.skip_semis();
+            }
             if self.pos >= self.tokens.len() {
                 break;
             }
@@ -606,7 +574,7 @@ impl<'a> Parser<'a> {
                 let init = init.trim().to_string();
                 let cond = cond.trim().to_string();
                 let step = step.trim().to_string();
-                self.skip_semis();
+                self.skip_separators_after_complete()?;
                 if self.peek_keyword().as_deref() != Some("do") {
                     return Err(ParseError::new(
                         "expected `do` in arithmetic `for` loop",
@@ -658,7 +626,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        self.skip_semis();
+        self.skip_separators_after_complete()?;
         if self.peek_keyword().as_deref() != Some("do") {
             return Err(ParseError::new("expected `do` in `for` loop", None));
         }
@@ -708,7 +676,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        self.skip_semis();
+        self.skip_separators_after_complete()?;
         if self.peek_keyword().as_deref() != Some("do") {
             return Err(ParseError::new("expected `do` in `select` loop", None));
         }
@@ -740,7 +708,7 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(ParseError::new("expected count after `repeat`", None)),
         };
-        self.skip_semis();
+        self.skip_separators_after_complete()?;
         let body = if self.peek_keyword().as_deref() == Some("do") {
             self.pos += 1;
             let body = self.parse_program(&["done"])?;
@@ -821,7 +789,12 @@ impl<'a> Parser<'a> {
 
         let mut arms = Vec::new();
         loop {
-            self.skip_semis();
+            if self.strict_semicolons {
+                self.skip_newline_semis();
+                self.reject_explicit_semi_where_command_required()?;
+            } else {
+                self.skip_semis();
+            }
             if self.peek_keyword().as_deref() == Some("esac") {
                 self.pos += 1;
                 break;
@@ -895,7 +868,11 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
         }
-        self.skip_semis();
+        if self.strict_semicolons {
+            self.skip_newline_semis();
+        } else {
+            self.skip_semis();
+        }
         let body = Box::new(self.parse_compound_body()?);
         Ok(IrStatement::Function(IrFunction { name, body }))
     }
@@ -1011,10 +988,19 @@ impl<'a> Parser<'a> {
             }));
         }
 
-        // Handle `trap -p ...` or `trap -l ...`
+        // Handle `trap -p ...` or `trap -l ...`, consuming an optional `--`
+        // option terminator before validating listing operands.
         let first_text = cmd[0].word.display_text();
         if first_text == "-p" || first_text == "-l" {
-            let signals = self.static_trap_signals(&cmd[1..])?;
+            let operand_start = if cmd
+                .get(1)
+                .is_some_and(|item| item.word.is_fully_static() && item.word.display_text() == "--")
+            {
+                2
+            } else {
+                1
+            };
+            let signals = self.static_trap_signals(&cmd[operand_start..])?;
             return Ok(IrStatement::Trap(IrTrap {
                 action: TrapAction::List,
                 signals,
@@ -1117,20 +1103,19 @@ impl<'a> Parser<'a> {
                 ));
             }
             let text = item.word.display_text();
-            let span = crate::ir::SourceSpan::from_offsets(self.input, item.start, item.end);
             if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
                 if !is_valid_trap_signal_number(&text) {
                     return Err(ParseError::with_span(
                         format!(
                             "trap signal number `{text}` is outside supported range 0..={MAX_TRAP_SIGNAL_NUMBER}"
                         ),
-                        span,
+                        crate::ir::SourceSpan::from_offsets(self.input, item.start, item.end),
                     ));
                 }
             } else if self.dialect == ShellDialect::Bash && !is_bash_trap_signal_name(&text) {
                 return Err(ParseError::with_span(
                     format!("invalid Bash trap signal operand `{text}`"),
-                    span,
+                    crate::ir::SourceSpan::from_offsets(self.input, item.start, item.end),
                 ));
             }
             signals.push(text);
@@ -1324,6 +1309,7 @@ impl<'a> Parser<'a> {
                 Some(Token::OrIf) => IrListOp::Or,
                 Some(Token::Amp) => {
                     self.pos += 1;
+                    self.reject_explicit_semi_where_command_required()?;
                     if self.pos >= self.tokens.len()
                         || matches!(
                             self.peek(),
@@ -1346,7 +1332,12 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.pos += 1;
-            self.skip_semis();
+            if self.strict_semicolons {
+                self.skip_newline_semis();
+                self.reject_explicit_semi_where_command_required()?;
+            } else {
+                self.skip_semis();
+            }
             let next = self.parse_pipeline()?;
             rest.push((op, next));
         }
@@ -1368,7 +1359,12 @@ impl<'a> Parser<'a> {
 
             if matches!(self.peek(), Some(Token::Pipe | Token::PipeBoth)) {
                 self.pos += 1;
-                self.skip_semis();
+                if self.strict_semicolons {
+                    self.skip_newline_semis();
+                    self.reject_explicit_semi_where_command_required()?;
+                } else {
+                    self.skip_semis();
+                }
             } else {
                 break;
             }
@@ -1505,7 +1501,11 @@ impl<'a> Parser<'a> {
     // Parse a POSIX `name() body` function definition after its `name` keyword.
     fn parse_posix_function_definition(&mut self, name: String) -> Result<IrStatement, ParseError> {
         self.pos += 3; // name, (, )
-        self.skip_semis();
+        if self.strict_semicolons {
+            self.skip_newline_semis();
+        } else {
+            self.skip_semis();
+        }
         let body = Box::new(self.parse_compound_body()?);
         Ok(IrStatement::Function(IrFunction { name, body }))
     }
@@ -4483,6 +4483,7 @@ fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
         pos: 0,
         dialect: ShellDialect::Sh,
         input,
+        strict_semicolons: false,
     };
     let prog = parser.parse_program(&[])?;
     if parser.pos < parser.tokens.len() {
