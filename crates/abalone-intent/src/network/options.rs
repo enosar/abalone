@@ -1661,10 +1661,42 @@ fn protocol_default_port(protocol: &str) -> Option<u16> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CurlProtoDefaultState {
+    #[default]
+    Absent,
+    Port(u16),
+    Unresolved,
+}
+
+impl CurlProtoDefaultState {
+    pub(super) fn port(self) -> Option<u16> {
+        match self {
+            Self::Port(port) => Some(port),
+            Self::Absent | Self::Unresolved => None,
+        }
+    }
+
+    pub(super) fn is_unresolved(self) -> bool {
+        matches!(self, Self::Unresolved)
+    }
+}
+
+fn curl_proto_default_state(resolved: &CurlExpansion) -> CurlProtoDefaultState {
+    let value = resolved.value.trim();
+    if resolved.unresolved || curl_value_has_dynamic_marker(value) {
+        return CurlProtoDefaultState::Unresolved;
+    }
+    match protocol_default_port(value) {
+        Some(port) => CurlProtoDefaultState::Port(port),
+        None => CurlProtoDefaultState::Unresolved,
+    }
+}
+
 fn flush_curl_destinations(
     pending: &mut Vec<String>,
-    proto_default: Option<u16>,
-    out: &mut Vec<(String, Option<u16>)>,
+    proto_default: CurlProtoDefaultState,
+    out: &mut Vec<(String, CurlProtoDefaultState)>,
 ) {
     for value in pending.drain(..) {
         out.push((value, proto_default));
@@ -1674,13 +1706,15 @@ fn flush_curl_destinations(
 /// Walk all curl arguments once, carrying `--variable` state across `--next`
 /// and `-:` segment separators while resetting transfer-local `--proto-default`
 /// state per segment. Returns each `--url`/`--expand-url` destination together
-/// with the proto default port for its transfer segment.
-pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Option<u16>)> {
+/// with its transfer segment's protocol default state.
+pub(super) fn curl_destination_entries(
+    raw_args: &[String],
+) -> Vec<(String, CurlProtoDefaultState)> {
     let value_flags = value_flags_for("curl");
     let mut out = Vec::new();
     let mut pending = Vec::new();
     let mut variables = CurlVariables::default();
-    let mut proto_default: Option<u16> = None;
+    let mut proto_default = CurlProtoDefaultState::Absent;
     let mut i = 0;
     while i < raw_args.len() {
         let raw_arg = &raw_args[i];
@@ -1694,20 +1728,20 @@ pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Optio
         }
         if arg == "--next" || arg == "-:" {
             flush_curl_destinations(&mut pending, proto_default, &mut out);
-            proto_default = None;
+            proto_default = CurlProtoDefaultState::Absent;
             i += 1;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--proto-default=") {
             let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-            proto_default = protocol_default_port(resolved.value.trim());
+            proto_default = curl_proto_default_state(&resolved);
             i += 1;
             continue;
         }
         if arg == "--proto-default" {
             if let Some(value) = raw_args.get(i + 1) {
                 let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-                proto_default = protocol_default_port(resolved.value.trim());
+                proto_default = curl_proto_default_state(&resolved);
             }
             i += 2;
             continue;
@@ -1737,7 +1771,7 @@ pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Optio
         if arg.starts_with('-') && arg != "-" {
             let consumes_next = walk_curl_short_cluster(arg, &mut || {
                 flush_curl_destinations(&mut pending, proto_default, &mut out);
-                proto_default = None;
+                proto_default = CurlProtoDefaultState::Absent;
             });
             i += if consumes_next { 2 } else { 1 };
             continue;
@@ -1751,15 +1785,15 @@ pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Optio
 /// Walk curl arguments once for positional URL operands, carrying `--variable`
 /// state across `--next`/`-:` separators while resetting the transfer-local
 /// `--proto-default` per segment. Returns each positional destination with its
-/// segment's resolved protocol default port.
-pub(super) fn curl_positional_destination_values(
+/// segment's protocol default state.
+pub(super) fn curl_positional_destination_entries(
     raw_args: &[String],
-) -> Vec<(String, Option<u16>)> {
+) -> Vec<(String, CurlProtoDefaultState)> {
     let value_flags = value_flags_for("curl");
     let mut out = Vec::new();
     let mut pending = Vec::new();
     let mut variables = CurlVariables::default();
-    let mut proto_default: Option<u16> = None;
+    let mut proto_default = CurlProtoDefaultState::Absent;
     let mut i = 0;
     while i < raw_args.len() {
         let raw_arg = &raw_args[i];
@@ -1776,20 +1810,20 @@ pub(super) fn curl_positional_destination_values(
         }
         if arg == "--next" || arg == "-:" {
             flush_curl_destinations(&mut pending, proto_default, &mut out);
-            proto_default = None;
+            proto_default = CurlProtoDefaultState::Absent;
             i += 1;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--proto-default=") {
             let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-            proto_default = protocol_default_port(resolved.value.trim());
+            proto_default = curl_proto_default_state(&resolved);
             i += 1;
             continue;
         }
         if arg == "--proto-default" {
             if let Some(value) = raw_args.get(i + 1) {
                 let resolved = resolve_curl_value(value, curl_option_expanded(raw_arg), &variables);
-                proto_default = protocol_default_port(resolved.value.trim());
+                proto_default = curl_proto_default_state(&resolved);
             }
             i += 2;
             continue;
@@ -1811,7 +1845,7 @@ pub(super) fn curl_positional_destination_values(
         if arg.starts_with('-') && arg != "-" {
             let consumes_next = walk_curl_short_cluster(arg, &mut || {
                 flush_curl_destinations(&mut pending, proto_default, &mut out);
-                proto_default = None;
+                proto_default = CurlProtoDefaultState::Absent;
             });
             i += if consumes_next { 2 } else { 1 };
             continue;
@@ -1821,6 +1855,27 @@ pub(super) fn curl_positional_destination_values(
     }
     flush_curl_destinations(&mut pending, proto_default, &mut out);
     out
+}
+
+/// Compatibility projection used by destination-scanner unit tests that only
+/// assert resolved port defaults. Production analysis uses the richer entries
+/// to preserve unresolved protocol defaults.
+#[cfg(test)]
+pub(super) fn curl_destination_values(raw_args: &[String]) -> Vec<(String, Option<u16>)> {
+    curl_destination_entries(raw_args)
+        .into_iter()
+        .map(|(value, state)| (value, state.port()))
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn curl_positional_destination_values(
+    raw_args: &[String],
+) -> Vec<(String, Option<u16>)> {
+    curl_positional_destination_entries(raw_args)
+        .into_iter()
+        .map(|(value, state)| (value, state.port()))
+        .collect()
 }
 
 pub(super) fn curl_proto_default_port(raw_args: &[String]) -> Option<u16> {

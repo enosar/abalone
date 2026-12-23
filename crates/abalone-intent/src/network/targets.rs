@@ -297,6 +297,7 @@ pub(super) struct TargetCollector {
     pub(super) domains: Vec<String>,
     pub(super) ip_addresses: Vec<String>,
     pub(super) ports: Vec<u16>,
+    pub(super) unresolved_default_port: bool,
     targets_seen: HashSet<String>,
     domains_seen: HashSet<String>,
     ip_addresses_seen: HashSet<String>,
@@ -310,11 +311,16 @@ impl TargetCollector {
             domains: Vec::new(),
             ip_addresses: Vec::new(),
             ports: Vec::new(),
+            unresolved_default_port: false,
             targets_seen: HashSet::new(),
             domains_seen: HashSet::new(),
             ip_addresses_seen: HashSet::new(),
             ports_seen: HashSet::new(),
         }
+    }
+
+    pub(super) fn mark_unresolved_default_port(&mut self) {
+        self.unresolved_default_port = true;
     }
 
     pub(super) fn add_port(&mut self, port: u16) {
@@ -361,6 +367,7 @@ impl TargetCollector {
 
     pub(super) fn add_url_with_parsed(&mut self, raw: &str, parsed: &str) {
         if url_port_field_is_dynamic(parsed) {
+            self.mark_unresolved_default_port();
             if let Some((host, _)) = url_authority_host_port_field(parsed) {
                 self.add_target(raw);
                 self.add_host(host);

@@ -2525,6 +2525,62 @@ fn cargo_config_segments_have_sensitive_leaf(segments: &[String]) -> bool {
         .is_some_and(|leaf| cargo_config_key_leaf_is_sensitive(leaf))
 }
 
+/// Match credential-bearing environment variable names and values, including
+/// underscore/dash-separated names such as `CARGO_REGISTRY_TOKEN` or
+/// `AWS_SECRET_ACCESS_KEY`, without matching benign words like `keyring`.
+fn cargo_env_text_is_sensitive(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("passphrase")
+        || lower.contains("secret")
+        || lower.contains("credential")
+        || lower.contains("apikey")
+        || lower.contains("accesskey")
+        || lower.contains("privatekey")
+    {
+        return true;
+    }
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "key" | "keys" | "auth" | "authorization" | "pwd" | "cred" | "creds"
+            )
+        })
+}
+
+/// Cargo supports both `env.NAME = "value"` and the extended
+/// `env.NAME.value = "value"` table form. Inspect the environment variable
+/// name for both forms and the assigned value even when the final TOML key is
+/// `value`.
+fn cargo_config_env_assignment_is_sensitive(segments: &[String], assigned: &str) -> bool {
+    let Some(table) = segments.first() else {
+        return false;
+    };
+    if !table.eq_ignore_ascii_case("env") {
+        return false;
+    }
+    let Some(name) = segments.get(1) else {
+        return false;
+    };
+    if cargo_env_text_is_sensitive(name) {
+        return true;
+    }
+    let is_value = segments
+        .get(2)
+        .is_none_or(|field| field.eq_ignore_ascii_case("value"));
+    if !is_value {
+        return false;
+    }
+    let Some(decoded) = cargo_toml_decode(assigned) else {
+        return true;
+    };
+    cargo_env_text_is_sensitive(&decoded)
+}
+
 fn cargo_config_key_is_sensitive(key: &str) -> bool {
     let Some(segments) = cargo_toml_key_segments(key) else {
         return true;
@@ -2574,30 +2630,13 @@ fn cargo_toml_escape(value: &str, start: usize) -> Option<(char, usize)> {
     Some((char::from_u32(code)?, end))
 }
 
-fn authority_has_userinfo(authority: &str) -> bool {
-    authority
-        .rsplit_once('@')
-        .is_some_and(|(userinfo, _host)| !userinfo.is_empty())
-}
-
 /// Return true when `value` contains a URL with non-empty userinfo.
 ///
-/// The authority runs from `scheme://` to the first `/`, `?`, `#`, or
-/// whitespace per RFC 3986. Userinfo may contain apostrophes and sub-delimiters
-/// such as `!$&'()*+,;=`, so only URL delimiters bound the scan.
+/// The authority runs from the scheme separator to the first `/`, `?`, `#`, or
+/// whitespace per RFC 3986, recognizing one-slash and multi-slash separators
+/// across multi-URL arguments.
 fn url_value_has_userinfo(value: &str) -> bool {
-    let mut rest = value;
-    while let Some(index) = rest.find("://") {
-        let after = &rest[index + 3..];
-        let end = after
-            .find(|ch: char| matches!(ch, '/' | '?' | '#') || ch.is_whitespace())
-            .unwrap_or(after.len());
-        if authority_has_userinfo(&after[..end]) {
-            return true;
-        }
-        rest = after;
-    }
-    false
+    super::effects::network_target_has_userinfo(value)
 }
 
 /// Sanitize every credential-bearing URL/authority in `arg` while preserving
@@ -2801,7 +2840,9 @@ fn cargo_config_assignment_is_sensitive(value: &str) -> bool {
         return true;
     };
     let decoded_key = segments.join(".");
-    if cargo_config_decoded_value_has_credentials(&decoded_key) {
+    if cargo_config_decoded_value_has_credentials(&decoded_key)
+        || cargo_config_env_assignment_is_sensitive(&segments, assigned)
+    {
         return true;
     }
     // Always inspect the assigned value before any path-key exemption so

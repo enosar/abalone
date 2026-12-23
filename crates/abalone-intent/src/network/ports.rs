@@ -1301,6 +1301,16 @@ fn rsync_rsh_ssh_port_state(rsh: &str) -> TransferTransportPortState {
     }
 }
 
+/// Extract OpenSSH `HostName` overrides carried by rsync's effective `-e`/`--rsh`
+/// command. The last remote-shell option wins, and non-SSH shells contribute no
+/// SSH configuration hosts.
+fn rsync_rsh_ssh_hostnames(rsh: &str) -> Vec<String> {
+    let Some(tokens) = ssh_rsh_tokens(rsh) else {
+        return Vec::new();
+    };
+    ssh_config_hostnames_for("ssh", &tokens[1..])
+}
+
 fn visit_rsync_rsh_values(raw_args: &[String], mut visit: impl FnMut(&str)) {
     let value_flags = value_flags_for("rsync");
     let mut i = 0;
@@ -1394,6 +1404,17 @@ pub(super) fn rsync_ssh_transport_port_state(raw_args: &[String]) -> TransferTra
         port = rsync_rsh_ssh_port_state(rsh);
     });
     port
+}
+
+/// Extract OpenSSH `HostName` overrides configured by rsync's `-e`/`--rsh`
+/// shell. Only the effective (last) remote-shell command contributes, and
+/// non-SSH remote shells leave no SSH hostname evidence.
+pub(super) fn rsync_ssh_config_hostnames(raw_args: &[String]) -> Vec<String> {
+    let mut hostnames = Vec::new();
+    visit_rsync_rsh_values(raw_args, |rsh| {
+        hostnames = rsync_rsh_ssh_hostnames(rsh);
+    });
+    hostnames
 }
 
 /// Retain jump destinations for clients that consume OpenSSH jump options:

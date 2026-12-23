@@ -1145,6 +1145,24 @@ impl TransferPortTracker {
     }
 }
 
+/// Marker recorded when a scheme-less curl destination's effective protocol
+/// default is unresolved. The unresolved target path emits `Effect::Unknown`
+/// while preserving known host evidence and suppressing a fabricated port.
+const CURL_UNRESOLVED_PROTO_DEFAULT_MARKER: &str = "unknown.invalid/unresolved-curl-proto-default";
+
+fn apply_unresolved_proto_default(
+    collector: &mut TargetCollector,
+    proto_default: CurlProtoDefaultState,
+) -> bool {
+    if proto_default.is_unresolved() {
+        collector.mark_unresolved_default_port();
+        collector.add_target(CURL_UNRESOLVED_PROTO_DEFAULT_MARKER);
+        true
+    } else {
+        false
+    }
+}
+
 fn transfer_uri_port_field(raw: &str) -> Option<&str> {
     url_port_field(raw)
 }
@@ -1238,19 +1256,23 @@ pub(crate) fn analyze_network(
         (None, Some(args)) => args,
         (None, None) => raw_args,
     };
-    let mut candidate_entries: Vec<(String, Option<u16>)> = Vec::new();
+    let mut candidate_entries: Vec<(String, CurlProtoDefaultState)> = Vec::new();
     match &git_operands {
         Some(operands) => {
-            candidate_entries.extend(operands.iter().map(|operand| (operand.clone(), None)));
+            candidate_entries.extend(
+                operands
+                    .iter()
+                    .map(|operand| (operand.clone(), CurlProtoDefaultState::Absent)),
+            );
         }
         None if name == "curl" => {
-            candidate_entries.extend(curl_positional_destination_values(effective_raw_args));
+            candidate_entries.extend(curl_positional_destination_entries(effective_raw_args));
         }
         None => {
             candidate_entries.extend(
                 candidate_target_args(name, effective_raw_args)
                     .into_iter()
-                    .map(|arg| (arg.to_string(), None)),
+                    .map(|arg| (arg.to_string(), CurlProtoDefaultState::Absent)),
             );
         }
     }
@@ -1313,6 +1335,8 @@ pub(crate) fn analyze_network(
 
     if matches!(name, "ssh" | "scp" | "sftp") {
         ssh_config_hosts = ssh_config_hostnames_for(name, effective_raw_args);
+    } else if name == "rsync" {
+        ssh_config_hosts = rsync_ssh_config_hostnames(effective_raw_args);
     }
 
     let mut collector = TargetCollector::new();
@@ -1389,12 +1413,12 @@ pub(crate) fn analyze_network(
         }
     }
 
-    let destination_values: Vec<(String, Option<u16>)> = if name == "curl" {
-        curl_destination_values(effective_raw_args)
+    let destination_values: Vec<(String, CurlProtoDefaultState)> = if name == "curl" {
+        curl_destination_entries(effective_raw_args)
     } else {
         destination_option_values(raw_args, name)
             .into_iter()
-            .map(|value| (value, None))
+            .map(|value| (value, CurlProtoDefaultState::Absent))
             .collect()
     };
     for (value, proto_default) in destination_values {
@@ -1419,12 +1443,16 @@ pub(crate) fn analyze_network(
             }
             collector.add_argument(&value);
         }
-        if URL_TOOLS.contains(&name) && normalized.is_none() && !has_url_scheme(&value) {
+        if URL_TOOLS.contains(&name)
+            && normalized.is_none()
+            && !has_url_scheme(&value)
+            && !apply_unresolved_proto_default(&mut collector, proto_default)
+        {
             let end = value.find(['/', '?', '#']).unwrap_or(value.len());
             let authority = &value[..end];
             let (_, port) = parse_host_port(authority);
             if port.is_none() {
-                if let Some(port) = bare_url_port(name, default_port, proto_default) {
+                if let Some(port) = bare_url_port(name, default_port, proto_default.port()) {
                     collector.add_port(port);
                 }
             }
@@ -1584,8 +1612,12 @@ pub(crate) fn analyze_network(
                 if URL_TOOLS.contains(&name) {
                     if let Some(authority) = userinfo_authority(arg) {
                         let (_, port) = parse_user_host(authority);
-                        if port.is_none() {
-                            if let Some(port) = bare_url_port(name, default_port, proto_default) {
+                        let unresolved_proto =
+                            apply_unresolved_proto_default(&mut collector, proto_default);
+                        if port.is_none() && !unresolved_proto {
+                            if let Some(port) =
+                                bare_url_port(name, default_port, proto_default.port())
+                            {
                                 collector.add_port(port);
                             }
                         }
@@ -1596,8 +1628,10 @@ pub(crate) fn analyze_network(
             if parse_ip_literal(arg).is_some() {
                 collector.add_target(arg);
                 collector.add_host(arg);
-                if URL_TOOLS.contains(&name) {
-                    if let Some(port) = bare_url_port(name, default_port, proto_default) {
+                if URL_TOOLS.contains(&name)
+                    && !apply_unresolved_proto_default(&mut collector, proto_default)
+                {
+                    if let Some(port) = bare_url_port(name, default_port, proto_default.port()) {
                         collector.add_port(port);
                     }
                 }
@@ -1679,12 +1713,18 @@ pub(crate) fn analyze_network(
                 {
                     continue;
                 }
+                let unresolved_proto =
+                    apply_unresolved_proto_default(&mut collector, proto_default);
                 if name == "curl" {
                     if let Some(host) = curl_schemeless_empty_port_host(arg) {
                         collector.add_target(arg);
                         collector.add_host(&host);
-                        if let Some(port) = bare_url_port(name, default_port, proto_default) {
-                            collector.add_port(port);
+                        if !unresolved_proto {
+                            if let Some(port) =
+                                bare_url_port(name, default_port, proto_default.port())
+                            {
+                                collector.add_port(port);
+                            }
                         }
                         continue;
                     }
@@ -1698,8 +1738,9 @@ pub(crate) fn analyze_network(
                 if let Some((_, value)) = classify_host(&host) {
                     collector.add_target(arg);
                     collector.add_host(&value);
-                    if port.is_none() {
-                        if let Some(port) = bare_url_port(name, default_port, proto_default) {
+                    if port.is_none() && !unresolved_proto {
+                        if let Some(port) = bare_url_port(name, default_port, proto_default.port())
+                        {
                             collector.add_port(port);
                         }
                     }
@@ -1756,6 +1797,7 @@ pub(crate) fn analyze_network(
         && collector.ports.is_empty()
         && !ssh_port_unresolved
         && !transfer_port_unresolved
+        && !collector.unresolved_default_port
     {
         let fallback = scheme_default_port(name, effective_raw_args)
             .or(default_port)
