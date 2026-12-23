@@ -5573,3 +5573,214 @@ fn trap_prefix_evidence_charge_failure_is_non_destructive() {
         result.violations
     );
 }
+
+#[test]
+fn trap_effectful_redirect_variables_defer_to_targets() {
+    let wide = "😀".repeat(131_072);
+    let near = "😀".repeat(131_070);
+    assert_eq!(wide.len(), 524_288, "four-byte Unicode here-string target");
+
+    let build_script = |tail: &str| {
+        let mut script = String::new();
+        for _ in 0..7 {
+            script.push_str(&format!("trap - EXIT <<< \"{wide}\"; "));
+        }
+        script.push_str(&format!("trap - EXIT <<< \"{near}{tail}\"; "));
+        script.push_str("trap - EXIT >\"$X\" >out");
+        script
+    };
+
+    // Seven saturating traps plus 131,070 emoji and "abc" leave exactly ten
+    // synthesis-budget bytes: the two effectful targets `$X` and `out` require
+    // 4 + 6 bytes, so the variable name X must wait until after both targets.
+    let script = build_script("abc");
+    let program = parse_script(&script, ShellDialect::Bash)
+        .expect("exact-budget effectful trap redirect script should parse");
+    let lowered = lower_to_intent(&program, ShellDialect::Bash);
+    let redirect = lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("effectful trap redirects must emit a synthetic :redirect intent");
+    assert!(
+        redirect.redirects.iter().any(|record| {
+            record.kind == RedirectKind::StdoutTruncate && record.is_write && record.target == "$X"
+        }),
+        "first effectful target must retain its exact record: {:?}",
+        redirect.redirects
+    );
+    assert!(
+        redirect.redirects.iter().any(|record| {
+            record.kind == RedirectKind::StdoutTruncate && record.is_write && record.target == "out"
+        }),
+        "second effectful target must not become a truncation marker: {:?}",
+        redirect.redirects
+    );
+    assert!(
+        redirect.affected_paths().iter().any(|path| path == "out"),
+        "known write path must remain visible: {:?}",
+        redirect.effects
+    );
+    assert!(
+        redirect.has_variable,
+        "variable presence must survive budget-exhausted variable metadata: {redirect:?}"
+    );
+    assert!(
+        redirect.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("redirect evidence")
+        )),
+        "dropped variable metadata must still fail closed: {redirect:?}"
+    );
+    let path_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_write_redirect || context.affected_paths.contains("out")
+        };
+    "#;
+    let path_engine = Abalone::new(ValidationSpec::from_policy(path_policy)).unwrap();
+    let allowed = path_engine
+        .check(&script, ShellDialect::Bash)
+        .expect("exact-budget effectful redirect policy check must complete");
+    assert!(
+        allowed.allowed,
+        "Cedar must observe known out path beside deferred variable metadata: {:?}",
+        allowed.violations
+    );
+
+    // With two extra budget bytes (131,070 emoji plus "ab" leaves twelve), the
+    // same two targets claim ten bytes and bounded X variable evidence fits.
+    let fits_script = build_script("ab");
+    let fits_program = parse_script(&fits_script, ShellDialect::Bash)
+        .expect("fits-budget effectful trap redirect script should parse");
+    let fits_lowered = lower_to_intent(&fits_program, ShellDialect::Bash);
+    let fits_redirect = fits_lowered
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":redirect")
+        .expect("effectful trap redirects must emit a synthetic :redirect intent");
+    assert!(
+        fits_redirect
+            .redirects
+            .iter()
+            .any(|record| record.is_write && record.target == "out"),
+        "known write target must survive when variable fits: {:?}",
+        fits_redirect.redirects
+    );
+    assert!(
+        fits_redirect
+            .redirects
+            .iter()
+            .any(|record| record.is_write && record.target == "$X"),
+        "variable target must survive when variable fits: {:?}",
+        fits_redirect.redirects
+    );
+    assert!(
+        fits_redirect.variables_used.iter().any(|name| name == "X"),
+        "bounded X variable evidence must be retained when it fits: {fits_redirect:?}"
+    );
+    assert!(
+        !fits_redirect.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("redirect evidence")
+        )),
+        "fitted targets and variable must not overflow redirect evidence: {fits_redirect:?}"
+    );
+    let path_and_variable_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            !context.has_write_redirect ||
+                (context.affected_paths.contains("out") && context.variables.contains("X"))
+        };
+    "#;
+    let fits_engine = Abalone::new(ValidationSpec::from_policy(path_and_variable_policy)).unwrap();
+    let fits_allowed = fits_engine
+        .check(&fits_script, ShellDialect::Bash)
+        .expect("fits-budget effectful redirect policy check must complete");
+    assert!(
+        fits_allowed.allowed,
+        "Cedar must observe known write path and bounded X variable: {:?}",
+        fits_allowed.violations
+    );
+}
+
+#[test]
+fn trap_prefix_oversized_key_keeps_subsequent_valid_keys() {
+    let huge_key = "A".repeat(524_289);
+    // Keep the expected keys explicit across oversized-first, oversized-later,
+    // duplicate, and post-oversized ordering cases.
+    let cases: Vec<(String, Vec<String>)> = vec![
+        (
+            format!("{huge_key}=one X=two trap - EXIT"),
+            vec!["X".to_string()],
+        ),
+        (
+            format!("X=one {huge_key}=two trap - EXIT"),
+            vec!["X".to_string()],
+        ),
+        (
+            format!("{huge_key}=one X=two Y=three X=again trap - EXIT"),
+            vec!["X".to_string(), "Y".to_string()],
+        ),
+        (
+            format!("X=one {huge_key}=two Y=three trap - EXIT"),
+            vec!["X".to_string(), "Y".to_string()],
+        ),
+    ];
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource) when {
+            context.effects.contains("env_mutation") && context.env_keys.contains("X")
+        };
+    "#;
+    let engine = Abalone::new(ValidationSpec::from_policy(policy)).unwrap();
+    for (script, expected_keys) in cases {
+        let program = parse_script(&script, ShellDialect::Bash)
+            .unwrap_or_else(|err| panic!("oversized-key trap script should parse: {err}"));
+        let lowered = lower_to_intent(&program, ShellDialect::Bash);
+        let trap = lowered
+            .intents
+            .iter()
+            .find(|intent| intent.program == "trap")
+            .unwrap_or_else(|| panic!("oversized-key trap intent missing: {script}"));
+        assert_eq!(
+            trap.env_keys, expected_keys,
+            "valid keys must survive oversized key: {script}"
+        );
+        let effect_keys = trap
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::EnvMutation { keys } => Some(keys),
+                _ => None,
+            })
+            .expect("oversized-key trap must carry EnvMutation");
+        assert_eq!(
+            effect_keys, &expected_keys,
+            "EnvMutation keys must preserve order and dedup: {script}"
+        );
+        assert!(
+            trap.has_unknown(),
+            "oversized key must still fail closed: {script}"
+        );
+        assert!(
+            trap.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("prefix assignment evidence")
+            )),
+            "oversized key must retain its overflow reason: {script}"
+        );
+        assert!(
+            trap.env_keys.iter().all(|key| key.len() < 1024),
+            "oversized key must not be retained: {script}"
+        );
+        let result = engine
+            .check(&script, ShellDialect::Bash)
+            .expect("oversized-key env_mutation policy check must complete");
+        assert!(
+            result.allowed,
+            "Cedar env_mutation policy must observe valid key after oversized key: {script}: {:?}",
+            result.violations
+        );
+    }
+}

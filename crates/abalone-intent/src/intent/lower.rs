@@ -842,12 +842,12 @@ impl LowerCtx {
         if redirects.is_empty() {
             return None;
         }
-        // Defer effect-free metadata (targets and variables) until
-        // effectful targets have claimed the shared synthesis budget, so
-        // saturating here-strings cannot evict known write/read/network
-        // targets. Effectful records still charge immediately.
+        // Defer metadata (targets and variables) until effectful targets
+        // have claimed the shared synthesis budget, so saturating here-strings
+        // or variable names cannot evict known write/read/network targets.
+        // Effectful targets themselves still charge immediately.
         let mut effect_free = RedirectGroup::new_deferred_metadata();
-        let mut effectful = RedirectGroup::new();
+        let mut effectful = RedirectGroup::new_deferred_metadata();
         let mut combined = RedirectGroup::new_deferred_metadata();
         for r in redirects {
             let (target, target_truncated) = bounded_redirect_target(&r.target);
@@ -864,6 +864,7 @@ impl LowerCtx {
             }
         }
         if split_effect_free {
+            effectful.finalize_deferred_metadata_budget();
             effect_free.finalize_deferred_metadata_budget();
             let effectful = effectful.into_evidence();
             if !effectful.redirects.is_empty() || effectful.overflow {
@@ -973,10 +974,10 @@ impl LowerCtx {
         let mut keys_seen: HashSet<&str> = HashSet::new();
         let mut vars_seen: HashSet<&str> = HashSet::new();
         for assignment in env_assignments {
-            if !key_limits.overflow
-                && keys_seen.insert(assignment.key.as_str())
+            if !keys_seen.contains(assignment.key.as_str())
                 && key_limits.charge(assignment.key.len())
             {
+                keys_seen.insert(assignment.key.as_str());
                 evidence.env_keys.push(assignment.key.clone());
             }
             collect_trap_word_evidence(
