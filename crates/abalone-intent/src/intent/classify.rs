@@ -86,9 +86,11 @@ fn finish_classification(
 fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
     let mut roots = Vec::new();
     let mut index = 0usize;
+    let mut bsd_option_phase = false;
     while index < raw_args.len() {
         let arg = raw_args[index].as_str();
         if arg == "--" {
+            bsd_option_phase = false;
             index += 1;
             continue;
         }
@@ -105,6 +107,7 @@ fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
         if arg == "!" || arg == "(" {
             break;
         }
+        let bsd_attached_f = bsd_option_phase && arg.starts_with("-f") && arg.len() > 2;
         if matches!(
             arg,
             "-fprint"
@@ -116,7 +119,8 @@ fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
                 | "-false"
                 | "-follow"
                 | "-flags"
-        ) {
+        ) && !bsd_attached_f
+        {
             break;
         }
         if arg.starts_with('-') && arg.len() > 1 {
@@ -131,6 +135,7 @@ fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
                     continue;
                 }
                 if ch == 'f' {
+                    bsd_option_phase = true;
                     let attached = &rest[cursor + 1..];
                     if !attached.is_empty() {
                         roots.push(attached.to_string());
@@ -151,6 +156,7 @@ fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
             break;
         }
         roots.push(arg.to_string());
+        bsd_option_phase = false;
         index += 1;
     }
     (roots, index)

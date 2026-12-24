@@ -72,7 +72,6 @@ struct CanonicalStreams {
     command_fds: HashMap<u32, EndpointId>,
     pipeline_first: bool,
     pipeline_last: bool,
-    stderr_consumed_by_pipe: bool,
     combined_connected: bool,
 }
 
@@ -982,7 +981,6 @@ impl LowerCtx {
                 command_fds: HashMap::new(),
                 pipeline_first: true,
                 pipeline_last: true,
-                stderr_consumed_by_pipe: false,
                 combined_connected: false,
             },
         );
@@ -1099,12 +1097,10 @@ impl LowerCtx {
         occurrence: OccurrenceId,
         first: bool,
         last: bool,
-        stderr_consumed_by_pipe: bool,
     ) {
         if let Some(streams) = self.canonical_streams.get_mut(&occurrence) {
             streams.pipeline_first = first;
             streams.pipeline_last = last;
-            streams.stderr_consumed_by_pipe = stderr_consumed_by_pipe;
         }
     }
 
@@ -1849,6 +1845,24 @@ impl LowerCtx {
         self.canonical_streams.insert(occurrence, streams);
     }
 
+    fn canonical_final_stream_endpoint(
+        streams: &CanonicalStreams,
+        fd: u32,
+        fallback: EndpointId,
+    ) -> EndpointId {
+        match streams.bindings.get(&fd).copied().flatten() {
+            Some(endpoint)
+                if endpoint == streams.stdin
+                    || endpoint == streams.stdout
+                    || endpoint == streams.stderr
+                    || streams.fds.values().any(|&candidate| candidate == endpoint) =>
+            {
+                endpoint
+            }
+            _ => fallback,
+        }
+    }
+
     fn canonical_connect_group_body(&mut self, group: OccurrenceId, conservative: bool) {
         let children: Vec<OccurrenceId> = self
             .canonical
@@ -1872,6 +1886,12 @@ impl LowerCtx {
         let Some(group_streams) = self.canonical_streams.get(&group).cloned() else {
             return;
         };
+        let group_stdin_target =
+            Self::canonical_final_stream_endpoint(&group_streams, 0, group_streams.stdin);
+        let group_stdout_target =
+            Self::canonical_final_stream_endpoint(&group_streams, 1, group_streams.stdout);
+        let group_stderr_target =
+            Self::canonical_final_stream_endpoint(&group_streams, 2, group_streams.stderr);
         let certainty = if conservative || children.len() > 1 {
             CanonicalCertainty::Possible
         } else {
@@ -1904,7 +1924,7 @@ impl LowerCtx {
                 let _ = self.canonical_add_edge(
                     group,
                     CanonicalOperation::StreamTransfer,
-                    group_streams.stdin,
+                    group_stdin_target,
                     child_streams.stdin,
                     provenance,
                     CanonicalAccessMode::Transfer,
@@ -1919,7 +1939,7 @@ impl LowerCtx {
                     group,
                     CanonicalOperation::StreamTransfer,
                     child_streams.stdout,
-                    group_streams.stdout,
+                    group_stdout_target,
                     provenance,
                     CanonicalAccessMode::Transfer,
                     false,
@@ -1928,12 +1948,12 @@ impl LowerCtx {
                     remote,
                 );
             }
-            if !child_streams.stderr_consumed_by_pipe && stderr_unoverridden {
+            if stderr_unoverridden {
                 let _ = self.canonical_add_edge(
                     group,
                     CanonicalOperation::StreamTransfer,
                     child_streams.stderr,
-                    group_streams.stderr,
+                    group_stderr_target,
                     provenance,
                     CanonicalAccessMode::Transfer,
                     false,
@@ -2812,15 +2832,6 @@ impl LowerCtx {
                     }
                     let intents_before = self.intents.len();
                     self.lower_statement(stmt, in_cond, in_sub, in_bg, is_pipe);
-                    if let Some(occurrence) = group_occurrence {
-                        if canonical_group_connects_body(stmt) {
-                            let conservative = !matches!(
-                                stmt.as_ref(),
-                                IrStatement::Subshell(_) | IrStatement::BraceGroup(_)
-                            );
-                            self.canonical_connect_group_body(occurrence, conservative);
-                        }
-                    }
                     let trailing = self.lower_trailing_redirect_intents(
                         redirects,
                         is_pipe,
@@ -2875,6 +2886,13 @@ impl LowerCtx {
                                 false,
                             );
                         }
+                        if canonical_group_connects_body(stmt) {
+                            let conservative = !matches!(
+                                stmt.as_ref(),
+                                IrStatement::Subshell(_) | IrStatement::BraceGroup(_)
+                            );
+                            self.canonical_connect_group_body(occurrence, conservative);
+                        }
                     }
                     let overflow_after = self.canonical.overflow_count();
                     for index in intents_before..intents_after {
@@ -2924,12 +2942,7 @@ impl LowerCtx {
                     }
                 }
                 let occurrence = *occurrence;
-                self.canonical_set_pipeline_exposure(
-                    occurrence,
-                    first,
-                    last,
-                    stderr_consumed_by_pipe,
-                );
+                self.canonical_set_pipeline_exposure(occurrence, first, last);
             }
         }
         let remote = self.ssh_remote_depth > 0;

@@ -1925,6 +1925,46 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             .contains(&"$(...)".to_string()),
         "compound boundary must preserve surviving alias capture: {compound_alias_view:?}"
     );
+    let group_redirect_alias = lower(
+        "echo \"$( { ls missing >/dev/null; } 2>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let group_redirect_ls = group_redirect_alias
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("group redirect alias ls");
+    let group_redirect_view = group_redirect_alias
+        .canonical
+        .command_view(group_redirect_ls);
+    assert!(
+        group_redirect_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "group stderr alias must expose captured stderr to child view: {group_redirect_view:?}"
+    );
+    let group_no_redirect = lower(
+        "echo \"$( { ls missing >/dev/null; } )\"",
+        ShellDialect::Bash,
+    );
+    let group_no_redirect_ls = group_no_redirect
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("group no redirect ls");
+    let group_no_redirect_view = group_no_redirect
+        .canonical
+        .command_view(group_no_redirect_ls);
+    assert!(
+        !group_no_redirect_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "redirected stdout and uncaptured group stderr must not fabricate capture: {group_no_redirect_view:?}"
+    );
+    let pipe_both_stderr_alias = lower("{ echo hi 1>&2 |& cat; } 2>err", ShellDialect::Bash);
+    assert!(all_facts(&pipe_both_stderr_alias).iter().any(|fact| {
+        fact.operator == "compound" && fact.program == "echo" && fact.source == "stderr"
+    }));
     let pipe_both_process_sub = lower(
         "echo hi > >(cat 2<&0 </dev/null |& cat)",
         ShellDialect::Bash,
@@ -3072,6 +3112,25 @@ fn review_nested_boundaries_and_aggregate_budgets() {
             "BSD find root must survive traversal option ({script}): {bsd_view:?}"
         );
     }
+    let bsd_attached_predicate =
+        lower("find -f /first -fstype /second -delete", ShellDialect::Bash);
+    let bsd_attached_view = bsd_attached_predicate.canonical.command_view(0);
+    for expected in ["/first", "stype", "/second"] {
+        assert!(
+            bsd_attached_view.edges.iter().any(|fact| {
+                fact.relation == "delete" && fact.raw_target == expected && !fact.unresolved
+            }),
+            "BSD attached -f root {expected} must be preserved: {bsd_attached_view:?}"
+        );
+    }
+    let bsd_dynamic_root = lower(
+        "find -f /first -fstype \"$TARGET\" -delete",
+        ShellDialect::Bash,
+    );
+    let bsd_dynamic_view = bsd_dynamic_root.canonical.command_view(0);
+    assert!(bsd_dynamic_view.edges.iter().any(|fact| {
+        fact.relation == "delete" && fact.raw_target == "$TARGET" && fact.unresolved
+    }));
     let bsd_reference = lower("find /tmp -Bnewer /tmp/ref -delete", ShellDialect::Bash);
     let bsd_reference_view = bsd_reference.canonical.command_view(0);
     assert!(bsd_reference_view.edges.iter().any(|fact| {

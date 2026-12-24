@@ -821,6 +821,8 @@ enum EdgeViewScope {
 struct StreamExposure {
     exposed_output: HashSet<OccurrenceId>,
     exposed_input: HashSet<OccurrenceId>,
+    exposed_output_endpoints: HashSet<EndpointId>,
+    exposed_input_endpoints: HashSet<EndpointId>,
 }
 
 struct CommandMembership<'a> {
@@ -1016,7 +1018,7 @@ impl<'a> CommandMembership<'a> {
                     continue;
                 };
                 if endpoint.kind == CanonicalEndpointKind::Stream {
-                    if endpoint.value == "1" {
+                    if endpoint.value == "1" || endpoint.value == "2" {
                         stdout_starts.push(id);
                     } else if endpoint.value == "0" {
                         stdin_starts.push(id);
@@ -1031,6 +1033,7 @@ impl<'a> CommandMembership<'a> {
             if !seen.insert(endpoint_id) {
                 continue;
             }
+            exposure.exposed_output_endpoints.insert(endpoint_id);
             if let Some(owner) = graph
                 .endpoints
                 .get(endpoint_id)
@@ -1048,6 +1051,7 @@ impl<'a> CommandMembership<'a> {
             if !seen.insert(endpoint_id) {
                 continue;
             }
+            exposure.exposed_input_endpoints.insert(endpoint_id);
             if let Some(owner) = graph
                 .endpoints
                 .get(endpoint_id)
@@ -1079,8 +1083,8 @@ impl<'a> CommandMembership<'a> {
             .get(edge.target)
             .and_then(|endpoint| endpoint.owner)
             == Some(owner);
-        (source_matches && exposure.exposed_output.contains(&owner))
-            || (target_matches && exposure.exposed_input.contains(&owner))
+        (source_matches && exposure.exposed_output_endpoints.contains(&edge.source))
+            || (target_matches && exposure.exposed_input_endpoints.contains(&edge.target))
     }
 
     fn occurrence_visible(&mut self, occurrence: OccurrenceId) -> bool {

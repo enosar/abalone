@@ -376,8 +376,13 @@ stdout→stdin; `|&` adds stderr→stdin and treats explicit stdout overrides as
 overriding both routes), creates typed heredoc/here-string/command-substitution/
 process-substitution endpoints (respecting explicit child stream overrides,
 surviving descriptor aliases to the captured stream, alias-aware compound
-connectors, implicit `|&` binding overwrites, and only externally exposed
-pipeline stages), reuses the pipeline trap boundary for
+connectors composed with the enclosing group's final descriptor bindings and
+built after group redirects, implicit `|&` binding overwrites, stderr-alias
+survival rather than connector spelling, and only externally exposed pipeline
+stages), tracks capture exposure over endpoint identities starting from both
+stdout and stderr endpoints (plus process-substitution input) so captured
+stderr is visible through compound boundaries without fabricating capture for
+redirected uncaptured streams, and reuses the pipeline trap boundary for
 trap redirects so stage bindings reach `|`/`|&` routes, attaches compound
 redirects to their exact boundary occurrence, and merges SSH remote facts under
 the outer SSH carrier with `remote = true` (remote occurrence command indices
@@ -454,9 +459,12 @@ expression operators stop roots) retain an unresolved `<implicit>` delete edge; 
 plus file-bearing expression operands parsed with predicate arity (skipping
 non-file operands and delegated command arguments; `-exec`/`-execdir` end at
 `;` or `+` immediately after `{}` while interactive `-ok`/`-okdir` end only at
-`;`; BSD clustered/attached `-f` options are disambiguated from `-f...`
-predicates, with `-xattrname`, punctuation-named roots, and
-`-Bnewer`/`-mnewer` file forms) and emit an unresolved `<implicit>` read when no
+`;`; BSD clustered/attached `-f` options open the BSD option phase, in which
+subsequent `-f...` tokens including predicate-like spellings such as `-fstype`
+parse as attached BSD roots until `--` or the first operand, while default
+`-f...` predicates still break scanning; with `-xattrname`, punctuation-named
+roots, and `-Bnewer`/`-mnewer` file forms) and emit an unresolved `<implicit>`
+read when no
 traversal root is supplied; implicit write targets
 such as `mktemp` retain unresolved `<implicit>` write edges while
 literal filenames like `<implicit>` stay known static targets.
