@@ -454,6 +454,40 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
             && fact.target == "stdin"
     }));
 
+    let process_redirect = lower("printf hi > >(cat)", ShellDialect::Bash);
+    let process_redirect_endpoint = process_redirect
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionOutput)
+        .expect("process substitution output endpoint");
+    let process_redirect_stdout = process_redirect
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.program == "printf")
+        .and_then(|occurrence| {
+            process_redirect
+                .canonical
+                .endpoints()
+                .iter()
+                .position(|endpoint| {
+                    endpoint.kind == CanonicalEndpointKind::Stream
+                        && endpoint.owner == Some(occurrence.id)
+                        && endpoint.value == "1"
+                })
+        })
+        .expect("process redirect stdout endpoint");
+    assert!(process_redirect.canonical.edges().iter().any(|edge| {
+        edge.operation == CanonicalOperation::StreamTransfer
+            && edge.source == process_redirect_stdout
+            && edge.target == process_redirect_endpoint
+    }));
+    assert!(process_redirect.canonical.edges().iter().any(|edge| {
+        edge.operation == CanonicalOperation::StreamTransfer
+            && edge.source == process_redirect_endpoint
+    }));
+
     let compound = lower("{ echo hi; } > out", ShellDialect::Bash);
     let compound_facts = all_facts(&compound);
     assert!(compound_facts.iter().any(|fact| {
@@ -2254,6 +2288,27 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             .any(|fact| fact.relation == "read" && fact.source == "file:in"),
         "input redirect route must retain file input connectivity: {input_route_view:?}"
     );
+    let input_alias = lower(
+        "printf data > >( { read -u 3 line 3<&0 </dev/null; } 0<&0 )",
+        ShellDialect::Bash,
+    );
+    let input_alias_read = input_alias
+        .intents
+        .iter()
+        .position(|intent| intent.program == "read")
+        .expect("input alias read");
+    let input_alias_view = input_alias.canonical.command_view(input_alias_read);
+    assert!(
+        input_alias_view.operators.contains(&">(...)".to_string()),
+        "nonstandard input alias must preserve substitution input exposure: {input_alias_view:?}"
+    );
+    let deterministic_alias = "{ printf hi 1>&3 2>&3; } 3>&1";
+    let deterministic_first = lower(deterministic_alias, ShellDialect::Bash);
+    let deterministic_second = lower(deterministic_alias, ShellDialect::Bash);
+    assert_eq!(
+        deterministic_first.canonical, deterministic_second.canonical,
+        "compound descriptor connectors must be emitted deterministically"
+    );
     let here_input_capture = lower(
         "printf data > >( { cat 3<&-; } 3<&0 <<<word )",
         ShellDialect::Bash,
@@ -2328,16 +2383,19 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             occurrence.command_index == Some(local_route_printf) && occurrence.program == "printf"
         })
         .expect("local route printf occurrence");
-    let mut reachable = vec![local_route_separation
+    let mut reachable: Vec<usize> = local_route_separation
         .canonical
         .endpoints()
         .iter()
-        .position(|endpoint| {
+        .enumerate()
+        .filter(|(_, endpoint)| {
             endpoint.kind == CanonicalEndpointKind::Stream
                 && endpoint.owner == Some(local_route_occurrence.id)
                 && endpoint.value == "1"
         })
-        .expect("local route stdout endpoint")];
+        .map(|(endpoint, _)| endpoint)
+        .collect();
+    assert!(!reachable.is_empty(), "local route stdout endpoints");
     let mut seen = Vec::new();
     while let Some(endpoint) = reachable.pop() {
         if seen.contains(&endpoint) {
@@ -2390,6 +2448,31 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
     assert!(combined_writes
         .iter()
         .any(|(operator, target)| operator == "&>>" && target == "b"));
+    for (source, operation) in [
+        ("cat /etc/config", "read"),
+        ("rm /etc/config", "delete"),
+        ("chmod 600 /etc/config", "modify"),
+    ] {
+        let policy = format!(
+            r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource);
+            forbid(principal, action == Abalone::Action::"execute", resource) when {{
+                context.canonical_operation_targets.contains({{
+                    operation: "{operation}",
+                    target: "/etc/config"
+                }})
+            }};
+            "#
+        );
+        assert!(
+            !engine(&policy)
+                .check(source, ShellDialect::Bash)
+                .expect("operation-target policy evaluates")
+                .allowed,
+            "{operation} operation/target record must be policy-visible"
+        );
+    }
     let rebound_snapshot = lower(
         "echo \"$( { { printf hi 2>&-; } 1>&2 2>&3; } 3>&1 )\"",
         ShellDialect::Bash,
@@ -2982,6 +3065,46 @@ fn review_projection_dedup_exhaustion_and_view_materialization_bounds() {
     let retained_report = projection_bytes_graph.project_equivalence();
     assert!(retained_report.incomplete);
     assert!(retained_report.projections.len() < 100);
+
+    let mut no_write_cycle = CanonicalGraph::new();
+    let cycle_occ = no_write_cycle.push_occurrence(manual_occurrence(Some(0), "cycle"));
+    let cycle_input = manual_endpoint(
+        &mut no_write_cycle,
+        CanonicalEndpointKind::File,
+        cycle_occ,
+        "in",
+    );
+    let cycle_stream = manual_endpoint(
+        &mut no_write_cycle,
+        CanonicalEndpointKind::Stream,
+        cycle_occ,
+        "s0",
+    );
+    manual_edge(
+        &mut no_write_cycle,
+        cycle_occ,
+        CanonicalOperation::Read,
+        cycle_input,
+        cycle_stream,
+        CanonicalAccessMode::Read,
+        CanonicalCertainty::Known,
+        "<",
+        "in",
+    );
+    manual_edge(
+        &mut no_write_cycle,
+        cycle_occ,
+        CanonicalOperation::Decode,
+        cycle_stream,
+        cycle_stream,
+        CanonicalAccessMode::Read,
+        CanonicalCertainty::Known,
+        "decode",
+        "",
+    );
+    let cycle_report = no_write_cycle.project_equivalence();
+    assert!(cycle_report.incomplete);
+    assert!(cycle_report.projections.is_empty());
 }
 
 #[test]

@@ -1274,6 +1274,19 @@ impl<'a> CommandMembership<'a> {
         }
         let mut stdout_starts = Vec::new();
         let mut stdin_starts = Vec::new();
+        let mut input_endpoints = HashSet::new();
+        for edge in &graph.edges {
+            if graph
+                .provenance
+                .get(edge.provenance)
+                .is_some_and(|provenance| {
+                    let operator = provenance.operator.as_str();
+                    operator.ends_with('<') || operator.ends_with("<&")
+                })
+            {
+                input_endpoints.insert(edge.target);
+            }
+        }
         for owner in exposure_occurrences {
             let Some(endpoints) = endpoint_index.by_owner.get(&owner) else {
                 continue;
@@ -1283,7 +1296,7 @@ impl<'a> CommandMembership<'a> {
                     continue;
                 };
                 if endpoint.kind == CanonicalEndpointKind::Stream {
-                    if endpoint.value == "0" {
+                    if endpoint.value == "0" || input_endpoints.contains(&id) {
                         stdin_starts.push(id);
                     } else {
                         stdout_starts.push(id);
@@ -2042,7 +2055,19 @@ impl CanonicalGraph {
                                 view.incomplete = true;
                             }
                         }
-                        if !records_exhausted && relation == "write" {
+                        let file_correlated_operation =
+                            self.endpoints.get(edge.source).is_some_and(|endpoint| {
+                                matches!(
+                                    endpoint.kind,
+                                    CanonicalEndpointKind::File | CanonicalEndpointKind::Network
+                                )
+                            }) || self.endpoints.get(edge.target).is_some_and(|endpoint| {
+                                matches!(
+                                    endpoint.kind,
+                                    CanonicalEndpointKind::File | CanonicalEndpointKind::Network
+                                )
+                            });
+                        if !records_exhausted && file_correlated_operation {
                             let operation_target_record = CanonicalOperationTargetRecord {
                                 operation: Arc::clone(&operation),
                                 target: Arc::clone(&raw_target_arc),
@@ -2302,6 +2327,7 @@ impl CanonicalGraph {
         let mut explored_states = 0usize;
         let mut explored_edges = 0usize;
         let mut retained_projection_bytes = 0usize;
+        let mut retained_state_bytes = 0usize;
         let mut search_incomplete = false;
         'reads: for (start_index, start) in self.edges.iter().enumerate() {
             if start.operation != CanonicalOperation::Read {
@@ -2319,9 +2345,16 @@ impl CanonicalGraph {
             let mut seen_states: HashSet<(EndpointId, Vec<CanonicalOperation>, bool)> =
                 HashSet::new();
             let initial_state = (start.target, Vec::new(), base_complete);
-            if seen_states.insert(initial_state.clone()) {
-                queue.push_back(initial_state);
+            let initial_bytes = projection_state_retained_bytes(&initial_state.1);
+            if retained_state_bytes.saturating_add(initial_bytes)
+                > CANONICAL_MAX_PROJECTION_RETAINED_BYTES
+            {
+                search_incomplete = true;
+                break 'reads;
             }
+            retained_state_bytes = retained_state_bytes.saturating_add(initial_bytes);
+            seen_states.insert(initial_state.clone());
+            queue.push_back(initial_state);
             while let Some((endpoint, transforms, complete)) = queue.pop_front() {
                 explored_states = explored_states.saturating_add(1);
                 if explored_states > CANONICAL_MAX_PROJECTION_STATES {
@@ -2389,7 +2422,16 @@ impl CanonicalGraph {
                         }
                         CanonicalOperation::StreamTransfer => {
                             let next = (edge.target, transforms.clone(), next_complete);
-                            if seen_states.insert(next.clone()) {
+                            if !seen_states.contains(&next) {
+                                let bytes = projection_state_retained_bytes(&next.1);
+                                if retained_state_bytes.saturating_add(bytes)
+                                    > CANONICAL_MAX_PROJECTION_RETAINED_BYTES
+                                {
+                                    search_incomplete = true;
+                                    break 'reads;
+                                }
+                                retained_state_bytes = retained_state_bytes.saturating_add(bytes);
+                                seen_states.insert(next.clone());
                                 queue.push_back(next);
                             }
                         }
@@ -2397,7 +2439,16 @@ impl CanonicalGraph {
                             let mut next_transforms = transforms.clone();
                             next_transforms.push(edge.operation);
                             let next = (edge.target, next_transforms, next_complete);
-                            if seen_states.insert(next.clone()) {
+                            if !seen_states.contains(&next) {
+                                let bytes = projection_state_retained_bytes(&next.1);
+                                if retained_state_bytes.saturating_add(bytes)
+                                    > CANONICAL_MAX_PROJECTION_RETAINED_BYTES
+                                {
+                                    search_incomplete = true;
+                                    break 'reads;
+                                }
+                                retained_state_bytes = retained_state_bytes.saturating_add(bytes);
+                                seen_states.insert(next.clone());
                                 queue.push_back(next);
                             }
                         }
@@ -2412,6 +2463,14 @@ impl CanonicalGraph {
         report.incomplete = self.incomplete || search_incomplete;
         report
     }
+}
+
+fn projection_state_retained_bytes(transforms: &[CanonicalOperation]) -> usize {
+    64usize.saturating_add(
+        transforms
+            .len()
+            .saturating_mul(std::mem::size_of::<CanonicalOperation>()),
+    )
 }
 
 fn retained_bytes(value: &str) -> usize {

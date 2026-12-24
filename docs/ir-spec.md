@@ -389,7 +389,11 @@ bidirectional opens) is preserved without exposing the original captured
 stream, standard and nonstandard descriptors rebound explicitly or by implicit
 `|&` to external destinations use distinct descriptor-slot endpoints so
 original snapshots and rebound routes stay separate, all surviving inherited
-descriptor aliases participate in external-binding connectors, trap redirects
+descriptor aliases participate in direction-aware external-binding connectors
+(input aliases route from enclosing stdin, output aliases toward enclosing
+streams) emitted in deterministic descriptor order, direct process-substitution
+redirect targets connect their typed substitution endpoint to the producer or
+consumer stream, trap redirects
 recorded before implicit `|&` bindings, implicit `|&` bindings installed before
 compound-body lowering and connectors, pipeline-installed stdin/stdout stage
 descriptors honored during inherited lookup, pre-implicit stderr override
@@ -424,8 +428,9 @@ endpoint/edge rather than crowding structural facts. Per-command fact and
 provenance materialization have separate bounded budgets (`incomplete = true`
 on overflow) so shared occurrence flags/args and repeated metadata are never
 multiplied without bound. Semantic equivalence projection also has a retained
-byte budget across distinct input/transformation histories, reporting
-`incomplete` instead of retaining unbounded copies.
+byte budget across distinct emitted input/transformation histories and retained
+search-state histories, reporting `incomplete` instead of retaining unbounded
+copies.
 
 `CanonicalGraph::command_view(command_index)` returns a command's
 `CanonicalCommandView` (`edges`, `match_records`, `target_match_records`,

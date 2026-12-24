@@ -616,7 +616,9 @@ and structured syntax facts) remain as noted below.
   pipe/capture-restricted exposure-edge indexing separate from descriptor
   scans, endpoint-level stderr capture exposure, normalized numbered redirect
   prefixes, operator-independent canonical operation/target records, retained
-  projection-byte bounds, and file-open-gated Lean network classification with
+  projection-byte/search-history bounds, direction-aware deterministic
+  connector emission, process-substitution redirect connectivity, and
+  file-open-gated Lean network classification with
   combined `>&` descriptor eligibility/resolution and typed
   here-string/TCP/UDP witnesses while preserving provenance spelling), cached
   occurrence/provenance/match identity hashing, projection edge-visit bounds,

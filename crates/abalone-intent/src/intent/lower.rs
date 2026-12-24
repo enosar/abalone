@@ -66,6 +66,8 @@ struct CanonicalStreams {
     /// Distinct descriptor slot endpoints for standard fds rebound to
     /// external destinations, keeping original stream endpoints separate.
     rebound_slots: HashMap<u32, EndpointId>,
+    /// Descriptor fds whose current binding is an input direction.
+    input_bindings: HashSet<u32>,
     /// Pre-implicit-`|&` stderr override state for pipeline certainty.
     pipeline_stderr_overridden: Option<bool>,
     /// Separate stream routing endpoints for group file-open bindings so
@@ -99,6 +101,26 @@ fn canonical_file_target_unresolved(target: &str) -> bool {
         || target.contains("}}")
         || target.contains("<(")
         || target.contains(">(")
+}
+
+fn redirect_process_substitution(redirect: &IrRedirect) -> Option<bool> {
+    fn scan(parts: &[abalone_syntax::ir::IrWordPart]) -> Option<bool> {
+        for part in parts {
+            match part {
+                abalone_syntax::ir::IrWordPart::ProcessSub { is_output, .. } => {
+                    return Some(*is_output);
+                }
+                abalone_syntax::ir::IrWordPart::DoubleQuoted(inner) => {
+                    if let Some(output) = scan(inner) {
+                        return Some(output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    scan(&redirect.target.parts)
 }
 
 fn canonical_network_target_unresolved(target: &str) -> bool {
@@ -995,6 +1017,7 @@ impl LowerCtx {
                 bindings,
                 explicit_bindings,
                 rebound_slots: HashMap::new(),
+                input_bindings: HashSet::new(),
                 pipeline_stderr_overridden: None,
                 stream_routes: HashMap::new(),
                 deferred_descriptor_sources: HashMap::new(),
@@ -1265,6 +1288,22 @@ impl LowerCtx {
                 bounded_target
             };
             let is_network = !effective.network_operations.is_empty();
+            let process_substitution =
+                redirect_process_substitution(redirect).and_then(|is_output| {
+                    let kind = if is_output {
+                        CanonicalEndpointKind::ProcessSubstitutionOutput
+                    } else {
+                        CanonicalEndpointKind::ProcessSubstitutionInput
+                    };
+                    self.canonical
+                        .graph()
+                        .endpoints()
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, endpoint)| endpoint.kind == kind)
+                        .map(|(endpoint, _)| (endpoint, is_output))
+                });
             let file_target_unresolved = canonical_file_target_unresolved(&raw_target);
             let network_target_unresolved = canonical_network_target_unresolved(&raw_target)
                 || dev_network_target_unresolved(&raw_target, &effective.network_operations);
@@ -1320,26 +1359,47 @@ impl LowerCtx {
                             }
                         }
                     }
-                    let Some(source_ep) = self.canonical.add_endpoint(
-                        if is_network {
-                            CanonicalEndpointKind::Network
+                    let process_input = process_substitution
+                        .filter(|(_, is_output)| !*is_output)
+                        .map(|(endpoint, _)| endpoint);
+                    let (source_ep, operation, mode, edge_certainty, edge_unresolved) =
+                        if let Some(source_ep) = process_input {
+                            (
+                                source_ep,
+                                CanonicalOperation::StreamTransfer,
+                                CanonicalAccessMode::Transfer,
+                                CanonicalCertainty::Known,
+                                false,
+                            )
                         } else {
-                            CanonicalEndpointKind::File
-                        },
-                        Some(occurrence),
-                        &raw_target,
-                        target_unresolved,
-                    ) else {
-                        continue;
-                    };
-                    let (operation, mode) = if is_network {
-                        (
-                            CanonicalOperation::StreamTransfer,
-                            CanonicalAccessMode::Transfer,
-                        )
-                    } else {
-                        (CanonicalOperation::Read, CanonicalAccessMode::Read)
-                    };
+                            let Some(source_ep) = self.canonical.add_endpoint(
+                                if is_network {
+                                    CanonicalEndpointKind::Network
+                                } else {
+                                    CanonicalEndpointKind::File
+                                },
+                                Some(occurrence),
+                                &raw_target,
+                                target_unresolved,
+                            ) else {
+                                continue;
+                            };
+                            let (operation, mode) = if is_network {
+                                (
+                                    CanonicalOperation::StreamTransfer,
+                                    CanonicalAccessMode::Transfer,
+                                )
+                            } else {
+                                (CanonicalOperation::Read, CanonicalAccessMode::Read)
+                            };
+                            (
+                                source_ep,
+                                operation,
+                                mode,
+                                target_certainty,
+                                target_unresolved,
+                            )
+                        };
                     let edge = self.canonical_add_edge(
                         occurrence,
                         operation,
@@ -1348,14 +1408,16 @@ impl LowerCtx {
                         provenance,
                         mode,
                         false,
-                        target_certainty,
-                        target_unresolved,
+                        edge_certainty,
+                        edge_unresolved,
                         remote,
                     );
                     Self::canonical_set_active_redirect_edges(&mut streams, &[target_fd], &[edge]);
                     streams.deferred_descriptor_sources.remove(&target_fd);
                     streams.rebound_slots.remove(&target_fd);
+                    streams.input_bindings.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
+                    streams.input_bindings.insert(target_fd);
                     streams
                         .bindings
                         .insert(target_fd, Some(route_binding.unwrap_or(source_ep)));
@@ -1402,25 +1464,54 @@ impl LowerCtx {
                             }
                         }
                     }
-                    let Some(target_ep) = self.canonical.add_endpoint(
-                        if is_network {
-                            CanonicalEndpointKind::Network
-                        } else {
-                            CanonicalEndpointKind::File
-                        },
-                        Some(occurrence),
-                        &raw_target,
-                        target_unresolved,
-                    ) else {
-                        continue;
-                    };
-                    let (operation, edge_mode) = if is_network {
+                    let process_output = process_substitution
+                        .filter(|(_, is_output)| *is_output)
+                        .map(|(endpoint, _)| endpoint);
+                    let (
+                        target_ep,
+                        operation,
+                        edge_mode,
+                        edge_append,
+                        edge_certainty,
+                        edge_unresolved,
+                    ) = if let Some(target_ep) = process_output {
                         (
+                            target_ep,
                             CanonicalOperation::StreamTransfer,
                             CanonicalAccessMode::Transfer,
+                            false,
+                            CanonicalCertainty::Known,
+                            false,
                         )
                     } else {
-                        (CanonicalOperation::Write, mode)
+                        let Some(target_ep) = self.canonical.add_endpoint(
+                            if is_network {
+                                CanonicalEndpointKind::Network
+                            } else {
+                                CanonicalEndpointKind::File
+                            },
+                            Some(occurrence),
+                            &raw_target,
+                            target_unresolved,
+                        ) else {
+                            continue;
+                        };
+                        let (operation, edge_mode) = if is_network {
+                            (
+                                CanonicalOperation::StreamTransfer,
+                                CanonicalAccessMode::Transfer,
+                            )
+                        } else {
+                            (CanonicalOperation::Write, mode)
+                        };
+                        (
+                            target_ep,
+                            operation,
+                            edge_mode,
+                            if is_network { false } else { append },
+                            target_certainty,
+                            target_unresolved,
+                        )
                     };
                     let edge = self.canonical_add_edge(
                         occurrence,
@@ -1429,14 +1520,15 @@ impl LowerCtx {
                         target_ep,
                         provenance,
                         edge_mode,
-                        if is_network { false } else { append },
-                        target_certainty,
-                        target_unresolved,
+                        edge_append,
+                        edge_certainty,
+                        edge_unresolved,
                         remote,
                     );
                     Self::canonical_set_active_redirect_edges(&mut streams, &[target_fd], &[edge]);
                     streams.deferred_descriptor_sources.remove(&target_fd);
                     streams.rebound_slots.remove(&target_fd);
+                    streams.input_bindings.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
                     streams
                         .bindings
@@ -1551,6 +1643,8 @@ impl LowerCtx {
                     streams.deferred_descriptor_sources.remove(&2);
                     streams.rebound_slots.remove(&1);
                     streams.rebound_slots.remove(&2);
+                    streams.input_bindings.remove(&1);
+                    streams.input_bindings.remove(&2);
                     streams.explicit_bindings.insert(1);
                     streams.explicit_bindings.insert(2);
                     streams
@@ -1668,6 +1762,7 @@ impl LowerCtx {
                     );
                     streams.deferred_descriptor_sources.remove(&target_fd);
                     streams.rebound_slots.remove(&target_fd);
+                    streams.input_bindings.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
                     streams
                         .bindings
@@ -1744,7 +1839,9 @@ impl LowerCtx {
                     Self::canonical_set_active_redirect_edges(&mut streams, &[target_fd], &[edge]);
                     streams.deferred_descriptor_sources.remove(&target_fd);
                     streams.rebound_slots.remove(&target_fd);
+                    streams.input_bindings.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
+                    streams.input_bindings.insert(target_fd);
                     streams
                         .bindings
                         .insert(target_fd, Some(route_binding.unwrap_or(source_ep)));
@@ -1818,6 +1915,7 @@ impl LowerCtx {
                             streams.stream_routes.remove(&target_fd);
                             streams.deferred_descriptor_sources.remove(&target_fd);
                             streams.rebound_slots.remove(&target_fd);
+                            streams.input_bindings.remove(&target_fd);
                             streams.explicit_bindings.insert(target_fd);
                             streams.bindings.insert(target_fd, None);
                         }
@@ -1943,11 +2041,15 @@ impl LowerCtx {
                                 streams.stream_routes.insert(target_fd, route);
                             }
                             streams.rebound_slots.remove(&target_fd);
+                            streams.input_bindings.remove(&target_fd);
                             streams.explicit_bindings.insert(target_fd);
                             if let Some(slot) = rebound_slot {
                                 streams.rebound_slots.insert(target_fd, slot);
                             }
                             streams.bindings.insert(target_fd, target_binding);
+                            if effective.kind == RedirectKind::DupIn {
+                                streams.input_bindings.insert(target_fd);
+                            }
                             if is_move {
                                 self.canonical_weaken_active_redirect_edges(
                                     &mut streams,
@@ -1989,6 +2091,7 @@ impl LowerCtx {
                             streams.stream_routes.remove(&target_fd);
                             streams.deferred_descriptor_sources.remove(&target_fd);
                             streams.rebound_slots.remove(&target_fd);
+                            streams.input_bindings.remove(&target_fd);
                             streams.explicit_bindings.insert(target_fd);
                             streams.bindings.insert(target_fd, None);
                         }
@@ -2375,10 +2478,14 @@ impl LowerCtx {
                     );
                 }
             }
-            for (&target_fd, &binding) in &child_streams.bindings {
-                let Some(binding) = binding else {
+            let mut binding_fds: Vec<u32> = child_streams.bindings.keys().copied().collect();
+            binding_fds.sort_unstable();
+            for target_fd in binding_fds {
+                let Some(binding) = child_streams.bindings.get(&target_fd).copied().flatten()
+                else {
                     continue;
                 };
+                let input_direction = child_streams.input_bindings.contains(&target_fd);
                 let child_endpoint = child_streams
                     .rebound_slots
                     .get(&target_fd)
@@ -2389,9 +2496,18 @@ impl LowerCtx {
                         2 => Some(child_streams.stderr),
                         _ => child_streams.fds.get(&target_fd).copied(),
                     });
-                let Some(child_endpoint) = child_endpoint else {
+                let Some(mut child_endpoint) = child_endpoint else {
                     continue;
                 };
+                let binding_is_stream = self
+                    .canonical
+                    .graph()
+                    .endpoints()
+                    .get(binding)
+                    .is_some_and(|endpoint| endpoint.kind == CanonicalEndpointKind::Stream);
+                if !binding_is_stream {
+                    continue;
+                }
                 let local_child_stream = binding == child_streams.stdin
                     || binding == child_streams.stdout
                     || binding == child_streams.stderr
@@ -2399,10 +2515,71 @@ impl LowerCtx {
                         .fds
                         .values()
                         .any(|&candidate| candidate == binding);
-                if local_child_stream || !self.canonical_endpoint_is_stream(binding) {
+                if local_child_stream {
+                    if input_direction && target_fd != 0 && binding == child_streams.stdin {
+                        if let Some(target) = group_stdin_target {
+                            let _ = self.canonical_add_edge(
+                                group,
+                                CanonicalOperation::StreamTransfer,
+                                target,
+                                child_endpoint,
+                                provenance,
+                                CanonicalAccessMode::Transfer,
+                                false,
+                                certainty,
+                                false,
+                                remote,
+                            );
+                        }
+                    } else if !input_direction
+                        && child_streams.pipeline_last
+                        && target_fd != 1
+                        && binding == child_streams.stdout
+                    {
+                        if let Some(target) = group_stdout_target {
+                            let _ = self.canonical_add_edge(
+                                group,
+                                CanonicalOperation::StreamTransfer,
+                                child_endpoint,
+                                target,
+                                provenance,
+                                CanonicalAccessMode::Transfer,
+                                false,
+                                certainty,
+                                false,
+                                remote,
+                            );
+                        }
+                    } else if !input_direction && target_fd != 2 && binding == child_streams.stderr
+                    {
+                        if let Some(target) = group_stderr_target {
+                            let _ = self.canonical_add_edge(
+                                group,
+                                CanonicalOperation::StreamTransfer,
+                                child_endpoint,
+                                target,
+                                provenance,
+                                CanonicalAccessMode::Transfer,
+                                false,
+                                certainty,
+                                false,
+                                remote,
+                            );
+                        }
+                    }
                     continue;
                 }
-                let (source, target) = if target_fd == 0 {
+                if target_fd <= 2 && !child_streams.rebound_slots.contains_key(&target_fd) {
+                    if let Some(slot) = self.canonical.add_endpoint(
+                        CanonicalEndpointKind::Stream,
+                        Some(child),
+                        &target_fd.to_string(),
+                        false,
+                    ) {
+                        child_endpoint = slot;
+                    }
+                }
+                let (source, target) = if input_direction {
                     (binding, child_endpoint)
                 } else {
                     (child_endpoint, binding)
@@ -3574,6 +3751,19 @@ impl LowerCtx {
                 }
                 let mut stdout_starts = Vec::new();
                 let mut stdin_starts = Vec::new();
+                let mut input_endpoints = HashSet::new();
+                for edge in &graph.edges()[pipeline_edges_before..] {
+                    if graph
+                        .provenance()
+                        .get(edge.provenance)
+                        .is_some_and(|provenance| {
+                            let operator = provenance.operator.as_str();
+                            operator.ends_with('<') || operator.ends_with("<&")
+                        })
+                    {
+                        input_endpoints.insert(edge.target);
+                    }
+                }
                 for (id, endpoint) in graph.endpoints()[pipeline_endpoints_before..]
                     .iter()
                     .enumerate()
@@ -3584,7 +3774,7 @@ impl LowerCtx {
                             .owner
                             .is_some_and(|owner| exposure_owners.contains(&owner))
                     {
-                        if endpoint.value == "0" {
+                        if endpoint.value == "0" || input_endpoints.contains(&id) {
                             stdin_starts.push(id);
                         } else {
                             stdout_starts.push(id);

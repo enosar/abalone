@@ -348,7 +348,13 @@ For each `CommandIntent` in `IntentProgram`:
     budget, `CanonicalCommandView.match_records_incomplete` is set and Cedar
     context construction fails closed instead of silently omitting exact
     facts (content-interned cache entries avoid repeated-identical redirect
-    amplification). Aggregate view materialization across an evaluation is
+    amplification).
+  - `canonical_operation_targets`: Cedar set of operator-independent correlated
+    records `{operation, target}` for file/network-correlated canonical
+    operations such as read, write, delete, and modify. Use this projection for
+    operation/target rules that must match every operator spelling (numbered,
+    combined, append, or bidirectional opens). It shares the bounded compact
+    record budget and fail-closed incomplete behavior above. Aggregate view materialization across an evaluation is
     bounded; retained command views, violation/command reasons, normalized
     reason copies, and check reasons share one budget, and exhaustion sets
     `CanonicalCommandView.view_budget_exhausted` or returns a fail-closed error

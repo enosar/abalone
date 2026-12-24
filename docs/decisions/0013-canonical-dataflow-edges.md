@@ -133,7 +133,9 @@ model.
   destination for every open including simple commands, uses distinct rebound
   descriptor slots for explicit and implicit `|&` external destinations so
   snapshots and rebound routes stay separate, connects all surviving inherited
-  descriptor aliases, records trap redirects before implicit `|&`, installs `|&`
+  descriptor aliases in deterministic direction-aware order, connects direct
+  process-substitution redirect targets to typed substitution endpoints,
+  records trap redirects before implicit `|&`, installs `|&`
   bindings before compound-body lowering/connectors, honors pipeline-installed
   stage descriptors in inherited lookup and preserves pre-implicit stderr
   override state for pipeline certainty, and recognizes shared pipe boundaries through
@@ -155,8 +157,9 @@ model.
   typed here-string/TCP/UDP witnesses, and numbered redirect prefixes
   normalize for Lean semantic classification while preserving provenance
   spelling; command views expose operator-independent
-  `canonical_operation_targets` for correlated write/target policies, and
-  projection retains distinct histories under a bounded byte budget with
+  `canonical_operation_targets` for all file/network-correlated operations
+  (read/write/delete/modify targets) and projection retains both emitted
+  histories and search-state histories under a bounded byte budget with
   explicit `incomplete` reporting; occurrence metadata/provenance/match/target
   identities are
   cached with collision-checked equality, SSH dedup flags live outside the
