@@ -320,7 +320,9 @@ fn unresolved_one_slash_schemes_never_derive_credential_filenames() {
         let command = lower(&script);
         let paths = command.affected_paths();
         assert!(
-            paths.iter().any(|path| path == "."),
+            paths
+                .iter()
+                .any(|path| path == "unknown.invalid/unresolved-path"),
             "{script}: unresolved scheme did not use conservative path marker: {paths:?}"
         );
         assert!(

@@ -298,7 +298,7 @@ fn risk_threshold_reason_distinguishes_exceeded_from_boundary() {
         permit(principal, action == Abalone::Action::"execute", resource);
     "#;
     let scoring_engine = engine(policy);
-    let script = "sudo rm -rf /tmp/x";
+    let script = "sudo ls /tmp/x";
     let score = scoring_engine
         .score(script, ShellDialect::Bash)
         .unwrap()

@@ -17,3 +17,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0011](0011-structured-decision-reasons.md) | 2026-12-23 | Accepted | Structured decision reasons and author-defined Cedar explanations |
 | [0012](0012-property-tests-for-lean-invariants.md) | 2026-12-23 | Accepted | Deterministic property tests for Lean invariants and Cedar policy evaluation |
 | [0013](0013-canonical-dataflow-edges.md) | 2026-12-23 | Accepted | Canonical dataflow graph and semantic equivalence projection |
+| [0014](0014-contributor-precision-and-wrapper-lowering.md) | 2026-12-24 | Accepted | Contributor precision, path normalization, wrapper lowering, and dynamic parser acceptance |

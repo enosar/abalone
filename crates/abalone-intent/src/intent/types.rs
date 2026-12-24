@@ -146,6 +146,56 @@ pub struct RedirectIntent {
     pub network_operations: Vec<NetworkOperation>,
 }
 
+fn normalize_lexical_path(path: &str) -> String {
+    if path.is_empty()
+        || path == UNRESOLVED_FILE_TARGET
+        || path.contains('$')
+        || path.contains("://")
+    {
+        return path.to_string();
+    }
+    let double_slash_prefix = path.starts_with("//") && !path.starts_with("///");
+    let dot_slash_prefix = path.starts_with("./");
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last() {
+                    if *last != ".." {
+                        parts.pop();
+                        continue;
+                    }
+                }
+                if !absolute {
+                    parts.push("..");
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    if double_slash_prefix {
+        if parts.is_empty() {
+            "//".to_string()
+        } else {
+            format!("//{}", parts.join("/"))
+        }
+    } else if absolute {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else if dot_slash_prefix {
+        format!("./{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandIntent {
     pub program: String,
@@ -275,8 +325,9 @@ impl CommandIntent {
                 | Effect::FileDelete { paths: ps, .. }
                 | Effect::FileMetadata { paths: ps } => {
                     for p in ps {
-                        if seen.insert(p.as_str()) {
-                            paths.push(p.clone());
+                        let normalized = normalize_lexical_path(p);
+                        if seen.insert(normalized.clone()) {
+                            paths.push(normalized);
                         }
                     }
                 }

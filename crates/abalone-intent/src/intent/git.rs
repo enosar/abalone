@@ -885,7 +885,7 @@ pub(super) fn git_clone_targets(args: &[String]) -> Vec<String> {
     push_unique_owned(
         &mut targets,
         &mut targets_seen,
-        destination.unwrap_or_else(|| ".".to_string()),
+        destination.unwrap_or_else(|| UNRESOLVED_FILE_TARGET.to_string()),
     );
     for target in extra_targets {
         push_unique_owned(&mut targets, &mut targets_seen, target);

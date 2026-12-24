@@ -1437,9 +1437,23 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn is_time_subshell_start(&self) -> bool {
+        matches!(
+            self.tokens.get(self.pos),
+            Some(Token::Word { word, .. })
+                if word.is_fully_static() && word.display_text() == "time"
+        ) && matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
+    }
+
     // Parse a single pipeline stage (command or compound statement), including
     // trailing compound redirections but not `|` separators.
     fn parse_pipeline_element(&mut self) -> Result<IrPipelineElement, ParseError> {
+        if self.is_time_subshell_start() {
+            self.pos += 1; // `time`
+            let stmt = Box::new(self.parse_subshell()?);
+            let redirects = self.parse_trailing_redirects()?;
+            return Ok(IrPipelineElement::Compound { stmt, redirects });
+        }
         if matches!(self.peek(), Some(Token::LParen)) {
             let stmt = Box::new(self.parse_subshell()?);
             let redirects = self.parse_trailing_redirects()?;
@@ -3037,14 +3051,10 @@ fn read_continued_line(input: &str, start: usize) -> Result<(String, usize, bool
     }
 }
 
-// Return true when an expanding here-document body contains dynamic or
-// executable content that the IR does not model. Command substitutions are
-// rejected anywhere, and each `${...}` segment must be a simple parameter
-// expansion rather than an executable braced form or an unclosed expansion.
+// Return true when an expanding here-document body contains an invalid or
+// executable `${...}` form. Command substitutions are accepted by the parser
+// and marked unresolved during lowering.
 fn heredoc_body_has_dynamic_content(body: &str) -> bool {
-    if body.contains("$(") || body.contains('`') {
-        return true;
-    }
     let bytes = body.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -4389,7 +4399,7 @@ fn read_dollar(
             let third = skip_line_continuations(input, look + 1)?;
             if bytes.get(third) == Some(&b'(') {
                 let (expr, next_i) = read_arith_cmd(input, third + 1)?;
-                if expr.contains("$(") || expr.contains("${") || expr.contains('`') {
+                if expr.contains("${") {
                     return Err(ParseError::new(
                         "dynamic arithmetic expansion is not supported",
                         Some(i),
@@ -4600,13 +4610,7 @@ fn parse_braced_var(
                 escaped = true;
                 continue;
             }
-            if ch == '$' || ch == '`' {
-                return Err(ParseError::new(
-                    "unsupported dynamic parameter expansion",
-                    None,
-                ));
-            }
-            if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '{' | '}') {
+            if matches!(ch, ';' | '|' | '&' | '(' | ')' | '{' | '}') {
                 return Err(ParseError::new(
                     "unsupported parameter expansion syntax",
                     None,
@@ -5127,8 +5131,14 @@ mod tests {
         assert_eq!(redirect.target.display_text(), "EOF");
         assert_eq!(redirect.here_doc_body.as_deref(), Some("hello\n"));
 
-        // The continued delimiter word is still unquoted, so dynamic content is rejected.
-        assert!(parse_script("cat <<E\\\nOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+        // The continued delimiter word is still unquoted; dynamic body parses
+        // and is marked unresolved during lowering.
+        let dynamic = parse_script("cat <<E\\\nOF\n$(touch marker)\nEOF\n", ShellDialect::Bash)
+            .expect("dynamic heredoc body should parse");
+        assert_eq!(
+            first_redirect_of(&dynamic).here_doc_body.as_deref(),
+            Some("$(touch marker)\n")
+        );
     }
 
     #[test]
@@ -5255,8 +5265,13 @@ mod tests {
         let redirect = first_redirect("cat <<EOF\na\\\nb\nEOF\n");
         assert_eq!(redirect.here_doc_body.as_deref(), Some("ab\n"));
 
-        // Existing dynamic-content guard sees the joined logical body.
-        assert!(parse_script("cat <<EOF\n$\\\n(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+        // The joined logical body is retained; lowering marks it unresolved.
+        let dynamic = parse_script("cat <<EOF\n$\\\n(touch marker)\nEOF\n", ShellDialect::Bash)
+            .expect("continued dynamic heredoc body should parse");
+        assert_eq!(
+            first_redirect_of(&dynamic).here_doc_body.as_deref(),
+            Some("$(touch marker)\n")
+        );
     }
 
     #[test]
@@ -5283,7 +5298,12 @@ mod tests {
             Some("a\\\nb\n$(touch marker)\n")
         );
 
-        assert!(parse_script("cat <<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+        let dynamic = parse_script("cat <<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash)
+            .expect("dynamic heredoc body should parse");
+        assert_eq!(
+            first_redirect_of(&dynamic).here_doc_body.as_deref(),
+            Some("$(touch marker)\n")
+        );
     }
 
     #[test]
@@ -5412,9 +5432,10 @@ mod tests {
                 DynamicKind::ArithmeticExpansion { expr } if expr == "3 + 4"
             )));
 
-        // Dynamic arithmetic commands/expansions remain rejected.
+        // Dynamic arithmetic commands remain rejected; arithmetic expansions
+        // parse and are marked unresolved during lowering.
         assert!(parse_script("(($(touch marker)))\n", ShellDialect::Bash).is_err());
-        assert!(parse_script("echo $(($(touch marker)))\n", ShellDialect::Bash).is_err());
+        assert!(parse_script("echo $(($(touch marker)))\n", ShellDialect::Bash).is_ok());
         assert!(parse_script("echo $((1); # ))\n", ShellDialect::Bash).is_err());
     }
 
@@ -5564,11 +5585,15 @@ mod tests {
 
         // Unquoted `${END-x}` keeps the body expanding, while quoted or escaped
         // parameter-like delimiters keep the body literal.
-        assert!(parse_script(
+        let dynamic = parse_script(
             "cat <<${END-x}\n$(touch marker)\n${END-x}\n",
-            ShellDialect::Bash
+            ShellDialect::Bash,
         )
-        .is_err());
+        .expect("dynamic body behind expanding delimiter should parse");
+        assert_eq!(
+            first_redirect_of(&dynamic).here_doc_body.as_deref(),
+            Some("$(touch marker)\n")
+        );
         let program = parse_script(
             "cat <<'${END-x}'\n$(touch marker)\n${END-x}\n",
             ShellDialect::Bash,
@@ -5593,8 +5618,8 @@ mod tests {
         assert!(redirect.target.is_fully_static());
         assert_eq!(redirect.here_doc_body.as_deref(), Some("$HOME\n"));
 
-        // Expanding bodies reject dynamic content; quoted or escaped delimiters do not.
-        assert!(parse_script("cat <<$EOF\n$(touch marker)\n$EOF\n", ShellDialect::Bash).is_err());
+        // Expanding bodies accept dynamic content for lowering; quoted or escaped delimiters do not expand it.
+        assert!(parse_script("cat <<$EOF\n$(touch marker)\n$EOF\n", ShellDialect::Bash).is_ok());
         let redirect = first_redirect("cat <<'$EOF'\n$(touch marker)\n$EOF\n");
         assert_eq!(redirect.target.display_text(), "$EOF");
         assert_eq!(redirect.here_doc_body.as_deref(), Some("$(touch marker)\n"));
@@ -5628,24 +5653,26 @@ mod tests {
     #[test]
     fn heredoc_delimiter_quotes_inside_braced_modifiers_stay_unquoted_and_literal() {
         // Quotes inside `${...}` do not mark the outer delimiter as quoted, and
-        // the literal delimiter retains them; the expanding body therefore
-        // rejects dynamic command substitution instead of matching `${v:-END}`.
-        let err = parse_script(
-            "cat <<${v:-'END'}\n$(touch marker)\n${v:-END}\n",
-            ShellDialect::Bash,
-        )
-        .expect_err("dynamic body through unquoted braced delimiter must be rejected");
-        assert!(
-            err.message.contains("here-document") || err.message.contains("dynamic"),
-            "{err}"
-        );
-
-        let err = parse_script(
+        // the literal delimiter retains them; dynamic command substitution in
+        // the expanding body parses for lowering to mark unresolved.
+        let dynamic = parse_script(
             "cat <<${v:-'END'}\n$(touch marker)\n${v:-'END'}\n",
             ShellDialect::Bash,
         )
-        .expect_err("dynamic body must be rejected");
-        assert!(err.message.contains("dynamic here-document"), "{err}");
+        .expect("dynamic body through unquoted braced delimiter should parse");
+        assert_eq!(
+            first_redirect_of(&dynamic).here_doc_body.as_deref(),
+            Some("$(touch marker)\n")
+        );
+        let dynamic = parse_script(
+            "cat <<${v:-'END'}\n$(touch marker)\n${v:-'END'}\n",
+            ShellDialect::Bash,
+        )
+        .expect("dynamic body should parse");
+        assert_eq!(
+            first_redirect_of(&dynamic).here_doc_body.as_deref(),
+            Some("$(touch marker)\n")
+        );
 
         let script = "cat <<${v:-'END'}\n$HOME\n${v:-'END'}\ntouch marker\n";
         let program = parse_script(script, ShellDialect::Bash).expect("expanding braced delimiter");
@@ -6293,8 +6320,13 @@ mod tests {
         assert_eq!(redirect.target.display_text(), "EOF");
         assert_eq!(redirect.here_doc_body.as_deref(), Some("hi\n"));
 
-        // Expanding body validation applies to numeric-FD heredocs too.
-        assert!(parse_script("cat 0<<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+        // Expanding dynamic bodies are accepted for numeric-FD heredocs too.
+        let dynamic = parse_script("cat 0<<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash)
+            .expect("dynamic numeric-fd heredoc should parse");
+        assert_eq!(
+            first_redirect_of(&dynamic).here_doc_body.as_deref(),
+            Some("$(touch marker)\n")
+        );
 
         // Quoted delimiters keep numeric-FD heredoc bodies literal.
         let program = parse_script("cat 0<<'EOF'\n$(touch marker)\nEOF\n", ShellDialect::Bash)
@@ -8325,19 +8357,19 @@ mod tests {
         assert_eq!(redirect.here_doc_body.as_deref(), Some("${HOME}\n)\n"));
         assert_eq!(collect_commands(inner), vec![vec!["cat".to_string()]]);
 
-        // Dynamic or unterminated expansions in an unquoted body are still
-        // rejected by the inner parser after the scanner skips the body.
-        for script in [
-            "echo \"$(cat <<END\n${\nEND\n)\"\n",
+        // Unbalanced braced expansion in an unquoted body is still rejected;
+        // command substitution parses and is marked unresolved during lowering.
+        let err = parse_script("echo \"$(cat <<END\n${\nEND\n)\"\n", ShellDialect::Bash)
+            .expect_err("invalid braced heredoc expansion must be rejected");
+        assert!(err.message.contains("dynamic here-document"), "{err}");
+        let dynamic = parse_script(
             "echo \"$(cat <<END\n$(touch marker)\nEND\n)\"\n",
-        ] {
-            let err = parse_script(script, ShellDialect::Bash)
-                .expect_err("dynamic unquoted heredoc body must be rejected");
-            assert!(
-                err.message.contains("dynamic here-document"),
-                "{script:?}: {err}"
-            );
-        }
+            ShellDialect::Bash,
+        )
+        .expect("dynamic command substitution in heredoc should parse");
+        assert!(collect_commands(&dynamic)
+            .iter()
+            .any(|cmd| cmd.first().map(String::as_str) == Some("echo")));
     }
 
     #[test]

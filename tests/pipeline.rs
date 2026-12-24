@@ -1082,7 +1082,7 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
     assert!(installer_default.intents[0].has_unknown());
     assert!(installer_default.intents[0]
         .affected_paths()
-        .contains(&".".to_string()));
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
 
     let env_installer = lower("env busybox --install -s /tmp/install", ShellDialect::Sh);
     assert_eq!(

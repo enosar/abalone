@@ -95,6 +95,9 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
     entries!(35, &[CatalogIntent::ReadFiles, CatalogIntent::NetworkSend, CatalogIntent::NetworkReceive], None, DANGER_NONE;
         "tflint", "tfsec", "checkov", "infracost", "ansible-lint",
     ),
+    entries!(30, &[CatalogIntent::ReadFiles, CatalogIntent::TextOutput], None, DANGER_NONE;
+        "jq",
+    ),
     entries!(35, &[CatalogIntent::ReadFiles, CatalogIntent::WriteFiles], None, DANGER_NONE;
         "ansible-vault",
     ),

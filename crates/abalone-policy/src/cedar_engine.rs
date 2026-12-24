@@ -631,6 +631,167 @@ fn merge_unique(target: &mut Vec<String>, values: Vec<String>) {
 }
 
 // Build the Cedar Context record for a Layer 2 `CommandIntent` execute request.
+fn is_block_device_path(path: &str) -> bool {
+    let path = path.strip_prefix("of=").unwrap_or(path);
+    let Some(rest) = path.strip_prefix("/dev/") else {
+        return false;
+    };
+    let first = rest.split('/').next().unwrap_or(rest);
+    !matches!(
+        first,
+        "null"
+            | "zero"
+            | "full"
+            | "random"
+            | "urandom"
+            | "tty"
+            | "console"
+            | "stdin"
+            | "stdout"
+            | "stderr"
+            | "fd"
+            | "pts"
+            | "shm"
+            | "mqueue"
+            | "log"
+            | "ptmx"
+    ) && !first.starts_with("tty")
+        && !first.starts_with("fd")
+}
+
+fn has_block_device_write(intent: &CommandIntent) -> bool {
+    intent.effects.iter().any(|effect| match effect {
+        Effect::FileWrite { paths, .. } => paths.iter().any(|path| is_block_device_path(path)),
+        _ => false,
+    }) || intent.intents.iter().any(|kind| match kind {
+        abalone_intent::IntentKind::WriteFiles { targets, .. } => {
+            targets.iter().any(|path| is_block_device_path(path))
+        }
+        _ => false,
+    })
+}
+
+fn has_git_push_rewrite(intent: &CommandIntent) -> bool {
+    let base = |name: &str| name.rsplit('/').next().unwrap_or(name).to_string();
+    let is_git = base(&intent.program) == "git"
+        || intent
+            .delegated_program
+            .as_deref()
+            .is_some_and(|name| base(name) == "git");
+    if !is_git {
+        return false;
+    }
+    let force_flag = intent.flags.iter().any(|flag| {
+        matches!(
+            flag.as_str(),
+            "--force"
+                | "-f"
+                | "--force-with-lease"
+                | "--force-if-includes"
+                | "--mirror"
+                | "--delete"
+                | "--delete-branch"
+                | "-d"
+        ) || flag.starts_with("--force-with-lease=")
+    });
+    if force_flag {
+        return true;
+    }
+    let Some(push_index) = intent.positional_args.iter().position(|arg| arg == "push") else {
+        return false;
+    };
+    let mut seen_remote = false;
+    for arg in intent.positional_args.iter().skip(push_index + 1) {
+        if arg.starts_with('-') {
+            continue;
+        }
+        if !seen_remote {
+            seen_remote = true;
+            continue;
+        }
+        if arg.starts_with('+')
+            || arg.starts_with(':')
+            || (arg.contains(':') && !arg.contains("://"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_truncate_write(intent: &CommandIntent) -> bool {
+    intent
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::FileWrite { append: false, .. }))
+}
+
+fn affected_path_ancestors(paths: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        if path.is_empty()
+            || path.starts_with("unknown.invalid/")
+            || path.contains('$')
+            || path == "-"
+        {
+            continue;
+        }
+        let absolute = path.starts_with('/');
+        let mut parts: Vec<&str> = path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        loop {
+            let candidate = if absolute {
+                if parts.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", parts.join("/"))
+                }
+            } else if parts.is_empty() {
+                ".".to_string()
+            } else {
+                parts.join("/")
+            };
+            if seen.insert(candidate.clone()) {
+                out.push(candidate);
+            }
+            if parts.is_empty() {
+                break;
+            }
+            parts.pop();
+            if !absolute && parts.is_empty() {
+                if seen.insert(".".to_string()) {
+                    out.push(".".to_string());
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn affected_file_names(paths: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        if path.is_empty()
+            || path == "/"
+            || path.starts_with("unknown.invalid/")
+            || path.contains('$')
+        {
+            continue;
+        }
+        if let Some(name) = path.rsplit('/').next() {
+            if !name.is_empty() && name != "." && name != ".." && seen.insert(name.to_string()) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn build_command_context(
     intent: &CommandIntent,
     prog: &IntentProgram,
@@ -766,9 +927,20 @@ fn build_command_context(
             .into_iter()
             .map(|c| RestrictedExpression::new_string(c.to_string())),
     );
+    let affected_paths = intent.affected_paths();
     let affected_paths_expr = RestrictedExpression::new_set(
-        intent
-            .affected_paths()
+        affected_paths
+            .iter()
+            .cloned()
+            .map(RestrictedExpression::new_string),
+    );
+    let affected_path_ancestors_expr = RestrictedExpression::new_set(
+        affected_path_ancestors(&affected_paths)
+            .into_iter()
+            .map(RestrictedExpression::new_string),
+    );
+    let file_names_expr = RestrictedExpression::new_set(
+        affected_file_names(&affected_paths)
             .into_iter()
             .map(RestrictedExpression::new_string),
     );
@@ -835,6 +1007,9 @@ fn build_command_context(
         .effects
         .iter()
         .any(|e| matches!(e, Effect::FileDelete { .. }));
+    let has_block_device_write = has_block_device_write(intent);
+    let has_git_push_rewrite = has_git_push_rewrite(intent);
+    let has_truncate = has_truncate_write(intent);
 
     let pairs = vec![
         (
@@ -875,6 +1050,11 @@ fn build_command_context(
         ),
         ("effects".to_string(), effects_expr),
         ("affected_paths".to_string(), affected_paths_expr),
+        (
+            "affected_path_ancestors".to_string(),
+            affected_path_ancestors_expr,
+        ),
+        ("file_names".to_string(), file_names_expr),
         ("affected_ports".to_string(), affected_ports_expr),
         ("network_targets".to_string(), network_targets_expr),
         ("network_operations".to_string(), network_operations_expr),
@@ -915,6 +1095,18 @@ fn build_command_context(
         (
             "has_file_delete".to_string(),
             RestrictedExpression::new_bool(has_file_delete),
+        ),
+        (
+            "has_block_device_write".to_string(),
+            RestrictedExpression::new_bool(has_block_device_write),
+        ),
+        (
+            "has_git_push_rewrite".to_string(),
+            RestrictedExpression::new_bool(has_git_push_rewrite),
+        ),
+        (
+            "has_truncate".to_string(),
+            RestrictedExpression::new_bool(has_truncate),
         ),
         (
             "has_unknown".to_string(),

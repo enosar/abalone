@@ -134,7 +134,13 @@ sandboxes, see [`examples/policies/`](examples/policies/README.md).
 ## Pre-execution hook
 
 `abalone-hook` is a small CLI for Bash pre-execution hooks, including Claude
-Code `PreToolUse` hooks. Build it with `cargo build --release --locked`.
+Code `PreToolUse` hooks. Generate the local lockfile first (it is git-ignored),
+then build with `cargo build --release --locked`:
+
+```sh
+cargo generate-lockfile
+cargo build --release --locked
+```
 
 ```sh
 # Raw command on stdin

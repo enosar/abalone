@@ -5797,7 +5797,11 @@ mod tests {
                 _ => None,
             })
             .expect("clone write targets");
-        assert_eq!(write_targets, vec![".".to_string()], "{script}");
+        assert_eq!(
+            write_targets,
+            vec!["unknown.invalid/unresolved-path".to_string()],
+            "{script}"
+        );
         assert!(command.network_targets().is_empty(), "{script}");
         assert!(command.network_domains().is_empty(), "{script}");
         assert!(command.affected_ports().is_empty(), "{script}");

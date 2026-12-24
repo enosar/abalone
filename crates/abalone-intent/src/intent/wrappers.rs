@@ -169,9 +169,13 @@ pub(super) enum BusyboxParse {
 }
 
 fn busybox_install_targets(destination: Option<String>, uncertain: bool) -> Vec<String> {
-    let mut targets = vec![destination.unwrap_or_else(|| ".".to_string())];
-    if uncertain && !targets.iter().any(|target| target == ".") {
-        targets.push(".".to_string());
+    let mut targets = vec![destination.unwrap_or_else(|| UNRESOLVED_FILE_TARGET.to_string())];
+    if uncertain
+        && !targets
+            .iter()
+            .any(|target| target == UNRESOLVED_FILE_TARGET)
+    {
+        targets.push(UNRESOLVED_FILE_TARGET.to_string());
     }
     targets
 }
@@ -215,7 +219,7 @@ fn parse_busybox_install_operands(args: &[String]) -> (Option<String>, bool) {
 
 fn parse_busybox_install_equals(value: &str, rest: &[String]) -> Vec<String> {
     let destination = if value.is_empty() {
-        ".".to_string()
+        UNRESOLVED_FILE_TARGET.to_string()
     } else {
         value.to_string()
     };
@@ -273,6 +277,215 @@ pub(super) fn parse_busybox_raw(raw_args: &[String]) -> BusyboxParse {
     BusyboxParse::Applet {
         name: base.to_string(),
         next: i + 1,
+    }
+}
+
+fn take_wrapper_option_value(
+    current: &[String],
+    index: usize,
+    value_options: &[&str],
+) -> Option<usize> {
+    let arg = current.get(index)?;
+    if let Some((name, _)) = arg.split_once('=') {
+        return value_options.contains(&name).then_some(1);
+    }
+    if value_options.contains(&arg.as_str()) {
+        return current.get(index + 1).map(|_| 2);
+    }
+    None
+}
+
+fn wrapper_command_after_options(
+    current: &[String],
+    value_options: &[&str],
+    short_value_chars: &str,
+    skip_positional: usize,
+    reject_lookup: bool,
+) -> Option<(String, usize)> {
+    let mut i = 0;
+    let mut skip_positional = skip_positional;
+    while i < current.len() {
+        let arg = &current[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if reject_lookup && matches!(arg.as_str(), "-v" | "-V" | "--version") {
+            return None;
+        }
+        if arg.starts_with("--") {
+            if let Some(step) = take_wrapper_option_value(current, i, value_options) {
+                i += step;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let mut chars = arg[1..].chars().peekable();
+            let mut consumes_next = false;
+            while let Some(ch) = chars.next() {
+                if short_value_chars.contains(ch) {
+                    consumes_next = chars.peek().is_none();
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        if skip_positional > 0 {
+            skip_positional -= 1;
+            i += 1;
+            continue;
+        }
+        let command = current.get(i)?.clone();
+        return Some((command, i + 1));
+    }
+    let command = current.get(i)?.clone();
+    Some((command, i + 1))
+}
+
+fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usize)> {
+    match name {
+        "sudo" | "doas" => wrapper_command_after_options(
+            current,
+            &[
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--close-from",
+                "--role",
+                "--type",
+                "--command-timeout",
+                "--other-user",
+                "--chdir",
+            ],
+            "ughpCrtTU",
+            0,
+            false,
+        ),
+        "timeout" => {
+            let value_options = ["--signal", "--kill-after"];
+            let mut i = 0;
+            while i < current.len() {
+                let arg = &current[i];
+                if arg == "--" {
+                    i += 1;
+                    break;
+                }
+                if arg.starts_with("--") {
+                    i += take_wrapper_option_value(current, i, &value_options).unwrap_or(1);
+                } else if arg.starts_with('-') && arg != "-" {
+                    let consumes = arg == "-s"
+                        || arg == "-k"
+                        || (arg.starts_with('-') && (arg.ends_with('s') || arg.ends_with('k')));
+                    i += if consumes { 2 } else { 1 };
+                } else {
+                    break;
+                }
+            }
+            // First positional is DURATION; the command follows it.
+            current.get(i)?;
+            i += 1;
+            let command = current.get(i)?.clone();
+            Some((command, i + 1))
+        }
+        "nohup" | "setsid" | "time" => wrapper_command_after_options(
+            current,
+            &[
+                "--format",
+                "--output",
+                "--append",
+                "--portability",
+                "--verbose",
+            ],
+            "fo",
+            0,
+            false,
+        ),
+        "nice" => wrapper_command_after_options(current, &["--adjustment"], "n", 0, false),
+        "command" => wrapper_command_after_options(current, &[], "", 0, true),
+        "watch" => {
+            wrapper_command_after_options(current, &["--interval", "--equexit"], "n", 0, false)
+        }
+        "flock" => wrapper_command_after_options(
+            current,
+            &["--timeout", "--conflict-exit-code"],
+            "wE",
+            1,
+            false,
+        ),
+        "systemd-run" => wrapper_command_after_options(
+            current,
+            &[
+                "--unit",
+                "--property",
+                "--setenv",
+                "--description",
+                "--machine",
+                "--host",
+                "--working-directory",
+                "--slice",
+                "--timer-property",
+                "--uid",
+                "--gid",
+                "--nice",
+                "--service-type",
+            ],
+            "upEMH",
+            0,
+            false,
+        ),
+        "xargs" => wrapper_command_after_options(
+            current,
+            &[
+                "--arg-file",
+                "--delimiter",
+                "--eof",
+                "--replace",
+                "--max-lines",
+                "--max-args",
+                "--max-procs",
+                "--max-chars",
+            ],
+            "adEILnPs",
+            0,
+            false,
+        ),
+        "docker" | "podman" => {
+            let mut i = 0;
+            while i < current.len() && current[i] != "exec" && current[i] != "container" {
+                if current[i].starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if current.get(i).map(String::as_str) == Some("container") {
+                i += 1;
+            }
+            if current.get(i).map(String::as_str) != Some("exec") {
+                return None;
+            }
+            i += 1;
+            let rest = &current[i..];
+            wrapper_command_after_options(
+                rest,
+                &[
+                    "--user",
+                    "--workdir",
+                    "--env",
+                    "--env-file",
+                    "--detach-keys",
+                ],
+                "uwe",
+                1,
+                false,
+            )
+            .map(|(command, next)| (command, i + next))
+        }
+        _ => None,
     }
 }
 
@@ -368,6 +581,18 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
                 continue;
             }
             break;
+        }
+        if let Some((command_name, next)) = wrapper_inner_command(&current_name, current) {
+            let base = command_name
+                .rsplit('/')
+                .next()
+                .unwrap_or(&command_name)
+                .to_string();
+            current_name = base;
+            programs.push(current_name.clone());
+            current = &current[next..];
+            resolved = true;
+            continue;
         }
         break;
     }

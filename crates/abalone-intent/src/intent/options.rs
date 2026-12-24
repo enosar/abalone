@@ -368,7 +368,7 @@ pub(super) fn rewrite_output_targets(
                     i += 1;
                 }
                 if !added {
-                    push_unique_string(&mut targets, &mut targets_seen, ".");
+                    push_unique_string(&mut targets, &mut targets_seen, UNRESOLVED_FILE_TARGET);
                 }
             }
             let short_output = name == "bandit";
@@ -529,7 +529,7 @@ fn derive_url_scheme_unresolved(candidate: &str) -> bool {
 
 fn derive_download_target_name(candidate: &str) -> String {
     if derive_url_scheme_unresolved(candidate) {
-        return ".".to_string();
+        return UNRESOLVED_FILE_TARGET.to_string();
     }
     let normalized = crate::network::normalize_curl_url(candidate);
     let candidate = normalized.as_deref().unwrap_or(candidate);
@@ -562,7 +562,7 @@ fn derive_download_target_name(candidate: &str) -> String {
     } else if !host.is_empty() {
         host.to_string()
     } else {
-        ".".to_string()
+        UNRESOLVED_FILE_TARGET.to_string()
     }
 }
 
@@ -816,7 +816,7 @@ impl CurlVariables {
         let resolved = self.resolve(assignment);
         if let Some(path) = curl_variable_file_path(&resolved.value) {
             if resolved.unresolved && path.contains("{{") {
-                return Some(".".to_string());
+                return Some(UNRESOLVED_FILE_TARGET.to_string());
             }
             return Some(path.to_string());
         }
@@ -824,12 +824,12 @@ impl CurlVariables {
             return None;
         }
         if self.unresolved_assignment_could_read(assignment) {
-            return Some(".".to_string());
+            return Some(UNRESOLVED_FILE_TARGET.to_string());
         }
         if curl_variable_file_path(assignment).is_some() {
             // Expansion overflow can collapse the resolved assignment before
             // its separator; retain the conservative file read.
-            return Some(".".to_string());
+            return Some(UNRESOLVED_FILE_TARGET.to_string());
         }
         None
     }
@@ -1106,7 +1106,7 @@ fn extract_curl_write_out_outputs(value: &str, auxiliary: &mut DownloadOutputTar
     if value.starts_with('@') {
         // `@file` and `@-` read the write-out format from an external source
         // whose contents are unknown; conservatively record an unresolved write.
-        push_download_target(auxiliary, ".", false);
+        push_download_target(auxiliary, UNRESOLVED_FILE_TARGET, false);
         return;
     }
     let mut rest = value;
@@ -1509,14 +1509,14 @@ impl CurlSegment {
         if let Some(path) = value.strip_prefix('@') {
             if unresolved {
                 // The expansion may hide the external format file path.
-                push_curl_read_path(&mut self.reads, ".");
+                push_curl_read_path(&mut self.reads, UNRESOLVED_FILE_TARGET);
             } else {
                 push_curl_read_path(&mut self.reads, path);
             }
         } else if unresolved && curl_unresolved_could_start_with_at(&value) {
             // The unresolved expansion may start with `@`, reading an
             // external write-out format file.
-            push_curl_read_path(&mut self.reads, ".");
+            push_curl_read_path(&mut self.reads, UNRESOLVED_FILE_TARGET);
         }
         self.write_out = Some(value);
         self.write_out_unresolved = unresolved;
@@ -1601,7 +1601,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                         let resolved = resolve_curl_value(value, expanded, &variables);
                         if resolved.unresolved {
                             current.output_dir_unresolved = true;
-                            current.output_dir = Some(".".to_string());
+                            current.output_dir = Some(UNRESOLVED_FILE_TARGET.to_string());
                         } else if !resolved.value.is_empty() {
                             current.output_dir = Some(normalize_output_dir(&resolved.value));
                             current.output_dir_unresolved = false;
@@ -1616,7 +1616,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                         .map(|value| {
                             let resolved = resolve_curl_value(value, expanded, &variables);
                             if resolved.unresolved {
-                                ".".to_string()
+                                UNRESOLVED_FILE_TARGET.to_string()
                             } else {
                                 resolved.value
                             }
@@ -1674,7 +1674,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                             "upload-file" => {
                                 if resolved.unresolved {
                                     // The expansion may hide a file operand.
-                                    push_curl_read_path(&mut current.reads, ".");
+                                    push_curl_read_path(&mut current.reads, UNRESOLVED_FILE_TARGET);
                                 } else {
                                     push_curl_file_read(&mut current.reads, &resolved.value);
                                 }
@@ -1682,7 +1682,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                             "data" | "data-binary" | "data-ascii" | "data-urlencode" | "json" => {
                                 if resolved.unresolved {
                                     // The expansion may hide `@file` or `name@file`.
-                                    push_curl_read_path(&mut current.reads, ".");
+                                    push_curl_read_path(&mut current.reads, UNRESOLVED_FILE_TARGET);
                                 } else if let Some(path) =
                                     curl_data_read_path(option, &resolved.value)
                                 {
@@ -1707,7 +1707,10 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                                     {
                                         // The unresolved expansion may become `@file`
                                         // or `name@file`.
-                                        push_curl_read_path(&mut current.reads, ".");
+                                        push_curl_read_path(
+                                            &mut current.reads,
+                                            UNRESOLVED_FILE_TARGET,
+                                        );
                                     }
                                 } else if let Some(path) = curl_url_query_read_path(&resolved.value)
                                 {
@@ -1723,7 +1726,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                                     // quotes exposing one even when no separator is
                                     // currently visible; resolved literal-only and
                                     // stdin operands still take the exact path below.
-                                    push_curl_read_path(&mut current.reads, ".");
+                                    push_curl_read_path(&mut current.reads, UNRESOLVED_FILE_TARGET);
                                 } else {
                                     push_curl_form_reads(&resolved.value, &mut current.reads);
                                 }
@@ -1741,7 +1744,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                         if resolved.unresolved {
                             if curl_unresolved_could_start_with_at(&resolved.value) {
                                 // The expansion may become an `@file` header list.
-                                push_curl_read_path(&mut current.reads, ".");
+                                push_curl_read_path(&mut current.reads, UNRESOLVED_FILE_TARGET);
                             }
                         } else {
                             push_curl_header_read(&mut current.reads, &resolved.value);
@@ -1761,7 +1764,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
                             .iter()
                             .any(|aux| aux.strip_prefix("--") == Some(option));
                         let target = if resolved.unresolved {
-                            "."
+                            UNRESOLVED_FILE_TARGET
                         } else {
                             resolved.value.as_str()
                         };
@@ -1898,7 +1901,7 @@ fn scan_curl_segments(raw_args: &[String]) -> (Vec<CurlSegment>, Vec<DownloadOut
             if segment.write_out_unresolved {
                 // The unresolved expansion may hide `%output{...}` directives;
                 // record the same conservative unresolved write used for `@file`.
-                push_download_target(&mut auxiliary, ".", false);
+                push_download_target(&mut auxiliary, UNRESOLVED_FILE_TARGET, false);
             }
         }
     }
@@ -1919,8 +1922,8 @@ pub(super) fn curl_url_list_read_paths(raw_args: &[String]) -> Vec<String> {
                 continue;
             }
             if url.unresolved {
-                if seen.insert(".".to_string()) {
-                    paths.push(".".to_string());
+                if seen.insert(UNRESOLVED_FILE_TARGET.to_string()) {
+                    paths.push(UNRESOLVED_FILE_TARGET.to_string());
                 }
                 continue;
             }
@@ -2353,7 +2356,7 @@ fn scan_httpie_outputs(raw_args: &[String]) -> Vec<String> {
         };
     }
     if download {
-        return vec![".".to_string()];
+        return vec![UNRESOLVED_FILE_TARGET.to_string()];
     }
     Vec::new()
 }
@@ -2807,9 +2810,13 @@ fn push_joined_output(
     if path.is_empty() || (path == "-" && !literal_dash) {
         return;
     }
+    if path == UNRESOLVED_FILE_TARGET {
+        push_download_target(targets, UNRESOLVED_FILE_TARGET, false);
+        return;
+    }
     match budget.join(output_dir, path) {
         Some(resolved) => push_download_target(targets, &resolved, false),
-        None => push_download_target(targets, ".", false),
+        None => push_download_target(targets, UNRESOLVED_FILE_TARGET, false),
     }
 }
 
@@ -2825,10 +2832,16 @@ pub(super) fn download_output_target_details(
             for segment in &segments {
                 if segment.url_list_write {
                     if segment.output_dir_unresolved {
-                        push_joined_output(".", None, false, &mut path_budget, &mut targets);
+                        push_joined_output(
+                            UNRESOLVED_FILE_TARGET,
+                            None,
+                            false,
+                            &mut path_budget,
+                            &mut targets,
+                        );
                     } else {
                         push_joined_output(
-                            ".",
+                            UNRESOLVED_FILE_TARGET,
                             segment.output_dir.as_deref(),
                             false,
                             &mut path_budget,
@@ -2843,7 +2856,13 @@ pub(super) fn download_output_target_details(
                 for output in &segment.outputs {
                     if let CurlOutput::File(path) = output {
                         if segment.output_dir_unresolved {
-                            push_joined_output(".", None, false, &mut path_budget, &mut targets);
+                            push_joined_output(
+                                UNRESOLVED_FILE_TARGET,
+                                None,
+                                false,
+                                &mut path_budget,
+                                &mut targets,
+                            );
                         } else {
                             push_joined_output(
                                 path,
@@ -2883,7 +2902,13 @@ pub(super) fn download_output_target_details(
                     };
                     if derived_from_url {
                         if segment.output_dir_unresolved {
-                            push_joined_output(".", None, true, &mut path_budget, &mut targets);
+                            push_joined_output(
+                                UNRESOLVED_FILE_TARGET,
+                                None,
+                                true,
+                                &mut path_budget,
+                                &mut targets,
+                            );
                         } else {
                             let file = derive_download_target_name(&url.value);
                             push_joined_output(
@@ -2903,9 +2928,21 @@ pub(super) fn download_output_target_details(
                         .any(|output| matches!(output, CurlOutput::RemoteName))
                 {
                     if segment.output_dir_unresolved {
-                        push_joined_output(".", None, false, &mut path_budget, &mut targets);
+                        push_joined_output(
+                            UNRESOLVED_FILE_TARGET,
+                            None,
+                            false,
+                            &mut path_budget,
+                            &mut targets,
+                        );
                     } else {
-                        push_joined_output(".", output_dir, false, &mut path_budget, &mut targets);
+                        push_joined_output(
+                            UNRESOLVED_FILE_TARGET,
+                            output_dir,
+                            false,
+                            &mut path_budget,
+                            &mut targets,
+                        );
                     }
                 }
             }
@@ -2951,7 +2988,13 @@ pub(super) fn download_output_target_details(
                 if (urls.is_empty() && has_unresolved_download_source(name, raw_args))
                     || has_unresolved_input_file(name, raw_args)
                 {
-                    push_joined_output(".", dir, false, &mut path_budget, &mut targets);
+                    push_joined_output(
+                        UNRESOLVED_FILE_TARGET,
+                        dir,
+                        false,
+                        &mut path_budget,
+                        &mut targets,
+                    );
                 }
             }
         }
@@ -2982,13 +3025,25 @@ pub(super) fn download_output_target_details(
                     push_joined_output(&target, dir, true, &mut path_budget, &mut targets);
                 }
                 if urls.is_empty() && has_unresolved_download_source(name, raw_args) {
-                    push_joined_output(".", dir, false, &mut path_budget, &mut targets);
+                    push_joined_output(
+                        UNRESOLVED_FILE_TARGET,
+                        dir,
+                        false,
+                        &mut path_budget,
+                        &mut targets,
+                    );
                 }
             }
             if has_unresolved_input_file(name, raw_args) {
                 // aria2c --out applies only to command-line URLs; entries read
                 // from --input-file still write to their own unresolved names.
-                push_joined_output(".", dir, false, &mut path_budget, &mut targets);
+                push_joined_output(
+                    UNRESOLVED_FILE_TARGET,
+                    dir,
+                    false,
+                    &mut path_budget,
+                    &mut targets,
+                );
             }
         }
         _ => {}
@@ -3018,7 +3073,7 @@ mod tests {
         let paths = multiple.intents[0].affected_paths();
         assert!(paths.contains(&"a.txt".to_string()));
         assert!(paths.contains(&"b.txt".to_string()));
-        assert!(!paths.contains(&".".to_string()));
+        assert!(!paths.contains(&UNRESOLVED_FILE_TARGET.to_string()));
 
         for (script, expected) in [
             (
@@ -3223,7 +3278,7 @@ mod tests {
         assert_eq!(
             download_output_target_details("curl", &raw),
             vec![DownloadOutputTarget {
-                path: ".".to_string(),
+                path: UNRESOLVED_FILE_TARGET.to_string(),
                 append: false,
             }]
         );
@@ -3233,10 +3288,10 @@ mod tests {
         let command = &lowered.intents[0];
         let paths = command.affected_paths();
         assert!(command.has_file_write(), "{paths:?}");
-        assert_eq!(paths, vec![".".to_string()]);
+        assert_eq!(paths, vec![UNRESOLVED_FILE_TARGET.to_string()]);
         assert!(command.effects.iter().any(|effect| matches!(
             effect,
-            Effect::FileWrite { paths, .. } if paths.contains(&".".to_string())
+            Effect::FileWrite { paths, .. } if paths.contains(&UNRESOLVED_FILE_TARGET.to_string())
         )));
         assert!(
             paths
@@ -3256,7 +3311,7 @@ mod tests {
 
         assert_eq!(
             derive_download_target_name("http{{S}}://alice:SECRET@example.org/"),
-            ".".to_string()
+            UNRESOLVED_FILE_TARGET.to_string()
         );
 
         // Known URLs still strip userinfo and derive the host or path name.
@@ -3289,9 +3344,12 @@ mod tests {
                     "--expand-url",
                     "{{missing}}://alice:SECRET@example.org/",
                 ]),
-                ".",
+                UNRESOLVED_FILE_TARGET,
             ),
-            (args(&["-O", "//alice:SECRET@example.org/"]), "."),
+            (
+                args(&["-O", "//alice:SECRET@example.org/"]),
+                UNRESOLVED_FILE_TARGET,
+            ),
             (
                 args(&[
                     "-O",
@@ -3414,7 +3472,7 @@ mod tests {
         );
         let paths = absolute.intents[0].affected_paths();
         assert!(
-            paths.contains(&"/tmp/restricted//var/tmp/report.txt".to_string()),
+            paths.contains(&"/tmp/restricted/var/tmp/report.txt".to_string()),
             "{paths:?}"
         );
 
@@ -3574,7 +3632,9 @@ mod tests {
         ]));
         let details = download_output_target_details("curl", &raw);
         assert!(
-            details.iter().any(|target| target.path == "."),
+            details
+                .iter()
+                .any(|target| target.path == UNRESOLVED_FILE_TARGET),
             "{details:?}"
         );
         assert!(
@@ -3733,7 +3793,7 @@ mod tests {
         let command = &unresolved.intents[0];
         assert_eq!(
             command.affected_paths(),
-            vec!["format.txt".to_string(), ".".to_string()]
+            vec!["format.txt".to_string(), UNRESOLVED_FILE_TARGET.to_string()]
         );
         assert!(command.has_file_write());
         assert!(
@@ -3868,7 +3928,7 @@ mod tests {
                         append: false,
                     },
                     DownloadOutputTarget {
-                        path: ".".to_string(),
+                        path: UNRESOLVED_FILE_TARGET.to_string(),
                         append: false,
                     },
                 ],
@@ -3879,14 +3939,17 @@ mod tests {
         let lowered = lower("wget -qiurls.txt https://files.example/known.txt");
         let paths = lowered.intents[0].affected_paths();
         assert!(paths.contains(&"known.txt".to_string()), "{paths:?}");
-        assert!(paths.contains(&".".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&UNRESOLVED_FILE_TARGET.to_string()),
+            "{paths:?}"
+        );
 
         // Non-mixed cases: an input file alone stays unresolved, and a plain
         // known URL still derives only its filename.
         assert_eq!(
             download_output_target_details("wget", &args(&["-qiurls.txt"])),
             vec![DownloadOutputTarget {
-                path: ".".to_string(),
+                path: UNRESOLVED_FILE_TARGET.to_string(),
                 append: false,
             }]
         );
@@ -3900,7 +3963,7 @@ mod tests {
         );
         assert!(!lower("wget https://files.example/known.txt").intents[0]
             .affected_paths()
-            .contains(&".".to_string()));
+            .contains(&UNRESOLVED_FILE_TARGET.to_string()));
     }
 
     #[test]
@@ -3916,7 +3979,9 @@ mod tests {
                 "{script}: {:?}",
                 intent.affected_paths()
             );
-            assert!(!intent.affected_paths().contains(&".".to_string()));
+            assert!(!intent
+                .affected_paths()
+                .contains(&UNRESOLVED_FILE_TARGET.to_string()));
         }
 
         assert!(download_output_target_details(
@@ -3956,7 +4021,7 @@ mod tests {
                         append: false,
                     },
                     DownloadOutputTarget {
-                        path: ".".to_string(),
+                        path: UNRESOLVED_FILE_TARGET.to_string(),
                         append: false,
                     },
                 ],
@@ -3983,7 +4048,7 @@ mod tests {
                     append: false,
                 },
                 DownloadOutputTarget {
-                    path: ".".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 },
             ]
@@ -4173,7 +4238,7 @@ mod tests {
                     append: false,
                 },
                 DownloadOutputTarget {
-                    path: "/tmp/restricted/.".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 },
             ]
@@ -4294,7 +4359,7 @@ mod tests {
                     append: false,
                 },
                 DownloadOutputTarget {
-                    path: "/tmp/restricted/.".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 },
             ]
@@ -4368,7 +4433,7 @@ mod tests {
             assert_eq!(
                 download_output_target_details("curl", &args(items)),
                 vec![DownloadOutputTarget {
-                    path: ".".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 }],
                 "{items:?}"
@@ -4378,7 +4443,7 @@ mod tests {
         let lowered = lower("curl -w @format.txt https://example.com");
         assert!(lowered.intents[0]
             .affected_paths()
-            .contains(&".".to_string()));
+            .contains(&UNRESOLVED_FILE_TARGET.to_string()));
 
         // A later literal write-out overrides an earlier external format.
         assert_eq!(
@@ -4424,13 +4489,16 @@ mod tests {
         assert_eq!(
             details,
             vec![DownloadOutputTarget {
-                path: ".".to_string(),
+                path: UNRESOLVED_FILE_TARGET.to_string(),
                 append: false,
             }]
         );
         let lowered = lower("curl -w '%output{ignored.txt}' -w @format.txt https://example.com");
         let paths = lowered.intents[0].affected_paths();
-        assert!(paths.contains(&".".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&UNRESOLVED_FILE_TARGET.to_string()),
+            "{paths:?}"
+        );
         assert!(!paths.contains(&"ignored.txt".to_string()), "{paths:?}");
 
         // Literal directives, append semantics, and %% escapes are unchanged
@@ -4450,7 +4518,7 @@ mod tests {
             ),
             vec![
                 DownloadOutputTarget {
-                    path: ".".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 },
                 DownloadOutputTarget {
@@ -4964,7 +5032,11 @@ mod tests {
         ] {
             let lowered = lower(script);
             let command = &lowered.intents[0];
-            assert_eq!(command.affected_paths(), vec![".".to_string()], "{script}");
+            assert_eq!(
+                command.affected_paths(),
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
+                "{script}"
+            );
             assert!(command.has_file_write(), "{script}");
             assert!(
                 command
@@ -4988,7 +5060,9 @@ mod tests {
                 "{script}"
             );
             assert!(
-                !command.affected_paths().contains(&".".to_string()),
+                !command
+                    .affected_paths()
+                    .contains(&UNRESOLVED_FILE_TARGET.to_string()),
                 "{script}: {:?}",
                 command.affected_paths()
             );
@@ -5009,7 +5083,9 @@ mod tests {
                 command.affected_paths()
             );
             assert!(
-                !command.affected_paths().contains(&".".to_string()),
+                !command
+                    .affected_paths()
+                    .contains(&UNRESOLVED_FILE_TARGET.to_string()),
                 "{script}: {:?}",
                 command.affected_paths()
             );
@@ -5058,7 +5134,7 @@ mod tests {
             assert_eq!(
                 download_output_target_details("wget", &args(items)),
                 vec![DownloadOutputTarget {
-                    path: ".".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 }],
                 "{items:?}"
@@ -5068,7 +5144,7 @@ mod tests {
         assert!(input_abbrev.intents[0].has_file_write());
         assert!(input_abbrev.intents[0]
             .affected_paths()
-            .contains(&".".to_string()));
+            .contains(&UNRESOLVED_FILE_TARGET.to_string()));
     }
 
     #[test]
@@ -5344,7 +5420,10 @@ mod tests {
 
         let write_out = lower("curl --expand-write-out '{{missing}}' https://files.example/");
         let command = &write_out.intents[0];
-        assert_eq!(command.affected_paths(), vec![".".to_string()]);
+        assert_eq!(
+            command.affected_paths(),
+            vec![UNRESOLVED_FILE_TARGET.to_string()]
+        );
         assert!(command.has_file_write());
         assert!(command
             .network_domains()
@@ -5352,7 +5431,10 @@ mod tests {
 
         let output = lower("curl --expand-output '{{missing}}' https://files.example/");
         let paths = output.intents[0].affected_paths();
-        assert!(paths.contains(&".".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&UNRESOLVED_FILE_TARGET.to_string()),
+            "{paths:?}"
+        );
         assert!(output.intents[0].has_unknown());
 
         // A later literal write-out still overrides an unresolved expansion.
@@ -5387,7 +5469,7 @@ mod tests {
                     append: false,
                 },
                 DownloadOutputTarget {
-                    path: ".".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 },
             ]
@@ -5403,7 +5485,10 @@ mod tests {
         script.push_str(" --expand-write-out '{{x}}' https://files.example/");
         let lowered = lower(&script);
         let command = &lowered.intents[0];
-        assert_eq!(command.affected_paths(), vec![".".to_string()]);
+        assert_eq!(
+            command.affected_paths(),
+            vec![UNRESOLVED_FILE_TARGET.to_string()]
+        );
         assert!(command.has_file_write());
         assert!(command
             .network_domains()
@@ -5432,23 +5517,23 @@ mod tests {
         for (script, expected_paths) in [
             (
                 "curl --variable fmt='$FORMAT' --expand-write-out '{{fmt}}' https://files.example/",
-                &["."][..],
+                &[UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 "curl --variable fmt='`cat format`' --expand-write-out '{{fmt}}' https://files.example/",
-                &["."][..],
+                &[UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 "curl --variable out='%output{kept.txt}' --variable fmt='$FORMAT' --expand-write-out '{{fmt}}' https://files.example/",
-                &["."][..],
+                &[UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 "curl --variable out='%output{kept.txt}' --variable 'out=https://user@$HOST' --expand-write-out '{{out}}' https://files.example/",
-                &["."][..],
+                &[UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 "curl --variable out='%output{kept.txt}' --variable out@format.txt --expand-write-out '{{out}}' https://files.example/",
-                &["format.txt", "."][..],
+                &["format.txt", UNRESOLVED_FILE_TARGET][..],
             ),
         ] {
             let lowered = lower(script);
@@ -5477,7 +5562,8 @@ mod tests {
         let paths = command.affected_paths();
         assert!(command.has_file_write(), "{paths:?}");
         assert!(
-            paths == vec![".".to_string()] || paths == vec!["report".to_string()],
+            paths == vec![UNRESOLVED_FILE_TARGET.to_string()]
+                || paths == vec!["report".to_string()],
             "{paths:?}"
         );
 
@@ -5486,7 +5572,10 @@ mod tests {
         );
         let command = &expanded_name.intents[0];
         assert!(command.has_file_write());
-        assert_eq!(command.affected_paths(), vec![".".to_string()]);
+        assert_eq!(
+            command.affected_paths(),
+            vec![UNRESOLVED_FILE_TARGET.to_string()]
+        );
     }
 
     #[test]
@@ -5549,7 +5638,7 @@ mod tests {
         );
         assert_eq!(
             unresolved_value.intents[0].affected_paths(),
-            vec![".".to_string()]
+            vec![UNRESOLVED_FILE_TARGET.to_string()]
         );
         assert!(unresolved_value.intents[0].has_file_write());
 
@@ -5558,7 +5647,7 @@ mod tests {
         );
         assert_eq!(
             unresolved_name.intents[0].affected_paths(),
-            vec![".".to_string()]
+            vec![UNRESOLVED_FILE_TARGET.to_string()]
         );
         assert!(unresolved_name.intents[0].has_file_write());
     }
@@ -5590,7 +5679,7 @@ mod tests {
         let mut saw_conservative_read = false;
         for _ in 0..(CURL_EXPANSION_MAX_WORK_BYTES / CURL_VARIABLE_MAX_VALUE_BYTES + 2) {
             if let Some(path) = variables.file_source("{{big:trim,trim}}", true) {
-                assert_eq!(path, ".");
+                assert_eq!(path, UNRESOLVED_FILE_TARGET);
                 saw_conservative_read = true;
                 break;
             }
@@ -5615,7 +5704,9 @@ mod tests {
             "materialized {total} bytes"
         );
         assert!(
-            targets.iter().any(|target| target.path == "."),
+            targets
+                .iter()
+                .any(|target| target.path == UNRESOLVED_FILE_TARGET),
             "missing conservative unresolved target"
         );
         assert!(targets.len() < 2000, "unbounded targets: {}", targets.len());
@@ -5652,7 +5743,9 @@ mod tests {
                 "{name}: materialized {total} bytes"
             );
             assert!(
-                targets.iter().any(|target| target.path == "."),
+                targets
+                    .iter()
+                    .any(|target| target.path == UNRESOLVED_FILE_TARGET),
                 "{name}: missing conservative unresolved target"
             );
             assert!(
@@ -5823,7 +5916,7 @@ mod tests {
         assert_eq!(
             details,
             vec![DownloadOutputTarget {
-                path: ".".to_string(),
+                path: UNRESOLVED_FILE_TARGET.to_string(),
                 append: false,
             }]
         );
@@ -6188,7 +6281,7 @@ mod tests {
                 command.affected_paths(),
                 vec![
                     "urls.txt".to_string(),
-                    ".".to_string(),
+                    UNRESOLVED_FILE_TARGET.to_string(),
                     "report".to_string()
                 ],
                 "{script}"
@@ -6220,7 +6313,7 @@ mod tests {
             let command = &lowered.intents[0];
             assert_eq!(
                 command.affected_paths(),
-                vec!["urls.txt".to_string(), ".".to_string()],
+                vec!["urls.txt".to_string(), UNRESOLVED_FILE_TARGET.to_string()],
                 "{script}"
             );
             assert!(
@@ -6265,7 +6358,7 @@ mod tests {
             details,
             vec![
                 DownloadOutputTarget {
-                    path: ".".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 },
                 DownloadOutputTarget {
@@ -6283,10 +6376,16 @@ mod tests {
     #[test]
     fn curl_url_list_operands_emit_unresolved_remote_name_write() {
         for (script, expected_paths) in [
-            ("curl --url @urls.txt", &["urls.txt", "."][..]),
-            ("curl --url=@urls.txt", &["urls.txt", "."][..]),
-            ("curl --url @-", &["."][..]),
-            ("curl --url=@-", &["."][..]),
+            (
+                "curl --url @urls.txt",
+                &["urls.txt", UNRESOLVED_FILE_TARGET][..],
+            ),
+            (
+                "curl --url=@urls.txt",
+                &["urls.txt", UNRESOLVED_FILE_TARGET][..],
+            ),
+            ("curl --url @-", &[UNRESOLVED_FILE_TARGET][..]),
+            ("curl --url=@-", &[UNRESOLVED_FILE_TARGET][..]),
         ] {
             let lowered = lower(script);
             let command = &lowered.intents[0];
@@ -6324,7 +6423,7 @@ mod tests {
             combined.intents[0].affected_paths(),
             vec![
                 "urls.txt".to_string(),
-                ".".to_string(),
+                UNRESOLVED_FILE_TARGET.to_string(),
                 "report".to_string()
             ]
         );
@@ -6338,7 +6437,7 @@ mod tests {
         let remote = lower("curl -O --url @urls.txt");
         assert_eq!(
             remote.intents[0].affected_paths(),
-            vec!["urls.txt".to_string(), ".".to_string()]
+            vec!["urls.txt".to_string(), UNRESOLVED_FILE_TARGET.to_string()]
         );
     }
 
@@ -6489,7 +6588,7 @@ mod tests {
         let paths = lowered.intents[0].affected_paths();
         assert_eq!(paths, vec!["b".to_string()]);
         assert!(!paths.contains(&"o-".to_string()));
-        assert!(!paths.contains(&".".to_string()));
+        assert!(!paths.contains(&UNRESOLVED_FILE_TARGET.to_string()));
 
         let before = args(&["https://files.example/a", "-sO:", "https://files.example/b"]);
         assert_eq!(
@@ -6515,19 +6614,19 @@ mod tests {
         for (items, expected_paths) in [
             (
                 &["--output-dir", "downloads", "--url", "@urls.txt"][..],
-                &["urls.txt", "downloads/."][..],
+                &["urls.txt", UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 &["--output-dir", "downloads/", "--url=@urls.txt"][..],
-                &["urls.txt", "downloads/."][..],
+                &["urls.txt", UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 &["--url", "@-", "--output-dir", "downloads"][..],
-                &["downloads/."][..],
+                &[UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 &["--output-dir", "/", "--url", "@urls.txt"][..],
-                &["urls.txt", "/."][..],
+                &["urls.txt", UNRESOLVED_FILE_TARGET][..],
             ),
         ] {
             let raw = args(items);
@@ -6544,7 +6643,10 @@ mod tests {
             let lowered = lower(&script);
             let paths = lowered.intents[0].affected_paths();
             assert_eq!(paths, args(expected_paths), "{script}");
-            assert!(!paths.contains(&".".to_string()), "{script}");
+            assert!(
+                paths.contains(&UNRESOLVED_FILE_TARGET.to_string()),
+                "{script}"
+            );
         }
 
         let huge = "d".repeat(CURL_JOINED_PATH_MAX_BYTES + 1);
@@ -6555,7 +6657,7 @@ mod tests {
         assert_eq!(
             bounded,
             vec![DownloadOutputTarget {
-                path: ".".to_string(),
+                path: UNRESOLVED_FILE_TARGET.to_string(),
                 append: false,
             }]
         );
@@ -6749,7 +6851,7 @@ mod tests {
                 "--expand-data-binary",
                 "@{{missing}}"
             ])),
-            vec![".".to_string()]
+            vec![UNRESOLVED_FILE_TARGET.to_string()]
         );
 
         for (script, expected) in [
@@ -6877,7 +6979,7 @@ mod tests {
         ] {
             assert_eq!(
                 curl_input_read_paths(&args(items)),
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
                 "{items:?}"
             );
         }
@@ -6892,11 +6994,11 @@ mod tests {
         let overflow = "{".repeat(CURL_EXPANSION_MAX_WORK_BYTES + 16);
         assert_eq!(
             curl_input_read_paths(&args(&["--expand-upload-file", &overflow])),
-            vec![".".to_string()]
+            vec![UNRESOLVED_FILE_TARGET.to_string()]
         );
         assert_eq!(
             curl_input_read_paths(&args(&["--expand-data-binary", &overflow])),
-            vec![".".to_string()]
+            vec![UNRESOLVED_FILE_TARGET.to_string()]
         );
 
         assert_eq!(
@@ -6917,7 +7019,7 @@ mod tests {
                 "--expand-upload-file",
                 "{{f:unknown}}"
             ])),
-            vec!["real.txt".to_string(), ".".to_string()]
+            vec!["real.txt".to_string(), UNRESOLVED_FILE_TARGET.to_string()]
         );
 
         let lowered = lower(
@@ -6926,11 +7028,11 @@ mod tests {
         let command = &lowered.intents[0];
         assert!(command.intents.iter().any(|intent| matches!(
             intent,
-            IntentKind::ReadFiles { targets } if targets == &vec![".".to_string()]
+            IntentKind::ReadFiles { targets } if targets == &vec![UNRESOLVED_FILE_TARGET.to_string()]
         )));
         assert!(command.effects.iter().any(|effect| matches!(
             effect,
-            Effect::FileRead { paths } if paths.contains(&".".to_string())
+            Effect::FileRead { paths } if paths.contains(&UNRESOLVED_FILE_TARGET.to_string())
         )));
 
         let resolved = lower(
@@ -6938,7 +7040,10 @@ mod tests {
         );
         let paths = resolved.intents[0].affected_paths();
         assert!(paths.contains(&"report.txt".to_string()), "{paths:?}");
-        assert!(!paths.contains(&".".to_string()), "{paths:?}");
+        assert!(
+            !paths.contains(&UNRESOLVED_FILE_TARGET.to_string()),
+            "{paths:?}"
+        );
     }
 
     #[test]
@@ -6965,7 +7070,7 @@ mod tests {
             assert_eq!(
                 download_output_target_details("curl", &args(items)),
                 vec![DownloadOutputTarget {
-                    path: ".".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 }],
                 "{items:?}"
@@ -6981,7 +7086,7 @@ mod tests {
             assert_eq!(
                 download_output_target_details("curl", &args(items)),
                 vec![DownloadOutputTarget {
-                    path: ".".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 }],
                 "{items:?}"
@@ -7005,20 +7110,26 @@ mod tests {
         let command = &lowered.intents[0];
         let paths = command.affected_paths();
         assert!(paths.contains(&"format.txt".to_string()), "{paths:?}");
-        assert!(paths.contains(&".".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&UNRESOLVED_FILE_TARGET.to_string()),
+            "{paths:?}"
+        );
         assert!(command.effects.iter().any(|effect| matches!(
             effect,
             Effect::FileRead { paths } if paths.contains(&"format.txt".to_string())
         )));
         assert!(command.effects.iter().any(|effect| matches!(
             effect,
-            Effect::FileWrite { paths, .. } if paths.contains(&".".to_string())
+            Effect::FileWrite { paths, .. } if paths.contains(&UNRESOLVED_FILE_TARGET.to_string())
         )));
 
         let stdin = lower("curl -w @- https://example.com");
         let paths = stdin.intents[0].affected_paths();
         assert!(!paths.contains(&"-".to_string()), "{paths:?}");
-        assert!(paths.contains(&".".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&UNRESOLVED_FILE_TARGET.to_string()),
+            "{paths:?}"
+        );
     }
 
     #[test]
@@ -7180,9 +7291,12 @@ mod tests {
             ),
             (
                 &["--variable", "%LIST", "--expand-url", "{{LIST}}"][..],
-                ".",
+                UNRESOLVED_FILE_TARGET,
             ),
-            (&["--variable", "%LIST", "--expand-url={{LIST}}"][..], "."),
+            (
+                &["--variable", "%LIST", "--expand-url={{LIST}}"][..],
+                UNRESOLVED_FILE_TARGET,
+            ),
         ] {
             assert_eq!(
                 curl_url_list_read_paths(&args(items)),
@@ -7192,7 +7306,7 @@ mod tests {
             assert_eq!(
                 download_output_target_details("curl", &args(items)),
                 vec![DownloadOutputTarget {
-                    path: ".".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 }],
                 "{items:?}"
@@ -7211,17 +7325,13 @@ mod tests {
             ),
             (
                 &["--variable", "%LIST", "--expand-url", "{{LIST}}"][..],
-                ".",
+                UNRESOLVED_FILE_TARGET,
             ),
         ] {
             for prefix in [&[][..], &["--output-dir", "downloads"][..]] {
                 let mut raw = args(prefix);
                 raw.extend(args(items));
-                let expected_write = if prefix.is_empty() {
-                    "."
-                } else {
-                    "downloads/."
-                };
+                let expected_write = UNRESOLVED_FILE_TARGET;
                 assert_eq!(
                     curl_url_list_read_paths(&raw),
                     vec![expected_read.to_string()],
@@ -7298,7 +7408,7 @@ mod tests {
                     "{{FMT}}",
                     "https://example.com",
                 ][..],
-                ".",
+                UNRESOLVED_FILE_TARGET,
             ),
         ] {
             assert_eq!(
@@ -7309,7 +7419,7 @@ mod tests {
             assert_eq!(
                 download_output_target_details("curl", &args(items)),
                 vec![DownloadOutputTarget {
-                    path: ".".to_string(),
+                    path: UNRESOLVED_FILE_TARGET.to_string(),
                     append: false,
                 }],
                 "{items:?}"
@@ -7323,7 +7433,7 @@ mod tests {
             ),
             (
                 "curl --output-dir downloads --variable %LIST --expand-url '{{LIST}}' https://files.example/",
-                ".",
+                UNRESOLVED_FILE_TARGET,
             ),
             (
                 "curl --variable fmt=@format.txt --expand-write-out '{{fmt:trim,trim}}' https://files.example/",
@@ -7331,7 +7441,7 @@ mod tests {
             ),
             (
                 "curl --variable %FMT --expand-write-out '{{FMT}}' https://files.example/",
-                ".",
+                UNRESOLVED_FILE_TARGET,
             ),
         ] {
             let lowered = lower(script);
@@ -7353,7 +7463,7 @@ mod tests {
         );
         assert_eq!(
             output_dir.intents[0].affected_paths(),
-            vec!["urls.txt".to_string(), "downloads/.".to_string()]
+            vec!["urls.txt".to_string(), UNRESOLVED_FILE_TARGET.to_string()]
         );
 
         // Unresolved expansions that cannot begin with `@` do not add file lists.
@@ -7481,19 +7591,19 @@ mod tests {
         for (items, expected) in [
             (
                 &["--expand-url-query", "{{missing}}"][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
             (
                 &["--expand-form", "field=@{{missing}}"][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
             (
                 &["--expand-form", "submit=OK;headers=<{{missing}}"][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
             (
                 &["--expand-form", "submit=OK;headers=@{{missing}}"][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
             (
                 &[
@@ -7515,11 +7625,11 @@ mod tests {
             ),
             (
                 &["--expand-form", "field=literal{{missing}}"][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
             (
                 &["--expand-form", "submit=OK;headers=\"<{{missing}}\""][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
             (
                 &[
@@ -7528,7 +7638,7 @@ mod tests {
                     "--expand-form",
                     "submit=OK{{attr:trim,64dec}}",
                 ][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
             (
                 &[
@@ -7537,7 +7647,7 @@ mod tests {
                     "--expand-form",
                     "submit=OK{{attr:trim,trim}}",
                 ][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
             (
                 &[
@@ -7546,7 +7656,7 @@ mod tests {
                     "--expand-form",
                     "submit=OK{{attr:trim:trim}}",
                 ][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
             (
                 &[
@@ -7555,7 +7665,7 @@ mod tests {
                     "--expand-form",
                     "submit=OK{{attr:trim,}}",
                 ][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
             (
                 &[
@@ -7564,7 +7674,7 @@ mod tests {
                     "--expand-form",
                     "submit=OK{{attr",
                 ][..],
-                vec![".".to_string()],
+                vec![UNRESOLVED_FILE_TARGET.to_string()],
             ),
         ] {
             assert_eq!(curl_input_read_paths(&args(items)), expected, "{items:?}");
@@ -7868,7 +7978,7 @@ mod tests {
                     "--expand-variable",
                     "{{spec:trim:trim}}",
                 ][..],
-                &["."][..],
+                &[UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 &[
@@ -7877,7 +7987,7 @@ mod tests {
                     "--expand-variable",
                     "{{spec:trim,64dec}}",
                 ][..],
-                &["."][..],
+                &[UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 &[
@@ -7886,7 +7996,7 @@ mod tests {
                     "--expand-variable",
                     "{{spec:trim,}}",
                 ][..],
-                &["."][..],
+                &[UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 &[
@@ -7899,7 +8009,7 @@ mod tests {
             ),
             (
                 &["--variable", "%BODY", "--expand-variable", "{{BODY}}"][..],
-                &["."][..],
+                &[UNRESOLVED_FILE_TARGET][..],
             ),
             (
                 &[
@@ -7917,7 +8027,7 @@ mod tests {
                     "--expand-variable",
                     "{{spec:64dec}}",
                 ][..],
-                &["."][..],
+                &[UNRESOLVED_FILE_TARGET][..],
             ),
         ] {
             assert_eq!(
@@ -8054,11 +8164,11 @@ mod tests {
         // Unresolved expanded headers that could become `@file` fail closed.
         assert_eq!(
             curl_input_read_paths(&args(&["--expand-header", "@{{missing}}"])),
-            vec![".".to_string()]
+            vec![UNRESOLVED_FILE_TARGET.to_string()]
         );
         assert_eq!(
             curl_input_read_paths(&args(&["--expand-header", "{{missing}}"])),
-            vec![".".to_string()]
+            vec![UNRESOLVED_FILE_TARGET.to_string()]
         );
 
         let lowered = lower(

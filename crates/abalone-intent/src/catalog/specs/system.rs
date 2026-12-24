@@ -1,6 +1,9 @@
 use crate::catalog::*;
 
 pub(crate) const GROUPS: &[&[Spec]] = &[
+    entries!(35, &[CatalogIntent::SystemInspect], None, DANGER_NONE;
+        "journalctl", "systemctl",
+    ),
     entries!(60, &[CatalogIntent::ExternalCommand], None, DANGER_NONE;
         "blkid", "clri", "dump", "dumpfs", "fdisk", "findfs", "fsck", "fsck_ffs",
         "fsck.minix", "fsck_msdosfs", "growfs", "losetup", "md", "mdconfig", "mdmfs", "mkdosfs",

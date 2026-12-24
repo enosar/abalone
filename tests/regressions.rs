@@ -759,7 +759,9 @@ fn review3_parser_env_download_and_find_fixes() {
     let cmd = &mixed.intents[0];
     assert!(cmd.has_file_write());
     assert!(cmd.affected_paths().contains(&"b.txt".to_string()));
-    assert!(!cmd.affected_paths().contains(&".".to_string()));
+    assert!(!cmd
+        .affected_paths()
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
 
     let numeric_credentials = ["alice", "1234"].join(":");
     let numeric_script = format!("curl {} {} https://example.com", "-u", numeric_credentials);
@@ -978,7 +980,9 @@ fn review3_network_git_catalog_and_redirect_fixes() {
     let clone = lower(&clone_script, ShellDialect::Sh);
     let cmd = &clone.intents[0];
     assert!(cmd.has_file_write());
-    assert!(cmd.affected_paths().contains(&".".to_string()));
+    assert!(cmd
+        .affected_paths()
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
     let actions = cmd.describe_actions().join(" ");
     assert!(!actions.contains(&user));
     assert!(!actions.contains(&secret));
@@ -1318,10 +1322,11 @@ fn review5_parser_credentials_and_download_rows() {
     assert!(parse_script("echo ${touch;}", ShellDialect::Bash).is_err());
     assert!(parse_script("echo ${$}", ShellDialect::Bash).is_ok());
 
-    // Dynamic arithmetic and expanding heredocs are rejected; quoted heredoc stays literal.
-    assert!(parse_script("echo $(( $(touch marker) ))", ShellDialect::Bash).is_err());
+    // Dynamic arithmetic expansions and expanding heredocs parse for lowering
+    // to mark unresolved; arithmetic commands and quoted heredocs remain valid.
+    assert!(parse_script("echo $(( $(touch marker) ))", ShellDialect::Bash).is_ok());
     assert!(parse_script("(( $(touch marker) ))", ShellDialect::Bash).is_err());
-    assert!(parse_script("cat <<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    assert!(parse_script("cat <<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_ok());
     assert!(parse_script("cat <<'EOF'\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_ok());
 
     // Additional credential options never enter targets, ports, or action text.
@@ -1517,9 +1522,9 @@ fn review6_parser_credentials_authority_and_download_rows() {
 
     // Lexically unquoted $END delimiter expands; backslash-quoted remains literal;
     // backslash-newline joins dynamic heredoc content.
-    assert!(parse_script("cat <<$EOF\n$(touch marker)\n$EOF\n", ShellDialect::Bash).is_err());
+    assert!(parse_script("cat <<$EOF\n$(touch marker)\n$EOF\n", ShellDialect::Bash).is_ok());
     assert!(parse_script("cat <<\\EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_ok());
-    assert!(parse_script("cat <<EOF\n$\\\n(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    assert!(parse_script("cat <<EOF\n$\\\n(touch marker)\nEOF\n", ShellDialect::Bash).is_ok());
 
     // Executable braced expansion inside arithmetic is rejected.
     assert!(parse_script("echo $(( ${ printf 1; } ))", ShellDialect::Bash).is_err());
@@ -1636,26 +1641,44 @@ fn review6_ssh_git_launcher_and_docker_rows() {
     assert!(!cmd.network_domains().contains(&"blob".to_string()));
     assert!(!cmd.affected_ports().contains(&22));
 
-    // Git execution overrides and common launchers are arbitrary execution.
+    // Git execution overrides remain arbitrary execution; common launchers
+    // preserve their own intent and classify the delegated command.
     let no_exec = r#"
         permit(principal, action == Abalone::Action::"execute", resource) when {
             !context.intents.contains("arbitrary_exec")
         };
     "#;
     let engine = Abalone::new(ValidationSpec::from_policy(no_exec)).unwrap();
-    for script in [
-        "git -c core.sshCommand=echo clone https://example.com/repo.git",
-        "nice -n 5 echo ok",
-        "nohup echo ok",
-        "setsid echo ok",
-    ] {
+    let git_override = "git -c core.sshCommand=echo clone https://example.com/repo.git";
+    assert_eq!(
+        lower(git_override, ShellDialect::Sh).intents[0].primary_intent_name(),
+        "arbitrary_exec"
+    );
+    assert!(
+        !engine
+            .check(git_override, ShellDialect::Sh)
+            .unwrap()
+            .allowed
+    );
+    for script in ["nice -n 5 echo ok", "nohup echo ok", "setsid echo ok"] {
         let lowered = lower(script, ShellDialect::Sh);
-        assert_eq!(
-            lowered.intents[0].primary_intent_name(),
-            "arbitrary_exec",
-            "{script}"
+        assert!(
+            !lowered.intents[0]
+                .intents
+                .iter()
+                .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. })),
+            "{script}: {:?}",
+            lowered.intents[0].intents
         );
-        assert!(!engine.check(script, ShellDialect::Sh).unwrap().allowed);
+        assert!(
+            lowered.intents[0]
+                .intents
+                .iter()
+                .any(|kind| matches!(kind, IntentKind::ProcessControl { .. })),
+            "{script}: {:?}",
+            lowered.intents[0].intents
+        );
+        assert!(engine.check(script, ShellDialect::Sh).unwrap().allowed);
     }
     assert!(
         engine
@@ -1792,12 +1815,13 @@ fn review8_parser_network_credentials_and_options_rows() {
         assert!(!actions.contains(&secret), "{script}: {actions}");
     }
 
-    // Launchers drop ProcessControl so delegated credentials do not leak through actions.
+    // Launchers preserve wrapper intent while delegated credentials do not
+    // leak through actions.
     let token = ["tok", "en.value"].concat();
     let launcher_script = format!("nohup curl -u {token} https://example.com");
     let launcher = lower(&launcher_script, ShellDialect::Sh);
     let cmd = &launcher.intents[0];
-    assert!(!cmd
+    assert!(cmd
         .intents
         .iter()
         .any(|kind| matches!(kind, IntentKind::ProcessControl { .. })));
@@ -2159,7 +2183,7 @@ fn review9_round2_fix_rows() {
         .any(|intent| intent.program == "touch"));
 
     // Numeric-FD heredocs share validation and termination handling.
-    assert!(parse_script("cat 0<<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_err());
+    assert!(parse_script("cat 0<<EOF\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_ok());
     assert!(parse_script("cat 0<<EOF\nhi\n", ShellDialect::Bash).is_err());
     assert!(parse_script("cat 0<<'EOF'\n$(touch marker)\nEOF\n", ShellDialect::Bash).is_ok());
     assert!(parse_script("cat 0<<-EOF\n\thi\n\tEOF\n", ShellDialect::Bash).is_ok());
@@ -2505,7 +2529,10 @@ fn review10_round3_fix_rows() {
     );
     let paths = mixed_wget.intents[0].affected_paths();
     assert!(paths.contains(&"known.txt".to_string()), "{paths:?}");
-    assert!(paths.contains(&".".to_string()), "{paths:?}");
+    assert!(
+        paths.contains(&"unknown.invalid/unresolved-path".to_string()),
+        "{paths:?}"
+    );
     let spider_wget = lower(
         "wget --spider -qiurls.txt https://files.example/known.txt",
         ShellDialect::Sh,
@@ -2516,7 +2543,7 @@ fn review10_round3_fix_rows() {
     let external = lower("curl -w @format.txt https://example.com", ShellDialect::Sh);
     assert!(external.intents[0]
         .affected_paths()
-        .contains(&".".to_string()));
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
     let overridden = lower(
         "curl -w @format.txt -w '%{http_code}' https://example.com",
         ShellDialect::Sh,
@@ -2528,7 +2555,7 @@ fn review10_round3_fix_rows() {
     );
     assert!(external_last.intents[0]
         .affected_paths()
-        .contains(&".".to_string()));
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
 }
 
 #[test]
@@ -2747,7 +2774,10 @@ fn review11_round4_fix_rows() {
     );
     let paths = aria_mixed.intents[0].affected_paths();
     assert!(paths.contains(&"out.bin".to_string()), "{paths:?}");
-    assert!(paths.contains(&".".to_string()), "{paths:?}");
+    assert!(
+        paths.contains(&"unknown.invalid/unresolved-path".to_string()),
+        "{paths:?}"
+    );
     for script in [
         "wget -P /tmp/restricted https://example.com/report",
         "wget -P/tmp/restricted https://example.com/report",
@@ -3299,14 +3329,19 @@ fn review14_round7_fix_rows() {
     let implicit_dl = lower("http -d https://files.example/report", ShellDialect::Sh);
     let cmd = &implicit_dl.intents[0];
     assert!(cmd.has_file_write());
-    assert!(cmd.affected_paths().contains(&".".to_string()));
+    assert!(cmd
+        .affected_paths()
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
     let explicit_dl = lower(
         "http --download -o report https://files.example/report",
         ShellDialect::Sh,
     );
     let paths = explicit_dl.intents[0].affected_paths();
     assert!(paths.contains(&"report".to_string()), "{paths:?}");
-    assert!(!paths.contains(&".".to_string()), "{paths:?}");
+    assert!(
+        !paths.contains(&"unknown.invalid/unresolved-path".to_string()),
+        "{paths:?}"
+    );
     let stdout_dl = lower(
         "http -d -o - https://files.example/report",
         ShellDialect::Sh,
@@ -3336,7 +3371,7 @@ fn review14_round7_fix_rows() {
         assert!(
             lowered.intents[0]
                 .affected_paths()
-                .contains(&".".to_string()),
+                .contains(&"unknown.invalid/unresolved-path".to_string()),
             "{script}"
         );
     }
@@ -3812,7 +3847,7 @@ fn review16_round9_fix_rows() {
     );
     assert!(expand_external.intents[0]
         .affected_paths()
-        .contains(&".".to_string()));
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
 
     // SSH config quote normalization.
     let quoted_ssh = lower(
@@ -4162,7 +4197,9 @@ fn review16_round11_fix_rows() {
     );
     let cmd = &unresolved_write.intents[0];
     assert!(cmd.has_file_write());
-    assert!(cmd.affected_paths().contains(&".".to_string()));
+    assert!(cmd
+        .affected_paths()
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
 
     // SSH repeated port specs keep first obtained value.
     for script in [
@@ -4294,7 +4331,9 @@ fn review16_round12_fix_rows() {
     );
     let cmd = &dynamic.intents[0];
     assert!(cmd.has_file_write());
-    assert!(cmd.affected_paths().contains(&".".to_string()));
+    assert!(cmd
+        .affected_paths()
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
 
     let invalidated = lower(
         "curl --variable url=https://blocked.example:8443 --variable 'url@missing' --expand-url '{{url}}' https://allowed.example",
@@ -4449,7 +4488,8 @@ fn review16_round13_fix_rows() {
     assert!(cmd.has_file_write());
     let paths = cmd.affected_paths();
     assert!(
-        paths.contains(&"report".to_string()) || paths.contains(&".".to_string()),
+        paths.contains(&"report".to_string())
+            || paths.contains(&"unknown.invalid/unresolved-path".to_string()),
         "{paths:?}"
     );
 
@@ -4540,7 +4580,7 @@ fn review16_round13_fix_rows() {
     let cmd = &dir_lowered.intents[0];
     let paths = cmd.affected_paths();
     assert!(
-        paths.contains(&".".to_string()),
+        paths.contains(&"unknown.invalid/unresolved-path".to_string()),
         "overflow marker missing: {:?}",
         paths.iter().map(|p| p.len()).collect::<Vec<_>>()
     );
@@ -4630,7 +4670,10 @@ fn review16_round14_fix_rows() {
     budget_script.push_str(" --next -o report https://files.example/data");
     let budget = lower(&budget_script, ShellDialect::Sh);
     let paths = budget.intents[0].affected_paths();
-    assert!(paths.contains(&".".to_string()), "{paths:?}");
+    assert!(
+        paths.contains(&"unknown.invalid/unresolved-path".to_string()),
+        "{paths:?}"
+    );
     assert!(paths.contains(&"report".to_string()), "{paths:?}");
 
     // Root output directory preserves leading slash when joined.
@@ -4765,7 +4808,10 @@ fn review16_round15_fix_rows() {
     for script in [wget_script, aria_script] {
         let lowered = lower(&script, ShellDialect::Sh);
         let paths = lowered.intents[0].affected_paths();
-        assert!(paths.contains(&".".to_string()), "overflow marker missing");
+        assert!(
+            paths.contains(&"unknown.invalid/unresolved-path".to_string()),
+            "overflow marker missing"
+        );
         let total_path_bytes: usize = paths.iter().map(String::len).sum();
         assert!(
             total_path_bytes <= 2 * 1024 * 1024,
@@ -5049,7 +5095,11 @@ fn review16_round18_fix_rows() {
         let lowered = lower(script, ShellDialect::Sh);
         let cmd = &lowered.intents[0];
         assert!(cmd.has_file_write(), "{script}");
-        assert!(cmd.affected_paths().contains(&".".to_string()), "{script}");
+        assert!(
+            cmd.affected_paths()
+                .contains(&"unknown.invalid/unresolved-path".to_string()),
+            "{script}"
+        );
         assert!(
             !cmd.network_targets().is_empty(),
             "{script}: unresolved network evidence missing"
@@ -5218,7 +5268,8 @@ fn review16_round19_fix_rows() {
     let cmd = &url_list.intents[0];
     assert!(cmd.has_file_write());
     assert!(
-        cmd.affected_paths().contains(&"downloads/.".to_string()),
+        cmd.affected_paths()
+            .contains(&"unknown.invalid/unresolved-path".to_string()),
         "{:?}",
         cmd.affected_paths()
     );
@@ -6372,7 +6423,7 @@ fn review16_round27_fix_rows() {
     );
     let unresolved_reads = intent_reads(&unresolved_upload.intents[0]);
     assert!(
-        unresolved_reads.contains(&".".to_string()),
+        unresolved_reads.contains(&"unknown.invalid/unresolved-path".to_string()),
         "{unresolved_reads:?}"
     );
 
@@ -6382,7 +6433,9 @@ fn review16_round27_fix_rows() {
     let reads = intent_reads(cmd);
     assert!(reads.contains(&"format.txt".to_string()), "{reads:?}");
     assert!(cmd.has_file_write());
-    assert!(cmd.affected_paths().contains(&".".to_string()));
+    assert!(cmd
+        .affected_paths()
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
     let format_stdin = lower("curl -w @- https://example.org", ShellDialect::Sh);
     assert!(!intent_reads(&format_stdin.intents[0]).contains(&"-".to_string()));
 
@@ -6465,7 +6518,9 @@ fn review16_round28_fix_rows() {
     );
     let cmd = &chained_list.intents[0];
     assert!(cmd.has_file_write(), "{:?}", cmd.affected_paths());
-    assert!(cmd.affected_paths().contains(&".".to_string()));
+    assert!(cmd
+        .affected_paths()
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
     assert!(intent_reads(cmd).contains(&"urls.txt".to_string()));
 
     let chained_list_dir = lower(
@@ -6474,7 +6529,9 @@ fn review16_round28_fix_rows() {
     );
     let cmd = &chained_list_dir.intents[0];
     assert!(cmd.has_file_write());
-    assert!(cmd.affected_paths().contains(&"downloads/.".to_string()));
+    assert!(cmd
+        .affected_paths()
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
 
     let chained_fmt = lower(
         "curl --variable fmt=@format.txt --expand-write-out '{{fmt:trim,trim}}' https://example.org",
@@ -6492,8 +6549,10 @@ fn review16_round28_fix_rows() {
     );
     let cmd = &env_list.intents[0];
     assert!(cmd.has_file_write());
-    assert!(cmd.affected_paths().contains(&"downloads/.".to_string()));
-    assert!(intent_reads(cmd).contains(&".".to_string()));
+    assert!(cmd
+        .affected_paths()
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
+    assert!(intent_reads(cmd).contains(&"unknown.invalid/unresolved-path".to_string()));
 
     // URL-query and multipart form files emit reads; literal forms excluded.
     let url_query = lower(
@@ -6738,7 +6797,8 @@ fn review16_round31_fix_rows() {
         "curl --variable spec=YUBi --expand-variable '{{spec:64dec}}' --expand-data-raw '{{a}}' https://example.org",
         ShellDialect::Sh,
     );
-    assert!(intent_reads(&opaque_decode.intents[0]).contains(&".".to_string()));
+    assert!(intent_reads(&opaque_decode.intents[0])
+        .contains(&"unknown.invalid/unresolved-path".to_string()));
 
     // Multipart unquoted escaped semicolon still delimits attributes and reads.
     let escaped_semicolon = lower(
@@ -6875,11 +6935,11 @@ fn review41_curl_final_review_fix_rows() {
         let lowered = lower(script, ShellDialect::Sh);
         let cmd = &lowered.intents[0];
         let reads = intent_reads(cmd);
-        assert!(reads.contains(&".".to_string()), "{script}: {reads:?}");
+        assert!(reads.contains(&"unknown.invalid/unresolved-path".to_string()), "{script}: {reads:?}");
         assert!(
             cmd.effects.iter().any(|effect| matches!(
                 effect,
-                Effect::FileRead { paths } if paths.contains(&".".to_string())
+                Effect::FileRead { paths } if paths.contains(&"unknown.invalid/unresolved-path".to_string())
             )),
             "{script}: {:?}",
             cmd.effects
@@ -6892,7 +6952,7 @@ fn review41_curl_final_review_fix_rows() {
             eval.commands.iter().any(|command| command
                 .actions
                 .iter()
-                .any(|action| action.contains("read file(s): ."))),
+                .any(|action| action.contains("read file(s): unknown.invalid/unresolved-path"))),
             "{script}: {:?}",
             eval.commands
         );
@@ -6906,11 +6966,14 @@ fn review41_curl_final_review_fix_rows() {
     let overflow = lower(&overflow_script, ShellDialect::Sh);
     let cmd = &overflow.intents[0];
     let reads = intent_reads(cmd);
-    assert!(reads.contains(&".".to_string()), "{reads:?}");
+    assert!(
+        reads.contains(&"unknown.invalid/unresolved-path".to_string()),
+        "{reads:?}"
+    );
     assert!(
         cmd.effects.iter().any(|effect| matches!(
             effect,
-            Effect::FileRead { paths } if paths.contains(&".".to_string())
+            Effect::FileRead { paths } if paths.contains(&"unknown.invalid/unresolved-path".to_string())
         )),
         "{:?}",
         cmd.effects
@@ -6983,12 +7046,15 @@ fn review42_unknown_binding_and_repeated_invalidation() {
     );
     let lowered = lower(&overflow_script, ShellDialect::Sh);
     let reads = intent_reads(&lowered.intents[0]);
-    assert!(reads.contains(&".".to_string()), "{reads:?}");
+    assert!(
+        reads.contains(&"unknown.invalid/unresolved-path".to_string()),
+        "{reads:?}"
+    );
     assert!(
         lowered.intents[0]
             .effects
             .iter()
-            .any(|effect| matches!(effect, Effect::FileRead { paths } if paths.contains(&".".to_string()))),
+            .any(|effect| matches!(effect, Effect::FileRead { paths } if paths.contains(&"unknown.invalid/unresolved-path".to_string()))),
         "{:?}",
         lowered.intents[0].effects
     );
@@ -7005,7 +7071,7 @@ fn review42_unknown_binding_and_repeated_invalidation() {
     assert!(eval.commands.iter().any(|command| command
         .actions
         .iter()
-        .any(|action| action.contains("read file(s): ."))));
+        .any(|action| action.contains("read file(s): unknown.invalid/unresolved-path"))));
 
     // Repeated unresolved assignments over many bindings stay bounded while
     // retaining evidence for previously known bindings.
@@ -7019,7 +7085,10 @@ fn review42_unknown_binding_and_repeated_invalidation() {
     repeated.push_str(" --expand-variable '{{v0}}' https://example.org");
     let lowered = lower(&repeated, ShellDialect::Sh);
     let reads = intent_reads(&lowered.intents[0]);
-    assert!(reads.contains(&".".to_string()), "{reads:?}");
+    assert!(
+        reads.contains(&"unknown.invalid/unresolved-path".to_string()),
+        "{reads:?}"
+    );
 }
 
 #[test]
@@ -7038,7 +7107,10 @@ fn review43_interleaved_invalidation_and_rebinding_stays_conservative() {
     script.push_str(" --expand-variable '{{v0}}' https://example.org");
     let lowered = lower(&script, ShellDialect::Sh);
     let reads = intent_reads(&lowered.intents[0]);
-    assert!(reads.contains(&".".to_string()), "{reads:?}");
+    assert!(
+        reads.contains(&"unknown.invalid/unresolved-path".to_string()),
+        "{reads:?}"
+    );
 }
 
 #[test]
@@ -7905,7 +7977,8 @@ fn review56_sensitive_operands_and_curl_output_uncertainty() {
         let cmd = &lowered.intents[0];
         assert!(cmd.has_unknown(), "{script}: {:?}", cmd.effects);
         assert!(
-            cmd.affected_paths().contains(&".".to_string()),
+            cmd.affected_paths()
+                .contains(&"unknown.invalid/unresolved-path".to_string()),
             "{script}: {:?}",
             cmd.affected_paths()
         );
@@ -8667,17 +8740,44 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
 
     for (script, target) in [
         ("ansible-lint --fix playbook.yml", "playbook.yml"),
-        ("ansible-lint --fix", "."),
-        ("ansible-lint --fix --sarif-file report.sarif", "."),
+        ("ansible-lint --fix", "unknown.invalid/unresolved-path"),
+        (
+            "ansible-lint --fix --sarif-file report.sarif",
+            "unknown.invalid/unresolved-path",
+        ),
         ("ansible-lint --fix -p first.yml second.yml", "first.yml"),
-        ("ansible-lint --fix -f json", "."),
-        ("ansible-lint --fix --skip-list name", "."),
-        ("ansible-lint --fix --tags foo", "."),
-        ("ansible-lint --fix -t foo", "."),
-        ("ansible-lint --fix --warn-list bar", "."),
-        ("ansible-lint --fix -w bar", "."),
-        ("ansible-lint --fix --enable-list name", "."),
-        ("ansible-lint --fix --exclude vendor build", "."),
+        (
+            "ansible-lint --fix -f json",
+            "unknown.invalid/unresolved-path",
+        ),
+        (
+            "ansible-lint --fix --skip-list name",
+            "unknown.invalid/unresolved-path",
+        ),
+        (
+            "ansible-lint --fix --tags foo",
+            "unknown.invalid/unresolved-path",
+        ),
+        (
+            "ansible-lint --fix -t foo",
+            "unknown.invalid/unresolved-path",
+        ),
+        (
+            "ansible-lint --fix --warn-list bar",
+            "unknown.invalid/unresolved-path",
+        ),
+        (
+            "ansible-lint --fix -w bar",
+            "unknown.invalid/unresolved-path",
+        ),
+        (
+            "ansible-lint --fix --enable-list name",
+            "unknown.invalid/unresolved-path",
+        ),
+        (
+            "ansible-lint --fix --exclude vendor build",
+            "unknown.invalid/unresolved-path",
+        ),
         (
             "ansible-lint --generate-ignore playbook.yml",
             ".ansible-lint-ignore",

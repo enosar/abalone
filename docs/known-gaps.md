@@ -29,12 +29,17 @@ target, it emits policy-visible `Effect::Unknown { reason }` (category
 - **Exotic shell grammar and flavor-specific corners:** Deeply nested
   substitutions, heredocs, and parameter-expansion modifiers; rare ANSI-C/quoting
   combinations; and flavor-specific syntax edges are not exhaustively modeled.
-  Unsupported dynamic constructs fail parsing and deny authorization; accepted
-  constructs may still have conservative or incomplete semantic evidence.
+  Dynamic command substitution in expanding here-documents and arithmetic
+  expansions is accepted for lowering and marked `Unknown`; unsupported
+  parser errors still fail closed and deny authorization, and accepted dynamic
+  constructs may have conservative or incomplete semantic evidence (inner
+  substitutions in those two forms are not recursively lowered).
 
 - **Exact arbitrary dynamic expression evaluation:** Runtime variable values,
   expansions, substitutions, and conditional branches are not evaluated exactly.
-  - Unresolved file targets use conservative `.`/`./` markers and suffix markers `/.`/`/./`.
+  - Unresolved file targets use the explicit `unknown.invalid/unresolved-path`
+    marker. Literal `.`/`./` and lexical `.`/`//` spellings are normalized
+    paths, while `..` traversal stays additionally policy-visible as `Unknown`.
   - Unresolved network targets use `unknown.invalid`/`unresolved` markers.
   - Dynamic/unresolved file or network target text containing `$`, backticks,
     `{{`/`}}`, or `<(`/`>(` is conservatively marked.

@@ -386,8 +386,36 @@ pub(super) fn classify_intents(
         );
     }
 
+    if name == "dd" {
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        for arg in raw_args {
+            if let Some(path) = arg.strip_prefix("if=") {
+                if !path.is_empty() {
+                    reads.push(path.to_string());
+                }
+            } else if let Some(path) = arg.strip_prefix("of=") {
+                if !path.is_empty() {
+                    writes.push(path.to_string());
+                }
+            }
+        }
+        let mut intents = Vec::new();
+        if !reads.is_empty() {
+            intents.push(IntentKind::ReadFiles { targets: reads });
+        }
+        if !writes.is_empty() {
+            intents.push(IntentKind::WriteFiles {
+                targets: writes,
+                append: false,
+            });
+        }
+        return finish_classification(intents, redirects);
+    }
+
     if name == "sed" {
         let (in_place, sandboxed) = sed_option_flags(raw_args);
+        let print_only = !in_place && sed_print_only_script(raw_args);
         let mut intents = Vec::new();
         if in_place {
             intents.push(IntentKind::WriteFiles {
@@ -395,7 +423,7 @@ pub(super) fn classify_intents(
                 append: false,
             });
         }
-        if !sandboxed {
+        if !sandboxed && !print_only {
             intents.push(IntentKind::ArbitraryExec {
                 runner: "sed".to_string(),
             });
@@ -415,6 +443,55 @@ pub(super) fn classify_intents(
         return finish_classification(intents, redirects);
     }
 
+    if name == "systemctl" {
+        let subcommand = positional
+            .iter()
+            .find(|arg| !arg.starts_with('-'))
+            .map(String::as_str)
+            .unwrap_or("");
+        let intents = if matches!(
+            subcommand,
+            "status"
+                | "is-active"
+                | "is-enabled"
+                | "is-failed"
+                | "is-system-running"
+                | "show"
+                | "cat"
+                | "help"
+                | "list-units"
+                | "list-unit-files"
+                | "list-sockets"
+                | "list-timers"
+                | "list-jobs"
+                | "list-dependencies"
+                | "list-machines"
+                | "list-automounts"
+                | "list-paths"
+        ) || (subcommand.is_empty()
+            && raw_args.iter().any(|arg| arg == "--version"))
+        {
+            vec![IntentKind::SystemInspect]
+        } else if subcommand.is_empty() {
+            vec![IntentKind::ExternalCommand]
+        } else {
+            vec![IntentKind::ProcessControl {
+                targets: positional.to_vec(),
+                signal: Some(subcommand.to_string()),
+            }]
+        };
+        return finish_classification(intents, redirects);
+    }
+
+    if matches!(name, "python" | "python3") {
+        if let Some(targets) = python_json_tool_targets(raw_args) {
+            return finish_classification(
+                vec![IntentKind::ReadFiles { targets }, IntentKind::TextOutput],
+                redirects,
+            );
+        }
+    }
+
     if matches!(name, "kill" | "pkill" | "killall") {
         return finish_classification(
             vec![IntentKind::ProcessControl {
@@ -426,8 +503,47 @@ pub(super) fn classify_intents(
     }
 
     if name == "git" {
-        let (subcommand, sub_positional) = git_command_args(raw_args, positional);
+        let (mut subcommand, sub_positional) = git_command_args(raw_args, positional);
+        if subcommand.is_empty()
+            && raw_args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--version" | "-v" | "--help" | "-h"))
+        {
+            subcommand = "version".to_string();
+        }
+        let branch_read = subcommand == "branch"
+            && !sub_positional.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "-d" | "-D"
+                        | "--delete"
+                        | "-m"
+                        | "-M"
+                        | "--move"
+                        | "-c"
+                        | "-C"
+                        | "--copy"
+                        | "-f"
+                        | "--force"
+                        | "-u"
+                        | "--set-upstream-to"
+                        | "--unset-upstream"
+                        | "-t"
+                        | "--track"
+                        | "--edit-description"
+                )
+            });
         let mut intents = Vec::new();
+        if branch_read || matches!(subcommand.as_str(), "version" | "help") {
+            if branch_read {
+                intents.push(IntentKind::ReadFiles {
+                    targets: vec![".git".to_string()],
+                });
+            } else {
+                intents.push(IntentKind::SystemInspect);
+            }
+            return finish_classification(intents, redirects);
+        }
         match subcommand.as_str() {
             "status" | "log" | "diff" | "show" | "blame" | "grep" | "rev-parse" | "ls-files"
             | "describe" => {
@@ -545,7 +661,7 @@ pub(super) fn classify_intents(
                     ));
                 }
                 intents.push(IntentKind::WriteFiles {
-                    targets: vec![".".to_string()],
+                    targets: vec![UNRESOLVED_FILE_TARGET.to_string()],
                     append: false,
                 });
             }
@@ -650,7 +766,7 @@ pub(super) fn classify_intents(
                     }
                 }
                 if targets.is_empty() {
-                    targets.push(".".to_string());
+                    targets.push(UNRESOLVED_FILE_TARGET.to_string());
                 }
                 intents.push(IntentKind::WriteFiles {
                     targets,
@@ -831,6 +947,17 @@ pub(super) fn classify_intents(
     };
 
     let mut intents = Vec::new();
+    if name == "rsync"
+        && flags
+            .iter()
+            .any(|flag| flag == "--del" || flag.starts_with("--delete"))
+    {
+        intents.push(IntentKind::DeleteFiles {
+            targets: write_targets.clone(),
+            recursive: true,
+            force: true,
+        });
+    }
     for catalog_intent in catalog_intents {
         match catalog_intent {
             CatalogIntent::ReadFiles => {
@@ -1651,6 +1778,149 @@ pub(super) fn mapfile_operands(raw_args: &[String]) -> Vec<String> {
 
 fn mapfile_callback(raw_args: &[String]) -> bool {
     parse_mapfile_args(raw_args).callback
+}
+
+fn python_json_tool_targets(raw_args: &[String]) -> Option<Vec<String>> {
+    let mut module = false;
+    let mut json_tool = false;
+    let mut targets = Vec::new();
+    let mut end_options = false;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if !end_options && arg == "--" {
+            end_options = true;
+            i += 1;
+            continue;
+        }
+        if !end_options && matches!(arg.as_str(), "-c" | "-m" | "-W" | "-X") {
+            if arg == "-c" {
+                return None;
+            }
+            let next = raw_args.get(i + 1)?;
+            if arg == "-m" {
+                if module || next != "json.tool" {
+                    return None;
+                }
+                module = true;
+                json_tool = true;
+            }
+            i += 2;
+            continue;
+        }
+        if !end_options && arg.starts_with('-') && arg != "-" {
+            if !matches!(
+                arg.as_str(),
+                "-I" | "-S" | "-s" | "-v" | "-q" | "-B" | "-u" | "-E"
+            ) {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if json_tool {
+            targets.push(arg.clone());
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    (module && json_tool).then_some(targets)
+}
+
+fn sed_script_is_print_only(script: &str) -> bool {
+    !script.is_empty()
+        && script.chars().all(|ch| {
+            ch.is_ascii_digit()
+                || matches!(
+                    ch,
+                    ',' | ';' | '$' | 'p' | 'd' | 'q' | '=' | 'l' | 'n' | ' ' | '\t'
+                )
+        })
+}
+
+fn sed_print_only_script(raw_args: &[String]) -> bool {
+    let mut script: Option<String> = None;
+    let mut i = 0;
+    let mut end_options = false;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if !end_options {
+            if arg == "--" {
+                end_options = true;
+                i += 1;
+                continue;
+            }
+            if matches!(arg.as_str(), "-f" | "--file") || arg.starts_with("--file=") {
+                return false;
+            }
+            if matches!(arg.as_str(), "-e" | "--expression") {
+                let Some(value) = raw_args.get(i + 1) else {
+                    return false;
+                };
+                if !sed_script_is_print_only(value) {
+                    return false;
+                }
+                script = Some(value.clone());
+                i += 2;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--expression=") {
+                if !sed_script_is_print_only(value) {
+                    return false;
+                }
+                script = Some(value.to_string());
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                if arg.starts_with("--") {
+                    if !matches!(
+                        arg.as_str(),
+                        "--quiet" | "--silent" | "--regexp-extended" | "--posix"
+                    ) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let mut chars = arg[1..].chars();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        'n' | 'E' | 'r' | 's' | 'u' | 'z' => {}
+                        'e' => {
+                            let rest: String = chars.collect();
+                            let value = if rest.is_empty() {
+                                let Some(value) = raw_args.get(i + 1) else {
+                                    return false;
+                                };
+                                i += 1;
+                                value.clone()
+                            } else {
+                                rest
+                            };
+                            if !sed_script_is_print_only(&value) {
+                                return false;
+                            }
+                            script = Some(value);
+                            break;
+                        }
+                        _ => return false,
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if script.is_none() {
+            if !sed_script_is_print_only(arg) {
+                return false;
+            }
+            script = Some(arg.clone());
+        }
+        i += 1;
+    }
+    script.is_some()
 }
 
 fn sed_option_flags(raw_args: &[String]) -> (bool, bool) {
@@ -6654,26 +6924,18 @@ mod tests {
             let command = lowered.intents.first().expect("lowered command intent");
 
             assert!(
-                matches!(
-                    command.primary_intent(),
-                    Some(IntentKind::ArbitraryExec { .. })
-                ),
-                "expected arbitrary_exec primary intent for {script:?}"
-            );
-            assert!(
-                command.intents.iter().any(|intent| matches!(
-                    intent,
-                    IntentKind::ArbitraryExec { runner }
-                        if runner.as_str() == format!("{} delegated command", command.program)
-                )),
-                "expected delegated runner for {script:?}"
-            );
-            assert!(
                 !command
                     .intents
                     .iter()
+                    .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. })),
+                "launcher should classify delegated command, not arbitrary_exec: {script:?}"
+            );
+            assert!(
+                command
+                    .intents
+                    .iter()
                     .any(|intent| matches!(intent, IntentKind::ProcessControl { .. })),
-                "unexpected process_control intent for {script:?}"
+                "launcher should preserve its process_control intent: {script:?}"
             );
             assert!(
                 command
@@ -6690,11 +6952,11 @@ mod tests {
                 "token leaked in effects for {script:?}"
             );
             assert!(
-                !command
+                command
                     .effects
                     .iter()
                     .any(|effect| matches!(effect, Effect::ProcessSignal { .. })),
-                "unexpected process signal effect for {script:?}"
+                "launcher process signal effect should remain visible: {script:?}"
             );
         }
     }

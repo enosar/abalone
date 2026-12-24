@@ -20,6 +20,8 @@ forbid(
     context.intents.contains("delete_files") ||
     context.intents.contains("privilege_escalation") ||
     context.intents.contains("arbitrary_exec") ||
+    context.has_block_device_write ||
+    context.has_git_push_rewrite ||
     context.has_unknown ||
     context.effects.contains("unknown")
 };

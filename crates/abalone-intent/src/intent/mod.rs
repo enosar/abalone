@@ -9,6 +9,8 @@ use abalone_syntax::ir::{
     IrCommand, IrList, IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrStatement, IrWord,
     IrWordPart, RedirectKind, ShellDialect,
 };
+pub(crate) const UNRESOLVED_FILE_TARGET: &str = "unknown.invalid/unresolved-path";
+
 mod canonical;
 mod classify;
 mod effects;

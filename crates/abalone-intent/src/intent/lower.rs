@@ -225,6 +225,53 @@ fn canonical_implicit_targets(targets: &[String]) -> Vec<Option<&str>> {
     }
 }
 
+fn lower_word_has_dynamic_arithmetic(word: &IrWord) -> bool {
+    word.parts.iter().any(lower_part_has_dynamic_arithmetic)
+}
+
+fn lower_part_has_dynamic_arithmetic(part: &IrWordPart) -> bool {
+    match part {
+        IrWordPart::Arithmetic(expr) => {
+            expr.contains("$(") || expr.contains("${") || expr.contains('`')
+        }
+        IrWordPart::Variable(variable) => variable.modifier.as_ref().is_some_and(|modifier| {
+            modifier
+                .parts()
+                .iter()
+                .any(lower_part_has_dynamic_arithmetic)
+        }),
+        IrWordPart::DoubleQuoted(parts) => parts.iter().any(lower_part_has_dynamic_arithmetic),
+        _ => false,
+    }
+}
+
+fn lower_word_has_dynamic_parameter_suffix(word: &IrWord) -> bool {
+    word.parts
+        .iter()
+        .any(lower_part_has_dynamic_parameter_suffix)
+}
+
+fn lower_part_has_dynamic_parameter_suffix(part: &IrWordPart) -> bool {
+    match part {
+        IrWordPart::Variable(variable) => {
+            variable
+                .suffix
+                .as_deref()
+                .is_some_and(|suffix| suffix.contains('$') || suffix.contains('`'))
+                || variable.modifier.as_ref().is_some_and(|modifier| {
+                    modifier
+                        .parts()
+                        .iter()
+                        .any(lower_part_has_dynamic_parameter_suffix)
+                })
+        }
+        IrWordPart::DoubleQuoted(parts) => {
+            parts.iter().any(lower_part_has_dynamic_parameter_suffix)
+        }
+        _ => false,
+    }
+}
+
 fn append_unknown_reason(effects: &mut Vec<Effect>, reason: &str) {
     if !effects.iter().any(|effect| {
         matches!(
@@ -5459,7 +5506,27 @@ impl LowerCtx {
         let mut wrapper_unknown_applet = false;
         let mut wrapper_installer_targets = None;
         let mut wrapper_unresolved_runner = None;
-        if cmd.program.is_some() && matches!(base_name.as_str(), "busybox" | "env") {
+        if cmd.program.is_some()
+            && matches!(
+                base_name.as_str(),
+                "busybox"
+                    | "env"
+                    | "sudo"
+                    | "doas"
+                    | "timeout"
+                    | "nohup"
+                    | "nice"
+                    | "setsid"
+                    | "time"
+                    | "command"
+                    | "watch"
+                    | "flock"
+                    | "systemd-run"
+                    | "xargs"
+                    | "docker"
+                    | "podman"
+            )
+        {
             if let Some(resolved) = resolve_wrappers(&base_name, &raw_args) {
                 flags = resolved.flags;
                 positional_args = resolved.positional;
@@ -5734,6 +5801,60 @@ impl LowerCtx {
                 apply_redirect_intents(vec![IntentKind::ArbitraryExec { runner }], &redirects);
             unresolved_network_targets.clear();
         }
+        if wrapper_programs.len() > 1 {
+            for wrapper_name in wrapper_programs
+                .iter()
+                .take(wrapper_programs.len().saturating_sub(1))
+            {
+                if matches!(wrapper_name.as_str(), "env" | "busybox") {
+                    continue;
+                }
+                let Some(entry) =
+                    catalog::lookup_catalog_entry_with_flavor(wrapper_name, self.hints.flavor)
+                else {
+                    continue;
+                };
+                for catalog_intent in entry.intents {
+                    let kind = match catalog_intent {
+                        CatalogIntent::PrivilegeEscalation => IntentKind::PrivilegeEscalation,
+                        CatalogIntent::ProcessControl => IntentKind::ProcessControl {
+                            targets: Vec::new(),
+                            signal: None,
+                        },
+                        CatalogIntent::ArbitraryExec => IntentKind::ArbitraryExec {
+                            runner: wrapper_name.clone(),
+                        },
+                        CatalogIntent::SystemInspect => IntentKind::SystemInspect,
+                        CatalogIntent::ControlFlowCheck => IntentKind::ControlFlowCheck,
+                        CatalogIntent::VariableAssignment => IntentKind::VariableAssignment,
+                        CatalogIntent::ExternalCommand => IntentKind::ExternalCommand,
+                        CatalogIntent::TextOutput => IntentKind::TextOutput,
+                        CatalogIntent::ReadFiles => IntentKind::ReadFiles {
+                            targets: Vec::new(),
+                        },
+                        CatalogIntent::WriteFiles => IntentKind::WriteFiles {
+                            targets: Vec::new(),
+                            append: false,
+                        },
+                        CatalogIntent::ModifyFiles => IntentKind::ModifyFiles {
+                            targets: Vec::new(),
+                            recursive: false,
+                        },
+                        CatalogIntent::DeleteFiles => IntentKind::DeleteFiles {
+                            targets: Vec::new(),
+                            recursive: false,
+                            force: false,
+                        },
+                        CatalogIntent::NetworkSend
+                        | CatalogIntent::NetworkReceive
+                        | CatalogIntent::DnsResolve
+                        | CatalogIntent::NetworkListen => continue,
+                    };
+                    push_unique(&mut intents, kind.clone());
+                    push_unique(&mut command_intents, kind);
+                }
+            }
+        }
         if wrapper_env_assignments
             && !env_keys.is_empty()
             && !intents
@@ -5760,6 +5881,46 @@ impl LowerCtx {
                 unresolved_network_targets: &unresolved_network_targets,
             },
         );
+        let mut dynamic_arithmetic = false;
+        let mut dynamic_parameter = false;
+        if let Some(prog) = &cmd.program {
+            dynamic_arithmetic |= lower_word_has_dynamic_arithmetic(prog);
+            dynamic_parameter |= lower_word_has_dynamic_parameter_suffix(prog);
+        }
+        for env in &cmd.env_assignments {
+            dynamic_arithmetic |= lower_word_has_dynamic_arithmetic(&env.value);
+            dynamic_parameter |= lower_word_has_dynamic_parameter_suffix(&env.value);
+        }
+        for arg in &cmd.args {
+            dynamic_arithmetic |= lower_word_has_dynamic_arithmetic(arg);
+            dynamic_parameter |= lower_word_has_dynamic_parameter_suffix(arg);
+        }
+        for redirect in &cmd.redirects {
+            dynamic_arithmetic |= lower_word_has_dynamic_arithmetic(&redirect.target);
+            dynamic_parameter |= lower_word_has_dynamic_parameter_suffix(&redirect.target);
+        }
+        if dynamic_arithmetic {
+            append_unknown_reason(
+                &mut effects,
+                "dynamic arithmetic expansion is not resolvable",
+            );
+        }
+        if dynamic_parameter {
+            append_unknown_reason(
+                &mut effects,
+                "dynamic parameter expansion is not resolvable",
+            );
+        }
+        if cmd.redirects.iter().any(|redirect| {
+            redirect.here_doc_body.as_deref().is_some_and(|body| {
+                body.contains("$(") || body.contains('`') || body.contains("${")
+            })
+        }) {
+            append_unknown_reason(
+                &mut effects,
+                "dynamic here-document content is not resolvable",
+            );
+        }
         if redirect_only_overflow {
             effects.push(Effect::Unknown {
                 reason: TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON.to_string(),

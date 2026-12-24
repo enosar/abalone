@@ -29,9 +29,9 @@ fn busybox_installer_mode_emits_destination_write_evidence() {
         ("busybox --install /tmp/install", "/tmp/install"),
         ("busybox --install -s /tmp/install", "/tmp/install"),
         ("busybox --install=/tmp/install", "/tmp/install"),
-        ("busybox --install", "."),
-        ("busybox --install -s", "."),
-        ("busybox --install=", "."),
+        ("busybox --install", "unknown.invalid/unresolved-path"),
+        ("busybox --install -s", "unknown.invalid/unresolved-path"),
+        ("busybox --install=", "unknown.invalid/unresolved-path"),
     ] {
         let command = lower(script);
         assert!(command.has_file_write(), "{script}: {:?}", command.effects);
@@ -115,7 +115,10 @@ fn busybox_installer_dynamic_and_unmodeled_destinations_are_conservative() {
     assert!(unknown_option.has_unknown(), "{:?}", unknown_option.effects);
     let targets = write_targets(&unknown_option);
     assert!(targets.contains(&"/tmp/install".to_string()), "{targets:?}");
-    assert!(targets.contains(&".".to_string()), "{targets:?}");
+    assert!(
+        targets.contains(&"unknown.invalid/unresolved-path".to_string()),
+        "{targets:?}"
+    );
 }
 
 #[test]

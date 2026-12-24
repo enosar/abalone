@@ -2844,11 +2844,9 @@ pub(super) fn effects_from_intents(
         | Effect::FileWrite { paths, .. }
         | Effect::FileDelete { paths, .. }
         | Effect::FileMetadata { paths } => paths.iter().any(|path| {
-            path == "."
-                || path == "./"
-                || path.ends_with("/.")
-                || path.ends_with("/./")
+            path == UNRESOLVED_FILE_TARGET
                 || target_text_is_dynamic(path)
+                || path.split('/').any(|part| part == "..")
         }),
         _ => false,
     });
