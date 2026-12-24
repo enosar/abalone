@@ -96,10 +96,12 @@ model.
   views, violation/command reasons, normalized reason copies, and check-result
   reasons; exhaustion sets `view_budget_exhausted` and returns a fail-closed
   error rather than retaining unbounded cross-view copies. Provenance
-  deduplication uses hash-indexed borrowed keys before its byte-budget test,
+  deduplication uses hash-indexed borrowed keys over rendered semantic identity
+  before its byte-budget test, connector adjacency is cached per graph,
   compound capture ownership requires an exposed compound stream path to the
-  boundary, group connectors exclude stderr consumed by `|&`, and existing
-  ordinary self-duplication preserves active opens while move/absent
+  boundary, synthetic trap carriers inherit exposed trap capture ownership,
+  group connectors exclude stderr consumed by `|&`, and existing ordinary
+  self-duplication preserves active opens while move/absent
   self-duplication stays conservative. Canonical redirect target evidence uses a
   tighter cap than legacy evidence so massive here-string/here-doc payloads
   become unresolved truncated markers instead of starving structural facts.

@@ -1798,6 +1798,46 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         "unindexed compound producer must retain capture ownership: {producer_view:?}"
     );
 
+    let mixed_sub = lower(
+        "for x in $( { printf hi; cat >out; } ); do :; done",
+        ShellDialect::Bash,
+    );
+    let mixed_printf = mixed_sub
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("mixed exposed printf intent");
+    let mixed_printf_view = mixed_sub.canonical.command_view(mixed_printf);
+    assert!(
+        mixed_printf_view.operators.contains(&"$(...)".to_string()),
+        "exposed compound producer must retain capture ownership: {mixed_printf_view:?}"
+    );
+    let mixed_cat = mixed_sub
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("mixed redirected cat intent");
+    let mixed_cat_view = mixed_sub.canonical.command_view(mixed_cat);
+    assert!(
+        !mixed_cat_view.operators.contains(&"$(...)".to_string()),
+        "redirected compound child must not inherit sibling capture ownership: {mixed_cat_view:?}"
+    );
+
+    let trap_listing = lower("for x in $(trap -p 2>err); do :; done", ShellDialect::Bash);
+    let trap_carrier = trap_listing
+        .intents
+        .iter()
+        .position(|intent| intent.program == ":redirect")
+        .expect("trap listing synthetic redirect carrier");
+    let trap_carrier_view = trap_listing.canonical.command_view(trap_carrier);
+    assert!(
+        trap_carrier_view
+            .match_records
+            .iter()
+            .any(|record| record.operator.as_ref() == "$(...)" && record.program.as_ref() == "trap"),
+        "synthetic trap carrier must retain exposed trap capture provenance: {trap_carrier_view:?}"
+    );
+
     // Identical provenance IDs with repeated redirects must not exhaust record
     // caches before content deduplication.
     let repeated = format!("echo hi{}", " 2>&1".repeat(33_000));
@@ -1806,6 +1846,21 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     assert!(!repeated_view.match_records_incomplete);
     assert_eq!(repeated_view.match_records.len(), 1);
     assert_eq!(repeated_view.target_match_records.len(), 1);
+
+    let equivalent_provenance = lower(
+        "echo \"$(env rm file >a; 'env -> rm' >b)\"",
+        ShellDialect::Bash,
+    );
+    let equivalent_view = equivalent_provenance.canonical.command_view(0);
+    assert_eq!(
+        equivalent_view
+            .provenance
+            .iter()
+            .filter(|fact| fact.origin == ">" && fact.detail == "env -> rm")
+            .count(),
+        1,
+        "semantic-equivalent delegated/original provenance must deduplicate: {equivalent_view:?}"
+    );
 
     // Retained per-command views across a large group are bounded fail-closed.
     let huge_arg = "x".repeat(262_144);
@@ -1818,14 +1873,18 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     assert!(
         engine(permit_policy)
             .evaluate(&aggregate_script, ShellDialect::Bash)
-            .is_err(),
-        "aggregate canonical view budget must fail closed"
+            .unwrap_err()
+            .to_string()
+            .contains("canonical command view aggregate materialization budget exceeded"),
+        "aggregate canonical view budget must fail closed with materialization error"
     );
     assert!(
         engine(permit_policy)
             .check(&aggregate_script, ShellDialect::Bash)
-            .is_err(),
-        "check must fail closed when aggregate canonical view budget is exhausted"
+            .unwrap_err()
+            .to_string()
+            .contains("canonical command view aggregate materialization budget exceeded"),
+        "check must fail closed with materialization error when aggregate budget is exhausted"
     );
 
     let denied_body = vec![":"; 90].join("; ");
@@ -1840,14 +1899,18 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     assert!(
         engine(deny_policy)
             .evaluate(&denied_script, ShellDialect::Bash)
-            .is_err(),
-        "retained violation/command reasons must share the aggregate budget"
+            .unwrap_err()
+            .to_string()
+            .contains("canonical retained reason materialization budget exceeded"),
+        "retained violation/command reasons must fail closed sharing the aggregate budget"
     );
     assert!(
         engine(deny_policy)
             .check(&denied_script, ShellDialect::Bash)
-            .is_err(),
-        "retained check reasons must share the aggregate budget"
+            .unwrap_err()
+            .to_string()
+            .contains("canonical retained reason materialization budget exceeded"),
+        "retained check reasons must fail closed sharing the aggregate budget"
     );
 }
 

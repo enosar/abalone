@@ -8,7 +8,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Stable index of an occurrence in a [`CanonicalGraph`].
 pub type OccurrenceId = usize;
@@ -476,8 +476,38 @@ impl PartialEq<CanonicalProjectionReport> for Vec<CanonicalProjection> {
 
 type ProjectionQueueState = (EndpointId, Vec<CanonicalOperation>, bool);
 
+#[derive(Debug, Default)]
+struct StreamAdjacency {
+    outgoing: HashMap<EndpointId, Vec<EndpointId>>,
+    incoming: HashMap<EndpointId, Vec<EndpointId>>,
+}
+
+impl StreamAdjacency {
+    fn from_graph(graph: &CanonicalGraph) -> Self {
+        let mut adjacency = Self::default();
+        for edge in &graph.edges {
+            let is_compound = graph
+                .provenance
+                .get(edge.provenance)
+                .is_some_and(|provenance| provenance.operator == "compound");
+            if is_compound {
+                adjacency
+                    .outgoing
+                    .entry(edge.source)
+                    .or_default()
+                    .push(edge.target);
+                adjacency
+                    .incoming
+                    .entry(edge.target)
+                    .or_default()
+                    .push(edge.source);
+            }
+        }
+        adjacency
+    }
+}
+
 /// Complete canonical dataflow graph attached to an [`IntentProgram`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CanonicalGraph {
     pub occurrences: Vec<CanonicalOccurrence>,
     pub endpoints: Vec<CanonicalEndpoint>,
@@ -486,6 +516,58 @@ pub struct CanonicalGraph {
     /// Bounded canonical evidence overflowed or a remote/group analysis gap
     /// prevented complete graph construction.
     pub incomplete: bool,
+    stream_adjacency: OnceLock<StreamAdjacency>,
+}
+
+impl std::fmt::Debug for CanonicalGraph {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CanonicalGraph")
+            .field("occurrences", &self.occurrences)
+            .field("endpoints", &self.endpoints)
+            .field("provenance", &self.provenance)
+            .field("edges", &self.edges)
+            .field("incomplete", &self.incomplete)
+            .finish()
+    }
+}
+
+impl Clone for CanonicalGraph {
+    fn clone(&self) -> Self {
+        Self {
+            occurrences: self.occurrences.clone(),
+            endpoints: self.endpoints.clone(),
+            provenance: self.provenance.clone(),
+            edges: self.edges.clone(),
+            incomplete: self.incomplete,
+            stream_adjacency: OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for CanonicalGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.occurrences == other.occurrences
+            && self.endpoints == other.endpoints
+            && self.provenance == other.provenance
+            && self.edges == other.edges
+            && self.incomplete == other.incomplete
+    }
+}
+
+impl Eq for CanonicalGraph {}
+
+impl Default for CanonicalGraph {
+    fn default() -> Self {
+        Self {
+            occurrences: Vec::new(),
+            endpoints: Vec::new(),
+            provenance: Vec::new(),
+            edges: Vec::new(),
+            incomplete: false,
+            stream_adjacency: OnceLock::new(),
+        }
+    }
 }
 
 fn charge_view_budget(remaining: &mut usize, bytes: usize) -> bool {
@@ -664,25 +746,36 @@ impl<'a> CommandMembership<'a> {
         if self.exposure.is_some() {
             return;
         }
-        let mut outgoing: HashMap<EndpointId, Vec<EndpointId>> = HashMap::new();
-        let mut incoming: HashMap<EndpointId, Vec<EndpointId>> = HashMap::new();
-        for edge in &self.graph.edges {
-            let is_compound = self
-                .graph
-                .provenance
-                .get(edge.provenance)
-                .is_some_and(|provenance| provenance.operator == "compound");
-            if is_compound {
-                outgoing.entry(edge.source).or_default().push(edge.target);
-                incoming.entry(edge.target).or_default().push(edge.source);
+        let graph = self.graph;
+        let adjacency = graph.stream_adjacency();
+        let mut exposure_occurrences = self.target_occurrences.clone();
+        for target in &self.target_occurrences {
+            let has_endpoints = graph
+                .endpoints
+                .iter()
+                .any(|endpoint| endpoint.owner == Some(*target));
+            if !has_endpoints {
+                if let Some(parent) = graph
+                    .occurrences
+                    .get(*target)
+                    .and_then(|occurrence| occurrence.parent)
+                {
+                    if graph
+                        .occurrences
+                        .get(parent)
+                        .is_some_and(|occurrence| occurrence.kind == CanonicalOccurrenceKind::Trap)
+                    {
+                        exposure_occurrences.push(parent);
+                    }
+                }
             }
         }
         let mut stdout_starts = Vec::new();
         let mut stdin_starts = Vec::new();
-        for (id, endpoint) in self.graph.endpoints.iter().enumerate() {
+        for (id, endpoint) in graph.endpoints.iter().enumerate() {
             let belongs_to_target = endpoint
                 .owner
-                .is_some_and(|owner| self.target_occurrences.contains(&owner));
+                .is_some_and(|owner| exposure_occurrences.contains(&owner));
             if belongs_to_target && endpoint.kind == CanonicalEndpointKind::Stream {
                 if endpoint.value == "1" {
                     stdout_starts.push(id);
@@ -698,15 +791,14 @@ impl<'a> CommandMembership<'a> {
             if !seen.insert(endpoint_id) {
                 continue;
             }
-            if let Some(owner) = self
-                .graph
+            if let Some(owner) = graph
                 .endpoints
                 .get(endpoint_id)
                 .and_then(|endpoint| endpoint.owner)
             {
                 exposure.exposed_output.insert(owner);
             }
-            if let Some(next) = outgoing.get(&endpoint_id) {
+            if let Some(next) = adjacency.outgoing.get(&endpoint_id) {
                 stack.extend(next.iter().copied());
             }
         }
@@ -716,15 +808,14 @@ impl<'a> CommandMembership<'a> {
             if !seen.insert(endpoint_id) {
                 continue;
             }
-            if let Some(owner) = self
-                .graph
+            if let Some(owner) = graph
                 .endpoints
                 .get(endpoint_id)
                 .and_then(|endpoint| endpoint.owner)
             {
                 exposure.exposed_input.insert(owner);
             }
-            if let Some(previous) = incoming.get(&endpoint_id) {
+            if let Some(previous) = adjacency.incoming.get(&endpoint_id) {
                 stack.extend(previous.iter().copied());
             }
         }
@@ -875,9 +966,14 @@ impl<'a> CommandMembership<'a> {
 
 fn hash_provenance_fields(origin: &str, program: &str, delegated_program: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
-    origin.hash(&mut hasher);
-    program.hash(&mut hasher);
-    delegated_program.hash(&mut hasher);
+    hasher.write(origin.as_bytes());
+    hasher.write_u8(0xff);
+    hasher.write(program.as_bytes());
+    if !delegated_program.is_empty() {
+        hasher.write(b" -> ");
+        hasher.write(delegated_program.as_bytes());
+    }
+    hasher.write_u8(0xff);
     hasher.finish()
 }
 
@@ -983,8 +1079,14 @@ impl CanonicalGraph {
         Self::default()
     }
 
+    fn stream_adjacency(&self) -> &StreamAdjacency {
+        self.stream_adjacency
+            .get_or_init(|| StreamAdjacency::from_graph(self))
+    }
+
     /// Append an occurrence and return its stable index.
     pub fn push_occurrence(&mut self, mut occurrence: CanonicalOccurrence) -> OccurrenceId {
+        self.stream_adjacency = OnceLock::new();
         let id = self.occurrences.len();
         occurrence.id = id;
         self.occurrences.push(occurrence);
@@ -993,6 +1095,7 @@ impl CanonicalGraph {
 
     /// Append an endpoint and return its stable index.
     pub fn push_endpoint(&mut self, endpoint: CanonicalEndpoint) -> EndpointId {
+        self.stream_adjacency = OnceLock::new();
         let id = self.endpoints.len();
         self.endpoints.push(endpoint);
         id
@@ -1000,6 +1103,7 @@ impl CanonicalGraph {
 
     /// Append provenance and return its stable index.
     pub fn push_provenance(&mut self, provenance: CanonicalProvenance) -> ProvenanceId {
+        self.stream_adjacency = OnceLock::new();
         let id = self.provenance.len();
         self.provenance.push(provenance);
         id
@@ -1007,6 +1111,7 @@ impl CanonicalGraph {
 
     /// Append a directed edge.
     pub fn push_edge(&mut self, edge: CanonicalEdge) -> usize {
+        self.stream_adjacency = OnceLock::new();
         let id = self.edges.len();
         self.edges.push(edge);
         id
@@ -1912,6 +2017,7 @@ impl CanonicalBuilder {
         self.graph.provenance.append(&mut remote.provenance);
         self.graph.edges.append(&mut remote.edges);
         self.graph.incomplete |= remote.incomplete;
+        self.graph.stream_adjacency = OnceLock::new();
         true
     }
 
