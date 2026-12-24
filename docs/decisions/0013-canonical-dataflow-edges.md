@@ -1,7 +1,7 @@
 # 0013 — Canonical dataflow graph and semantic equivalence projection
 
 - **Date:** 2026-12-23
-- **Status:** Accepted
+- **Status:** Accepted (extended by [0015](0015-remaining-issues-and-fixture-contract.md))
 - **Decision source:** Erik's issue #7 assignment (`feat: canonical dataflow and effect edges for shell operators and syntax`) and resume request; foundation for issues #8, #9, #10, #11, #12, #13, and #14.
 - **Builds on:** [0003](0003-standard-intents-catalog-flavors.md), [0004](0004-supported-scope-and-unknown.md), [0008](0008-pr3-syntax-features.md), [0010](0010-ssh-remote-command-policy.md), [0011](0011-structured-decision-reasons.md), [0012](0012-property-tests-for-lean-invariants.md).
 

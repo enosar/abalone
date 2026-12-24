@@ -220,6 +220,12 @@ fn resolve_flavor(name: &str, hint: EnvironmentFlavor) -> EnvironmentFlavor {
     }
 }
 
+/// Return all cataloged command names in deterministic order.
+#[must_use]
+pub fn catalog_names() -> Vec<&'static str> {
+    specs::all_names()
+}
+
 /// Look up command metadata using the default automatic environment flavor.
 #[must_use]
 pub fn lookup_catalog_entry(name: &str) -> Option<CatalogEntry> {

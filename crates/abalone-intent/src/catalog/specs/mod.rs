@@ -37,6 +37,20 @@ pub(crate) fn lookup_spec(name: &str) -> Option<Spec> {
     None
 }
 
+pub(crate) fn all_names() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for module in [core::GROUPS, network::GROUPS, tools::GROUPS, system::GROUPS] {
+        for group in module {
+            for spec in *group {
+                if !names.contains(&spec.name) {
+                    names.push(spec.name);
+                }
+            }
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 pub(crate) fn all_groups() -> Vec<&'static [Spec]> {
     let mut groups = Vec::new();

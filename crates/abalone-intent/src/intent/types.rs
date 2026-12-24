@@ -16,6 +16,12 @@ pub struct IntentProgram {
     /// Canonical read/write/stream dataflow graph lowered from the syntax and
     /// command intents. Structural provenance only; never runtime state.
     pub canonical: CanonicalGraph,
+    /// Ordered network request occurrences across all commands (issue #11).
+    /// Retained before target deduplication for exact request-level policy.
+    pub network_requests: Vec<NetworkRequestOccurrence>,
+    /// Optional symbolic prior-command history analysis (#12/#13). `None` for
+    /// stateless checks with omitted history.
+    pub history: Option<HistoryAnalysis>,
 }
 
 /// Standardized semantic intent kind for a lowered command.

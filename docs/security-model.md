@@ -113,6 +113,19 @@ example an out-of-range numeric `Port`) and version-specific or exotic OpenSSH
 syntax not covered by these rules may differ. Treat this as a known limitation
 and keep firewall and OS controls in place.
 
+### Static prior-command history and network request bounds
+
+Caller-supplied prior-command strings are untrusted context, never proof of
+runtime state: parsing/lowering/evaluation is static, prior policy denials and
+unknown/malformed outcomes are exposed as `history_*` facts, and all retained
+prior state is marked `untrusted_prior`. Malformed or unknown prior commands
+mark existing states uncertain rather than discarding them silently. Network
+request facts are metadata-only (no DNS, network, filesystem inspection, or
+execution); dynamic URLs never receive fabricated hosts or byte lengths.
+Structured raw requests/canonical facts can contain sensitive text, while
+human-facing actions and URL policy records follow credential-redaction rules;
+never log or publish raw policy inputs/secrets.
+
 ### Raw network targets and sanitization
 
 Raw IR network fields (`network_targets`, raw `IntentKind::NetworkSend` /

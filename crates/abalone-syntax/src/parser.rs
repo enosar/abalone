@@ -137,7 +137,10 @@ enum Token {
         fd: Option<u32>,
         kind: RedirectKind,
     },
-    HereDocBody(String),
+    HereDocBody {
+        body: String,
+        expands: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -933,7 +936,7 @@ impl<'a> Parser<'a> {
                         return None;
                     }
                     idx += 2;
-                    if matches!(self.tokens.get(idx), Some(Token::HereDocBody(_))) {
+                    if matches!(self.tokens.get(idx), Some(Token::HereDocBody { .. })) {
                         idx += 1;
                     }
                 }
@@ -999,21 +1002,23 @@ impl<'a> Parser<'a> {
             return Err(ParseError::new("expected redirect target", None));
         };
         self.pos += 1;
-        let here_doc_body = if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
-            if let Some(Token::HereDocBody(body)) = self.peek().cloned() {
-                self.pos += 1;
-                Some(body)
+        let (here_doc_body, here_doc_expanding) =
+            if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
+                if let Some(Token::HereDocBody { body, expands }) = self.peek().cloned() {
+                    self.pos += 1;
+                    (Some(body), expands)
+                } else {
+                    (None, false)
+                }
             } else {
-                None
-            }
-        } else {
-            None
-        };
+                (None, false)
+            };
         Ok(IrRedirect {
             fd,
             kind,
             target,
             here_doc_body,
+            here_doc_expanding,
         })
     }
 
@@ -1205,7 +1210,7 @@ impl<'a> Parser<'a> {
                 | Token::DoubleSemi
                 | Token::Amp
                 | Token::RParen => break,
-                Token::HereDocBody(_) => self.pos += 1,
+                Token::HereDocBody { .. } => self.pos += 1,
                 Token::Word {
                     word, start, end, ..
                 } => {
@@ -1217,24 +1222,27 @@ impl<'a> Parser<'a> {
                     match self.peek().cloned() {
                         Some(Token::Word { word: target, .. }) => {
                             self.pos += 1;
-                            let here_doc_body = if matches!(
+                            let (here_doc_body, here_doc_expanding) = if matches!(
                                 kind,
                                 RedirectKind::HereDoc | RedirectKind::HereDocStrip
                             ) {
-                                if let Some(Token::HereDocBody(body)) = self.peek().cloned() {
+                                if let Some(Token::HereDocBody { body, expands }) =
+                                    self.peek().cloned()
+                                {
                                     self.pos += 1;
-                                    Some(body)
+                                    (Some(body), expands)
                                 } else {
-                                    None
+                                    (None, false)
                                 }
                             } else {
-                                None
+                                (None, false)
                             };
                             redirects.push(IrRedirect {
                                 fd,
                                 kind,
                                 target,
                                 here_doc_body,
+                                here_doc_expanding,
                             });
                         }
                         _ => {
@@ -1654,22 +1662,24 @@ impl<'a> Parser<'a> {
             match self.peek().cloned() {
                 Some(Token::Word { word: target, .. }) => {
                     self.pos += 1;
-                    let here_doc_body =
+                    let (here_doc_body, here_doc_expanding) =
                         if matches!(kind, RedirectKind::HereDoc | RedirectKind::HereDocStrip) {
-                            if let Some(Token::HereDocBody(body)) = self.peek().cloned() {
+                            if let Some(Token::HereDocBody { body, expands }) = self.peek().cloned()
+                            {
                                 self.pos += 1;
-                                Some(body)
+                                (Some(body), expands)
                             } else {
-                                None
+                                (None, false)
                             }
                         } else {
-                            None
+                            (None, false)
                         };
                     redirects.push(IrRedirect {
                         fd,
                         kind,
                         target,
                         here_doc_body,
+                        here_doc_expanding,
                     });
                 }
                 _ => return Err(ParseError::new("expected redirect target", None)),
@@ -1697,7 +1707,7 @@ impl<'a> Parser<'a> {
                 Token::LParen | Token::Bang | Token::ArithCmd(_) | Token::ExtendedTest(_) => {
                     return Err(ParseError::new("unexpected token in command", None));
                 }
-                Token::HereDocBody(_) => {
+                Token::HereDocBody { .. } => {
                     self.pos += 1;
                 }
                 Token::Redirect { fd, kind } => {
@@ -1705,24 +1715,27 @@ impl<'a> Parser<'a> {
                     match self.peek().cloned() {
                         Some(Token::Word { word: target, .. }) => {
                             self.pos += 1;
-                            let here_doc_body = if matches!(
+                            let (here_doc_body, here_doc_expanding) = if matches!(
                                 kind,
                                 RedirectKind::HereDoc | RedirectKind::HereDocStrip
                             ) {
-                                if let Some(Token::HereDocBody(body)) = self.peek().cloned() {
+                                if let Some(Token::HereDocBody { body, expands }) =
+                                    self.peek().cloned()
+                                {
                                     self.pos += 1;
-                                    Some(body)
+                                    (Some(body), expands)
                                 } else {
-                                    None
+                                    (None, false)
                                 }
                             } else {
-                                None
+                                (None, false)
                             };
                             redirects.push(IrRedirect {
                                 fd,
                                 kind,
                                 target,
                                 here_doc_body,
+                                here_doc_expanding,
                             });
                         }
                         _ => return Err(ParseError::new("expected redirect target", None)),
@@ -2070,7 +2083,10 @@ fn tokenize(
                     for (slot, delim, strip_tabs, expand) in drained {
                         let (body, next_i) =
                             read_heredoc_body(input, i, &delim, strip_tabs, expand)?;
-                        tokens[slot] = Token::HereDocBody(body);
+                        tokens[slot] = Token::HereDocBody {
+                            body,
+                            expands: expand,
+                        };
                         i = next_i;
                     }
                 }
@@ -2576,7 +2592,10 @@ fn queue_heredoc(
         end: after_delim,
     });
     let slot = tokens.len();
-    tokens.push(Token::HereDocBody(String::new()));
+    tokens.push(Token::HereDocBody {
+        body: String::new(),
+        expands: false,
+    });
     pending_heredocs.push((slot, delim, strip_tabs, expand));
     Ok(after_delim)
 }
@@ -4728,6 +4747,71 @@ fn read_backtick(
     Ok((IrWordPart::CommandSub(Box::new(sub_prog)), end))
 }
 
+// Fish rejects POSIX-only operators and unsupported Fish `(cmd)` command
+// substitution. Scan outside single/double quotes (and comments) so quoted
+// literals such as `echo "a && b"` are accepted.
+fn fish_reject_unquoted_constructs(input: &str) -> Result<(), ParseError> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let (message, len) = if bytes.get(i..i + 2) == Some(b"&&") {
+            ("`&&` is not supported in Fish; use `; and` instead", 2)
+        } else if bytes.get(i..i + 2) == Some(b"||") {
+            ("`||` is not supported in Fish; use `; or` instead", 2)
+        } else if bytes.get(i..i + 2) == Some(b"$(") {
+            (
+                "`$(...)` is not supported in Fish; use `(...)` command substitution",
+                2,
+            )
+        } else if bytes.get(i..i + 2) == Some(b"<<") {
+            ("here-documents are not supported in Fish", 2)
+        } else if b == b'`' {
+            ("backtick command substitution is not supported in Fish", 1)
+        } else if b == b'(' {
+            (
+                "Fish `(cmd)` command substitution is not supported by the static parser",
+                1,
+            )
+        } else {
+            i += 1;
+            continue;
+        };
+        return Err(ParseError::with_span(
+            message,
+            crate::ir::SourceSpan::from_offsets(input, i, i + len),
+        ));
+    }
+    Ok(())
+}
+
 /// Frontend parser for the Fish shell dialect (`ShellDialect::Fish`).
 ///
 /// Supports simple commands, pipelines (`|`), `and`/`or`/`;` command lists,
@@ -4741,39 +4825,32 @@ fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
             crate::ir::SourceSpan::from_offsets(input, 0, 1),
         ));
     }
-    if let Some(pos) = input.find("&&") {
-        return Err(ParseError::with_span(
-            "`&&` is not supported in Fish; use `; and` instead",
-            crate::ir::SourceSpan::from_offsets(input, pos, pos + 2),
-        ));
-    }
-    if let Some(pos) = input.find("||") {
-        return Err(ParseError::with_span(
-            "`||` is not supported in Fish; use `; or` instead",
-            crate::ir::SourceSpan::from_offsets(input, pos, pos + 2),
-        ));
-    }
-    if let Some(pos) = input.find("$(") {
-        return Err(ParseError::with_span(
-            "`$(...)` is not supported in Fish; use `(...)` command substitution",
-            crate::ir::SourceSpan::from_offsets(input, pos, pos + 2),
-        ));
-    }
-    if let Some(pos) = input.find('`') {
-        return Err(ParseError::with_span(
-            "backtick command substitution is not supported in Fish",
-            crate::ir::SourceSpan::from_offsets(input, pos, pos + 1),
-        ));
-    }
-    if let Some(pos) = input.find("<<") {
-        return Err(ParseError::with_span(
-            "here-documents are not supported in Fish",
-            crate::ir::SourceSpan::from_offsets(input, pos, pos + 2),
-        ));
-    }
+    fish_reject_unquoted_constructs(input)?;
 
     // Reuse the POSIX tokenizer in strict mode for basic words, pipes, `;`, and `<`/`>`/`>>`.
-    let tokens = tokenize(input, ShellDialect::Sh, false)?;
+    let mut tokens = tokenize(input, ShellDialect::Sh, false)?;
+    // Fish command connectors `and`/`or` can follow a `;` (or newline). Map
+    // the pair onto the shared list operators so the following command is
+    // lowered as a separate command rather than folded into `and`'s arguments.
+    let mut token_index = 0usize;
+    while token_index < tokens.len() {
+        let connector = match &tokens[token_index] {
+            Token::Word { word, .. } => match word_literal(word) {
+                Some("and") => Some(Token::AndIf),
+                Some("or") => Some(Token::OrIf),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(connector) = connector {
+            if token_index > 0 && matches!(tokens[token_index - 1], Token::Semi { .. }) {
+                tokens.remove(token_index - 1);
+                tokens[token_index - 1] = connector;
+                continue;
+            }
+        }
+        token_index += 1;
+    }
     if tokens.iter().any(|token| {
         matches!(
             token,

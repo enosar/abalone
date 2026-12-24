@@ -246,6 +246,745 @@ fn find_expression_read_files(raw_args: &[String], mut index: usize) -> Vec<Stri
     files
 }
 
+fn awk_operands(raw_args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut programs = Vec::new();
+    let mut files = Vec::new();
+    let mut explicit_program = false;
+    let mut i = 0usize;
+    let mut end_options = false;
+    let mut positionals = Vec::new();
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if !end_options && arg == "--" {
+            end_options = true;
+            i += 1;
+            continue;
+        }
+        if !end_options && arg.starts_with('-') && arg != "-" {
+            if arg == "-F"
+                || arg == "--field-separator"
+                || arg == "-v"
+                || arg == "--assign"
+                || arg == "-f"
+                || arg == "--file"
+            {
+                if arg == "-f" || arg == "--file" {
+                    explicit_program = true;
+                    if let Some(value) = raw_args.get(i + 1) {
+                        files.push(value.clone());
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--file=") || arg == "--file" {
+                explicit_program = true;
+                if let Some(value) = arg.strip_prefix("--file=") {
+                    if !value.is_empty() {
+                        files.push(value.to_string());
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if arg.starts_with("-f") && arg.len() > 2 {
+                explicit_program = true;
+                files.push(arg[2..].to_string());
+                i += 1;
+                continue;
+            }
+            if arg.starts_with("-v") && arg.len() > 2 {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with("-F") && arg.len() > 2 {
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(arg.clone());
+        i += 1;
+    }
+    for (index, operand) in positionals.into_iter().enumerate() {
+        if !explicit_program && index == 0 {
+            programs.push(operand);
+        } else {
+            files.push(operand);
+        }
+    }
+    (programs, files)
+}
+
+fn awk_program_has_system_or_pipe(program: &str) -> bool {
+    program.contains("system(")
+        || program.contains("| getline")
+        || program.contains("|getline")
+        || program.contains("getline <")
+        || program.contains("/dev/tcp/")
+        || program.contains("/dev/udp/")
+}
+
+fn awk_program_write_targets(program: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let bytes = program.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'>' && bytes.get(i + 1) != Some(&b'>') && (i == 0 || bytes[i - 1] != b'|') {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let quote = bytes[j];
+                j += 1;
+                let start = j;
+                while j < bytes.len() && bytes[j] != quote {
+                    j += 1;
+                }
+                if j > start {
+                    targets.push(program[start..j].to_string());
+                }
+                i = j;
+                continue;
+            }
+        }
+        if bytes[i] == b'>' && bytes.get(i + 1) == Some(&b'>') {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let quote = bytes[j];
+                j += 1;
+                let start = j;
+                while j < bytes.len() && bytes[j] != quote {
+                    j += 1;
+                }
+                if j > start {
+                    targets.push(program[start..j].to_string());
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    targets
+}
+
+fn tar_intents(raw_args: &[String]) -> Vec<IntentKind> {
+    let mut arbitrary = false;
+    let mut runner = String::from("tar");
+    let mut mode_create = false;
+    let mut mode_extract = false;
+    let mut mode_list = false;
+    let mut archive: Option<String> = None;
+    let mut destination: Option<String> = None;
+    let mut operands = Vec::new();
+    let mut i = 0usize;
+    let mut old_style = false;
+    let mut end_options = false;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if !end_options && arg == "--" {
+            end_options = true;
+            i += 1;
+            continue;
+        }
+        if !end_options && arg.starts_with("--") {
+            let (name, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(n, v)| (n, Some(v)));
+            match name {
+                "--file" => {
+                    if let Some(value) = inline {
+                        archive = Some(value.to_string());
+                    } else if let Some(value) = raw_args.get(i + 1) {
+                        archive = Some(value.clone());
+                    }
+                    i += if inline.is_some() { 1 } else { 2 };
+                    continue;
+                }
+                "--directory" => {
+                    if let Some(value) = inline {
+                        destination = Some(value.to_string());
+                    } else if let Some(value) = raw_args.get(i + 1) {
+                        destination = Some(value.clone());
+                    }
+                    i += if inline.is_some() { 1 } else { 2 };
+                    continue;
+                }
+                "--to-command" | "--use-compress-program" => {
+                    arbitrary = true;
+                    runner = if name == "--to-command" {
+                        "tar --to-command".to_string()
+                    } else {
+                        "tar --use-compress-program".to_string()
+                    };
+                    if let Some(value) = inline {
+                        if name == "--to-command" {
+                            // command text does not need retention; runner marks execution.
+                            let _ = value;
+                        }
+                    }
+                    i += if inline.is_some() { 1 } else { 2 };
+                    continue;
+                }
+                "--checkpoint-action" => {
+                    let executes = inline.is_some_and(|v| v.starts_with("exec=") || v == "exec")
+                        || raw_args
+                            .get(i + 1)
+                            .is_some_and(|v| v.starts_with("exec=") || v == "exec");
+                    if executes {
+                        arbitrary = true;
+                        runner = "tar --checkpoint-action=exec".to_string();
+                    }
+                    i += if inline.is_some() { 1 } else { 2 };
+                    continue;
+                }
+                "--create" => {
+                    mode_create = true;
+                    i += 1;
+                    continue;
+                }
+                "--extract" => {
+                    mode_extract = true;
+                    i += 1;
+                    continue;
+                }
+                "--list" => {
+                    mode_list = true;
+                    i += 1;
+                    continue;
+                }
+                "--gzip"
+                | "--bzip2"
+                | "--xz"
+                | "--zstd"
+                | "--verbose"
+                | "--preserve-permissions" => {
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if !end_options && arg == "-" {
+            operands.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if !end_options && arg.starts_with('-') && arg.len() > 1 {
+            let letters: Vec<char> = arg[1..].chars().collect();
+            let mut j = 0usize;
+            while j < letters.len() {
+                match letters[j] {
+                    'c' => mode_create = true,
+                    'x' => mode_extract = true,
+                    't' => mode_list = true,
+                    'z' | 'j' | 'J' | 'v' | 'p' | 'k' | 'm' | 'P' | 'h' | 'S' | 'u' | 'r' => {}
+                    'f' => {
+                        if j + 1 < letters.len() {
+                            archive = Some(letters[j + 1..].iter().collect());
+                            break;
+                        } else if let Some(value) = raw_args.get(i + 1) {
+                            archive = Some(value.clone());
+                            i += 1;
+                        }
+                    }
+                    'C' => {
+                        if j + 1 < letters.len() {
+                            destination = Some(letters[j + 1..].iter().collect());
+                            break;
+                        } else if let Some(value) = raw_args.get(i + 1) {
+                            destination = Some(value.clone());
+                            i += 1;
+                        }
+                    }
+                    'I' => {
+                        arbitrary = true;
+                        runner = "tar --use-compress-program".to_string();
+                        if j + 1 < letters.len() {
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if !old_style
+            && i == 0
+            && raw_args.len() > 1
+            && arg.chars().all(|ch| ch.is_ascii_alphabetic())
+        {
+            old_style = true;
+            let mut j = 0usize;
+            let letters: Vec<char> = arg.chars().collect();
+            while j < letters.len() {
+                match letters[j] {
+                    'c' => mode_create = true,
+                    'x' => mode_extract = true,
+                    't' => mode_list = true,
+                    'f' => {
+                        if let Some(value) = raw_args.get(i + 1) {
+                            archive = Some(value.clone());
+                            i += 1;
+                        }
+                    }
+                    'C' => {
+                        if let Some(value) = raw_args.get(i + 1) {
+                            destination = Some(value.clone());
+                            i += 1;
+                        }
+                    }
+                    'I' => {
+                        arbitrary = true;
+                        runner = "tar --use-compress-program".to_string();
+                        if raw_args.get(i + 1).is_some() {
+                            i += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
+        operands.push(arg.clone());
+        i += 1;
+    }
+    let mut intents = Vec::new();
+    if arbitrary {
+        intents.push(IntentKind::ArbitraryExec { runner });
+    }
+    if !mode_create {
+        if let Some(ref archive) = archive {
+            intents.push(IntentKind::ReadFiles {
+                targets: vec![archive.clone()],
+            });
+        }
+    }
+    if mode_create {
+        let reads: Vec<String> = operands.clone();
+        if !reads.is_empty() {
+            intents.push(IntentKind::ReadFiles { targets: reads });
+        }
+        if let Some(archive) = archive.clone() {
+            intents.push(IntentKind::WriteFiles {
+                targets: vec![archive],
+                append: false,
+            });
+        }
+    } else if mode_extract || (!mode_list && !mode_create) {
+        let writes = destination.unwrap_or_else(|| ".".to_string());
+        intents.push(IntentKind::WriteFiles {
+            targets: vec![writes],
+            append: false,
+        });
+    }
+    if mode_list && archive.is_none() && !operands.is_empty() {
+        intents.push(IntentKind::ReadFiles {
+            targets: operands.clone(),
+        });
+    }
+    if intents.is_empty() {
+        intents.push(IntentKind::ReadFiles { targets: operands });
+    }
+    intents
+}
+
+fn unzip_intents(raw_args: &[String]) -> Vec<IntentKind> {
+    let mut list = false;
+    let mut stdout = false;
+    let mut test = false;
+    let mut destination: Option<String> = None;
+    let mut operands = Vec::new();
+    let mut i = 0usize;
+    let mut end_options = false;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if !end_options && arg == "--" {
+            end_options = true;
+            i += 1;
+            continue;
+        }
+        if !end_options && arg.starts_with('-') && arg != "-" {
+            if arg == "-d" {
+                if let Some(value) = raw_args.get(i + 1) {
+                    destination = Some(value.clone());
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("-d") {
+                if !value.is_empty() {
+                    destination = Some(value.to_string());
+                    i += 1;
+                    continue;
+                }
+            }
+            let mut chars = arg[1..].chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'l' => list = true,
+                    'p' => stdout = true,
+                    't' => test = true,
+                    'd' => {
+                        let rest: String = chars.collect();
+                        if rest.is_empty() {
+                            if let Some(value) = raw_args.get(i + 1) {
+                                destination = Some(value.clone());
+                            }
+                            i += 1;
+                        } else {
+                            destination = Some(rest);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+            continue;
+        }
+        operands.push(arg.clone());
+        i += 1;
+    }
+    let mut intents = Vec::new();
+    if let Some(archive) = operands.first() {
+        intents.push(IntentKind::ReadFiles {
+            targets: vec![archive.clone()],
+        });
+    }
+    if !list && !stdout && !test {
+        intents.push(IntentKind::WriteFiles {
+            targets: vec![destination.unwrap_or_else(|| ".".to_string())],
+            append: false,
+        });
+    }
+    intents
+}
+
+fn zip_intents(raw_args: &[String]) -> Vec<IntentKind> {
+    let mut operands = Vec::new();
+    let mut i = 0usize;
+    let mut end_options = false;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if !end_options && arg == "--" {
+            end_options = true;
+            i += 1;
+            continue;
+        }
+        if !end_options && arg.starts_with('-') && arg != "-" {
+            if matches!(arg.as_str(), "-x" | "-i" | "--include" | "--exclude") {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        operands.push(arg.clone());
+        i += 1;
+    }
+    let mut intents = Vec::new();
+    if let Some(archive) = operands.first() {
+        intents.push(IntentKind::WriteFiles {
+            targets: vec![archive.clone()],
+            append: false,
+        });
+        if operands.len() > 1 {
+            intents.push(IntentKind::ReadFiles {
+                targets: operands[1..].to_vec(),
+            });
+        }
+    }
+    intents
+}
+
+fn compression_intents(name: &str, raw_args: &[String]) -> Vec<IntentKind> {
+    let mut decompress = matches!(name, "gunzip" | "bunzip2" | "unxz" | "uncompress");
+    let mut test_or_list = false;
+    let mut stdout = false;
+    let mut operands = Vec::new();
+    let mut i = 0usize;
+    let mut end_options = false;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if !end_options && arg == "--" {
+            end_options = true;
+            i += 1;
+            continue;
+        }
+        if !end_options && arg.starts_with("--") {
+            if arg == "--decompress" || arg == "--uncompress" {
+                decompress = true;
+            }
+            if arg == "--test" || arg == "--list" {
+                test_or_list = true;
+            }
+            if arg == "--stdout" || arg == "--to-stdout" {
+                stdout = true;
+            }
+            if matches!(arg.as_str(), "--suffix" | "-S") {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if !end_options && arg.starts_with('-') && arg != "-" {
+            for ch in arg[1..].chars() {
+                match ch {
+                    'd' => decompress = true,
+                    't' | 'l' => test_or_list = true,
+                    'c' => stdout = true,
+                    _ => {}
+                }
+            }
+            i += 1;
+            continue;
+        }
+        operands.push(arg.clone());
+        i += 1;
+    }
+    let mut intents = Vec::new();
+    if !operands.is_empty() {
+        intents.push(IntentKind::ReadFiles {
+            targets: operands.clone(),
+        });
+    }
+    if !test_or_list && !stdout {
+        let mut writes = Vec::new();
+        for operand in &operands {
+            let output = if decompress {
+                let suffixes: &[&str] = match name {
+                    "gunzip" | "gzip" => &[".gz", ".Z"],
+                    "bunzip2" | "bzip2" => &[".bz2"],
+                    "unxz" | "xz" => &[".xz", ".lzma"],
+                    "zstd" => &[".zst"],
+                    "uncompress" | "compress" => &[".Z"],
+                    _ => &[],
+                };
+                suffixes
+                    .iter()
+                    .find_map(|suffix| operand.strip_suffix(suffix))
+                    .map(str::to_string)
+            } else {
+                let suffix = match name {
+                    "gzip" => ".gz",
+                    "bzip2" => ".bz2",
+                    "xz" => ".xz",
+                    "zstd" => ".zst",
+                    "compress" => ".Z",
+                    _ => "",
+                };
+                Some(format!("{operand}{suffix}"))
+            };
+            if let Some(output) = output {
+                if !writes.contains(&output) {
+                    writes.push(output);
+                }
+            }
+        }
+        if !writes.is_empty() {
+            intents.push(IntentKind::WriteFiles {
+                targets: writes,
+                append: false,
+            });
+        }
+    }
+    if intents.is_empty() {
+        intents.push(IntentKind::ReadFiles { targets: operands });
+    }
+    intents
+}
+
+fn cpio_intents(raw_args: &[String]) -> Vec<IntentKind> {
+    let mut list = false;
+    let mut create = false;
+    let mut extract = false;
+    let mut archive: Option<String> = None;
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "-t" || arg == "--list" {
+            list = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-o" || arg == "--create" {
+            create = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-i" || arg == "--extract" {
+            extract = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-F" || arg == "--file" {
+            if let Some(value) = raw_args.get(i + 1) {
+                archive = Some(value.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--file=") {
+            archive = Some(value.to_string());
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                match ch {
+                    't' => list = true,
+                    'o' => create = true,
+                    'i' => extract = true,
+                    _ => {}
+                }
+            }
+            if arg.contains('F') && raw_args.get(i + 1).is_some() && !arg.ends_with("F") {
+                archive = Some(raw_args[i + 1].clone());
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    let mut intents = Vec::new();
+    if let Some(archive) = archive {
+        if create {
+            intents.push(IntentKind::WriteFiles {
+                targets: vec![archive],
+                append: false,
+            });
+        } else {
+            intents.push(IntentKind::ReadFiles {
+                targets: vec![archive],
+            });
+        }
+    }
+    if (extract || (!list && !create)) && !list {
+        intents.push(IntentKind::WriteFiles {
+            targets: vec![".".to_string()],
+            append: false,
+        });
+    }
+    if intents.is_empty() {
+        intents.push(IntentKind::ReadFiles {
+            targets: Vec::new(),
+        });
+    }
+    intents
+}
+
+/// Separate `sed` file operands from inline script expressions and `-f`
+/// script files. The first positional is a script only when no `-e`/`-f`
+/// option supplied one; `-f` files are read inputs, not destinations.
+fn sed_file_operands(raw_args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut script_files = Vec::new();
+    let mut has_explicit_script = false;
+    let mut positionals = Vec::new();
+    let mut end_options = false;
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if !end_options && arg == "--" {
+            end_options = true;
+            i += 1;
+            continue;
+        }
+        if !end_options && arg.starts_with("--") {
+            let (name, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
+            match name {
+                "--expression" => {
+                    has_explicit_script = true;
+                    i += if inline.is_some() { 1 } else { 2 };
+                }
+                "--file" => {
+                    has_explicit_script = true;
+                    if let Some(value) = inline {
+                        if !value.is_empty() {
+                            script_files.push(value.to_string());
+                        }
+                        i += 1;
+                    } else {
+                        if let Some(value) = raw_args.get(i + 1) {
+                            script_files.push(value.clone());
+                        }
+                        i += 2;
+                    }
+                }
+                "--line-length" => {
+                    i += if inline.is_some() { 1 } else { 2 };
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        if !end_options && arg.starts_with('-') && arg != "-" {
+            let short = &arg[1..];
+            let mut consumed_next = false;
+            for (offset, ch) in short.char_indices() {
+                let rest = &short[offset + ch.len_utf8()..];
+                match ch {
+                    'e' => {
+                        has_explicit_script = true;
+                        if rest.is_empty() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'f' => {
+                        has_explicit_script = true;
+                        if rest.is_empty() {
+                            consumed_next = true;
+                            if let Some(value) = raw_args.get(i + 1) {
+                                script_files.push(value.clone());
+                            }
+                        } else {
+                            script_files.push(rest.to_string());
+                        }
+                        break;
+                    }
+                    'l' => {
+                        if rest.is_empty() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'i' => break,
+                    _ => {}
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        positionals.push(arg.clone());
+        i += 1;
+    }
+    for (index, operand) in positionals.into_iter().enumerate() {
+        if !has_explicit_script && index == 0 {
+            continue;
+        }
+        files.push(operand);
+    }
+    (files, script_files)
+}
+
 pub(super) fn classify_intents(
     name: &str,
     flags: &[String],
@@ -297,6 +1036,20 @@ pub(super) fn classify_intents(
         return classify_trap_intents(raw_args, redirects);
     }
 
+    if name == "command"
+        && raw_args.iter().any(|arg| {
+            matches!(arg.as_str(), "-v" | "-V" | "--version")
+                || (!arg.starts_with("--")
+                    && arg.starts_with('-')
+                    && arg[1..].chars().any(|ch| matches!(ch, 'v' | 'V')))
+        })
+    {
+        return finish_classification(vec![IntentKind::SystemInspect], redirects);
+    }
+    if name == "exec" && raw_args.is_empty() {
+        return finish_classification(vec![IntentKind::ControlFlowCheck], redirects);
+    }
+
     // Command-specific dynamic intent overrides.
     if name == "find" {
         let mut intents = Vec::new();
@@ -310,7 +1063,10 @@ pub(super) fn classify_intents(
                 runner: "find -exec".to_string(),
             });
         }
-        let (find_search_roots, find_expression_start) = find_prefix_scan(raw_args);
+        let (mut find_search_roots, find_expression_start) = find_prefix_scan(raw_args);
+        if find_search_roots.is_empty() {
+            find_search_roots.push(".".to_string());
+        }
         let find_read_targets: Vec<String> = {
             let mut seen: HashSet<String> = HashSet::new();
             let mut targets = Vec::new();
@@ -360,6 +1116,156 @@ pub(super) fn classify_intents(
             );
         }
         return finish_classification(intents, redirects);
+    }
+
+    if matches!(name, "awk" | "gawk" | "nawk" | "mawk") {
+        let (program_texts, file_targets) = awk_operands(raw_args);
+        let mut intents = vec![IntentKind::ArbitraryExec {
+            runner: format!("{name} program"),
+        }];
+        if !file_targets.is_empty() {
+            intents.push(IntentKind::ReadFiles {
+                targets: file_targets,
+            });
+        }
+        let mut write_targets = Vec::new();
+        for program in &program_texts {
+            if awk_program_has_system_or_pipe(program) {
+                intents.insert(
+                    0,
+                    IntentKind::ArbitraryExec {
+                        runner: format!("{name} system/pipe"),
+                    },
+                );
+            }
+            for target in awk_program_write_targets(program) {
+                if !write_targets.contains(&target) {
+                    write_targets.push(target);
+                }
+            }
+        }
+        if !write_targets.is_empty() {
+            intents.push(IntentKind::WriteFiles {
+                targets: write_targets,
+                append: false,
+            });
+        }
+        return finish_classification(intents, redirects);
+    }
+
+    if matches!(
+        name,
+        "mount"
+            | "umount"
+            | "mkfs"
+            | "mkfs.ext4"
+            | "mkfs.minix"
+            | "mkfs.vfat"
+            | "mkfs.xfs"
+            | "fdisk"
+            | "losetup"
+            | "mkswap"
+            | "swapon"
+            | "swapoff"
+            | "fsck"
+            | "fsck_ffs"
+            | "fsck.minix"
+            | "fsck_msdosfs"
+            | "tunefs"
+            | "newfs"
+            | "newfs_msdos"
+            | "mkdosfs"
+    ) {
+        let read_only = flags.iter().any(|flag| {
+            matches!(
+                flag.as_str(),
+                "-l" | "--list" | "-n" | "--no-act" | "-p" | "--print"
+            )
+        }) && positional.is_empty();
+        let mut intents = Vec::new();
+        if read_only {
+            intents.push(IntentKind::SystemInspect);
+            if !positional.is_empty() {
+                intents.push(IntentKind::ReadFiles {
+                    targets: positional.to_vec(),
+                });
+            }
+        } else if positional.is_empty() && matches!(name, "mount" | "umount") {
+            intents.push(IntentKind::SystemInspect);
+        } else {
+            intents.push(IntentKind::PrivilegeEscalation);
+            let targets: Vec<String> = if positional.is_empty() {
+                vec![UNRESOLVED_FILE_TARGET.to_string()]
+            } else {
+                positional.to_vec()
+            };
+            if matches!(
+                name,
+                "mount"
+                    | "mkfs"
+                    | "mkfs.ext4"
+                    | "mkfs.minix"
+                    | "mkfs.vfat"
+                    | "mkfs.xfs"
+                    | "mkswap"
+                    | "newfs"
+                    | "newfs_msdos"
+                    | "mkdosfs"
+            ) {
+                intents.push(IntentKind::WriteFiles {
+                    targets,
+                    append: false,
+                });
+            } else {
+                intents.push(IntentKind::ModifyFiles {
+                    targets,
+                    recursive: false,
+                });
+            }
+            if matches!(
+                name,
+                "fdisk"
+                    | "losetup"
+                    | "fsck"
+                    | "fsck_ffs"
+                    | "fsck.minix"
+                    | "fsck_msdosfs"
+                    | "tunefs"
+            ) && !positional.is_empty()
+            {
+                intents.push(IntentKind::ReadFiles {
+                    targets: positional.to_vec(),
+                });
+            }
+        }
+        return finish_classification(intents, redirects);
+    }
+
+    if name == "tar" {
+        return finish_classification(tar_intents(raw_args), redirects);
+    }
+    if name == "unzip" {
+        return finish_classification(unzip_intents(raw_args), redirects);
+    }
+    if name == "zip" {
+        return finish_classification(zip_intents(raw_args), redirects);
+    }
+    if matches!(
+        name,
+        "gzip"
+            | "gunzip"
+            | "bzip2"
+            | "bunzip2"
+            | "xz"
+            | "unxz"
+            | "zstd"
+            | "uncompress"
+            | "compress"
+    ) {
+        return finish_classification(compression_intents(name, raw_args), redirects);
+    }
+    if name == "cpio" {
+        return finish_classification(cpio_intents(raw_args), redirects);
     }
 
     if matches!(name, "rm" | "unlink" | "rmdir" | "shred") {
@@ -428,10 +1334,17 @@ pub(super) fn classify_intents(
     if name == "sed" {
         let (in_place, sandboxed) = sed_option_flags(raw_args);
         let print_only = !in_place && sed_print_only_script(raw_args);
+        let (sed_files, sed_script_files) = sed_file_operands(raw_args);
+        let mut read_targets = sed_script_files;
+        for path in &sed_files {
+            if !read_targets.contains(path) {
+                read_targets.push(path.clone());
+            }
+        }
         let mut intents = Vec::new();
         if in_place {
             intents.push(IntentKind::WriteFiles {
-                targets: positional.to_vec(),
+                targets: sed_files.clone(),
                 append: false,
             });
         }
@@ -441,17 +1354,19 @@ pub(super) fn classify_intents(
             });
             if !in_place {
                 intents.push(IntentKind::WriteFiles {
-                    targets: positional.to_vec(),
+                    targets: sed_files,
                     append: false,
                 });
             }
         }
-        push_unique(
-            &mut intents,
-            IntentKind::ReadFiles {
-                targets: positional.to_vec(),
-            },
-        );
+        if !read_targets.is_empty() {
+            push_unique(
+                &mut intents,
+                IntentKind::ReadFiles {
+                    targets: read_targets,
+                },
+            );
+        }
         return finish_classification(intents, redirects);
     }
 

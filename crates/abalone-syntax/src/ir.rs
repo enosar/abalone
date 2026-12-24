@@ -1431,6 +1431,10 @@ pub struct IrRedirect {
     pub kind: RedirectKind,
     pub target: IrWord,
     pub here_doc_body: Option<String>,
+    /// Whether a here-document body expands substitutions/parameters (false
+    /// for quoted delimiters, single-quoted bodies, and non-heredoc redirects).
+    #[serde(default)]
+    pub here_doc_expanding: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

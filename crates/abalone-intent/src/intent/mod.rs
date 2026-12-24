@@ -15,8 +15,10 @@ mod canonical;
 mod classify;
 mod effects;
 mod git;
+mod history;
 mod lower;
 mod options;
+mod request;
 mod support;
 mod types;
 mod wrappers;
@@ -40,7 +42,15 @@ pub use canonical::{
     CanonicalViewBudget, EndpointId, OccurrenceId, ProvenanceFact, ProvenanceId,
 };
 pub use effects::Effect;
+pub use history::{
+    build_history_analysis, CommandHistoryFacts, HistoryAnalysis, HistoryEdgeFact,
+    HistoryNetworkRequestMatch, PriorCommandInput, PriorPathState,
+};
 pub use lower::{lower_to_intent, lower_to_intent_with_hints};
+pub use request::{
+    network_request_model_inventory, NetworkPayloadCategory, NetworkRequestDirection,
+    NetworkRequestOccurrence,
+};
 pub use types::{CommandIntent, IntentKind, IntentProgram, RedirectIntent};
 
 /// Sanitize arbitrary human-readable label text with the same URL/credential

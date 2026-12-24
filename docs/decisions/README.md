@@ -18,3 +18,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0012](0012-property-tests-for-lean-invariants.md) | 2026-12-23 | Accepted | Deterministic property tests for Lean invariants and Cedar policy evaluation |
 | [0013](0013-canonical-dataflow-edges.md) | 2026-12-23 | Accepted | Canonical dataflow graph and semantic equivalence projection |
 | [0014](0014-contributor-precision-and-wrapper-lowering.md) | 2026-12-24 | Accepted | Contributor precision, path normalization, wrapper lowering, and dynamic parser acceptance |
+| [0015](0015-remaining-issues-and-fixture-contract.md) | 2026-12-24 | Accepted | Remaining issue series: builtins/streams, network/history models, and fixture contract |

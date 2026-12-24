@@ -34,3 +34,4 @@ This directory stores specifications, design decisions, and requirements for `ab
 
 - [Project README](../README.md) — Quick start, API overview, and the `abalone-hook` pre-execution hook.
 - [Example policies](../examples/policies/README.md) — Cedar policies from simple denylists to layered sandboxes.
+- [Policy fixture corpus](../tests/fixtures/policy_cases/README.md) — Versioned generic/exact/adversarial executable test data (not a runtime policy pack).

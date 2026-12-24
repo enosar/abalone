@@ -3736,7 +3736,44 @@ namespace Abalone {
       canonical_operation_targets: Set<{
         operation: String,
         target: String
-      }>
+      }>,
+      network_request_records: Set<{
+        program: String,
+        delegated_program: String,
+        host: String,
+        method: String,
+        direction: String,
+        url: String,
+        url_length: Long,
+        unresolved: Bool
+      }>,
+      network_request_matches: Set<{
+        program: String,
+        delegated_program: String,
+        host: String,
+        method: String,
+        direction: String
+      }>,
+      network_payload_records: Set<{
+        program: String,
+        delegated_program: String,
+        host: String,
+        method: String,
+        direction: String,
+        payload: String,
+        source: String
+      }>,
+      network_payload_matches: Set<{
+        program: String,
+        delegated_program: String,
+        payload: String,
+        source: String
+      }>,
+      network_directions: Set<String>,
+      network_payloads: Set<String>,
+      network_url_lengths: Set<Long>,
+      network_max_url_length: Long,
+      network_request_count: Long
     }
   };
   action "syntax" appliesTo {
