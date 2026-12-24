@@ -420,9 +420,10 @@ children do not inherit capture facts), while endpoint fallback uses only
 indexed ancestor chains (not unindexed capture endpoints), preventing nested
 sibling leaks. Synthetic trap carriers inherit exposed trap capture ownership
 without making trap handlers inherit their sibling capture edges, including
-trap prefixes without redirects and each distinct prefix/redirect carrier when
-both exist. Pipeline connector overflow with no emitted command intent adds one
-bounded `:pipeline` control-flow carrier with `Effect::Unknown`. Connector adjacency is cached per graph
+immediate trap prefixes/redirect carriers (deferred handler-owned synthetic
+carriers stay separate) including when both exist. Any pipeline-entry overflow
+(including stage allocation before connectors) with no emitted command intent
+adds one bounded `:pipeline` control-flow carrier with `Effect::Unknown`. Connector adjacency is cached per graph
 rather than rebuilt for each bounded view; graph topology vectors are
 encapsulated behind read-only getters and invalidating mutable accessors so
 external mutation cannot leave stale adjacency. In Bash, `|&`'s implicit stderr

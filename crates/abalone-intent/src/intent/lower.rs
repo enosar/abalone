@@ -2399,8 +2399,10 @@ impl LowerCtx {
                 if let Some(carrier) = trailing.synthetic_carrier {
                     add_trap_carrier(carrier);
                 }
-                if let Some(carrier) = action_carrier {
-                    add_trap_carrier(carrier);
+                if !matches!(trap.action, abalone_syntax::ir::TrapAction::Handler(_)) {
+                    if let Some(carrier) = action_carrier {
+                        add_trap_carrier(carrier);
+                    }
                 }
                 for index in intents_before_trap_redirects..intents_after_trap_redirects {
                     if self.intent_substitution_depths[index] == self.substitution_depth {
@@ -2560,6 +2562,7 @@ impl LowerCtx {
             self.has_pipes = true;
         }
         let pipeline_intents_start = self.intents.len();
+        let pipeline_overflow_before = self.canonical.overflow_count();
         let mut element_streams: Vec<Option<(OccurrenceId, CanonicalStreams)>> =
             Vec::with_capacity(pl.elements.len());
         for elem in &pl.elements {
@@ -2681,18 +2684,17 @@ impl LowerCtx {
             }
         }
         let remote = self.ssh_remote_depth > 0;
-        let connector_overflow_before = self.canonical.overflow_count();
         self.canonical_connect_pipeline(&pl.pipes, &element_streams, remote);
-        let connector_overflow_after = self.canonical.overflow_count();
-        if connector_overflow_after > connector_overflow_before {
+        let pipeline_overflow_after = self.canonical.overflow_count();
+        if pipeline_overflow_after > pipeline_overflow_before {
             let pipeline_intents_end = self.intents.len();
             if pipeline_intents_end == pipeline_intents_start {
                 self.push_pipeline_overflow_intent(in_cond, in_sub, in_bg, is_pipe);
             } else {
                 for index in pipeline_intents_start..pipeline_intents_end {
                     append_canonical_overflow(
-                        connector_overflow_before,
-                        connector_overflow_after,
+                        pipeline_overflow_before,
+                        pipeline_overflow_after,
                         &mut self.intents[index].effects,
                     );
                 }

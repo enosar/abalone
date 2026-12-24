@@ -1773,6 +1773,23 @@ fn review_pipeline_connector_overflow_reports_unknown() {
                 ))),
         "listing-only pipeline overflow needs a policy-visible synthetic carrier"
     );
+
+    let prefix_budget_script = format!("{}; trap -p | trap -p", vec!["trap -p"; 36_472].join("; "));
+    let prefix_budget_syntax = parse_script(&prefix_budget_script, ShellDialect::Bash)
+        .expect("exhausted prefix budget script parses");
+    let prefix_budget_program = lower_to_intent(&prefix_budget_syntax, ShellDialect::Bash);
+    assert!(prefix_budget_program.canonical.incomplete);
+    assert!(
+        prefix_budget_program
+            .intents
+            .iter()
+            .any(|intent| intent.program == ":pipeline"
+                && intent.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::Unknown { reason } if reason.contains("canonical dataflow evidence")
+                ))),
+        "pipeline stage overflow before connectors needs a policy-visible synthetic carrier"
+    );
 }
 
 #[test]
@@ -1922,6 +1939,14 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         .iter()
         .position(|intent| intent.program == "printf")
         .expect("cache mutation printf intent");
+    let non_compound_provenance = cache_mutation
+        .canonical
+        .push_provenance(CanonicalProvenance {
+            occurrence: 0,
+            operator: "neutral".to_string(),
+            raw_target: String::new(),
+            remote: false,
+        });
     assert!(cache_mutation
         .canonical
         .command_view(cache_printf)
@@ -1942,14 +1967,6 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         .map(|(index, _)| index)
         .collect();
     assert!(!compound_edges.is_empty());
-    let non_compound_provenance = cache_mutation
-        .canonical
-        .push_provenance(CanonicalProvenance {
-            occurrence: 0,
-            operator: "neutral".to_string(),
-            raw_target: String::new(),
-            remote: false,
-        });
     for edge in compound_edges {
         cache_mutation
             .canonical
@@ -1961,6 +1978,37 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     let cloned_view = cache_mutation.canonical.clone().command_view(cache_printf);
     assert!(!mutated_view.operators.contains(&"$(...)".to_string()));
     assert_eq!(mutated_view, cloned_view);
+
+    let handler_loop_trap = lower(
+        "for x in $(trap 'for ((i=0; i<$LIMIT; i++)); do ((1)); done' EXIT 2>err); do :; done",
+        ShellDialect::Bash,
+    );
+    let handler_loop = handler_loop_trap
+        .intents
+        .iter()
+        .position(|intent| intent.program == "for")
+        .expect("synthetic handler loop intent");
+    let handler_loop_view = handler_loop_trap.canonical.command_view(handler_loop);
+    assert!(
+        !handler_loop_view
+            .match_records
+            .iter()
+            .any(|record| record.operator.as_ref() == "$(...)" && record.program.as_ref() == "trap"),
+        "deferred handler loop must not inherit immediate trap capture: {handler_loop_view:?}"
+    );
+    let handler_redirect = handler_loop_trap
+        .intents
+        .iter()
+        .position(|intent| intent.program == ":redirect")
+        .expect("trap redirect carrier alongside handler loop");
+    let handler_redirect_view = handler_loop_trap.canonical.command_view(handler_redirect);
+    assert!(
+        handler_redirect_view
+            .match_records
+            .iter()
+            .any(|record| record.operator.as_ref() == "$(...)" && record.program.as_ref() == "trap"),
+        "immediate trap redirect carrier retains capture: {handler_redirect_view:?}"
+    );
 
     // Identical provenance IDs with repeated redirects must not exhaust record
     // caches before content deduplication.
