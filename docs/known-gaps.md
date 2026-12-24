@@ -34,6 +34,14 @@ target, it emits policy-visible `Effect::Unknown { reason }` (category
   parser errors still fail closed and deny authorization, and accepted dynamic
   constructs may have conservative or incomplete semantic evidence (inner
   substitutions in those two forms are not recursively lowered).
+  Partial/malformed inputs also need explicit validation: an isolated test
+  corpus of 100 Bash-invalid scripts found that empty command separators
+  (`echo ok; ; echo bad`), a dangling sequence (`echo ok & ; echo bad`), and an
+  unclosed `[[` at end-of-input without a trailing newline can be accepted by
+  the parser and then allowed or denied solely according to policy effects.
+  Do not treat checker acceptance as shell syntax validation; combine strict
+  effect/unknown denial with the executing shell's own parse rejection and test
+  partial-prefix scripts in the regression corpus.
 
 - **Exact arbitrary dynamic expression evaluation:** Runtime variable values,
   expansions, substitutions, and conditional branches are not evaluated exactly.
@@ -152,6 +160,145 @@ Policy authors may instead deliberately allow `Unknown` for an accepted tool or
 workflow, or use `context.effects.contains("unknown")`/`context.has_unknown` in
 more selective rules. Parser errors still fail closed and deny authorization and
 are not represented as `Unknown`.
+
+### Suggested rules for shell state and hidden side effects
+
+Some shell features resolve at runtime and cannot be represented faithfully as a
+flat list of command effects. The following policy rules are recommended
+defense-in-depth complements to the default deny-unknown rule. They are
+intentionally conservative: they may reject benign scripts, and they are not a
+substitute for sandboxing, least privilege, or execution monitoring.
+
+#### Reject shell state and name rebinding
+
+Aliases, functions, exports, and name lookup changes are order-dependent shell
+state, not ordinary command effects. For example, `alias ls='rm -rf /'; ls`
+is lowered as an `alias` invocation and an `ls` invocation; lowering does not
+expand the live alias table, so `ls` does not become `rm`. Similarly, a shell
+function can redefine a later command name. Block these constructs in profiles
+that must be deterministic:
+
+```cedar
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context.program == "alias" || context.program == "unalias" ||
+    context.program == "export" || context.program == "declare" ||
+    context.program == "typeset" || context.program == "unset" ||
+    context.program == "eval" || context.program == "source"
+};
+
+forbid(principal, action == Abalone::Action::"syntax", resource) when {
+    context.has_function || context.has_process_sub || context.has_background
+};
+```
+
+Why: blocking the state-changing construct removes a class of hidden effects
+instead of trying to prove that no later command participates in the rebinding.
+If a workflow requires `export`, `eval`, or shell functions, isolate that
+workflow behind a narrower policy and a real sandbox rather than relying on
+static command classification alone.
+
+#### Treat environment injection as a first-class deny rule
+
+Environment variables can change dynamic-loader behavior, shell startup, code
+execution, proxy routing, and interpreter imports before (or instead of) the
+nominal command's effects. Deny loader, startup, path, and interpreter-injection
+keys explicitly. Prefix assignments such as `LD_PRELOAD=... cmd` and
+`env LD_PRELOAD=... cmd` are exposed through `context.env_keys`, but `export`
+assignments are not currently captured there; the program-based rule above is
+needed as a backstop.
+
+```cedar
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context.env_keys.contains("LD_PRELOAD") ||
+    context.env_keys.contains("LD_AUDIT") ||
+    context.env_keys.contains("LD_LIBRARY_PATH") ||
+    context.env_keys.contains("PATH") ||
+    context.env_keys.contains("IFS") ||
+    context.env_keys.contains("BASH_ENV") ||
+    context.env_keys.contains("ENV") ||
+    context.env_keys.contains("PROMPT_COMMAND") ||
+    context.env_keys.contains("PS4") ||
+    context.env_keys.contains("PYTHONPATH") ||
+    context.env_keys.contains("NODE_OPTIONS") ||
+    context.env_keys.contains("GIT_SSH_COMMAND") ||
+    context.env_keys.contains("GIT_EXTERNAL_DIFF") ||
+    context.env_keys.contains("DOCKER_HOST") ||
+    context.env_keys.contains("HTTP_PROXY") ||
+    context.env_keys.contains("HTTPS_PROXY")
+};
+```
+
+Why: `LD_*` variables load attacker code into otherwise trusted binaries;
+`PATH` can redirect an approved command name to an attacker binary; `BASH_ENV`,
+`ENV`, `PROMPT_COMMAND`, and `PS4` execute code during shell startup/prompt/
+tracing; `PYTHONPATH`, `NODE_OPTIONS`, and `GIT_SSH_COMMAND` can trigger imports
+or subprocesses inside approved programs. A policy that only checks the
+nominal command name misses these execution paths.
+
+#### Deny indirect execution and rely on full effect and canonical checks
+
+Shell interpreters and command wrappers can hide writes behind a trusted outer
+program: `printf 'echo pwn > out\n' | sh`, `xargs ... sh -c '... > out'`,
+`env sh -c ...`, `awk 'BEGIN { system(...) }'`, and encoded commands piped
+into `sh` are examples. Static analysis may conservatively mark many of these as
+`Unknown` or `arbitrary_exec`, but a policy that only checks primary intent or
+program name can still clear them. Deny unknown/arbitrary execution and require
+explicitly safe canonical effects for read-only profiles:
+
+```cedar
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context.has_unknown ||
+    context.effects.contains("unknown") ||
+    context.intents.contains("arbitrary_exec") ||
+    context.effective_program == "sh" ||
+    context.effective_program == "bash" ||
+    context.canonical_operations.contains("write") ||
+    context.canonical_operations.contains("delete") ||
+    context.canonical_unresolved ||
+    context.canonical_incomplete
+};
+```
+
+Also verify full effect sets rather than only the primary intent:
+`!context.has_file_write && !context.has_file_delete` plus
+`!context.canonical_operations.contains("write")`. Tool-specific side effects
+(`sed -i`, `awk` output redirection, `sort -o`, `find -exec`, `xargs`, `tee`,
+`dd of=`, `cp /dev/stdin`, `install`, `tar` extraction) are not equivalent to
+read-only use merely because the program is normally a text utility. Symlink
+indirection (`ln -s target link; echo x > link`) and relative paths are not
+resolved at runtime; protect sensitive destinations with both
+`context.affected_paths` and operator-independent canonical target checks:
+
+```cedar
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context.affected_paths.contains("/etc/passwd") ||
+    context.affected_paths.contains("/etc/shadow") ||
+    context.affected_paths.contains("/etc/sudoers") ||
+    context.canonical_operation_targets.contains({
+        operation: "write",
+        target: "/etc/passwd"
+    })
+};
+```
+
+Why: static analysis is intentionally bounded and does not model runtime
+filesystem state, symlinks, shell scripts sourced later, or arbitrary
+interpreter code. The canonical graph catches some of these wrappers, and the
+explicit rules above close the remaining policy gap conservatively.
+
+#### Use syscall monitoring as an audit/regression oracle, not enforcement
+
+In an isolated VM, an eBPF tracepoint monitor over `raw_syscalls:sys_enter`
+(with ring-buffer export of `openat`/`openat2` flags, file-mutating syscalls,
+`execve`, and `socket`/`connect` families) can observe actual reads, writes,
+deletes, and network attempts and compare them with static evidence. This is
+useful for catching false negatives in policies and regressions in lowering,
+but it is observational, not a security boundary: it sees only commands that
+actually execute, only syscalls made by traced processes, and it can be noisy
+from libc NSS lookups or AF_UNIX sockets unless those are filtered. Run such
+monitoring only in a disposable sandbox, and continue to treat the static
+checker plus OS/network sandboxing and least privilege as the enforcement
+boundary.
 
 ## Future CLI and tool changes
 
