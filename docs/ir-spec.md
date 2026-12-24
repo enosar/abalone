@@ -374,8 +374,9 @@ absent/closed descriptors stays unresolved and self-duplication resolves its
 source before creating the target endpoint), connects pipe stages (`|`
 stdout→stdin; `|&` adds stderr→stdin and treats explicit stdout overrides as
 overriding both routes), creates typed heredoc/here-string/command-substitution/
-process-substitution endpoints (respecting explicit child stream overrides and
-only externally exposed pipeline stages), reuses the pipeline trap boundary for
+process-substitution endpoints (respecting explicit child stream overrides,
+surviving descriptor aliases to the captured stream, and only externally
+exposed pipeline stages), reuses the pipeline trap boundary for
 trap redirects so stage bindings reach `|`/`|&` routes, attaches compound
 redirects to their exact boundary occurrence, and merges SSH remote facts under
 the outer SSH carrier with `remote = true` (remote occurrence command indices
@@ -450,9 +451,11 @@ intents whose usable target list is empty (such as `find -delete`, including
 empty predicate operands; traversal options and `--` are parsed separately and
 expression operators stop roots) retain an unresolved `<implicit>` delete edge; find deletes use only traversal roots while find reads use roots
 plus file-bearing expression operands parsed with predicate arity (skipping
-non-file operands and delegated command arguments; BSD `-E/-x/-f` options and
-`-Bnewer`/`-mnewer` file forms included) and emit an unresolved `<implicit>`
-read when no traversal root is supplied; implicit write targets
+non-file operands and delegated command arguments; `-exec` ends only at `;` or
+`+` immediately after `{}`, now recognized with BSD clustered/attached `-f`
+options, `-xattrname`, punctuation-named roots, and `-Bnewer`/`-mnewer` file
+forms) and emit an unresolved `<implicit>` read when no traversal root is
+supplied; implicit write targets
 such as `mktemp` retain unresolved `<implicit>` write edges while
 literal filenames like `<implicit>` stay known static targets.
 Descriptor dynamism is determined from the original static word before target

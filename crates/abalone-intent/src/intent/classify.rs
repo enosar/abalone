@@ -102,28 +102,38 @@ fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
                 continue;
             }
         }
-        if arg == "-f" {
-            if let Some(path) = raw_args.get(index + 1) {
-                roots.push(path.clone());
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if arg.starts_with('-')
-            && arg.len() > 1
-            && arg[1..]
-                .chars()
-                .all(|ch| matches!(ch, 'H' | 'L' | 'P' | 'E' | 'X' | 'd' | 's' | 'x'))
-        {
-            index += 1;
-            continue;
-        }
-        if matches!(arg, "(" | ")" | "!" | "-not" | "-a" | "-o" | ",") {
+        if arg == "!" || arg == "(" {
             break;
         }
-        if arg.starts_with('-') && arg != "-" {
+        if arg.starts_with('-') && arg.len() > 1 {
+            let rest = &arg[1..];
+            let mut cursor = 0usize;
+            let mut valid = true;
+            let mut consume_next = false;
+            while cursor < rest.len() {
+                let ch = rest.as_bytes()[cursor] as char;
+                if matches!(ch, 'H' | 'L' | 'P' | 'E' | 'X' | 'd' | 's' | 'x') {
+                    cursor += 1;
+                    continue;
+                }
+                if ch == 'f' {
+                    let attached = &rest[cursor + 1..];
+                    if !attached.is_empty() {
+                        roots.push(attached.to_string());
+                    } else if let Some(path) = raw_args.get(index + 1) {
+                        roots.push(path.clone());
+                        consume_next = true;
+                    }
+                    cursor = rest.len();
+                    continue;
+                }
+                valid = false;
+                break;
+            }
+            if valid {
+                index += 1 + usize::from(consume_next);
+                continue;
+            }
             break;
         }
         roots.push(arg.to_string());
@@ -143,12 +153,14 @@ fn find_expression_read_files(raw_args: &[String], mut index: usize) -> Vec<Stri
         match arg {
             "-exec" | "-execdir" | "-ok" | "-okdir" => {
                 index += 1;
+                let mut previous: Option<&str> = None;
                 while index < raw_args.len() {
                     let token = raw_args[index].as_str();
                     index += 1;
-                    if matches!(token, ";" | "\\;" | "+") {
+                    if token == ";" || (token == "+" && previous == Some("{}")) {
                         break;
                     }
+                    previous = Some(token);
                 }
             }
             "-fprintf" => {
@@ -182,8 +194,8 @@ fn find_expression_read_files(raw_args: &[String], mut index: usize) -> Vec<Stri
             "-name" | "-iname" | "-path" | "-ipath" | "-regex" | "-iregex" | "-wholename"
             | "-iwholename" | "-lname" | "-ilname" | "-type" | "-xtype" | "-user" | "-group"
             | "-perm" | "-size" | "-links" | "-inum" | "-fstype" | "-flags" | "-regextype"
-            | "-printf" | "-context" | "-maxdepth" | "-mindepth" | "-used" | "-Btime"
-            | "-mtime" | "-atime" | "-ctime" | "-Bmin" | "-mmin" | "-amin" | "-cmin" => {
+            | "-printf" | "-context" | "-xattrname" | "-maxdepth" | "-mindepth" | "-used"
+            | "-Btime" | "-mtime" | "-atime" | "-ctime" | "-Bmin" | "-mmin" | "-amin" | "-cmin" => {
                 index = index.saturating_add(2);
             }
             _ => {

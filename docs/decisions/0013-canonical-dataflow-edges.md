@@ -111,12 +111,14 @@ model.
   delete endpoints, target-less write intents retain unresolved `<implicit>`
   writes while literal marker names stay known (find deletes use roots only;
   reads parse roots plus predicate-arity-aware file operands and implicit
-  traversal reads, including BSD options/file tests), dynamic
+  traversal reads, including BSD clustered/attached `-f`, punctuation roots,
+  `-xattrname`, and strict `-exec` terminators), dynamic
   descriptors are detected from original static-word metadata before truncation
   and propagate `Unknown` only to relevant pending, depth-filtered handler,
   targeted redirect and owner-scoped synthetic carriers (orphan truncation
   preserves descriptor ownership and recipient-free owners force anchors in
-  occurrence order), occurrence metadata/provenance/match/target identities are
+  occurrence order), substitution capture respects surviving descriptor
+  aliases, occurrence metadata/provenance/match/target identities are
   cached with collision-checked equality, SSH dedup flags live outside the
   remote-intent loop,
   projection edge visits are bounded,

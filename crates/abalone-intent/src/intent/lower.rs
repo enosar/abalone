@@ -2843,9 +2843,7 @@ impl LowerCtx {
                                         self.intent_substitution_depths[index]
                                             == self.substitution_depth
                                     });
-                                if !has_immediate_recipient
-                                    && !pipeline_descriptor_unrepresented.contains(&occurrence)
-                                {
+                                if !has_immediate_recipient {
                                     pipeline_descriptor_unrepresented.push(occurrence);
                                 }
                             }
@@ -4793,12 +4791,14 @@ impl LowerCtx {
                     None | Some(false) => streams.pipeline_last,
                 };
                 let unoverridden = match process_output {
-                    Some(true) => {
-                        streams.bindings.get(&0).copied().flatten() == Some(streams.stdin)
-                    }
-                    None | Some(false) => {
-                        streams.bindings.get(&1).copied().flatten() == Some(streams.stdout)
-                    }
+                    Some(true) => streams
+                        .bindings
+                        .values()
+                        .any(|binding| *binding == Some(streams.stdin)),
+                    None | Some(false) => streams
+                        .bindings
+                        .values()
+                        .any(|binding| *binding == Some(streams.stdout)),
                 };
                 (exposed && unoverridden).then_some((occurrence.id, streams))
             })

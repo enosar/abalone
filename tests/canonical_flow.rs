@@ -1898,6 +1898,29 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
         record.operator.as_ref() == "$(...)" && record.program.as_ref() == "printf"
     }));
 
+    let aliased_capture = lower("echo \"$(ls missing 2>&1 >/dev/null)\"", ShellDialect::Bash);
+    let aliased_ls = aliased_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("aliased ls intent");
+    let aliased_view = aliased_capture.canonical.command_view(aliased_ls);
+    assert!(
+        aliased_view.operators.contains(&"$(...)".to_string()),
+        "surviving stderr alias must retain substitution capture: {aliased_view:?}"
+    );
+    let overwritten_alias = lower("echo \"$(ls missing >/dev/null 2>&1)\"", ShellDialect::Bash);
+    let overwritten_ls = overwritten_alias
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("overwritten alias ls intent");
+    let overwritten_view = overwritten_alias.canonical.command_view(overwritten_ls);
+    assert!(
+        !overwritten_view.operators.contains(&"$(...)".to_string()),
+        "fully redirected output must not fabricate capture: {overwritten_view:?}"
+    );
+
     let both_pipe = lower("{ echo hi |& cat; } 2>err", ShellDialect::Bash);
     assert!(!all_facts(&both_pipe).iter().any(|fact| {
         fact.operator == "compound" && fact.program == "echo" && fact.source == "stderr"
@@ -3027,6 +3050,68 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     assert!(bsd_reference_view.edges.iter().any(|fact| {
         fact.relation == "read" && fact.raw_target == "/tmp/ref" && !fact.unresolved
     }));
+
+    for script in [
+        "find /tmp -exec echo + -exec ';' -newer \"$REFERENCE\"",
+        "find /tmp -exec echo {} + -newer \"$REFERENCE\"",
+    ] {
+        let exec_find = lower(script, ShellDialect::Bash);
+        let exec_view = exec_find.canonical.command_view(0);
+        assert!(
+            exec_view.edges.iter().any(|fact| {
+                fact.relation == "read" && fact.raw_target == "$REFERENCE" && fact.unresolved
+            }),
+            "find -exec terminator must preserve following predicates ({script}): {exec_view:?}"
+        );
+    }
+    let quoted_semicolon_exec = lower(
+        "find /tmp -exec echo '\\;' -newer \"$REFERENCE\"",
+        ShellDialect::Bash,
+    );
+    let quoted_semicolon_view = quoted_semicolon_exec.canonical.command_view(0);
+    assert!(!quoted_semicolon_view
+        .edges
+        .iter()
+        .any(|fact| { fact.relation == "read" && fact.raw_target == "$REFERENCE" }));
+    for script in [
+        "find -f /first -Ef /second /third -delete",
+        "find -f/first -delete",
+    ] {
+        let clustered_find = lower(script, ShellDialect::Bash);
+        let clustered_view = clustered_find.canonical.command_view(0);
+        for expected in ["/first", "/second", "/third"] {
+            if script.contains(expected) {
+                assert!(
+                    clustered_view.edges.iter().any(|fact| {
+                        fact.relation == "delete" && fact.raw_target == expected && !fact.unresolved
+                    }),
+                    "BSD clustered -f must preserve root {expected} ({script}): {clustered_view:?}"
+                );
+            }
+        }
+    }
+    let punctuation_find = lower("find /first ')' /second -delete", ShellDialect::Bash);
+    let punctuation_view = punctuation_find.canonical.command_view(0);
+    for expected in ["/first", ")", "/second"] {
+        assert!(
+            punctuation_view.edges.iter().any(|fact| {
+                fact.relation == "delete" && fact.raw_target == expected && !fact.unresolved
+            }),
+            "punctuation-named root must be preserved ({expected}): {punctuation_view:?}"
+        );
+    }
+    let xattr_find = lower(
+        "find /tmp -xattrname '-name' -newer \"$REFERENCE\"",
+        ShellDialect::Bash,
+    );
+    let xattr_view = xattr_find.canonical.command_view(0);
+    assert!(xattr_view.edges.iter().any(|fact| {
+        fact.relation == "read" && fact.raw_target == "$REFERENCE" && fact.unresolved
+    }));
+    assert!(!xattr_view
+        .edges
+        .iter()
+        .any(|fact| { fact.relation == "read" && fact.raw_target == "-name" }));
 
     let implicit_find = lower("find -type f", ShellDialect::Bash);
     let implicit_find_view = implicit_find.canonical.command_view(0);
