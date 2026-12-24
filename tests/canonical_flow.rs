@@ -1087,6 +1087,49 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
             .contains(&">(...)".to_string()),
         "rebound input alias must clear stale read-write capability: {rebound_readwrite_view:?}"
     );
+    let self_dup_readwrite = lower("{ printf x; } 1<>out 1<&1", ShellDialect::Bash);
+    let self_dup_printf = self_dup_readwrite
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("self-dup read-write printf");
+    let self_dup_view = self_dup_readwrite.canonical.command_view(self_dup_printf);
+    assert!(
+        self_dup_view
+            .edges
+            .iter()
+            .any(|fact| fact.relation == "write" && fact.target == "file:out"),
+        "ordinary self-duplication must preserve read-write output route: {self_dup_view:?}"
+    );
+    let multi_readwrite = lower("{ printf x; printf y; } 1<>out", ShellDialect::Bash);
+    for (index, intent) in multi_readwrite.intents.iter().enumerate() {
+        if intent.program != "printf" {
+            continue;
+        }
+        let view = multi_readwrite.canonical.command_view(index);
+        assert!(
+            view.edges
+                .iter()
+                .any(|fact| fact.relation == "write" && fact.target == "file:out"),
+            "multi-child read-write connector must preserve output route: {view:?}"
+        );
+    }
+    let inherited_readwrite = lower("{ read -u 3 v; } 3<>in", ShellDialect::Bash);
+    let inherited_readwrite_read = inherited_readwrite
+        .intents
+        .iter()
+        .position(|intent| intent.program == "read")
+        .expect("inherited read-write read");
+    let inherited_readwrite_view = inherited_readwrite
+        .canonical
+        .command_view(inherited_readwrite_read);
+    assert!(
+        inherited_readwrite_view
+            .edges
+            .iter()
+            .any(|fact| fact.operator == "3<>" && fact.source == "file:in"),
+        "inherited nonstandard read-write descriptor must stay readable: {inherited_readwrite_view:?}"
+    );
     let overwritten_readwrite = lower("{ printf x; } 1<>a >b", ShellDialect::Bash);
     let overwritten_readwrite_printf = overwritten_readwrite
         .intents
