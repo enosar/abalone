@@ -88,14 +88,16 @@ fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
     let mut index = 0usize;
     let mut bsd_option_phase = false;
     let mut operands_started = false;
+    let mut option_terminated = false;
     while index < raw_args.len() {
         let arg = raw_args[index].as_str();
         if arg == "--" {
+            option_terminated = true;
             bsd_option_phase = false;
             index += 1;
             continue;
         }
-        if operands_started && arg.starts_with('-') {
+        if (operands_started || option_terminated) && arg.starts_with('-') {
             break;
         }
         if arg == "-D" {

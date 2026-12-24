@@ -716,6 +716,7 @@ struct EdgeIndex {
     by_provenance: HashMap<OccurrenceId, Vec<usize>>,
     by_endpoint: HashMap<OccurrenceId, Vec<usize>>,
     by_shared_endpoint: HashMap<OccurrenceId, Vec<usize>>,
+    by_exposure_endpoint: HashMap<OccurrenceId, Vec<usize>>,
 }
 
 impl EdgeIndex {
@@ -726,6 +727,7 @@ impl EdgeIndex {
         let mut seen_endpoint: HashMap<OccurrenceId, HashSet<SharedEdgeDedupKey>> = HashMap::new();
         let mut seen_shared_endpoint: HashMap<OccurrenceId, HashSet<SharedEdgeDedupKey>> =
             HashMap::new();
+        let mut seen_exposure: HashMap<OccurrenceId, HashSet<SharedEdgeDedupKey>> = HashMap::new();
         for (edge_index, edge) in graph.edges.iter().enumerate() {
             let provenance = graph.provenance.get(edge.provenance);
             let operator = provenance
@@ -735,6 +737,7 @@ impl EdgeIndex {
             let owner_kind = provenance
                 .and_then(|provenance| graph.occurrences.get(provenance.occurrence))
                 .map(|occurrence| occurrence.kind);
+            let is_capture_operator = matches!(operator, "$(...)" | "<(...)" | ">(...)");
             let is_shared_boundary = operator != "compound"
                 && (matches!(operator, "|" | "|&")
                     || (owner_kind.is_some_and(|kind| kind != CanonicalOccurrenceKind::Command)
@@ -804,6 +807,23 @@ impl EdgeIndex {
                 };
                 if keep_endpoint {
                     index.by_endpoint.entry(owner).or_default().push(edge_index);
+                }
+                if is_shared_boundary || is_capture_operator {
+                    let keep_exposure = if is_shared_boundary {
+                        match &shared_key {
+                            Some(key) => seen_exposure.entry(owner).or_default().insert(*key),
+                            None => true,
+                        }
+                    } else {
+                        true
+                    };
+                    if keep_exposure {
+                        index
+                            .by_exposure_endpoint
+                            .entry(owner)
+                            .or_default()
+                            .push(edge_index);
+                    }
                 }
                 if is_shared_boundary {
                     let keep_shared = match &shared_key {
@@ -1122,16 +1142,17 @@ impl<'a> CommandMembership<'a> {
                 .graph
                 .occurrences
                 .get(ancestor)
-                .is_some_and(|occurrence| occurrence.command_index.is_none())
+                .is_some_and(|occurrence| occurrence.kind != CanonicalOccurrenceKind::Command)
             {
                 ancestor_endpoint_relevant.insert(ancestor);
             }
         }
+        let mut exposure_endpoint_relevant = HashSet::new();
         if let Some(exposure) = &self.exposure {
             provenance_relevant.extend(exposure.exposed_output.iter().copied());
             provenance_relevant.extend(exposure.exposed_input.iter().copied());
-            endpoint_relevant.extend(exposure.exposed_output.iter().copied());
-            endpoint_relevant.extend(exposure.exposed_input.iter().copied());
+            exposure_endpoint_relevant.extend(exposure.exposed_output.iter().copied());
+            exposure_endpoint_relevant.extend(exposure.exposed_input.iter().copied());
         }
         let edge_index = self.graph.edge_index();
         let mut candidates = Vec::new();
@@ -1147,6 +1168,11 @@ impl<'a> CommandMembership<'a> {
         }
         for owner in ancestor_endpoint_relevant {
             if let Some(edges) = edge_index.by_shared_endpoint.get(&owner) {
+                candidates.extend(edges.iter().copied());
+            }
+        }
+        for owner in exposure_endpoint_relevant {
+            if let Some(edges) = edge_index.by_exposure_endpoint.get(&owner) {
                 candidates.extend(edges.iter().copied());
             }
         }
@@ -1401,27 +1427,36 @@ impl<'a> CommandMembership<'a> {
                     .any(|owner| self.owner_chain_matches_command(owner))
             }
             EdgeViewScope::SharedBoundary => {
+                let operator = self
+                    .graph
+                    .provenance
+                    .get(edge.provenance)
+                    .map(|provenance| provenance.operator.as_str())
+                    .unwrap_or("");
                 if provenance_owner.is_some_and(|owner| {
                     self.owner_matches_command(owner) || self.owner_boundary_ancestor(owner)
                 }) {
                     return true;
                 }
-                let source_owner = self
-                    .graph
-                    .endpoints
-                    .get(edge.source)
-                    .and_then(|endpoint| endpoint.owner);
-                let target_owner = self
-                    .graph
-                    .endpoints
-                    .get(edge.target)
-                    .and_then(|endpoint| endpoint.owner);
-                [source_owner, target_owner]
-                    .into_iter()
-                    .flatten()
-                    .any(|owner| {
-                        self.owner_matches_command(owner) || self.owner_boundary_ancestor(owner)
-                    })
+                if matches!(operator, "|" | "|&") {
+                    let source_owner = self
+                        .graph
+                        .endpoints
+                        .get(edge.source)
+                        .and_then(|endpoint| endpoint.owner);
+                    let target_owner = self
+                        .graph
+                        .endpoints
+                        .get(edge.target)
+                        .and_then(|endpoint| endpoint.owner);
+                    return [source_owner, target_owner]
+                        .into_iter()
+                        .flatten()
+                        .any(|owner| {
+                            self.owner_matches_command(owner) || self.owner_boundary_ancestor(owner)
+                        });
+                }
+                false
             }
         }
     }

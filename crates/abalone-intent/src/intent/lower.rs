@@ -61,6 +61,9 @@ struct CanonicalStreams {
     combined: Option<EndpointId>,
     fds: HashMap<u32, EndpointId>,
     bindings: HashMap<u32, Option<EndpointId>>,
+    /// Descriptor fds explicitly redirected by this occurrence; default 0-2
+    /// placeholders are inherited unless explicitly rebound locally.
+    explicit_bindings: HashSet<u32>,
     /// Separate stream routing endpoints for group file-open bindings so
     /// file routing stays connected without exposing the original stream.
     stream_routes: HashMap<u32, EndpointId>,
@@ -983,6 +986,7 @@ impl LowerCtx {
                 combined: None,
                 fds,
                 bindings,
+                explicit_bindings: HashSet::new(),
                 stream_routes: HashMap::new(),
                 deferred_descriptor_sources: HashMap::new(),
                 active_redirect_edges: HashMap::new(),
@@ -1112,6 +1116,15 @@ impl LowerCtx {
         }
     }
 
+    fn canonical_scope_blocks_inheritance(kind: CanonicalOccurrenceKind) -> bool {
+        matches!(
+            kind,
+            CanonicalOccurrenceKind::Trap
+                | CanonicalOccurrenceKind::Function
+                | CanonicalOccurrenceKind::Substitution
+        )
+    }
+
     fn canonical_enclosing_binding(
         &self,
         occurrence: OccurrenceId,
@@ -1125,9 +1138,54 @@ impl LowerCtx {
             .and_then(|occurrence| occurrence.parent);
         let mut depth = 0usize;
         while let Some(id) = current {
-            if let Some(streams) = self.canonical_streams.get(&id) {
-                if let Some(binding) = streams.bindings.get(&source_fd) {
-                    return Some(*binding);
+            if let Some(scope) = self.canonical.graph().occurrences().get(id) {
+                if Self::canonical_scope_blocks_inheritance(scope.kind) {
+                    break;
+                }
+                if let Some(streams) = self.canonical_streams.get(&id) {
+                    if streams.explicit_bindings.contains(&source_fd) {
+                        return Some(streams.bindings.get(&source_fd).copied().unwrap_or(None));
+                    }
+                }
+            }
+            current = self
+                .canonical
+                .graph()
+                .occurrences()
+                .get(id)
+                .and_then(|occurrence| occurrence.parent);
+            depth += 1;
+            if depth > self.canonical.graph().occurrences().len() {
+                break;
+            }
+        }
+        None
+    }
+
+    fn canonical_enclosing_stream_route(
+        &self,
+        occurrence: OccurrenceId,
+        source_fd: u32,
+    ) -> Option<EndpointId> {
+        let mut current = self
+            .canonical
+            .graph()
+            .occurrences()
+            .get(occurrence)
+            .and_then(|occurrence| occurrence.parent);
+        let mut depth = 0usize;
+        while let Some(id) = current {
+            if let Some(scope) = self.canonical.graph().occurrences().get(id) {
+                if Self::canonical_scope_blocks_inheritance(scope.kind) {
+                    break;
+                }
+                if let Some(streams) = self.canonical_streams.get(&id) {
+                    if let Some(route) = streams.stream_routes.get(&source_fd) {
+                        return Some(*route);
+                    }
+                    if streams.explicit_bindings.contains(&source_fd) {
+                        return None;
+                    }
                 }
             }
             current = self
@@ -1237,6 +1295,7 @@ impl LowerCtx {
                     );
                     Self::canonical_set_active_redirect_edges(&mut streams, &[target_fd], &[edge]);
                     streams.deferred_descriptor_sources.remove(&target_fd);
+                    streams.explicit_bindings.insert(target_fd);
                     streams.bindings.insert(target_fd, Some(source_ep));
                 }
                 RedirectKind::StdoutTruncate
@@ -1256,7 +1315,8 @@ impl LowerCtx {
                     };
                     self.canonical_weaken_active_redirect_edges(&mut streams, &[target_fd]);
                     streams.stream_routes.remove(&target_fd);
-                    if group_boundary && matches!(target_fd, 1 | 2) {
+                    let mut route_binding = None;
+                    if group_boundary {
                         let value = target_fd.to_string();
                         let Some(route) = self.canonical.add_endpoint(
                             CanonicalEndpointKind::Stream,
@@ -1268,6 +1328,7 @@ impl LowerCtx {
                         };
                         streams.stream_routes.insert(target_fd, route);
                         stream_ep = route;
+                        route_binding = Some(route);
                     }
                     let Some(target_ep) = self.canonical.add_endpoint(
                         if is_network {
@@ -1303,7 +1364,10 @@ impl LowerCtx {
                     );
                     Self::canonical_set_active_redirect_edges(&mut streams, &[target_fd], &[edge]);
                     streams.deferred_descriptor_sources.remove(&target_fd);
-                    streams.bindings.insert(target_fd, Some(target_ep));
+                    streams.explicit_bindings.insert(target_fd);
+                    streams
+                        .bindings
+                        .insert(target_fd, Some(route_binding.unwrap_or(target_ep)));
                 }
                 RedirectKind::StdoutStderrTruncate | RedirectKind::StdoutStderrAppend => {
                     let append = effective.kind == RedirectKind::StdoutStderrAppend;
@@ -1372,18 +1436,35 @@ impl LowerCtx {
                     Self::canonical_set_active_redirect_edges(&mut streams, &[1, 2], &[edge]);
                     streams.deferred_descriptor_sources.remove(&1);
                     streams.deferred_descriptor_sources.remove(&2);
+                    streams.explicit_bindings.insert(1);
+                    streams.explicit_bindings.insert(2);
                     streams.bindings.insert(1, Some(target_ep));
                     streams.bindings.insert(2, Some(target_ep));
                 }
                 RedirectKind::ReadWrite => {
                     let target_fd = redirect.fd.unwrap_or(0);
-                    let Some(stream_ep) =
+                    let Some(mut stream_ep) =
                         self.canonical_ensure_fd_endpoint(occurrence, &mut streams, target_fd)
                     else {
                         continue;
                     };
                     self.canonical_weaken_active_redirect_edges(&mut streams, &[target_fd]);
                     streams.stream_routes.remove(&target_fd);
+                    let mut route_binding = None;
+                    if group_boundary {
+                        let value = target_fd.to_string();
+                        let Some(route) = self.canonical.add_endpoint(
+                            CanonicalEndpointKind::Stream,
+                            Some(occurrence),
+                            &value,
+                            false,
+                        ) else {
+                            continue;
+                        };
+                        streams.stream_routes.insert(target_fd, route);
+                        stream_ep = route;
+                        route_binding = Some(route);
+                    }
                     let Some(target_ep) = self.canonical.add_endpoint(
                         if is_network {
                             CanonicalEndpointKind::Network
@@ -1457,7 +1538,10 @@ impl LowerCtx {
                         &[first_edge, second_edge],
                     );
                     streams.deferred_descriptor_sources.remove(&target_fd);
-                    streams.bindings.insert(target_fd, Some(target_ep));
+                    streams.explicit_bindings.insert(target_fd);
+                    streams
+                        .bindings
+                        .insert(target_fd, Some(route_binding.unwrap_or(target_ep)));
                 }
                 RedirectKind::HereString | RedirectKind::HereDoc | RedirectKind::HereDocStrip => {
                     let target_fd = redirect.fd.unwrap_or(0);
@@ -1504,6 +1588,7 @@ impl LowerCtx {
                     );
                     Self::canonical_set_active_redirect_edges(&mut streams, &[target_fd], &[edge]);
                     streams.deferred_descriptor_sources.remove(&target_fd);
+                    streams.explicit_bindings.insert(target_fd);
                     streams.bindings.insert(target_fd, Some(source_ep));
                 }
                 RedirectKind::DupIn | RedirectKind::DupOut => {
@@ -1525,11 +1610,15 @@ impl LowerCtx {
                     // endpoint, which inserts a default binding for an absent
                     // target fd (notably self-duplication `3>&3`).
                     let source_binding_before = source_fd_for_binding.and_then(|fd| {
-                        streams
-                            .bindings
-                            .get(&fd)
-                            .copied()
-                            .or_else(|| self.canonical_enclosing_binding(occurrence, fd))
+                        if streams.explicit_bindings.contains(&fd) {
+                            streams.bindings.get(&fd).copied()
+                        } else if let Some(inherited) =
+                            self.canonical_enclosing_binding(occurrence, fd)
+                        {
+                            Some(inherited)
+                        } else {
+                            streams.bindings.get(&fd).copied()
+                        }
                     });
                     let self_duplicate_existing = matches!(operand, Some(CanonicalDescriptorOperand::Duplicate(fd)) if fd == target_fd)
                         && matches!(source_binding_before, Some(Some(_)));
@@ -1570,6 +1659,7 @@ impl LowerCtx {
                             streams.active_redirect_edges.remove(&target_fd);
                             streams.stream_routes.remove(&target_fd);
                             streams.deferred_descriptor_sources.remove(&target_fd);
+                            streams.explicit_bindings.insert(target_fd);
                             streams.bindings.insert(target_fd, None);
                         }
                         Some(
@@ -1580,6 +1670,14 @@ impl LowerCtx {
                                 CanonicalDescriptorOperand::Duplicate(fd) => (fd, false),
                                 CanonicalDescriptorOperand::Move(fd) => (fd, true),
                                 CanonicalDescriptorOperand::Close => continue,
+                            };
+                            let inherited_route = match source_binding_before {
+                                Some(Some(_)) => {
+                                    streams.stream_routes.get(&source_fd).copied().or_else(|| {
+                                        self.canonical_enclosing_stream_route(occurrence, source_fd)
+                                    })
+                                }
+                                _ => None,
                             };
                             let (source_ep, unresolved, certainty, target_binding) =
                                 match source_binding_before {
@@ -1661,6 +1759,10 @@ impl LowerCtx {
                             if !self_duplicate_existing {
                                 streams.stream_routes.remove(&target_fd);
                             }
+                            if let Some(route) = inherited_route {
+                                streams.stream_routes.insert(target_fd, route);
+                            }
+                            streams.explicit_bindings.insert(target_fd);
                             streams.bindings.insert(target_fd, target_binding);
                             if is_move {
                                 self.canonical_weaken_active_redirect_edges(
@@ -1671,6 +1773,7 @@ impl LowerCtx {
                                 streams.stream_routes.remove(&source_fd);
                                 streams.deferred_descriptor_sources.remove(&source_fd);
                                 streams.bindings.insert(source_fd, None);
+                                streams.explicit_bindings.insert(source_fd);
                             }
                         }
                         None => {
@@ -1700,6 +1803,7 @@ impl LowerCtx {
                             streams.active_redirect_edges.remove(&target_fd);
                             streams.stream_routes.remove(&target_fd);
                             streams.deferred_descriptor_sources.remove(&target_fd);
+                            streams.explicit_bindings.insert(target_fd);
                             streams.bindings.insert(target_fd, None);
                         }
                     }
@@ -3000,7 +3104,7 @@ impl LowerCtx {
         let pipeline_overflow_before = self.canonical.overflow_count();
         let mut element_streams: Vec<Option<(OccurrenceId, CanonicalStreams)>> =
             Vec::with_capacity(pl.elements.len());
-        for elem in &pl.elements {
+        for (element_index, elem) in pl.elements.iter().enumerate() {
             match elem {
                 IrPipelineElement::Command(cmd) => {
                     let (mut intent, occurrence) =
@@ -3089,6 +3193,20 @@ impl LowerCtx {
                                 false,
                             );
                         }
+                        if pl.pipes.get(element_index) == Some(&IrPipelineOp::PipeBoth) {
+                            if let Some(stored) = self.canonical_streams.get_mut(&occurrence) {
+                                let stdout_binding = stored.bindings.get(&1).copied().flatten();
+                                let stdout_route = stored.stream_routes.get(&1).copied();
+                                stored.bindings.insert(2, stdout_binding);
+                                stored.explicit_bindings.insert(2);
+                                stored.deferred_descriptor_sources.remove(&2);
+                                if let Some(route) = stdout_route {
+                                    stored.stream_routes.insert(2, route);
+                                } else {
+                                    stored.stream_routes.remove(&2);
+                                }
+                            }
+                        }
                         if canonical_group_connects_body(stmt) {
                             let conservative = !matches!(
                                 stmt.as_ref(),
@@ -3159,8 +3277,15 @@ impl LowerCtx {
                 streams.bindings.insert(2, stdout_binding);
                 let occurrence = *occurrence;
                 if let Some(stored) = self.canonical_streams.get_mut(&occurrence) {
+                    let stdout_route = stored.stream_routes.get(&1).copied();
                     stored.bindings.insert(2, stdout_binding);
+                    stored.explicit_bindings.insert(2);
                     stored.deferred_descriptor_sources.remove(&2);
+                    if let Some(route) = stdout_route {
+                        stored.stream_routes.insert(2, route);
+                    } else {
+                        stored.stream_routes.remove(&2);
+                    }
                 }
             }
         }

@@ -2051,6 +2051,87 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             .any(|fact| fact.relation == "write" && fact.target == "file:/dev/null"),
         "file-open group routing must retain file write connectivity: {file_open_view:?}"
     );
+    let file_chain_capture = lower(
+        "echo \"$( { printf hi 2>&-; } 2>&1 3>out 1>&3 )\"",
+        ShellDialect::Bash,
+    );
+    let file_chain_printf = file_chain_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("file-chain printf");
+    let file_chain_view = file_chain_capture.canonical.command_view(file_chain_printf);
+    assert!(
+        !file_chain_view.operators.contains(&"$(...)".to_string()),
+        "snapshotted file route must not fabricate capture: {file_chain_view:?}"
+    );
+    assert!(
+        file_chain_view.edges.iter().any(|fact| {
+            fact.operator == "compound"
+                && fact.relation == "stream_transfer"
+                && fact.source == "stdout"
+                && fact.target == "fd:3"
+        }) && file_chain_view
+            .edges
+            .iter()
+            .any(|fact| fact.relation == "write" && fact.target == "file:out"),
+        "snapshotted file route must connect child output to the file route: {file_chain_view:?}"
+    );
+    let readwrite_capture = lower(
+        "echo \"$( { printf hi 2>&-; } 2>&1 1<>out )\"",
+        ShellDialect::Bash,
+    );
+    let readwrite_printf = readwrite_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("readwrite printf");
+    let readwrite_view = readwrite_capture.canonical.command_view(readwrite_printf);
+    assert!(
+        !readwrite_view.operators.contains(&"$(...)".to_string()),
+        "bidirectional file route must not fabricate capture: {readwrite_view:?}"
+    );
+    assert!(
+        readwrite_view.edges.iter().any(|fact| {
+            fact.relation == "write" && fact.target == "file:out" && fact.access == "read_write"
+        }) && readwrite_view.edges.iter().any(|fact| {
+            fact.relation == "read" && fact.source == "file:out" && fact.access == "read_write"
+        }),
+        "bidirectional file route must preserve both read and write connectivity: {readwrite_view:?}"
+    );
+    let closed_standard_capture = lower("{ ls missing 2>&1; } 1>&-", ShellDialect::Bash);
+    let closed_standard_ls = closed_standard_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("closed standard ls");
+    let closed_standard_view = closed_standard_capture
+        .canonical
+        .command_view(closed_standard_ls);
+    assert!(
+        closed_standard_view.edges.iter().any(|fact| {
+            fact.operator == "2>&" && (fact.unresolved || fact.certainty == "unresolved")
+        }),
+        "duplication from inherited closed stdout must stay unresolved: {closed_standard_view:?}"
+    );
+    let group_pipe_both_overwrite = lower(
+        "echo \"$( { { ls missing >/dev/null; } 2>&3 |& cat >/dev/null; } 3>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let group_pipe_both_ls = group_pipe_both_overwrite
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("group pipe-both overwrite ls");
+    let group_pipe_both_view = group_pipe_both_overwrite
+        .canonical
+        .command_view(group_pipe_both_ls);
+    assert!(
+        !group_pipe_both_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "inner group connectors must see |& overwrite before capture routing: {group_pipe_both_view:?}"
+    );
     let trap_inherited = lower(
         "echo \"$( { trap 'ls missing >/dev/null 2>&3' USR1; } 3>&1 )\"",
         ShellDialect::Bash,
@@ -2066,6 +2147,20 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             .operators
             .contains(&"$(...)".to_string()),
         "deferred trap handler must not inherit enclosing capture: {trap_inherited_view:?}"
+    );
+    let trap_nested_boundary = lower(
+        "echo \"$( { trap '{ ls missing >/dev/null 2>&3; }' USR1; } 3>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let trap_nested_ls = trap_nested_boundary
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("trap nested boundary ls");
+    let trap_nested_view = trap_nested_boundary.canonical.command_view(trap_nested_ls);
+    assert!(
+        !trap_nested_view.operators.contains(&"$(...)".to_string()),
+        "inherited lookup must stop at trap boundary: {trap_nested_view:?}"
     );
     let nested_inherited_descriptor = lower(
         "echo \"$( { { ls missing >/dev/null 2>&3; } } 3>&1 )\"",
@@ -2387,6 +2482,32 @@ fn review_projection_dedup_exhaustion_and_view_materialization_bounds() {
             && numbered_view.operators.contains(&"4>&".to_string()),
         "long file-open dedup key construction must preserve descriptor facts: {numbered_view:?}"
     );
+    let mut repeated_inherited = "echo \"$( { ".to_string();
+    for index in 0..40 {
+        repeated_inherited.push_str(&format!("cat f{index} 2>&3; "));
+    }
+    repeated_inherited.push_str("} 3>&1 )\"");
+    let repeated_inherited_program = lower(&repeated_inherited, ShellDialect::Bash);
+    for index in 0..40 {
+        let command = repeated_inherited_program
+            .intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| intent.program == "cat")
+            .nth(index)
+            .map(|(index, _)| index)
+            .expect("repeated inherited cat command");
+        let command_view = repeated_inherited_program.canonical.command_view(command);
+        assert!(command_view.operators.contains(&"$(...)".to_string()));
+        assert_eq!(
+            command_view
+                .edges
+                .iter()
+                .filter(|fact| fact.operator == "2>&")
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -2825,6 +2946,22 @@ fn review_pipeline_connector_overflow_reports_unknown() {
         indexed_shared_view.operators.contains(&"|".to_string()),
         "indexed compound boundary must preserve shared pipe visibility: {indexed_shared_view:?}"
     );
+    let unexposed_indexed_pipe = lower(
+        "echo hi | { cat </dev/null >/dev/null 2>&-; } 3>audit",
+        ShellDialect::Bash,
+    );
+    let unexposed_indexed_cat = unexposed_indexed_pipe
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("unexposed indexed redirect group cat");
+    let unexposed_indexed_view = unexposed_indexed_pipe
+        .canonical
+        .command_view(unexposed_indexed_cat);
+    assert!(
+        unexposed_indexed_view.operators.contains(&"|".to_string()),
+        "indexed compound ancestor shared pipe candidate must not depend on stream exposure: {unexposed_indexed_view:?}"
+    );
     let shared_pipe_policy = r#"
         permit(principal, action == Abalone::Action::"syntax", resource);
         permit(principal, action == Abalone::Action::"execute", resource);
@@ -2838,6 +2975,45 @@ fn review_pipeline_connector_overflow_reports_unknown() {
             .expect("shared pipe group evaluates")
             .allowed,
         "shared-boundary pipe prohibition must match redirected group cat"
+    );
+    assert!(
+        !engine(shared_pipe_policy)
+            .check(
+                "echo hi | { cat </dev/null >/dev/null 2>&-; } 3>audit",
+                ShellDialect::Bash
+            )
+            .expect("unexposed indexed shared pipe evaluates")
+            .allowed,
+        "shared-boundary pipe prohibition must match indexed no-exposure group cat"
+    );
+    let scoped_group_redirect = lower("{ { echo hi; } 2>&3; printf ok; } 3>&1", ShellDialect::Bash);
+    let scoped_group_echo = scoped_group_redirect
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("scoped nested redirect echo");
+    let scoped_group_echo_view = scoped_group_redirect
+        .canonical
+        .command_view(scoped_group_echo);
+    assert!(
+        scoped_group_echo_view
+            .operators
+            .contains(&"2>&".to_string()),
+        "inner group redirect must remain visible to its own descendant: {scoped_group_echo_view:?}"
+    );
+    let scoped_group_printf = scoped_group_redirect
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("scoped nested redirect printf");
+    let scoped_group_printf_view = scoped_group_redirect
+        .canonical
+        .command_view(scoped_group_printf);
+    assert!(
+        !scoped_group_printf_view
+            .operators
+            .contains(&"2>&".to_string()),
+        "inner group redirect must not leak to sibling command: {scoped_group_printf_view:?}"
     );
 
     let ssh_capture_pipeline = lower(
@@ -3398,6 +3574,17 @@ fn review_nested_boundaries_and_aggregate_budgets() {
             "BSD find root must survive traversal option ({script}): {bsd_view:?}"
         );
     }
+    let find_double_dash = lower("find -- -d -fstype ext4 -delete", ShellDialect::Bash);
+    let find_double_dash_view = find_double_dash.canonical.command_view(0);
+    assert!(find_double_dash_view.edges.iter().any(|fact| {
+        fact.relation == "delete"
+            && fact.raw_target == "<implicit>"
+            && fact.unresolved
+            && fact.certainty == "unresolved"
+    }));
+    assert!(!find_double_dash_view.edges.iter().any(|fact| {
+        fact.relation == "delete" && (fact.raw_target == "stype" || fact.raw_target == "ext4")
+    }));
     let bsd_option_after_root = lower("find /tmp -d -fstype ext4 -delete", ShellDialect::Bash);
     let bsd_option_after_root_view = bsd_option_after_root.canonical.command_view(0);
     assert!(bsd_option_after_root_view.edges.iter().any(|fact| {

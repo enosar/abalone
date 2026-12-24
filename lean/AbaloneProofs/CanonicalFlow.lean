@@ -262,15 +262,27 @@ def hasPrefix (pref s : String) : Bool :=
 /-- Redirect kind with endpoint context: `/dev/tcp` and `/dev/udp` targets are
 network endpoints (not file effects), and `>&file` is a combined-output write
 even though it shares the descriptor-duplication spelling. -/
+def RedirectKind.isFileOpen : RedirectKind → Bool
+  | .stdinRead
+  | .stdoutTruncate
+  | .stdoutClobber
+  | .stdoutAppend
+  | .readWrite
+  | .combinedTruncate
+  | .combinedAppend => true
+  | _ => false
+
 def redirectKindFor (operator : String) (target : Endpoint) : RedirectKind :=
-  let readWrite := parseRedirectKind operator == .readWrite
-  if hasPrefix "/dev/udp/" target.value then
+  let kind := parseRedirectKind operator
+  let readWrite := kind == .readWrite
+  let fileOpen := kind.isFileOpen
+  if fileOpen && hasPrefix "/dev/udp/" target.value then
     if readWrite then .networkUdpReadWrite else .networkUdp
-  else if target.kind == .network || hasPrefix "/dev/tcp/" target.value then
+  else if fileOpen && (target.kind == .network || hasPrefix "/dev/tcp/" target.value) then
     if readWrite then .networkTcpReadWrite else .networkTcp
-  else if target.kind == .file && parseRedirectKind operator == .duplicateOut then
+  else if target.kind == .file && kind == .duplicateOut then
     .combinedTruncate
-  else parseRedirectKind operator
+  else kind
 
 /-- Operations emitted by a redirect kind.  Descriptor duplication and closure
 modify the descriptor table rather than opening a file; here-documents and
@@ -472,7 +484,17 @@ theorem redirect_projection_sound :
     redirectOperationsFor "<<<" { kind := .hereString, value := "value" } =
       [.streamTransfer] ∧
     redirectAccessMode "<<<" = .transfer ∧
-    isFileWriteRedirect "<<<" { kind := .hereString, value := "value" } = false := by
+    isFileWriteRedirect "<<<" { kind := .hereString, value := "value" } = false ∧
+    -- typed here-string target text is not a network file-open
+    redirectKindFor "<<<" { kind := .hereString, value := "/dev/tcp/example.org/443" } =
+      .hereString ∧
+    redirectOperationsFor "<<<"
+        { kind := .hereString, value := "/dev/tcp/example.org/443" } =
+      [.streamTransfer] ∧
+    redirectKindFor "<<<" { kind := .hereString, value := "/dev/udp/example.org/53" } =
+      .hereString ∧
+    isFileWriteRedirect "<<<"
+        { kind := .hereString, value := "/dev/tcp/example.org/443" } = false := by
   decide
 
 /-- Bidirectional redirects preserve opposite directions for file `<>` and

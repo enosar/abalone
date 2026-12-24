@@ -125,22 +125,28 @@ model.
   occurrence order), substitution capture respects surviving descriptor
   aliases through compound connectors composed with enclosing group final
   descriptor bindings recorded before body lowering (including inherited
-  nonstandard child descriptors and duplication chains across nested compounds
-  and omitting connectors for closed group bindings), routes group file-open
-  redirects through separate stream route endpoints so connectivity survives
-  without original-stream capture exposure, updates stored `|&` overwrites
-  including superseding explicit inherited stderr routes, and recognizes shared
-  pipe boundaries through indexed compound ancestors; explicit nonfinal-stage
+  nonstandard child descriptors, file-open route bindings, duplication chains
+  across nested compounds, inherited closed standard descriptors, explicit
+  local binding tracking, and stopping at trap/function/substitution
+  boundaries), binds group file-open and read-write redirects to separate
+  stream route endpoints so connectivity survives without original-stream
+  capture exposure, finalizes `|&` overwrites before compound-body connectors,
+  and recognizes shared pipe boundaries through indexed compound ancestors
+  with group redirects scoped by provenance boundary; explicit nonfinal-stage
   inherited stderr survives ordinary `|`; endpoint-level capture exposure
   includes stdout/stderr/process-input endpoints and indexed compound boundaries
   when an exposed path reaches the boundary so captured stderr survives
   compound boundaries without fabricated capture for uncaptured redirected
   streams; deferred trap/function/substitution scopes are excluded from
-  inherited capture traversal; orphan detection uses the same endpoint-level
-  stderr exposure, shared-boundary edge index entries are semantically
-  deduplicated by borrowed endpoint identities with collision-checked equality,
-  and numbered redirect prefixes normalize for Lean semantic classification
-  while preserving provenance spelling; occurrence metadata/provenance/match/target identities are
+  inherited descriptor and capture traversal; orphan detection uses the same
+  endpoint-level stderr exposure, shared-boundary edge index entries are
+  semantically deduplicated by borrowed endpoint identities with collision-checked equality,
+  candidate selection includes indexed compound ancestors and separates
+  exposure-relevant capture/shared edges from owner-only descriptor
+  modifications, Lean network classification is gated to eligible file-open
+  operators with typed here-string witnesses, and numbered redirect prefixes
+  normalize for Lean semantic classification while preserving provenance
+  spelling; occurrence metadata/provenance/match/target identities are
   cached with collision-checked equality, SSH dedup flags live outside the
   remote-intent loop,
   projection edge visits are bounded,
