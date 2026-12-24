@@ -4,7 +4,7 @@ use crate::error::ParseError;
 use crate::ir::{
     EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction, IrIf, IrList, IrListOp, IrLoop,
     IrPipeline, IrPipelineElement, IrPipelineOp, IrProgram, IrRedirect, IrRepeat, IrStatement,
-    IrWord, IrWordPart, RedirectKind, ShellDialect, VarExpansion, VarModifier,
+    IrWord, IrWordPart, RedirectKind, ShellDialect, TrapAction, VarExpansion, VarModifier,
 };
 
 pub(crate) const MAX_PARSE_DEPTH: usize = 64;
@@ -4807,8 +4807,136 @@ fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
             None,
         ));
     }
+    if fish_program_has_unsupported_redirect(&prog) {
+        return Err(ParseError::new(
+            "`>|` and `<>` redirections are not supported in fish",
+            None,
+        ));
+    }
     enforce_syntax_tree_depth(&prog)?;
     Ok(prog)
+}
+
+fn fish_redirects_unsupported(redirects: &[IrRedirect]) -> bool {
+    redirects.iter().any(|redirect| {
+        matches!(
+            redirect.kind,
+            RedirectKind::StdoutClobber | RedirectKind::ReadWrite
+        ) || fish_word_has_unsupported_redirect(&redirect.target)
+    })
+}
+
+fn fish_word_has_unsupported_redirect(word: &IrWord) -> bool {
+    word.parts.iter().any(fish_part_has_unsupported_redirect)
+}
+
+fn fish_part_has_unsupported_redirect(part: &IrWordPart) -> bool {
+    match part {
+        IrWordPart::Literal(_)
+        | IrWordPart::SingleQuoted(_)
+        | IrWordPart::AnsiCQuoted(_)
+        | IrWordPart::Arithmetic(_) => false,
+        IrWordPart::DoubleQuoted(parts) => parts.iter().any(fish_part_has_unsupported_redirect),
+        IrWordPart::Variable(variable) => variable.modifier.as_ref().is_some_and(|modifier| {
+            modifier
+                .parts()
+                .iter()
+                .any(fish_part_has_unsupported_redirect)
+        }),
+        IrWordPart::CommandSub(program) | IrWordPart::ProcessSub { program, .. } => {
+            fish_program_has_unsupported_redirect(program)
+        }
+    }
+}
+
+fn fish_program_has_unsupported_redirect(program: &IrProgram) -> bool {
+    program
+        .statements
+        .iter()
+        .any(fish_statement_has_unsupported_redirect)
+}
+
+fn fish_pipeline_has_unsupported_redirect(pipeline: &IrPipeline) -> bool {
+    pipeline.elements.iter().any(|element| match element {
+        IrPipelineElement::Command(command) => {
+            command
+                .env_assignments
+                .iter()
+                .any(|assignment| fish_word_has_unsupported_redirect(&assignment.value))
+                || command
+                    .program
+                    .as_ref()
+                    .is_some_and(fish_word_has_unsupported_redirect)
+                || command.args.iter().any(fish_word_has_unsupported_redirect)
+                || fish_redirects_unsupported(&command.redirects)
+        }
+        IrPipelineElement::Compound { stmt, redirects } => {
+            fish_statement_has_unsupported_redirect(stmt) || fish_redirects_unsupported(redirects)
+        }
+    })
+}
+
+fn fish_statement_has_unsupported_redirect(stmt: &IrStatement) -> bool {
+    match stmt {
+        IrStatement::List(list) => {
+            fish_pipeline_has_unsupported_redirect(&list.first)
+                || list
+                    .rest
+                    .iter()
+                    .any(|(_, pipeline)| fish_pipeline_has_unsupported_redirect(pipeline))
+        }
+        IrStatement::If(ir_if) => {
+            ir_if.branches.iter().any(|(condition, body)| {
+                fish_program_has_unsupported_redirect(condition)
+                    || fish_program_has_unsupported_redirect(body)
+            }) || ir_if
+                .else_branch
+                .as_ref()
+                .is_some_and(fish_program_has_unsupported_redirect)
+        }
+        IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
+            ir_for
+                .items
+                .as_ref()
+                .is_some_and(|items| items.iter().any(fish_word_has_unsupported_redirect))
+                || fish_program_has_unsupported_redirect(&ir_for.body)
+        }
+        IrStatement::ArithmeticFor { body, .. } => fish_program_has_unsupported_redirect(body),
+        IrStatement::While(lp) | IrStatement::Until(lp) => {
+            fish_program_has_unsupported_redirect(&lp.condition)
+                || fish_program_has_unsupported_redirect(&lp.body)
+        }
+        IrStatement::Repeat(rep) => {
+            fish_word_has_unsupported_redirect(&rep.count)
+                || fish_program_has_unsupported_redirect(&rep.body)
+        }
+        IrStatement::Case(ir_case) => {
+            fish_word_has_unsupported_redirect(&ir_case.word)
+                || ir_case.arms.iter().any(|arm| {
+                    arm.patterns.iter().any(fish_word_has_unsupported_redirect)
+                        || fish_program_has_unsupported_redirect(&arm.body)
+                })
+        }
+        IrStatement::Function(func) => fish_statement_has_unsupported_redirect(&func.body),
+        IrStatement::Coproc { body, .. } => fish_statement_has_unsupported_redirect(body),
+        IrStatement::Trap(trap) => {
+            fish_redirects_unsupported(&trap.redirects)
+                || trap
+                    .env_assignments
+                    .iter()
+                    .any(|assignment| fish_word_has_unsupported_redirect(&assignment.value))
+                || match &trap.action {
+                    TrapAction::Handler(program) => fish_program_has_unsupported_redirect(program),
+                    TrapAction::Dynamic(word) => fish_word_has_unsupported_redirect(word),
+                    TrapAction::Reset | TrapAction::Ignore | TrapAction::List => false,
+                }
+        }
+        IrStatement::Arithmetic(_) => false,
+        IrStatement::ExtendedTest(words) => words.iter().any(fish_word_has_unsupported_redirect),
+        IrStatement::Subshell(program) | IrStatement::BraceGroup(program) => {
+            fish_program_has_unsupported_redirect(program)
+        }
+    }
 }
 
 #[cfg(test)]

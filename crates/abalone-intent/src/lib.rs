@@ -17,9 +17,9 @@ pub use intent::{
     lower_to_intent, lower_to_intent_with_hints, CanonicalAccessMode, CanonicalCertainty,
     CanonicalCommandView, CanonicalEdge, CanonicalEdgeFact, CanonicalEndpoint,
     CanonicalEndpointKind, CanonicalGraph, CanonicalOccurrence, CanonicalOccurrenceKind,
-    CanonicalOperation, CanonicalOutputAccess, CanonicalProjection, CanonicalProvenance,
-    CommandIntent, Effect, EndpointId, IntentKind, IntentProgram, OccurrenceId, ProvenanceFact,
-    ProvenanceId, RedirectIntent,
+    CanonicalOperation, CanonicalOutputAccess, CanonicalProjection, CanonicalProjectionReport,
+    CanonicalProvenance, CommandIntent, Effect, EndpointId, IntentKind, IntentProgram,
+    OccurrenceId, ProvenanceFact, ProvenanceId, RedirectIntent,
 };
 pub use network::classify_network_target;
 pub use vocab::{

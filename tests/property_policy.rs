@@ -3934,6 +3934,20 @@ fn property_canonical_graph_invariants_match_lean_canonical_flow() {
     "#;
     let spec = ValidationSpec::from_policy(policy);
     let engine = spec_engine(&spec);
+    let correlated_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.canonical_matches.contains({
+                operation: "write",
+                operator: ">",
+                program: "cat",
+                delegated_program: ""
+            })
+        };
+    "#;
+    let correlated_spec = ValidationSpec::from_policy(correlated_policy);
+    let correlated_engine = spec_engine(&correlated_spec);
     run_property(
         "property_canonical_graph_invariants_match_lean_canonical_flow",
         0xab_a1_0e_0c,
@@ -3997,12 +4011,19 @@ fn property_canonical_graph_invariants_match_lean_canonical_flow() {
                 program.intents.len(),
                 "{script:?}"
             );
+            let mut correlated_match = false;
             for (command_index, (command, intent)) in
                 evaluation.commands.iter().zip(&program.intents).enumerate()
             {
                 assert_eq!(command.program, intent.program, "{script:?}");
                 let view = program.canonical.command_view(command_index);
                 assert_eq!(command.canonical, view, "{script:?}");
+                correlated_match |= view.edges.iter().any(|edge| {
+                    edge.relation == "write"
+                        && edge.operator == ">"
+                        && edge.program == "cat"
+                        && edge.delegated_program.is_empty()
+                });
                 let facts = DecisionFacts::for_command_in_program(intent, &program, command_index);
                 assert_eq!(facts.canonical_edges, Some(view.edges), "{script:?}");
                 assert_eq!(facts.provenance, Some(view.provenance), "{script:?}");
@@ -4017,6 +4038,11 @@ fn property_canonical_graph_invariants_match_lean_canonical_flow() {
                     );
                 }
             }
+            let correlated = correlated_engine.check(script, ShellDialect::Bash).unwrap();
+            assert_eq!(
+                correlated.allowed, !correlated_match,
+                "correlated canonical match policy mismatch for {script:?}"
+            );
 
             // Incomplete/possible routes always surface through the same
             // policy-visible flag as `context.canonical_incomplete`.
@@ -4027,6 +4053,32 @@ fn property_canonical_graph_invariants_match_lean_canonical_flow() {
                     .enumerate()
                     .all(|(index, _)| program.canonical.command_view(index).incomplete));
             }
+        },
+    );
+}
+
+#[test]
+fn property_canonical_budget_overflow_is_policy_visible_unknown() {
+    run_property(
+        "property_canonical_budget_overflow_is_policy_visible_unknown",
+        0xab_a1_0e_0d,
+        1,
+        |_| vec![":"; 21_200].join(" | "),
+        |script| {
+            let syntax = parse_script(script, ShellDialect::Sh).expect("pipeline parses");
+            let program =
+                lower_to_intent_with_hints(&syntax, ShellDialect::Sh, IntentHints::default());
+            assert_eq!(program.canonical.occurrences.len(), 21_200);
+            assert!(program.canonical.incomplete);
+            assert!(program.intents.iter().any(|intent| {
+                intent.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        abalone::Effect::Unknown { reason }
+                            if reason.contains("canonical dataflow evidence")
+                    )
+                })
+            }));
         },
     );
 }

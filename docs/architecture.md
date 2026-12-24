@@ -96,8 +96,9 @@ output, heredocs/here-strings, network redirects), pipes (`|`, `|&`), command/
 process substitutions, compound/subshell boundaries, and SSH remote scopes.
 Canonical facts carry exact operator/program provenance and expose correlated
 generic/exact facts to Cedar; dynamic/truncated evidence is unresolved and
-`CanonicalGraph::project_equivalence()` defines the abstract read → decode/encode
-→ write relation over connected paths. See [IR Specification](ir-spec.md).
+`CanonicalGraph::project_equivalence()` returns a `CanonicalProjectionReport`
+(with explicit search-incompleteness) for the abstract read → decode/encode →
+write relation over connected paths. See [IR Specification](ir-spec.md).
 
 Catalog inventories and specifications are split into bounded source/category
 modules; intent lowering, classification, effects, wrappers, Git, and download

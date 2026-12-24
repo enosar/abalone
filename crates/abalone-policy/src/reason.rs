@@ -270,12 +270,12 @@ impl DecisionFacts {
         command_index: usize,
     ) -> Self {
         let view = program.canonical.command_view(command_index);
-        Self::for_command_with_canonical(intent, Some(&view))
+        Self::for_command_with_canonical(intent, Some(view))
     }
 
     fn for_command_with_canonical(
         intent: &CommandIntent,
-        canonical: Option<&CanonicalCommandView>,
+        canonical: Option<CanonicalCommandView>,
     ) -> Self {
         let effects = intent
             .effect_categories()
@@ -331,6 +331,10 @@ impl DecisionFacts {
                 })
                 .collect(),
         );
+        let (canonical_edges, provenance) = match canonical {
+            Some(view) => (Some(view.edges), Some(view.provenance)),
+            None => (None, None),
+        };
         Self {
             program: Some(intent.program.clone()),
             delegated_program: intent.delegated_program.clone(),
@@ -342,8 +346,8 @@ impl DecisionFacts {
             affected_ports,
             domains,
             unknown_evidence,
-            canonical_edges: canonical.map(|view| view.edges.clone()),
-            provenance: canonical.map(|view| view.provenance.clone()),
+            canonical_edges,
+            provenance,
             risk_score: None,
             risk_threshold: None,
             evaluation_diagnostic: None,

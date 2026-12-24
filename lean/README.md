@@ -284,12 +284,18 @@ fields documented in [`docs/ir-spec.md`](../docs/ir-spec.md).
   write, `&>`/`&>>` combined output write, `>&file` combined write preserving
   operator provenance, descriptor duplication/closure modeled as `modify` with
   current-binding snapshots, heredocs/here-strings as typed transfers, and
-  `/dev/tcp`/`/dev/udp` as network endpoints.
+  `/dev/tcp`/`/dev/udp` as network endpoints. `<>` preserves opposite
+  directions: file read (`file→stream`) plus write (`stream→file`), and network
+  receive/send transfers (`network→stream` and `stream→network`) with operator
+  provenance retained.
 
 ### Theorems/witnesses (`AbaloneProofs/CanonicalFlow.lean`)
 
 - `redirect_projection_sound`: every redirect operator's operation/access
   semantics; `<>` yields both read and write, and closure is not a file write.
+- `redirect_bidirectional_witness`: file `<>` yields oppositely directed read
+  and write edges and network `<> /dev/tcp` yields oppositely directed
+  stream-transfer edges with the original `<>` operator preserved.
 - `pipe_both_preserves_stderr`: `|` connects stdout→stdin only; `|&` adds
   stderr→stdin. `overridden_pipe_not_fully_known` models possible overridden
   routes.
@@ -521,7 +527,8 @@ seed, case index, and generated input on failure; they run as part of
 | `property_validator_convenience_methods_agree_with_facade` | `DecisionReasons.evaluateCommand_invariant`, `evaluateSyntax_invariant`, `evaluateScript_overall_invariant` (adapter consistency) |
 | `property_schema_and_entity_builder_surfaces_stay_cedar_spec_errors_or_decisions` | `DecisionReasons.decisionOutcome_error_is_error`, `error_outcome_has_no_reasons` (pre-decision errors stay errors) |
 | `property_dns_target_facts_preserve_dns_specific_classification` | `Invariants.dns_resolve_target_kind_sound`, `dns_resolve_only_domain_or_ip_targets`, `dns_resolve_targets_valid_ignores_raw_network_targets` |
-| `property_canonical_graph_invariants_match_lean_canonical_flow` | `CanonicalFlow.redirect_projection_sound`, `pipe_both_preserves_stderr`, `generic_write_covers_redirect`, `matchesExact_sound`, `projection_requires_connected_path`, `unresolved_marks_unknown` (via graph/view/fact determinism and policy-context agreement) |
+| `property_canonical_graph_invariants_match_lean_canonical_flow` | `CanonicalFlow.redirect_projection_sound`, `redirect_bidirectional_witness`, `pipe_both_preserves_stderr`, `generic_write_covers_redirect`, `matchesExact_sound`, `projection_requires_connected_path`, `unresolved_marks_unknown` (via graph/view/fact determinism and correlated Cedar policy-context agreement) |
+| `property_canonical_budget_overflow_is_policy_visible_unknown` | Rust adapter fail-closed overflow contract for `CanonicalFlow` bounds (graph/pipeline budget overflow, `canonical_incomplete`, and `Effect::Unknown`; budgets are intentionally outside the abstract Lean model) |
 
 These are sampled empirical checks, not a refinement proof: passing them shows
 the tested Rust paths agree with the stated invariants for the generated cases,
@@ -586,11 +593,15 @@ and structured syntax facts) remain as noted below.
   and policy context mapping are by definition, not mechanically extracted or
   refinement-verified. It does not model shell grammar/quoting, runtime values,
   filesystem/cwd resolution, byte-for-byte equivalence, compound branch control
-  flow, trap/function immediacy, or command-specific transformations/execution
-  sinks (#8/#9). Rust graph budgets, overflow `Unknown` emission, SSH scope
-  merging, and Cedar record projection are adapter requirements checked by
-  deterministic tests in `tests/canonical_flow.rs` and the
-  `property_canonical_graph_invariants_match_lean_canonical_flow` property.
+  flow, trap/function immediacy, descriptor binding generations, or
+  command-specific transformations/execution sinks (#8/#9). Rust graph and
+  per-view materialization budgets, canonical target-cap truncation, pipeline
+  connector overflow `Unknown` emission, trap boundary carriers, SSH scope
+  merging, projection search exhaustion reporting, and Cedar record projection
+  are adapter requirements checked by deterministic tests in
+  `tests/canonical_flow.rs` and the
+  `property_canonical_graph_invariants_match_lean_canonical_flow` /
+  `property_canonical_budget_overflow_is_policy_visible_unknown` properties.
 - Mapping paths for decision reasons are the retained Rust surfaces:
   `src/lib.rs` (`CheckResult`, `CommandEvaluation`, `ScriptEvaluation`,
   `evaluate_with_hints`, risk-threshold `ValidationViolation`),

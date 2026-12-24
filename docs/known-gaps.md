@@ -100,9 +100,13 @@ target, it emits policy-visible `Effect::Unknown { reason }` (category
   canonical graph records accepted shell operator/stream/file structure and
   command-origin file effects, but it does not model runtime path resolution,
   `cwd`, `$HOME`, variable values, filesystem state, or command output. Dynamic
-  or truncated targets are unresolved; overridden/possible pipe routes set
-  `canonical_incomplete`; budget overflow retains known facts, marks the graph
-  incomplete, and emits `Unknown`. Decoding/plumbing alone does not infer an
+  or truncated targets are unresolved; overridden/possible pipe routes and
+  overwritten descriptor opens set `canonical_incomplete`; graph/pipeline
+  budget overflow retains known facts, marks the graph incomplete, and emits
+  `Unknown`; oversized canonical redirect targets become unresolved truncated
+  markers instead of crowding structural facts; per-view fact materialization
+  is bounded and marks the view incomplete on overflow; projection-state
+  search exhaustion is reported by `CanonicalProjectionReport.incomplete`. Decoding/plumbing alone does not infer an
   `execute` edge; command-specific stream transformations and execution sinks
   remain future adapter work (#8/#9), so a script may have disconnected read and
   write edges without a semantic equivalence projection. The projection is a

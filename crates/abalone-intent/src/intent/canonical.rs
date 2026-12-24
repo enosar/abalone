@@ -5,7 +5,9 @@
 //! evaluation. It is a static analysis model only: edges describe possible
 //! static data movement/effects, never runtime execution or filesystem state.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 
 /// Stable index of an occurrence in a [`CanonicalGraph`].
 pub type OccurrenceId = usize;
@@ -20,6 +22,7 @@ const CANONICAL_MAX_PROVENANCE: usize = 262_144;
 const CANONICAL_MAX_EDGES: usize = 262_144;
 const CANONICAL_MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
 const CANONICAL_MAX_PROJECTION_STATES: usize = 16_384;
+const CANONICAL_MAX_VIEW_FACT_BYTES: usize = 1024 * 1024;
 
 /// Canonical semantic operation vocabulary used by edges and policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -316,12 +319,38 @@ pub struct CanonicalProjection {
     pub complete: bool,
 }
 
-type ProjectionQueueState = (
-    EndpointId,
-    Vec<CanonicalOperation>,
-    bool,
-    HashSet<(EndpointId, Vec<CanonicalOperation>)>,
-);
+/// Result of semantic equivalence projection over a [`CanonicalGraph`].
+///
+/// `incomplete` is true when the graph itself was marked incomplete (bounded
+/// evidence overflow or analysis gap) or when projection search exhausted its
+/// state budget before exploring all reachable routes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CanonicalProjectionReport {
+    pub projections: Vec<CanonicalProjection>,
+    pub incomplete: bool,
+}
+
+impl std::ops::Deref for CanonicalProjectionReport {
+    type Target = Vec<CanonicalProjection>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.projections
+    }
+}
+
+impl PartialEq<Vec<CanonicalProjection>> for CanonicalProjectionReport {
+    fn eq(&self, other: &Vec<CanonicalProjection>) -> bool {
+        &self.projections == other
+    }
+}
+
+impl PartialEq<CanonicalProjectionReport> for Vec<CanonicalProjection> {
+    fn eq(&self, other: &CanonicalProjectionReport) -> bool {
+        self == &other.projections
+    }
+}
+
+type ProjectionQueueState = (EndpointId, Vec<CanonicalOperation>, bool);
 
 /// Complete canonical dataflow graph attached to an [`IntentProgram`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -409,6 +438,16 @@ impl CanonicalGraph {
         let remote = edge.remote
             || provenance.as_ref().is_some_and(|p| p.remote)
             || occurrence.as_ref().is_some_and(|o| o.remote);
+        let source_owner = self.endpoints.get(edge.source).and_then(|e| e.owner);
+        let target_owner = self.endpoints.get(edge.target).and_then(|e| e.owner);
+        let owner_unresolved = [
+            provenance.as_ref().map(|p| p.occurrence),
+            source_owner,
+            target_owner,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|id| self.occurrences.get(id).is_some_and(|o| o.unresolved));
         CanonicalEdgeFact {
             source: source.label(),
             relation: edge.operation.as_str().to_string(),
@@ -433,21 +472,28 @@ impl CanonicalGraph {
             raw_target,
             access: edge.mode.as_str().to_string(),
             append: edge.append || edge.mode == CanonicalAccessMode::Append,
-            unresolved: edge.unresolved || source.unresolved || target.unresolved,
+            unresolved: edge.unresolved
+                || source.unresolved
+                || target.unresolved
+                || owner_unresolved,
             certainty: edge.certainty.as_str().to_string(),
             remote,
         }
     }
 
-    fn occurrence_chain_has_command(&self, occurrence: OccurrenceId, command_index: usize) -> bool {
+    fn occurrence_matches_command(&self, occurrence: OccurrenceId, command_index: usize) -> bool {
         let mut current = Some(occurrence);
+        let mut saw_command_index = false;
         let mut depth = 0usize;
         while let Some(id) = current {
             let Some(occurrence) = self.occurrences.get(id) else {
                 break;
             };
-            if occurrence.command_index == Some(command_index) {
-                return true;
+            if let Some(index) = occurrence.command_index {
+                saw_command_index = true;
+                if index == command_index {
+                    return true;
+                }
             }
             current = occurrence.parent;
             depth += 1;
@@ -455,7 +501,34 @@ impl CanonicalGraph {
                 break;
             }
         }
-        false
+        if saw_command_index {
+            return false;
+        }
+        // An unindexed boundary occurrence (compound/subshell/group/trap)
+        // has no synthetic carrier of its own. Associate its boundary edges
+        // with descendant command carriers so execute policies remain able to
+        // see compound-only redirects and pipe operators.
+        self.occurrences.iter().any(|descendant| {
+            if descendant.command_index != Some(command_index) {
+                return false;
+            }
+            let mut current = descendant.parent;
+            let mut depth = 0usize;
+            while let Some(id) = current {
+                if id == occurrence {
+                    return true;
+                }
+                let Some(parent) = self.occurrences.get(id) else {
+                    break;
+                };
+                current = parent.parent;
+                depth += 1;
+                if depth > self.occurrences.len() {
+                    break;
+                }
+            }
+            false
+        })
     }
 
     fn edge_is_in_command_view(&self, edge: &CanonicalEdge, command_index: usize) -> bool {
@@ -465,7 +538,53 @@ impl CanonicalGraph {
         [provenance_occ, source_owner, target_owner]
             .into_iter()
             .flatten()
-            .any(|occ| self.occurrence_chain_has_command(occ, command_index))
+            .any(|occ| self.occurrence_matches_command(occ, command_index))
+    }
+
+    fn estimate_edge_fact_bytes(&self, edge: &CanonicalEdge) -> usize {
+        const STRING_OVERHEAD: usize = 32;
+        let endpoint_bytes = |id: EndpointId| {
+            self.endpoints
+                .get(id)
+                .map_or(64, |endpoint| endpoint.value.len().saturating_add(96))
+        };
+        let provenance = self.provenance.get(edge.provenance);
+        let occurrence = provenance.and_then(|p| self.occurrences.get(p.occurrence));
+        let flags_bytes = occurrence.map_or(0, |o| {
+            o.flags
+                .iter()
+                .map(|flag| flag.len().saturating_add(STRING_OVERHEAD))
+                .sum::<usize>()
+        });
+        let args_bytes = occurrence.map_or(0, |o| {
+            o.args
+                .iter()
+                .map(|arg| arg.len().saturating_add(STRING_OVERHEAD))
+                .sum::<usize>()
+        });
+        256usize
+            .saturating_add(endpoint_bytes(edge.source))
+            .saturating_add(endpoint_bytes(edge.target))
+            .saturating_add(provenance.map_or(0, |p| {
+                p.operator
+                    .len()
+                    .saturating_add(p.raw_target.len())
+                    .saturating_add(2 * STRING_OVERHEAD)
+            }))
+            .saturating_add(occurrence.map_or(0, |o| {
+                o.program
+                    .len()
+                    .saturating_add(o.delegated_program.len())
+                    .saturating_add(2 * STRING_OVERHEAD)
+            }))
+            .saturating_add(flags_bytes)
+            .saturating_add(args_bytes)
+    }
+
+    fn edge_fact_hash(fact: &CanonicalEdgeFact) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        fact.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Build the canonical per-command view for the intent at `command_index`.
@@ -475,14 +594,76 @@ impl CanonicalGraph {
             incomplete: self.incomplete,
             ..CanonicalCommandView::default()
         };
-        let mut seen_facts: HashSet<CanonicalEdgeFact> = HashSet::new();
+        if self.occurrences.iter().any(|occurrence| {
+            occurrence.command_index == Some(command_index) && occurrence.unresolved
+        }) {
+            view.unresolved = true;
+        }
+        let mut seen_fact_hashes: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut seen_operations: HashSet<String> = HashSet::new();
         let mut seen_operators: HashSet<String> = HashSet::new();
         let mut seen_provenance: HashSet<ProvenanceFact> = HashSet::new();
+        let mut materialized_bytes = 0usize;
         for edge in &self.edges {
             if !self.edge_is_in_command_view(edge, command_index) {
                 continue;
             }
+            let provenance = self.provenance.get(edge.provenance);
+            let operator = provenance
+                .map(|provenance| provenance.operator.as_str())
+                .unwrap_or("");
+            let occurrence = provenance.and_then(|p| self.occurrences.get(p.occurrence));
+            let source = self.endpoints.get(edge.source);
+            let target = self.endpoints.get(edge.target);
+            let owner_unresolved = [
+                provenance.map(|p| p.occurrence),
+                source.and_then(|endpoint| endpoint.owner),
+                target.and_then(|endpoint| endpoint.owner),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|id| self.occurrences.get(id).is_some_and(|o| o.unresolved));
+            let unresolved = edge.unresolved
+                || source.is_some_and(|endpoint| endpoint.unresolved)
+                || target.is_some_and(|endpoint| endpoint.unresolved)
+                || owner_unresolved;
+            if edge.certainty != CanonicalCertainty::Known {
+                view.incomplete = true;
+            }
+            if unresolved {
+                view.unresolved = true;
+            }
+            let operation = edge.operation.as_str().to_string();
+            if seen_operations.insert(operation) {
+                view.operations.push(edge.operation.as_str().to_string());
+            }
+            let operator_string = operator.to_string();
+            if seen_operators.insert(operator_string.clone()) {
+                view.operators.push(operator_string.clone());
+            }
+            let program = occurrence
+                .map(|occurrence| occurrence.program.as_str())
+                .unwrap_or("");
+            let delegated_program = occurrence
+                .map(|occurrence| occurrence.delegated_program.as_str())
+                .unwrap_or("");
+            let provenance_fact = ProvenanceFact {
+                origin: operator_string,
+                detail: if delegated_program.is_empty() {
+                    program.to_string()
+                } else {
+                    format!("{program} -> {delegated_program}")
+                },
+            };
+            if seen_provenance.insert(provenance_fact.clone()) {
+                view.provenance.push(provenance_fact);
+            }
+            let estimated = self.estimate_edge_fact_bytes(edge);
+            if materialized_bytes.saturating_add(estimated) > CANONICAL_MAX_VIEW_FACT_BYTES {
+                view.incomplete = true;
+                continue;
+            }
+            materialized_bytes = materialized_bytes.saturating_add(estimated);
             let fact = self.edge_fact(edge);
             if fact.certainty != CanonicalCertainty::Known.as_str() {
                 view.incomplete = true;
@@ -490,26 +671,16 @@ impl CanonicalGraph {
             if fact.unresolved {
                 view.unresolved = true;
             }
-            if seen_operations.insert(fact.relation.clone()) {
-                view.operations.push(fact.relation.clone());
+            let hash = Self::edge_fact_hash(&fact);
+            let duplicate = seen_fact_hashes
+                .get(&hash)
+                .is_some_and(|indices| indices.iter().any(|&i| view.edges[i] == fact));
+            if duplicate {
+                continue;
             }
-            if seen_operators.insert(fact.operator.clone()) {
-                view.operators.push(fact.operator.clone());
-            }
-            let provenance_fact = ProvenanceFact {
-                origin: fact.operator.clone(),
-                detail: if fact.delegated_program.is_empty() {
-                    fact.program.clone()
-                } else {
-                    format!("{} -> {}", fact.program, fact.delegated_program)
-                },
-            };
-            if seen_provenance.insert(provenance_fact.clone()) {
-                view.provenance.push(provenance_fact);
-            }
-            if seen_facts.insert(fact.clone()) {
-                view.edges.push(fact);
-            }
+            let index = view.edges.len();
+            view.edges.push(fact);
+            seen_fact_hashes.entry(hash).or_default().push(index);
         }
         view
     }
@@ -551,15 +722,23 @@ impl CanonicalGraph {
 
     /// Compute the semantic read -> decode/encode -> write projections over
     /// connected directed paths in this graph.
+    ///
+    /// `incomplete` on the returned report is set when the graph is incomplete
+    /// or when projection search exhausts its bounded state budget; callers
+    /// must not treat a truncated report as exhaustive.
     #[must_use]
-    pub fn project_equivalence(&self) -> Vec<CanonicalProjection> {
+    pub fn project_equivalence(&self) -> CanonicalProjectionReport {
         let mut outgoing: HashMap<EndpointId, Vec<usize>> = HashMap::new();
         for (index, edge) in self.edges.iter().enumerate() {
             outgoing.entry(edge.source).or_default().push(index);
         }
-        let mut projections = Vec::new();
+        let mut report = CanonicalProjectionReport {
+            projections: Vec::new(),
+            incomplete: self.incomplete,
+        };
         let mut seen_projections: HashSet<CanonicalProjection> = HashSet::new();
         let mut explored_states = 0usize;
+        let mut search_incomplete = false;
         'reads: for (start_index, start) in self.edges.iter().enumerate() {
             if start.operation != CanonicalOperation::Read {
                 continue;
@@ -573,13 +752,16 @@ impl CanonicalGraph {
             let input = start_source.label();
             let base_complete = !self.incomplete && self.edge_is_known(start);
             let mut queue: VecDeque<ProjectionQueueState> = VecDeque::new();
-            let mut initial_seen = HashSet::new();
-            let state_key = (start.target, Vec::new());
-            initial_seen.insert(state_key);
-            queue.push_back((start.target, Vec::new(), base_complete, initial_seen));
-            while let Some((endpoint, transforms, complete, mut visited)) = queue.pop_front() {
+            let mut seen_states: HashSet<(EndpointId, Vec<CanonicalOperation>, bool)> =
+                HashSet::new();
+            let initial_state = (start.target, Vec::new(), base_complete);
+            if seen_states.insert(initial_state.clone()) {
+                queue.push_back(initial_state);
+            }
+            while let Some((endpoint, transforms, complete)) = queue.pop_front() {
                 explored_states = explored_states.saturating_add(1);
                 if explored_states > CANONICAL_MAX_PROJECTION_STATES {
+                    search_incomplete = true;
                     break 'reads;
                 }
                 let Some(edge_indices) = outgoing.get(&endpoint) else {
@@ -593,6 +775,7 @@ impl CanonicalGraph {
                         continue;
                     };
                     let edge_complete = self.edge_is_known(edge);
+                    let next_complete = complete && edge_complete;
                     match edge.operation {
                         CanonicalOperation::Write => {
                             let Some(target) = self.endpoints.get(edge.target) else {
@@ -610,34 +793,24 @@ impl CanonicalGraph {
                                 transformations: transforms.clone(),
                                 output_access,
                                 append,
-                                complete: complete && edge_complete,
+                                complete: next_complete,
                             };
                             if seen_projections.insert(projection.clone()) {
-                                projections.push(projection);
+                                report.projections.push(projection);
                             }
                         }
                         CanonicalOperation::StreamTransfer => {
-                            let next_key = (edge.target, transforms.clone());
-                            if visited.insert(next_key.clone()) {
-                                queue.push_back((
-                                    edge.target,
-                                    transforms.clone(),
-                                    complete && edge_complete,
-                                    visited.clone(),
-                                ));
+                            let next = (edge.target, transforms.clone(), next_complete);
+                            if seen_states.insert(next.clone()) {
+                                queue.push_back(next);
                             }
                         }
                         CanonicalOperation::Decode | CanonicalOperation::Encode => {
                             let mut next_transforms = transforms.clone();
                             next_transforms.push(edge.operation);
-                            let next_key = (edge.target, next_transforms.clone());
-                            if visited.insert(next_key.clone()) {
-                                queue.push_back((
-                                    edge.target,
-                                    next_transforms,
-                                    complete && edge_complete,
-                                    visited.clone(),
-                                ));
+                            let next = (edge.target, next_transforms, next_complete);
+                            if seen_states.insert(next.clone()) {
+                                queue.push_back(next);
                             }
                         }
                         CanonicalOperation::Read
@@ -648,7 +821,8 @@ impl CanonicalGraph {
                 }
             }
         }
-        projections
+        report.incomplete = self.incomplete || search_incomplete;
+        report
     }
 }
 
@@ -904,6 +1078,12 @@ impl CanonicalBuilder {
         for occurrence in &mut remote.occurrences {
             occurrence.id = occurrence.id.saturating_add(occurrence_offset);
             occurrence.remote = true;
+            // Remote command indices refer to the remote lowering context,
+            // whose intents are never appended to the local intent list. Clear
+            // them so command views reach remote facts only through the
+            // remapped ancestor chain (the SSH carrier), not a colliding local
+            // command index.
+            occurrence.command_index = None;
             occurrence.parent = occurrence
                 .parent
                 .map(|parent| parent.saturating_add(occurrence_offset))
@@ -930,6 +1110,16 @@ impl CanonicalBuilder {
         self.graph.edges.append(&mut remote.edges);
         self.graph.incomplete |= remote.incomplete;
         true
+    }
+
+    pub(crate) fn weaken_edges_through_endpoint(&mut self, endpoint: EndpointId) {
+        for edge in &mut self.graph.edges {
+            if (edge.source == endpoint || edge.target == endpoint)
+                && edge.certainty == CanonicalCertainty::Known
+            {
+                edge.certainty = CanonicalCertainty::Possible;
+            }
+        }
     }
 
     pub(crate) fn into_graph(self) -> CanonicalGraph {

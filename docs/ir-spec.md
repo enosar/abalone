@@ -368,24 +368,42 @@ stream layer used to correlate operations with exact provenance:
 
 Lowering records command-origin intents before redirect merging, processes
 redirects left-to-right with a descriptor binding map (so `2>&1` snapshots the
-current destination of fd 1), connects pipe stages (`|` stdout→stdin; `|&`
-adds stderr→stdin), creates typed heredoc/here-string/command-substitution/
-process-substitution endpoints, attaches compound redirects to group boundary
-endpoints distinct from inner commands, and merges SSH remote facts under the
-outer SSH carrier with `remote = true`. Explicit redirects make the
-corresponding pipe route `possible`; dynamic/truncated targets are `unresolved`.
-Canonical evidence has independent count/byte budgets; overflow retains known
-facts, sets `CanonicalGraph.incomplete`, and emits `Effect::Unknown`.
+current destination of fd 1; Bash `n>&m-` moves snapshot then close fd `m`;
+chained duplication from absent/closed descriptors stays unresolved), connects
+pipe stages (`|` stdout→stdin; `|&` adds stderr→stdin and treats explicit
+stdout overrides as overriding both routes), creates typed heredoc/here-string/
+command-substitution/process-substitution endpoints (respecting explicit child
+stream overrides), attaches compound/trap redirects to their exact boundary
+occurrence, and merges SSH remote facts under the outer SSH carrier with
+`remote = true` (remote occurrence command indices are cleared). Overwritten
+descriptor open edges are weakened to `possible` so successive opens such as
+`cat <a 0>b` cannot form a complete path; dynamic/truncated and invalid
+`/dev/tcp`/`/dev/udp` targets are `unresolved` using the same host validation
+as legacy network intents. Canonical evidence has independent count/byte
+budgets; overflow retains known facts, sets `CanonicalGraph.incomplete`, and
+emits `Effect::Unknown`. Canonical redirect target copies are bounded more
+tightly than legacy redirect evidence: oversized targets (for example huge
+here-string payloads) become the fail-closed truncated marker and unresolved
+endpoint/edge rather than crowding structural facts. Per-command fact
+materialization has its own bounded budget (`incomplete = true` on overflow)
+so shared occurrence flags/args are never multiplied without bound.
 
 `CanonicalGraph::command_view(command_index)` returns a command's
 `CanonicalCommandView` (`edges`, `operations`, `operators`, `provenance`,
-`unresolved`, `incomplete`). `CanonicalGraph::project_equivalence()` computes
-the semantic read → ordered decode/encode → write projection over connected
-directed paths only, retaining input endpoint identity, transformation order,
-output access semantics, and completeness while erasing output filename,
+`unresolved`, `incomplete`). Unresolved occurrences set `unresolved` even with
+no edges, unresolved occurrence evidence propagates into edge facts, and
+otherwise-unowned compound/pipeline boundary edges are associated with
+descendant command carriers so execute policies can see them.
+`CanonicalGraph::project_equivalence()` returns a
+`CanonicalProjectionReport { projections, incomplete }` for semantic read →
+ordered decode/encode → write projections over connected directed paths only,
+retaining input endpoint identity, transformation order, output access
+semantics, and per-projection completeness while erasing output filename,
 transparent plumbing, and exact operator/program spelling (which remain on the
-original edge/provenance facts). This is a relationship projection, not
-byte-for-byte equivalence. See [Permissions & Cedar
+original edge/provenance facts). `report.incomplete` is true when the graph is
+incomplete or the bounded projection-state search is exhausted; callers must
+not treat a truncated list as exhaustive. This is a relationship projection,
+not byte-for-byte equivalence. See [Permissions & Cedar
 Policy](permissions-spec.md#canonical-dataflow-context) for the Cedar fields.
 
 #### Unknown and conservative fallbacks
@@ -422,8 +440,11 @@ commands have no program and use the synthetic `:redirect` carrier; compound
 groups own boundary stream endpoints and use a synthetic `:redirect` carrier for
 effectful redirects. `IntentProgram.canonical` is deterministic and exposed by
 `check()`/`evaluate()`; `CommandEvaluation.canonical` is the per-command view.
-Dynamic/unresolved targets mark endpoints/edges unresolved and, for existing
-file/network redirects, retain `Effect::Unknown`; graph budget overflow adds a
+Trap-owned redirects are recorded on a trap boundary occurrence and associated
+with a policy-visible carrier; compound `:redirect` carriers come from the
+exact emitted synthetic intent. Dynamic/unresolved targets mark endpoints/
+edges/occurrences unresolved and, for existing file/network redirects, retain
+`Effect::Unknown`; graph or pipeline-connector budget overflow adds a
 policy-visible `Unknown` reason as well as `canonical_incomplete`.
 
 The following current behavior matters most when reading tests or writing

@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::canonical::CanonicalBuilder;
-use super::effects::{TRAP_EVIDENCE_OVERFLOW_REASON, TRUNCATED_REDIRECT_TARGET};
+use super::effects::{
+    dev_network_target_unresolved, TRAP_EVIDENCE_OVERFLOW_REASON, TRUNCATED_REDIRECT_TARGET,
+};
 use super::*;
 use crate::catalog::CommandTagSet;
 use crate::vocab::CommandTag;
@@ -28,6 +30,12 @@ const ARITHMETIC_LOOP_EVIDENCE_OVERFLOW_REASON: &str =
 // Redirect records charge two copies of the target (record plus derived
 // effects/contexts), so the largest retainable target is half the byte cap.
 const REDIRECT_TARGET_MAX_BYTES: usize = TRAP_EVIDENCE_MAX_BYTES / 2;
+// Canonical edges retain a tighter bounded target copy: each target is
+// duplicated into an endpoint plus provenance, and retaining multi-hundred-KiB
+// here-string payloads would consume the canonical graph budget and crowd out
+// structural facts. Oversized canonical targets become the fail-closed
+// truncated marker and mark the endpoint/edge unresolved.
+const CANONICAL_REDIRECT_TARGET_MAX_BYTES: usize = 4096;
 // Only the network prefix (`/dev/tcp/`, `/dev/udp/`) needs classification for
 // targets too large to retain; render a tiny bounded prefix instead of the
 // full target.
@@ -114,22 +122,42 @@ fn canonical_redirect_operator(redirect: &IrRedirect, raw_target: &str) -> Strin
     }
 }
 
-/// Parse a descriptor-duplication operand. `Some(None)` is `-` close,
-/// `Some(Some(fd))` duplicates that descriptor, and `None` is an unresolved
-/// or unsupported target.
-fn canonical_descriptor_operand(raw: &str, dialect: ShellDialect) -> Option<Option<u32>> {
+/// Parsed descriptor-duplication operand with Bash move/close distinction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanonicalDescriptorOperand {
+    Close,
+    Duplicate(u32),
+    Move(u32),
+}
+
+/// Parse a descriptor-duplication operand. `Close` is `-`, `Duplicate(fd)`
+/// duplicates that descriptor, `Move(fd)` is a Bash `fd-` move (duplicate then
+/// close the source), and `None` is an unresolved or unsupported target.
+fn canonical_descriptor_operand(
+    raw: &str,
+    dialect: ShellDialect,
+) -> Option<CanonicalDescriptorOperand> {
     if raw == "-" {
-        return Some(None);
+        return Some(CanonicalDescriptorOperand::Close);
     }
-    let digits = if dialect == ShellDialect::Bash {
-        raw.strip_suffix('-').unwrap_or(raw)
+    let (digits, is_move) = if dialect == ShellDialect::Bash {
+        match raw.strip_suffix('-') {
+            Some(digits) => (digits, true),
+            None => (raw, false),
+        }
     } else {
-        raw
+        (raw, false)
     };
     if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    digits.parse::<u32>().ok().map(Some)
+    digits.parse::<u32>().ok().map(|fd| {
+        if is_move {
+            CanonicalDescriptorOperand::Move(fd)
+        } else {
+            CanonicalDescriptorOperand::Duplicate(fd)
+        }
+    })
 }
 
 fn canonical_program_unresolved(program: &str) -> bool {
@@ -190,6 +218,11 @@ struct RedirectCarrier {
     start: usize,
     end: usize,
     depth: Option<usize>,
+}
+
+struct TrailingRedirectResult {
+    synthetic_carrier: Option<usize>,
+    evidence: Option<RedirectEvidence>,
 }
 
 struct RedirectReservation {
@@ -973,8 +1006,10 @@ impl LowerCtx {
             return;
         };
         for redirect in redirects {
-            let (bounded_target, target_truncated) = bounded_redirect_target(&redirect.target);
+            let (bounded_target, bounded_truncated) = bounded_redirect_target(&redirect.target);
             let effective = lower_redirect_with_target(redirect, dialect, bounded_target.clone());
+            let target_truncated =
+                bounded_truncated || bounded_target.len() > CANONICAL_REDIRECT_TARGET_MAX_BYTES;
             let raw_target = if target_truncated {
                 TRUNCATED_REDIRECT_TARGET.to_string()
             } else {
@@ -982,7 +1017,8 @@ impl LowerCtx {
             };
             let is_network = !effective.network_operations.is_empty();
             let file_target_unresolved = canonical_file_target_unresolved(&raw_target);
-            let network_target_unresolved = canonical_network_target_unresolved(&raw_target);
+            let network_target_unresolved = canonical_network_target_unresolved(&raw_target)
+                || dev_network_target_unresolved(&raw_target, &effective.network_operations);
             let operator = canonical_redirect_operator(redirect, &raw_target);
             let Some(provenance) =
                 self.canonical
@@ -1008,6 +1044,7 @@ impl LowerCtx {
                     else {
                         continue;
                     };
+                    self.canonical.weaken_edges_through_endpoint(stream_ep);
                     let Some(source_ep) = self.canonical.add_endpoint(
                         if is_network {
                             CanonicalEndpointKind::Network
@@ -1057,6 +1094,7 @@ impl LowerCtx {
                     else {
                         continue;
                     };
+                    self.canonical.weaken_edges_through_endpoint(stream_ep);
                     let Some(target_ep) = self.canonical.add_endpoint(
                         if is_network {
                             CanonicalEndpointKind::Network
@@ -1103,6 +1141,7 @@ impl LowerCtx {
                     else {
                         continue;
                     };
+                    self.canonical.weaken_edges_through_endpoint(combined);
                     let Some(target_ep) = self.canonical.add_endpoint(
                         if is_network {
                             CanonicalEndpointKind::Network
@@ -1145,6 +1184,7 @@ impl LowerCtx {
                     else {
                         continue;
                     };
+                    self.canonical.weaken_edges_through_endpoint(stream_ep);
                     let Some(target_ep) = self.canonical.add_endpoint(
                         if is_network {
                             CanonicalEndpointKind::Network
@@ -1217,6 +1257,7 @@ impl LowerCtx {
                     else {
                         continue;
                     };
+                    self.canonical.weaken_edges_through_endpoint(stream_ep);
                     let kind = match effective.kind {
                         RedirectKind::HereString => CanonicalEndpointKind::HereString,
                         _ => CanonicalEndpointKind::HereDocument,
@@ -1267,8 +1308,9 @@ impl LowerCtx {
                     else {
                         continue;
                     };
+                    self.canonical.weaken_edges_through_endpoint(target_stream);
                     match canonical_descriptor_operand(&raw_target, dialect) {
-                        Some(None) => {
+                        Some(CanonicalDescriptorOperand::Close) => {
                             let Some(closed) = self.canonical.add_endpoint(
                                 CanonicalEndpointKind::Closed,
                                 Some(occurrence),
@@ -1291,11 +1333,31 @@ impl LowerCtx {
                             );
                             streams.bindings.insert(target_fd, None);
                         }
-                        Some(Some(source_fd)) => {
+                        Some(
+                            operand @ (CanonicalDescriptorOperand::Duplicate(_)
+                            | CanonicalDescriptorOperand::Move(_)),
+                        ) => {
+                            let (source_fd, is_move) = match operand {
+                                CanonicalDescriptorOperand::Duplicate(fd) => (fd, false),
+                                CanonicalDescriptorOperand::Move(fd) => (fd, true),
+                                CanonicalDescriptorOperand::Close => continue,
+                            };
                             let binding = streams.bindings.get(&source_fd).copied();
-                            let (source_ep, unresolved, certainty) = match binding {
+                            let (source_ep, unresolved, certainty, target_binding) = match binding {
                                 Some(Some(source_ep)) => {
-                                    (source_ep, target_unresolved, target_certainty)
+                                    let source_unresolved = self
+                                        .canonical
+                                        .graph()
+                                        .endpoints
+                                        .get(source_ep)
+                                        .is_some_and(|endpoint| endpoint.unresolved);
+                                    let unresolved = target_unresolved || source_unresolved;
+                                    let certainty = if unresolved {
+                                        CanonicalCertainty::Unresolved
+                                    } else {
+                                        target_certainty
+                                    };
+                                    (source_ep, unresolved, certainty, Some(source_ep))
                                 }
                                 Some(None) => {
                                     let Some(closed) = self.canonical.add_endpoint(
@@ -1306,17 +1368,23 @@ impl LowerCtx {
                                     ) else {
                                         continue;
                                     };
-                                    (closed, true, CanonicalCertainty::Unresolved)
+                                    (closed, true, CanonicalCertainty::Unresolved, None)
                                 }
                                 None => {
-                                    let Some(source_ep) = self.canonical_ensure_fd_endpoint(
-                                        occurrence,
-                                        &mut streams,
-                                        source_fd,
+                                    let Some(source_ep) = self.canonical.add_endpoint(
+                                        CanonicalEndpointKind::Stream,
+                                        Some(occurrence),
+                                        &source_fd.to_string(),
+                                        true,
                                     ) else {
                                         continue;
                                     };
-                                    (source_ep, true, CanonicalCertainty::Unresolved)
+                                    (
+                                        source_ep,
+                                        true,
+                                        CanonicalCertainty::Unresolved,
+                                        Some(source_ep),
+                                    )
                                 }
                             };
                             let _ = self.canonical_add_edge(
@@ -1331,10 +1399,10 @@ impl LowerCtx {
                                 unresolved,
                                 remote,
                             );
-                            streams.bindings.insert(
-                                target_fd,
-                                streams.bindings.get(&source_fd).copied().flatten(),
-                            );
+                            streams.bindings.insert(target_fd, target_binding);
+                            if is_move {
+                                streams.bindings.insert(source_fd, None);
+                            }
                         }
                         None => {
                             let Some(unknown) = self.canonical.add_endpoint(
@@ -1711,11 +1779,15 @@ impl LowerCtx {
                 edge_remote,
             );
             if pipe == IrPipelineOp::PipeBoth {
-                let stderr_certainty = if consumer_overridden || stderr_overridden {
-                    CanonicalCertainty::Possible
-                } else {
-                    CanonicalCertainty::Known
-                };
+                // Bash's implicit stderr route follows the redirected stdout
+                // binding, so an explicit stdout override makes both `|&`
+                // routes only possible connectivity.
+                let stderr_certainty =
+                    if consumer_overridden || producer_overridden || stderr_overridden {
+                        CanonicalCertainty::Possible
+                    } else {
+                        CanonicalCertainty::Known
+                    };
                 let _ = self.canonical_add_edge(
                     *left_occ,
                     CanonicalOperation::StreamTransfer,
@@ -1953,6 +2025,25 @@ impl LowerCtx {
             }
             IrStatement::Trap(trap) => {
                 self.has_conditionals = true;
+                let trap_has_redirects = !trap.redirects.is_empty();
+                let trap_overflow_before = self.canonical.overflow_count();
+                let trap_occurrence = if trap_has_redirects {
+                    let occurrence = self.canonical_begin_occurrence(CanonicalOccurrenceKind::Trap);
+                    if let Some(occurrence) = occurrence {
+                        self.canonical.set_occurrence_metadata(
+                            occurrence,
+                            "trap",
+                            "trap",
+                            "",
+                            &[],
+                            &[],
+                            false,
+                        );
+                    }
+                    occurrence
+                } else {
+                    None
+                };
                 let reserved_redirects = self.reserve_redirect_evidence(&trap.redirects, true);
                 // Prefix assignment substitutions and the trap action lower in
                 // source order, but their metadata and effectful targets share
@@ -2046,7 +2137,17 @@ impl LowerCtx {
                         }
                     }
                 };
-                let redirect_evidence = self.lower_trailing_redirect_intents(
+                let action_carrier = match redirect_carrier.depth {
+                    Some(depth) => self.first_intent_at_depth(
+                        redirect_carrier.start,
+                        redirect_carrier.end,
+                        depth,
+                    ),
+                    None => (redirect_carrier.start < redirect_carrier.end)
+                        .then_some(redirect_carrier.start),
+                };
+                let intents_before_trap_redirects = self.intents.len();
+                let trailing = self.lower_trailing_redirect_intents(
                     &trap.redirects,
                     in_pipeline,
                     true,
@@ -2081,7 +2182,12 @@ impl LowerCtx {
                         }
                     }
                 }
-                match redirect_evidence {
+                let redirect_carrier_snapshot = RedirectCarrier {
+                    start: redirect_carrier.start,
+                    end: redirect_carrier.end,
+                    depth: redirect_carrier.depth,
+                };
+                match trailing.evidence {
                     Some(evidence) if handler_without_carrier => {
                         self.push_trap_synthetic_evidence_intent(
                             deferred_trap_env,
@@ -2093,7 +2199,7 @@ impl LowerCtx {
                     }
                     Some(evidence) => {
                         self.attach_trap_redirect_evidence(
-                            redirect_carrier,
+                            redirect_carrier_snapshot,
                             evidence,
                             in_pipeline,
                             in_sub,
@@ -2112,6 +2218,40 @@ impl LowerCtx {
                         }
                     }
                     None => {}
+                }
+                if trap_has_redirects {
+                    let intents_after_trap_redirects = self.intents.len();
+                    let trap_carrier =
+                        trailing.synthetic_carrier.or(action_carrier).or_else(|| {
+                            (intents_before_trap_redirects..intents_after_trap_redirects)
+                                .rev()
+                                .find(|&index| {
+                                    self.intent_substitution_depths[index]
+                                        == self.substitution_depth
+                                })
+                        });
+                    if let Some(occurrence) = trap_occurrence {
+                        self.canonical_record_redirects(
+                            occurrence,
+                            &trap.redirects,
+                            self.dialect,
+                            self.ssh_remote_depth > 0,
+                        );
+                        if let Some(carrier) = trap_carrier {
+                            self.canonical
+                                .set_occurrence_command_index(occurrence, carrier);
+                        }
+                    }
+                    let trap_overflow_after = self.canonical.overflow_count();
+                    if let Some(carrier) = trap_carrier {
+                        if let Some(intent) = self.intents.get_mut(carrier) {
+                            append_canonical_overflow(
+                                trap_overflow_before,
+                                trap_overflow_after,
+                                &mut intent.effects,
+                            );
+                        }
+                    }
                 }
             }
             IrStatement::Arithmetic(_) => {
@@ -2185,6 +2325,7 @@ impl LowerCtx {
         if is_pipe {
             self.has_pipes = true;
         }
+        let pipeline_intents_start = self.intents.len();
         let mut element_streams: Vec<Option<(OccurrenceId, CanonicalStreams)>> =
             Vec::with_capacity(pl.elements.len());
         for elem in &pl.elements {
@@ -2222,7 +2363,7 @@ impl LowerCtx {
                             self.canonical_connect_group_body(occurrence, conservative);
                         }
                     }
-                    let _ = self.lower_trailing_redirect_intents(
+                    let trailing = self.lower_trailing_redirect_intents(
                         redirects,
                         is_pipe,
                         in_cond,
@@ -2238,9 +2379,7 @@ impl LowerCtx {
                             self.dialect,
                             self.ssh_remote_depth > 0,
                         );
-                        let synthetic_index = (intents_before..intents_after)
-                            .find(|&index| self.intents[index].program == ":redirect");
-                        if let Some(index) = synthetic_index {
+                        if let Some(index) = trailing.synthetic_carrier {
                             self.canonical
                                 .set_occurrence_command_index(occurrence, index);
                             self.canonical.set_occurrence_metadata(
@@ -2280,7 +2419,19 @@ impl LowerCtx {
             }
         }
         let remote = self.ssh_remote_depth > 0;
+        let connector_overflow_before = self.canonical.overflow_count();
         self.canonical_connect_pipeline(&pl.pipes, &element_streams, remote);
+        let connector_overflow_after = self.canonical.overflow_count();
+        if connector_overflow_after > connector_overflow_before {
+            let pipeline_intents_end = self.intents.len();
+            for index in pipeline_intents_start..pipeline_intents_end {
+                append_canonical_overflow(
+                    connector_overflow_before,
+                    connector_overflow_after,
+                    &mut self.intents[index].effects,
+                );
+            }
+        }
     }
 
     // First redirect-evidence phase: reserve effectful targets in source order
@@ -2597,9 +2748,12 @@ impl LowerCtx {
         in_sub: bool,
         in_bg: bool,
         reserved: RedirectReservation,
-    ) -> Option<RedirectEvidence> {
+    ) -> TrailingRedirectResult {
         if redirects.is_empty() {
-            return None;
+            return TrailingRedirectResult {
+                synthetic_carrier: None,
+                evidence: None,
+            };
         }
         let RedirectReservation {
             mut primary,
@@ -2612,34 +2766,43 @@ impl LowerCtx {
             effectful.finalize();
             primary.finalize();
             let effectful = effectful.into_evidence();
+            let mut synthetic_carrier = None;
             if !effectful.redirects.is_empty() || effectful.overflow {
                 let mut intents = redirect_intents_only(&effectful.redirects);
                 if intents.is_empty() && effectful.overflow {
                     intents.push(IntentKind::ControlFlowCheck);
                 }
                 if !intents.is_empty() {
-                    self.push_synthetic_redirect_intent(
+                    synthetic_carrier = Some(self.push_synthetic_redirect_intent(
                         intents,
                         effectful,
                         in_pipeline,
                         in_cond,
                         in_sub,
                         in_bg,
-                    );
+                    ));
                 }
             }
             let effect_free = primary.into_evidence();
-            if effect_free.redirects.is_empty() && !effect_free.overflow {
-                return None;
-            }
-            return Some(effect_free);
+            let evidence = if effect_free.redirects.is_empty() && !effect_free.overflow {
+                None
+            } else {
+                Some(effect_free)
+            };
+            return TrailingRedirectResult {
+                synthetic_carrier,
+                evidence,
+            };
         }
         // Metadata-only compounds are discarded unless they would exceed the
         // local caps or contain truncated targets; probe those bounds before
         // spending aggregate metadata budget.
         let has_effectful = primary.has_effectful_records() || primary.has_overflow();
         if !has_effectful && !redirect_metadata_exceeds_local_limits(redirects) {
-            return None;
+            return TrailingRedirectResult {
+                synthetic_carrier: None,
+                evidence: None,
+            };
         }
         finish_redirect_evidence(redirects, self.dialect, false, &mut primary, &mut effectful);
         primary.finalize();
@@ -2649,7 +2812,7 @@ impl LowerCtx {
                 intents.push(IntentKind::ControlFlowCheck);
             }
             let combined = primary.into_evidence();
-            self.push_synthetic_redirect_intent(
+            let carrier = self.push_synthetic_redirect_intent(
                 intents,
                 combined,
                 in_pipeline,
@@ -2657,9 +2820,15 @@ impl LowerCtx {
                 in_sub,
                 in_bg,
             );
-            return None;
+            return TrailingRedirectResult {
+                synthetic_carrier: Some(carrier),
+                evidence: None,
+            };
         }
-        Some(primary.into_evidence())
+        TrailingRedirectResult {
+            synthetic_carrier: None,
+            evidence: Some(primary.into_evidence()),
+        }
     }
 
     fn push_synthetic_redirect_intent(
@@ -2670,7 +2839,7 @@ impl LowerCtx {
         in_cond: bool,
         in_sub: bool,
         in_bg: bool,
-    ) {
+    ) -> usize {
         let RedirectEvidence {
             redirects,
             variables_used,
@@ -2701,6 +2870,7 @@ impl LowerCtx {
                 reason: TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON.to_string(),
             });
         }
+        let index = self.intents.len();
         self.push_intent(CommandIntent {
             program: ":redirect".to_string(),
             family: CoreutilFamily::ShellBuiltin,
@@ -2722,6 +2892,7 @@ impl LowerCtx {
             in_subshell: in_sub,
             in_background: in_bg,
         });
+        index
     }
 
     // Collect policy-visible evidence for leading trap prefix assignments:
@@ -3786,7 +3957,7 @@ impl LowerCtx {
         process_output: Option<bool>,
         label: &str,
     ) {
-        let children: Vec<OccurrenceId> = self
+        let children: Vec<(OccurrenceId, CanonicalStreams)> = self
             .canonical
             .graph()
             .occurrences
@@ -3801,7 +3972,18 @@ impl LowerCtx {
                             | CanonicalOccurrenceKind::BraceGroup
                     )
             })
-            .map(|occurrence| occurrence.id)
+            .filter_map(|occurrence| {
+                let streams = self.canonical_streams.get(&occurrence.id)?.clone();
+                let unoverridden = match process_output {
+                    Some(true) => {
+                        streams.bindings.get(&0).copied().flatten() == Some(streams.stdin)
+                    }
+                    None | Some(false) => {
+                        streams.bindings.get(&1).copied().flatten() == Some(streams.stdout)
+                    }
+                };
+                unoverridden.then_some((occurrence.id, streams))
+            })
             .collect();
         let remote = self.ssh_remote_depth > 0;
         let certainty = if children.len() == 1 {
@@ -3825,10 +4007,7 @@ impl LowerCtx {
             Some(false) => "<(...)",
             Some(true) => ">(...)",
         };
-        for child in children {
-            let Some(child_streams) = self.canonical_streams.get(&child).cloned() else {
-                continue;
-            };
+        for (child, child_streams) in children {
             let child_remote = self
                 .canonical
                 .graph()

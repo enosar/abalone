@@ -393,11 +393,16 @@ vs `|`), program/wrapper delegation, and bounded raw target through
 Policies should deny `context.canonical_incomplete`/`context.canonical_unresolved`
 when they require deterministic known connectivity.
 
-`CanonicalGraph::project_equivalence()` (Rust API) defines semantic
-equivalence over a connected directed read → decode/encode → write path,
-abstracting output filename, transparent plumbing, and exact operator/program
-spelling while preserving input identity, transformation order, output access
-semantics, and completeness. It is not byte-for-byte equivalence and does not
+`CanonicalGraph::project_equivalence()` returns
+`CanonicalProjectionReport { projections, incomplete }` (Rust API), defining
+semantic equivalence over a connected directed read → decode/encode → write
+path, abstracting output filename, transparent plumbing, and exact
+operator/program spelling while preserving input identity, transformation
+order, output access semantics, and per-projection completeness.
+`incomplete` reports graph incompleteness or exhaustion of the bounded
+projection-state search. Per-command canonical fact materialization is also
+bounded; overflow sets `canonical_incomplete` rather than materializing
+unbounded cloned flags/args. It is not byte-for-byte equivalence and does not
 imply execution; decode/plumbing alone never emits an `execute` operation.
 
 ### Syntax requests

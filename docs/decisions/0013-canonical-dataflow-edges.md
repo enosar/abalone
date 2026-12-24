@@ -78,21 +78,41 @@ model.
   omitted from policy-visible reason facts so repeated identical commands still
   deduplicate deterministically.
 - **Bounded evidence and conservatism.** The canonical builder has independent
-  count/byte limits. Overflow retains already-known evidence, sets
+  count/byte limits, including connector construction in pipeline overflow
+  reporting. Overflow retains already-known evidence, sets
   `CanonicalGraph.incomplete`, and adds policy-visible `Effect::Unknown`
   (`"canonical dataflow evidence exceeded the bounded synthesis budget"`).
-  Dynamic/truncated targets are unresolved endpoints; they cannot establish a
-  known complete path. Decoding/plumbing alone never emits an `execute` edge;
-  execution sinks remain owned by issue #8.
+  Command-view fact materialization has a separate byte cap so shared
+  occurrence metadata cannot multiply quadratically; overflow sets
+  `CanonicalCommandView.incomplete`. Canonical redirect target evidence uses a
+  tighter cap than legacy evidence so massive here-string/here-doc payloads
+  become unresolved truncated markers instead of starving structural facts.
+  Dynamic/truncated and invalid network
+  redirect targets are unresolved using shared host validation; they cannot
+  establish a known complete path. Decoding/plumbing alone never emits an
+  `execute` edge; execution sinks remain owned by issue #8.
+- **Boundary and uncertainty semantics.** Trap-owned redirects are recorded on
+  a trap boundary occurrence associated with a policy-visible carrier; compound
+  trailing redirects bind to the exact synthetic `:redirect` carrier emitted.
+  Unowned compound/pipeline boundary facts are visible to descendant command
+  carriers, unresolved occurrences propagate into views and edge facts, remote
+  SSH occurrence command indices are cleared on merge, and Bash descriptor
+  moves/closures plus chained uncertainty remain conservative. Explicit
+  redirects override both `|&` routes when stdout is redirected. Multiple opens
+  of the same descriptor weaken earlier edges to `possible` rather than
+  creating a complete false route.
 - **Semantic equivalence projection.** `CanonicalGraph::project_equivalence`
-  only accepts connected directed paths from a File read, through transparent
+  returns `CanonicalProjectionReport { projections, incomplete }` over
+  connected directed paths from a File read, through transparent
   `stream_transfer` edges and ordered `decode`/`encode` transformations, to a
-  File write. It retains input identity, ordered transformations, output access
-  semantics (truncate/append/read+write), and completeness; it erases output
-  filename, intermediate plumbing, and exact operator/program spelling, which
-  remain available on original edges/provenance. It is a semantic relationship
-  projection, not a byte-for-byte equivalence claim; #8/#9 own concrete
-  builtin/stream transformations and #11/#12/#14 build on these facts.
+  File write. State identity includes route completeness; search exhaustion sets
+  `report.incomplete` instead of silently truncating. It retains input identity,
+  ordered transformations, output access semantics (truncate/append/read+write),
+  and completeness; it erases output filename, intermediate plumbing, and exact
+  operator/program spelling, which remain available on original edges/
+  provenance. It is a semantic relationship projection, not a byte-for-byte
+  equivalence claim; #8/#9 own concrete builtin/stream transformations and
+  #11/#12/#14 build on these facts.
 
 ## Rationale
 
@@ -134,8 +154,8 @@ the graph static and bounded preserves the checker-only safety boundary.
   `crates/abalone-intent/src/intent/{canonical.rs,lower.rs,effects.rs,types.rs}`,
   `crates/abalone-policy/src/{reason.rs,cedar_engine.rs}`, `src/lib.rs`.
 - Tests: `tests/canonical_flow.rs`, `tests/property_policy.rs` (canonical graph
-  property), `tests/decision_reasons.rs`, `tests/pipeline.rs`.
-- Documentation: [`irs-spec`](../ir-spec.md), [Permissions & Cedar
+  and overflow properties), `tests/decision_reasons.rs`, `tests/pipeline.rs`.
+- Documentation: [IR Specification](../ir-spec.md), [Permissions & Cedar
   Policy](../permissions-spec.md), [Known Gaps](../known-gaps.md), [Security
   Model](../security-model.md), [Architecture](../architecture.md).
 - Verification gates are run on the integrated commit; results are recorded in

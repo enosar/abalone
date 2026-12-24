@@ -1,9 +1,11 @@
 use abalone::{
-    lower_to_intent, parse_script, Abalone, CanonicalAccessMode, CanonicalCertainty,
-    CanonicalEdgeFact, CanonicalEndpointKind, CanonicalGraph, CanonicalOccurrence,
-    CanonicalOccurrenceKind, CanonicalOperation, CanonicalOutputAccess, CanonicalProjection,
-    CanonicalProvenance, IrPipelineOp, IrStatement, RedirectKind, ShellDialect,
+    lower_to_intent, parse_script, score_intent_program, Abalone, CanonicalAccessMode,
+    CanonicalCertainty, CanonicalEdgeFact, CanonicalEndpointKind, CanonicalGraph,
+    CanonicalOccurrence, CanonicalOccurrenceKind, CanonicalOperation, CanonicalOutputAccess,
+    CanonicalProjection, CanonicalProvenance, Effect, IrPipelineOp, IrStatement, RedirectKind,
+    ShellDialect, ValidationSpec,
 };
+use abalone_policy::cedar_engine::CedarValidator;
 
 fn lower(script: &str, dialect: ShellDialect) -> abalone::IntentProgram {
     let syntax = parse_script(script, dialect).unwrap_or_else(|err| panic!("{script:?}: {err}"));
@@ -36,6 +38,76 @@ fn has_fact(
 
 fn engine(policy: &str) -> Abalone {
     Abalone::from_cedar_policy(policy).expect("policy compiles")
+}
+
+fn manual_occurrence(command_index: Option<usize>, program: &str) -> CanonicalOccurrence {
+    CanonicalOccurrence {
+        id: 0,
+        command_index,
+        parent: None,
+        kind: CanonicalOccurrenceKind::Command,
+        remote: false,
+        unresolved: false,
+        program: program.to_string(),
+        effective_program: program.to_string(),
+        delegated_program: String::new(),
+        flags: Vec::new(),
+        args: Vec::new(),
+    }
+}
+
+fn manual_endpoint(
+    graph: &mut CanonicalGraph,
+    kind: CanonicalEndpointKind,
+    owner: usize,
+    value: &str,
+) -> usize {
+    graph.push_endpoint(abalone::CanonicalEndpoint {
+        kind,
+        owner: Some(owner),
+        value: value.to_string(),
+        unresolved: false,
+    })
+}
+
+fn manual_provenance(
+    graph: &mut CanonicalGraph,
+    occurrence: usize,
+    operator: &str,
+    raw_target: &str,
+) -> usize {
+    graph.push_provenance(CanonicalProvenance {
+        occurrence,
+        operator: operator.to_string(),
+        raw_target: raw_target.to_string(),
+        remote: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn manual_edge(
+    graph: &mut CanonicalGraph,
+    occurrence: usize,
+    operation: CanonicalOperation,
+    source: usize,
+    target: usize,
+    mode: CanonicalAccessMode,
+    certainty: CanonicalCertainty,
+    operator: &str,
+    raw_target: &str,
+) {
+    let provenance = manual_provenance(graph, occurrence, operator, raw_target);
+    graph.push_edge(abalone::CanonicalEdge {
+        operation,
+        source,
+        target,
+        provenance,
+        mode,
+        append: mode == CanonicalAccessMode::Append,
+        certainty,
+        unresolved: certainty == CanonicalCertainty::Unresolved,
+        remote: false,
+    });
 }
 
 #[test]
@@ -131,7 +203,12 @@ fn dialect_restrictions_preserve_operator_compatibility() {
     for dialect in [ShellDialect::Ksh, ShellDialect::Mksh] {
         assert!(parse_script("echo a |& cat", dialect).is_err());
     }
-    for script in ["echo a >| out", "cat <> in"] {
+    for script in [
+        "echo a >| out",
+        "cat <> in",
+        "trap 'echo hi >| out' EXIT",
+        "trap 'cat <> in' EXIT",
+    ] {
         let error = parse_script(script, ShellDialect::Fish).unwrap_err();
         assert!(
             error.message.contains("not supported in fish"),
@@ -333,11 +410,17 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
             && fact.relation == "stream_transfer"
             && fact.target.starts_with("command_substitution:")
     }));
-    let outer_view = command_sub.canonical.command_view(0);
+    let outer_index = command_sub
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("outer echo intent");
+    let outer_view = command_sub.canonical.command_view(outer_index);
     assert!(outer_view.operations.contains(&"read".to_string()));
     assert!(outer_view
         .operations
         .contains(&"stream_transfer".to_string()));
+    assert!(outer_view.operators.contains(&"$(...)".to_string()));
 
     let process_in = lower("cat <(echo hi)", ShellDialect::Bash);
     assert!(all_facts(&process_in).iter().any(|fact| {
@@ -625,15 +708,112 @@ fn canonical_equivalence_projection_is_path_based_and_provenance_preserving() {
         .collect();
     assert_ne!(direct_operators, piped_operators);
 
-    // Different transformation order is not equivalent.
-    let mut reversed = piped.clone();
-    let decode_edge = reversed
-        .edges
-        .iter()
-        .position(|edge| edge.operation == CanonicalOperation::Decode)
-        .unwrap();
-    reversed.edges[decode_edge].operation = CanonicalOperation::Encode;
-    assert_ne!(reversed.project_equivalence(), direct_projection);
+    // Two transformations in different orders are not equivalent.
+    let mut decode_then_encode = CanonicalGraph::new();
+    let occ_de = occurrence(&mut decode_then_encode, "decode-encode");
+    let in_de = endpoint(&mut decode_then_encode, CanonicalEndpointKind::File, input);
+    let s0_de = endpoint(&mut decode_then_encode, CanonicalEndpointKind::Stream, "0");
+    let s1_de = endpoint(&mut decode_then_encode, CanonicalEndpointKind::Stream, "1");
+    let s2_de = endpoint(&mut decode_then_encode, CanonicalEndpointKind::Stream, "2");
+    let out_de = endpoint(
+        &mut decode_then_encode,
+        CanonicalEndpointKind::File,
+        "out.bin",
+    );
+    edge(
+        &mut decode_then_encode,
+        occ_de,
+        "<",
+        CanonicalOperation::Read,
+        in_de,
+        s0_de,
+        CanonicalAccessMode::Read,
+    );
+    edge(
+        &mut decode_then_encode,
+        occ_de,
+        "decode",
+        CanonicalOperation::Decode,
+        s0_de,
+        s1_de,
+        CanonicalAccessMode::Transfer,
+    );
+    edge(
+        &mut decode_then_encode,
+        occ_de,
+        "encode",
+        CanonicalOperation::Encode,
+        s1_de,
+        s2_de,
+        CanonicalAccessMode::Transfer,
+    );
+    edge(
+        &mut decode_then_encode,
+        occ_de,
+        ">",
+        CanonicalOperation::Write,
+        s2_de,
+        out_de,
+        CanonicalAccessMode::Write,
+    );
+    let mut encode_then_decode = CanonicalGraph::new();
+    let occ_ed = occurrence(&mut encode_then_decode, "encode-decode");
+    let in_ed = endpoint(&mut encode_then_decode, CanonicalEndpointKind::File, input);
+    let s0_ed = endpoint(&mut encode_then_decode, CanonicalEndpointKind::Stream, "0");
+    let s1_ed = endpoint(&mut encode_then_decode, CanonicalEndpointKind::Stream, "1");
+    let s2_ed = endpoint(&mut encode_then_decode, CanonicalEndpointKind::Stream, "2");
+    let out_ed = endpoint(
+        &mut encode_then_decode,
+        CanonicalEndpointKind::File,
+        "out.bin",
+    );
+    edge(
+        &mut encode_then_decode,
+        occ_ed,
+        "<",
+        CanonicalOperation::Read,
+        in_ed,
+        s0_ed,
+        CanonicalAccessMode::Read,
+    );
+    edge(
+        &mut encode_then_decode,
+        occ_ed,
+        "encode",
+        CanonicalOperation::Encode,
+        s0_ed,
+        s1_ed,
+        CanonicalAccessMode::Transfer,
+    );
+    edge(
+        &mut encode_then_decode,
+        occ_ed,
+        "decode",
+        CanonicalOperation::Decode,
+        s1_ed,
+        s2_ed,
+        CanonicalAccessMode::Transfer,
+    );
+    edge(
+        &mut encode_then_decode,
+        occ_ed,
+        ">",
+        CanonicalOperation::Write,
+        s2_ed,
+        out_ed,
+        CanonicalAccessMode::Write,
+    );
+    let de = decode_then_encode.project_equivalence();
+    let ed = encode_then_decode.project_equivalence();
+    assert_eq!(
+        de[0].transformations,
+        vec![CanonicalOperation::Decode, CanonicalOperation::Encode]
+    );
+    assert_eq!(
+        ed[0].transformations,
+        vec![CanonicalOperation::Encode, CanonicalOperation::Decode]
+    );
+    assert_ne!(de, ed);
 
     // Different input is not equivalent.
     let mut different_input = direct.clone();
@@ -825,11 +1005,16 @@ fn evaluate_exposes_canonical_views_and_ssh_remote_scope() {
     assert!(!checked.intent_ir.canonical.edges.is_empty());
 
     let ssh = lower(
-        "ssh user@prod 'cat /etc/passwd | wc -l' > local.log",
+        "echo ok; ssh user@prod 'cat /etc/passwd | wc -l' > local.log",
         ShellDialect::Sh,
     );
-    assert_eq!(ssh.intents.len(), 1);
-    let view = ssh.canonical.command_view(0);
+    assert_eq!(ssh.intents.len(), 2);
+    let local_view = ssh.canonical.command_view(0);
+    assert!(
+        local_view.edges.is_empty(),
+        "remote SSH facts must not attach to the preceding local command: {local_view:?}"
+    );
+    let view = ssh.canonical.command_view(1);
     assert!(view
         .edges
         .iter()
@@ -905,4 +1090,397 @@ fn raw_canonical_graph_constructs_execute_only_as_explicit_abstract_sink() {
         .iter()
         .any(|edge| edge.operation == CanonicalOperation::Execute));
     assert!(graph.project_equivalence().is_empty());
+}
+
+#[test]
+fn review_trap_and_compound_boundary_edges_are_policy_visible() {
+    let trap = lower("trap - EXIT >out", ShellDialect::Sh);
+    let trap_occ = trap
+        .canonical
+        .occurrences
+        .iter()
+        .find(|occurrence| {
+            occurrence.kind == CanonicalOccurrenceKind::Trap && occurrence.program == "trap"
+        })
+        .expect("trap redirect boundary occurrence");
+    assert!(trap_occ.command_index.is_some());
+    assert!(trap.canonical.edges.iter().any(|edge| {
+        edge.operation == CanonicalOperation::Write
+            && trap
+                .canonical
+                .provenance
+                .get(edge.provenance)
+                .is_some_and(|provenance| {
+                    provenance.occurrence == trap_occ.id
+                        && provenance.operator == ">"
+                        && provenance.raw_target == "out"
+                })
+    }));
+    assert!((0..trap.intents.len()).any(|index| trap
+        .canonical
+        .command_view(index)
+        .operations
+        .contains(&"write".to_string())));
+
+    let trap_effect_free = lower("trap - EXIT 2>&1", ShellDialect::Sh);
+    assert!(trap_effect_free.canonical.edges.iter().any(|edge| {
+        edge.operation == CanonicalOperation::Modify
+            && trap_effect_free
+                .canonical
+                .provenance
+                .get(edge.provenance)
+                .is_some_and(|provenance| provenance.operator == "2>&")
+    }));
+    assert!(
+        (0..trap_effect_free.intents.len()).any(|index| trap_effect_free
+            .canonical
+            .command_view(index)
+            .operators
+            .contains(&"2>&".to_string()))
+    );
+
+    let compound = lower("{ >inner; } >outer", ShellDialect::Bash);
+    let outer_edge = compound
+        .canonical
+        .edges
+        .iter()
+        .find(|edge| {
+            edge.operation == CanonicalOperation::Write
+                && compound
+                    .canonical
+                    .provenance
+                    .get(edge.provenance)
+                    .is_some_and(|provenance| provenance.raw_target == "outer")
+        })
+        .expect("outer compound write");
+    let outer_occurrence_id = compound.canonical.provenance[outer_edge.provenance].occurrence;
+    let outer_occurrence = &compound.canonical.occurrences[outer_occurrence_id];
+    assert_eq!(outer_occurrence.kind, CanonicalOccurrenceKind::BraceGroup);
+    let carrier = outer_occurrence
+        .command_index
+        .expect("outer group redirect carrier");
+    assert_eq!(compound.intents[carrier].program, ":redirect");
+    assert!(compound.intents[carrier]
+        .redirects
+        .iter()
+        .any(|redirect| redirect.target == "outer"));
+    assert!(compound
+        .canonical
+        .command_view(carrier)
+        .edges
+        .iter()
+        .any(|fact| fact.relation == "write"
+            && fact.operator == ">"
+            && fact.raw_target == "outer"));
+
+    let pipes = lower("{ echo hi; } | { cat; }", ShellDialect::Bash);
+    assert_eq!(pipes.intents.len(), 2);
+    for index in 0..pipes.intents.len() {
+        let view = pipes.canonical.command_view(index);
+        assert!(
+            view.edges.iter().any(|fact| fact.operator == "|"),
+            "command view {index} must include the compound pipe boundary: {view:?}"
+        );
+    }
+    let group_redirect = lower("{ echo hi; } 2>&1", ShellDialect::Bash);
+    let echo_index = group_redirect
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("echo intent");
+    let echo_view = group_redirect.canonical.command_view(echo_index);
+    assert!(echo_view.operators.contains(&"2>&".to_string()));
+}
+
+#[test]
+fn review_dynamic_occurrence_and_substitution_overrides_are_conservative() {
+    for script in ["$CMD", "$CMD >out"] {
+        let program = lower(script, ShellDialect::Sh);
+        let index = program
+            .intents
+            .iter()
+            .position(|intent| intent.program.contains("$CMD"))
+            .unwrap_or(0);
+        let view = program.canonical.command_view(index);
+        assert!(
+            view.unresolved,
+            "dynamic command must mark unresolved: {script}"
+        );
+    }
+    let dynamic_write = lower("$CMD >out", ShellDialect::Sh);
+    let write_fact = all_facts(&dynamic_write)
+        .into_iter()
+        .find(|fact| fact.relation == "write")
+        .expect("dynamic command redirect write");
+    assert!(write_fact.unresolved);
+
+    let command_sub = lower("echo \"$(printf hi >out)\"", ShellDialect::Bash);
+    assert!(
+        !all_facts(&command_sub)
+            .iter()
+            .any(|fact| fact.operator == "$(...)"),
+        "redirected child stdout must not create a known capture transfer"
+    );
+    assert!(all_facts(&command_sub).iter().any(|fact| {
+        fact.relation == "write" && fact.operator == ">" && fact.program == "printf"
+    }));
+
+    let process_sub = lower("echo hi > >(cat < in)", ShellDialect::Bash);
+    assert!(
+        !all_facts(&process_sub)
+            .iter()
+            .any(|fact| fact.operator == ">(...)"),
+        "overridden process-substitution stdin must not create a known transfer"
+    );
+}
+
+#[test]
+fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
+    let pipe_both = lower("echo hi >out |& cat", ShellDialect::Bash);
+    let pipe_facts: Vec<_> = all_facts(&pipe_both)
+        .into_iter()
+        .filter(|fact| fact.operator == "|&")
+        .collect();
+    assert_eq!(pipe_facts.len(), 2);
+    assert!(pipe_facts.iter().all(|fact| fact.certainty == "possible"));
+
+    let moved = lower("echo hi 3>out 4>&3- 5>&3", ShellDialect::Bash);
+    let moved_facts = all_facts(&moved);
+    let dup_four = moved_facts
+        .iter()
+        .find(|fact| fact.operator == "4>&")
+        .expect("descriptor move edge");
+    assert_eq!(dup_four.source, "file:out");
+    assert_eq!(dup_four.target, "fd:4");
+    assert!(!dup_four.unresolved);
+    assert_eq!(dup_four.certainty, "known");
+    let dup_five = moved_facts
+        .iter()
+        .find(|fact| fact.operator == "5>&")
+        .expect("duplication from closed moved descriptor");
+    assert_eq!(dup_five.source, "closed");
+    assert_eq!(dup_five.target, "fd:5");
+    assert!(dup_five.unresolved);
+    assert_eq!(dup_five.certainty, "unresolved");
+
+    let chained = lower("echo hi 2>&9 1>&2", ShellDialect::Bash);
+    let chained_dups: Vec<_> = all_facts(&chained)
+        .into_iter()
+        .filter(|fact| fact.operator == "2>&" || fact.operator == "1>&")
+        .collect();
+    assert_eq!(chained_dups.len(), 2);
+    assert!(chained_dups
+        .iter()
+        .all(|fact| fact.unresolved && fact.certainty == "unresolved"));
+    assert!(chained.canonical.command_view(0).unresolved);
+
+    let invalid_network = lower("echo hi >/dev/tcp//80", ShellDialect::Bash);
+    let net_fact = all_facts(&invalid_network)
+        .into_iter()
+        .find(|fact| fact.operator == ">" && fact.relation == "stream_transfer")
+        .expect("network redirect fact");
+    assert!(net_fact.unresolved);
+    assert_eq!(net_fact.certainty, "unresolved");
+    assert_eq!(net_fact.target, "network:/dev/tcp//80");
+    assert!(invalid_network.canonical.command_view(0).unresolved);
+
+    let overwritten = lower("cat <a 0>b", ShellDialect::Bash);
+    let report = overwritten.canonical.project_equivalence();
+    assert!(report.iter().any(|projection| {
+        projection.input == "file:a"
+            && projection.output_access == CanonicalOutputAccess::Truncate
+            && !projection.complete
+    }));
+    assert!(report.iter().all(|projection| !projection.complete));
+}
+
+#[test]
+fn review_projection_dedup_exhaustion_and_view_materialization_bounds() {
+    // Parallel transfer edges to the same endpoint with different certainty
+    // must keep completeness in traversal identity so the known route completes.
+    let mut graph = CanonicalGraph::new();
+    let occ = graph.push_occurrence(manual_occurrence(Some(0), "dedup"));
+    let input = manual_endpoint(&mut graph, CanonicalEndpointKind::File, occ, "in");
+    let s0 = manual_endpoint(&mut graph, CanonicalEndpointKind::Stream, occ, "0");
+    let s1 = manual_endpoint(&mut graph, CanonicalEndpointKind::Stream, occ, "1");
+    let output = manual_endpoint(&mut graph, CanonicalEndpointKind::File, occ, "out");
+    manual_edge(
+        &mut graph,
+        occ,
+        CanonicalOperation::Read,
+        input,
+        s0,
+        CanonicalAccessMode::Read,
+        CanonicalCertainty::Known,
+        "<",
+        "in",
+    );
+    manual_edge(
+        &mut graph,
+        occ,
+        CanonicalOperation::StreamTransfer,
+        s0,
+        s1,
+        CanonicalAccessMode::Transfer,
+        CanonicalCertainty::Possible,
+        "|",
+        "",
+    );
+    manual_edge(
+        &mut graph,
+        occ,
+        CanonicalOperation::StreamTransfer,
+        s0,
+        s1,
+        CanonicalAccessMode::Transfer,
+        CanonicalCertainty::Known,
+        "|",
+        "",
+    );
+    manual_edge(
+        &mut graph,
+        occ,
+        CanonicalOperation::Write,
+        s1,
+        output,
+        CanonicalAccessMode::Write,
+        CanonicalCertainty::Known,
+        ">",
+        "out",
+    );
+    let dedup_report = graph.project_equivalence();
+    assert!(
+        dedup_report.iter().any(|projection| projection.complete),
+        "known sibling transfer must yield a complete projection: {dedup_report:?}"
+    );
+    assert!(!dedup_report.incomplete);
+
+    // Exhausting the traversal state budget must be reported explicitly, not
+    // mistaken for an exhaustive empty result.
+    let mut chain = CanonicalGraph::new();
+    let occ = chain.push_occurrence(manual_occurrence(Some(0), "chain"));
+    let input = manual_endpoint(&mut chain, CanonicalEndpointKind::File, occ, "in");
+    let output = manual_endpoint(&mut chain, CanonicalEndpointKind::File, occ, "out");
+    let mut previous = manual_endpoint(&mut chain, CanonicalEndpointKind::Stream, occ, "0");
+    manual_edge(
+        &mut chain,
+        occ,
+        CanonicalOperation::Read,
+        input,
+        previous,
+        CanonicalAccessMode::Read,
+        CanonicalCertainty::Known,
+        "<",
+        "in",
+    );
+    for index in 1..=16_500 {
+        let next = manual_endpoint(
+            &mut chain,
+            CanonicalEndpointKind::Stream,
+            occ,
+            &index.to_string(),
+        );
+        manual_edge(
+            &mut chain,
+            occ,
+            CanonicalOperation::StreamTransfer,
+            previous,
+            next,
+            CanonicalAccessMode::Transfer,
+            CanonicalCertainty::Known,
+            "|",
+            "",
+        );
+        previous = next;
+    }
+    manual_edge(
+        &mut chain,
+        occ,
+        CanonicalOperation::Write,
+        previous,
+        output,
+        CanonicalAccessMode::Write,
+        CanonicalCertainty::Known,
+        ">",
+        "out",
+    );
+    let exhausted = chain.project_equivalence();
+    assert!(exhausted.incomplete);
+    assert!(exhausted.projections.is_empty());
+
+    // Materializing edge facts with large shared occurrence metadata must be
+    // bounded and fail closed through `incomplete` instead of quadratic growth.
+    let mut bulk = CanonicalGraph::new();
+    let mut occurrence = manual_occurrence(Some(0), "bulk");
+    occurrence.flags = (0..1000)
+        .map(|index| format!("flag-{index:04}-{}", "x".repeat(80)))
+        .collect();
+    let occ = bulk.push_occurrence(occurrence);
+    let source = manual_endpoint(&mut bulk, CanonicalEndpointKind::Stream, occ, "1");
+    for index in 0..12 {
+        let target_value = format!("out{index}");
+        let target = manual_endpoint(&mut bulk, CanonicalEndpointKind::File, occ, &target_value);
+        manual_edge(
+            &mut bulk,
+            occ,
+            CanonicalOperation::Write,
+            source,
+            target,
+            CanonicalAccessMode::Write,
+            CanonicalCertainty::Known,
+            ">",
+            &target_value,
+        );
+    }
+    let view = bulk.command_view(0);
+    assert!(view.incomplete);
+    assert!(view.edges.len() < 12);
+    assert!(view.operations.contains(&"write".to_string()));
+}
+
+#[test]
+fn review_single_command_lookup_rejects_ambiguous_intents() {
+    let program = lower("echo hi | cat; echo hi |& cat", ShellDialect::Bash);
+    assert_eq!(program.intents[0], program.intents[2]);
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.canonical_operators.contains("|&")
+        };
+    "#;
+    let spec = ValidationSpec::from_policy(policy);
+    let validator = CedarValidator::new(&spec).expect("validator compiles");
+    let risk = score_intent_program(&program);
+
+    // The exact second producer reference must use its own `|&` canonical view.
+    let exact = validator
+        .evaluate_single_command(&program.intents[2], &program, &risk)
+        .expect_err("second producer must see the |& connector");
+    assert_eq!(exact.rule, "cedar_deny");
+    assert!(!exact.policy_ids.is_empty());
+
+    // A structurally equal clone is ambiguous because the first producer has
+    // different canonical facts.
+    let cloned = program.intents[2].clone();
+    let ambiguous = validator
+        .evaluate_single_command(&cloned, &program, &risk)
+        .expect_err("ambiguous clone must be rejected");
+    assert_eq!(ambiguous.rule, "cedar_command_index");
+}
+
+#[test]
+fn review_pipeline_connector_overflow_reports_unknown() {
+    let script = vec![":"; 21_200].join(" | ");
+    let syntax = parse_script(&script, ShellDialect::Sh).expect("long pipeline parses");
+    let program = lower_to_intent(&syntax, ShellDialect::Sh);
+    assert_eq!(program.canonical.occurrences.len(), 21_200);
+    assert!(program.canonical.incomplete);
+    assert!(program.intents.iter().any(|intent| {
+        intent.effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("canonical dataflow evidence")
+            )
+        })
+    }));
 }

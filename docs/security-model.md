@@ -329,8 +329,11 @@ can make a pipe route only `possible`; and bounded evidence overflow marks the
 graph incomplete and emits policy-visible `Unknown`. `canonical_operations`,
 `canonical_matches`, and `canonical_target_matches` expose generic and
 correlated exact facts to Cedar, while `CanonicalGraph::project_equivalence()`
-is a relationship abstraction over connected read → decode/encode → write paths,
-not byte-for-byte or runtime equivalence. Decoding/plumbing alone does not infer
+returns `CanonicalProjectionReport { projections, incomplete }` for a
+relationship abstraction over connected read → decode/encode → write paths
+(not byte-for-byte or runtime equivalence); graph incompleteness and
+projection-search exhaustion surface through `report.incomplete`, and per-view
+fact materialization is bounded and fail-closed. Decoding/plumbing alone does not infer
 execution; execution sinks and command-specific stream transformations belong
 to later adapters. Ksh/Mksh `|&` and Fish `>|`/`<>` fail parsing explicitly
 rather than being silently reinterpreted. Raw canonical facts and provenance

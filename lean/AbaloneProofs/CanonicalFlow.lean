@@ -207,6 +207,8 @@ inductive RedirectKind where
   | hereString
   | networkTcp
   | networkUdp
+  | networkTcpReadWrite
+  | networkUdpReadWrite
   | other
   deriving Repr, DecidableEq
 
@@ -249,8 +251,11 @@ def hasPrefix (pref s : String) : Bool :=
 network endpoints (not file effects), and `>&file` is a combined-output write
 even though it shares the descriptor-duplication spelling. -/
 def redirectKindFor (operator : String) (target : Endpoint) : RedirectKind :=
-  if hasPrefix "/dev/udp/" target.value then .networkUdp
-  else if target.kind == .network || hasPrefix "/dev/tcp/" target.value then .networkTcp
+  let readWrite := parseRedirectKind operator == .readWrite
+  if hasPrefix "/dev/udp/" target.value then
+    if readWrite then .networkUdpReadWrite else .networkUdp
+  else if target.kind == .network || hasPrefix "/dev/tcp/" target.value then
+    if readWrite then .networkTcpReadWrite else .networkTcp
   else if target.kind == .file && parseRedirectKind operator == .duplicateOut then
     .combinedTruncate
   else parseRedirectKind operator
@@ -273,6 +278,8 @@ def RedirectKind.operations : RedirectKind → List Operation
   | .hereString => [.streamTransfer]
   | .networkTcp => [.streamTransfer]
   | .networkUdp => [.streamTransfer]
+  | .networkTcpReadWrite => [.streamTransfer, .streamTransfer]
+  | .networkUdpReadWrite => [.streamTransfer, .streamTransfer]
   | .other => [.streamTransfer]
 
 def RedirectKind.accessMode : RedirectKind → AccessMode
@@ -290,6 +297,8 @@ def RedirectKind.accessMode : RedirectKind → AccessMode
   | .hereString => .transfer
   | .networkTcp => .transfer
   | .networkUdp => .transfer
+  | .networkTcpReadWrite => .transfer
+  | .networkUdpReadWrite => .transfer
   | .other => .transfer
 
 def RedirectKind.append : RedirectKind → Bool
@@ -353,15 +362,28 @@ def redirectEdges (p : Provenance) (operator : String)
   let target' := if kind == .closeIn || kind == .closeOut then
       { target with kind := .closed } else target
   let prov := { p with operator := operator, rawTarget := target.value }
-  kind.operations.map (fun op =>
+  let mk (op : Operation) (src dst : Endpoint) : Edge :=
     { operation := op,
-      source := source,
-      target := target',
+      source := src,
+      target := dst,
       accessMode := kind.accessMode,
       append := kind.append,
       certainty := certainty,
       unresolved := unresolved,
-      provenance := prov })
+      provenance := prov }
+  if kind == .networkTcpReadWrite || kind == .networkUdpReadWrite then
+    -- `<> /dev/tcp/...` receives (target -> stream) and sends (stream -> target).
+    [ mk .streamTransfer target' source, mk .streamTransfer source target' ]
+  else
+    (redirectOperationsFor operator target).map (fun op =>
+      match kind with
+      | .readWrite =>
+          if op == .read then mk op target' source else mk op source target'
+      | .stdinRead | .hereDocument | .hereString => mk op target' source
+      | .networkTcp | .networkUdp =>
+          if parseRedirectKind operator == .stdinRead then mk op target' source
+          else mk op source target'
+      | _ => mk op source target')
 
 /-- Redirect operator mapping yields the corresponding access operations. -/
 theorem redirect_projection_sound :
@@ -418,6 +440,29 @@ theorem redirect_projection_sound :
     isFileWriteRedirect "<<<" { kind := .hereString, value := "value" } = false := by
   decide
 
+/-- Bidirectional redirects preserve opposite directions for file `<>` and
+network `<> /dev/tcp` routes while retaining the original operator. -/
+theorem redirect_bidirectional_witness :
+    redirectKindFor "<>" (fileEndpoint "inout.txt") = .readWrite ∧
+    redirectKindFor "<>" (networkEndpoint "/dev/tcp/example.org/443") =
+      .networkTcpReadWrite ∧
+    (redirectEdges (Provenance.simple "sh" "<>") "<>"
+        (streamEndpoint "0") (fileEndpoint "inout.txt")).map
+        (fun e => (e.operation, e.source.kind, e.target.kind)) =
+      [(.read, .file, .stream), (.write, .stream, .file)] ∧
+    (redirectEdges (Provenance.simple "sh" "<>") "<>"
+        (streamEndpoint "0") (fileEndpoint "inout.txt")).map
+        (fun e => e.accessMode) = [.readWrite, .readWrite] ∧
+    (redirectEdges (Provenance.simple "sh" "<>") "<>"
+        (streamEndpoint "0") (networkEndpoint "/dev/tcp/example.org/443")).map
+        (fun e => (e.operation, e.source.kind, e.target.kind)) =
+      [(.streamTransfer, .network, .stream),
+       (.streamTransfer, .stream, .network)] ∧
+    (redirectEdges (Provenance.simple "sh" "<>") "<>"
+        (streamEndpoint "0") (networkEndpoint "/dev/tcp/example.org/443")).map
+        (fun e => e.provenance.operator) = ["<>", "<>"] := by
+  decide
+
 /-! ## Pipelines -/
 
 /-- One canonical pipeline stream-transfer edge. -/
@@ -437,7 +482,7 @@ def plainPipeEdges (producer consumer : String) (p : Provenance) : List Edge :=
 
 /-- `|&` connects producer stdout and producer stderr to consumer stdin. -/
 def pipeBothEdges (producer consumer : String) (p : Provenance) : List Edge :=
-  [ pipeStreamEdge producer consumer "stdout" "|" p,
+  [ pipeStreamEdge producer consumer "stdout" "|&" p,
     pipeStreamEdge producer consumer "stderr" "|&" p ]
 
 /-- `|&` preserves stderr connectivity in addition to stdout; plain `|` does
@@ -454,7 +499,7 @@ theorem pipe_both_preserves_stderr (producer consumer : String) (p : Provenance)
     (pipeBothEdges producer consumer p).map (fun e => e.target.value) =
       [consumer ++ ".stdin", consumer ++ ".stdin"] ∧
     (pipeBothEdges producer consumer p).map (fun e => e.provenance.operator) =
-      ["|", "|&"] ∧
+      ["|&", "|&"] ∧
     (pipeBothEdges producer consumer p).all
         (fun e => e.operation == .streamTransfer) = true := by
   simp [plainPipeEdges, pipeBothEdges, pipeStreamEdge, streamEndpoint]
@@ -594,7 +639,9 @@ theorem redirectEdges_any_operation (p : Provenance) (operator : String)
     (redirectEdges p operator source target).any (fun e => q e.operation) =
       (redirectOperationsFor operator target).any q := by
   dsimp only [redirectEdges, redirectOperationsFor]
-  rw [any_map_pred]
+  generalize hk : redirectKindFor operator target = kind
+  cases kind <;> simp [hk, RedirectKind.operations, List.any_cons]
+  all_goals (split <;> simp_all)
 
 /-- Generic write matching covers every redirect-origin write, independent of
 the exact operator/program spelling. -/
@@ -1448,6 +1495,7 @@ theorem canonical_flow_consistency_witness :
 /-! ## Axiom audit -/
 
 #print axioms redirect_projection_sound
+#print axioms redirect_bidirectional_witness
 #print axioms pipe_both_preserves_stderr
 #print axioms overridden_pipe_not_fully_known
 #print axioms dup_uses_current_binding

@@ -2273,6 +2273,24 @@ fn dev_network_intent(target: &str, operation: NetworkOperation) -> IntentKind {
 // Static `/dev/tcp`/`/dev/udp` fallback aliases are limited to
 // hostname-compatible labels so arbitrary redirect text (queries, fragments,
 // credentials, paths, or whitespace) cannot become a fabricated domain.
+/// Whether a network redirect target fails the same static host validation
+/// used for legacy network intents. Used by canonical lowering so network
+/// redirect endpoints stay in agreement with legacy evidence.
+pub(super) fn dev_network_target_unresolved(target: &str, operations: &[NetworkOperation]) -> bool {
+    let Some(operation) = operations.first().copied() else {
+        return false;
+    };
+    match dev_network_intent(target, operation) {
+        IntentKind::NetworkReceive { targets, .. } | IntentKind::NetworkSend { targets, .. } => {
+            targets.is_empty()
+                || targets
+                    .iter()
+                    .all(|resolved| resolved == UNRESOLVED_NETWORK_TARGET)
+        }
+        _ => true,
+    }
+}
+
 fn is_static_host_alias(host: &str) -> bool {
     if host.is_empty() || host.trim() != host {
         return false;

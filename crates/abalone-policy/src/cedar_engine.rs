@@ -248,17 +248,7 @@ impl CedarValidator {
         intent_prog: &IntentProgram,
         risk: &RiskScore,
     ) -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
-        let command_index = intent_prog
-            .intents
-            .iter()
-            .position(|candidate| std::ptr::eq(candidate, intent))
-            .or_else(|| {
-                intent_prog
-                    .intents
-                    .iter()
-                    .position(|candidate| candidate == intent)
-            })
-            .unwrap_or(0);
+        let command_index = single_command_index(intent, intent_prog)?;
         self.evaluate_single_command_feedback_at(command_index, intent, intent_prog, risk)
     }
 
@@ -449,6 +439,45 @@ impl CedarValidator {
         }
 
         (violations, policy_ids, explanations)
+    }
+}
+
+fn single_command_index(
+    intent: &CommandIntent,
+    intent_prog: &IntentProgram,
+) -> Result<usize, ValidationViolation> {
+    let pointer_matches: Vec<usize> = intent_prog
+        .intents
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| std::ptr::eq(candidate, intent).then_some(index))
+        .collect();
+    match pointer_matches.as_slice() {
+        [index] => return Ok(*index),
+        [] => {}
+        _ => {
+            return Err(ValidationViolation::new(
+                "cedar_command_index",
+                "command intent reference appears multiple times in the intent program",
+            ));
+        }
+    }
+    let structural_matches: Vec<usize> = intent_prog
+        .intents
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| (candidate == intent).then_some(index))
+        .collect();
+    match structural_matches.as_slice() {
+        [index] => Ok(*index),
+        [] => Err(ValidationViolation::new(
+            "cedar_command_index",
+            "command intent is not present in the intent program",
+        )),
+        _ => Err(ValidationViolation::new(
+            "cedar_command_index",
+            "command intent is ambiguous in the intent program; pass the exact program intent reference",
+        )),
     }
 }
 
