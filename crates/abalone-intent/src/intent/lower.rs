@@ -48,6 +48,7 @@ const REDIRECT_OVERFLOW_REPRESENTATIVE_MAX_ENTRIES: usize = 128;
 const MAX_SSH_REMOTE_COMMAND_DEPTH: usize = 8;
 const CANONICAL_EVIDENCE_OVERFLOW_REASON: &str =
     "canonical dataflow evidence exceeded the bounded synthesis budget";
+const CANONICAL_IMPLICIT_TARGET: &str = "<implicit>";
 
 #[derive(Clone)]
 struct CanonicalStreams {
@@ -179,6 +180,18 @@ fn canonical_program_unresolved(program: &str) -> bool {
         || program.contains("}}")
         || program.contains("<(")
         || program.contains(">(")
+}
+
+fn canonical_file_targets(targets: &[String]) -> Vec<&str> {
+    if targets.is_empty() {
+        vec![CANONICAL_IMPLICIT_TARGET]
+    } else {
+        targets
+            .iter()
+            .filter(|target| !target.is_empty())
+            .map(String::as_str)
+            .collect()
+    }
 }
 
 fn append_canonical_overflow(overflow_before: u64, overflow_after: u64, effects: &mut Vec<Effect>) {
@@ -1704,11 +1717,9 @@ impl LowerCtx {
                     }
                 }
                 IntentKind::DeleteFiles { targets, .. } => {
-                    for target in targets {
-                        if target.is_empty() {
-                            continue;
-                        }
-                        let unresolved = canonical_file_target_unresolved(target);
+                    for target in canonical_file_targets(targets) {
+                        let unresolved = target == CANONICAL_IMPLICIT_TARGET
+                            || canonical_file_target_unresolved(target);
                         let Some(file_ep) = self.canonical.add_endpoint(
                             CanonicalEndpointKind::File,
                             Some(occurrence),
@@ -2093,6 +2104,7 @@ impl LowerCtx {
                             .as_ref()
                             .map(|e| e.tags)
                             .unwrap_or(CommandTagSet::EMPTY);
+                        let carrier_index = self.intents.len();
                         self.push_intent(CommandIntent {
                             program: "for".to_string(),
                             family,
@@ -2114,6 +2126,22 @@ impl LowerCtx {
                             in_subshell: in_sub,
                             in_background: in_bg,
                         });
+                        if let Some(occurrence) =
+                            self.canonical_begin_occurrence(CanonicalOccurrenceKind::Compound)
+                        {
+                            self.canonical.set_occurrence_metadata(
+                                occurrence,
+                                "for",
+                                "for",
+                                "",
+                                &[],
+                                &[],
+                                false,
+                            );
+                            self.canonical
+                                .set_occurrence_command_index(occurrence, carrier_index);
+                            self.canonical_command_indices.insert(carrier_index);
+                        }
                     }
                     for index in body_start..body_end {
                         if self.intent_substitution_depths[index] != depth {
@@ -4132,7 +4160,20 @@ impl LowerCtx {
             for kind in remote_intent.intents {
                 push_unique_intent(&mut intent.intents, &mut seen_intents, kind);
             }
-            intent.effects.extend(remote_intent.effects);
+            for effect in remote_intent.effects {
+                if matches!(
+                    &effect,
+                    Effect::Unknown { reason } if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
+                ) && intent.effects.iter().any(|existing| {
+                    matches!(
+                        existing,
+                        Effect::Unknown { reason } if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
+                    )
+                }) {
+                    continue;
+                }
+                intent.effects.push(effect);
+            }
             intent.tags = intent.tags.union(remote_intent.tags);
             for flag in remote_intent.flags {
                 push_unique_owned(&mut intent.flags, &mut seen_flags, flag);

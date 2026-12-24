@@ -102,9 +102,12 @@ model.
   ownership requires an exposed compound stream path to the boundary, synthetic
   trap carriers inherit exposed trap capture ownership with every distinct
   immediate synthetic prefix/redirect carrier registered under the unindexed
-  boundary while deferred handler-owned synthetic carriers stay separate, any
+  boundary while deferred handler-owned synthetic loops get their own deferred
+  occurrence (shared descriptor metadata visible, capture not inherited), any
   pipeline-entry overflow (including stage allocation before connectors) without
-  a command recipient emits a bounded `:pipeline` control-flow carrier, group connectors exclude stderr consumed by
+  a command recipient emits a bounded `:pipeline` control-flow carrier,
+  target-less delete intents retain unresolved `<implicit>` delete endpoints,
+  SSH remote effect folding deduplicates canonical-overflow `Unknown` markers, group connectors exclude stderr consumed by
   `|&` and instantiate its superseded active-open weakening, and existing
   ordinary self-duplication preserves active opens while move/absent
   self-duplication stays conservative. Canonical redirect target evidence uses a

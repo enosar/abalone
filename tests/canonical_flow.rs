@@ -1790,6 +1790,29 @@ fn review_pipeline_connector_overflow_reports_unknown() {
                 ))),
         "pipeline stage overflow before connectors needs a policy-visible synthetic carrier"
     );
+
+    let ssh_overflow_script = format!("ssh user@prod '{prefix_budget_script}'");
+    let ssh_overflow_syntax = parse_script(&ssh_overflow_script, ShellDialect::Bash)
+        .expect("remote overflow script parses");
+    let ssh_overflow_program = lower_to_intent(&ssh_overflow_syntax, ShellDialect::Bash);
+    let ssh_intent = ssh_overflow_program
+        .intents
+        .iter()
+        .find(|intent| intent.program == "ssh")
+        .expect("ssh carrier intent");
+    assert_eq!(
+        ssh_intent
+            .effects
+            .iter()
+            .filter(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("canonical dataflow evidence")
+            ))
+            .count(),
+        1,
+        "remote overflow marker must be deduplicated when folded into SSH carrier: {:?}",
+        ssh_intent.effects
+    );
 }
 
 #[test]
@@ -2008,6 +2031,56 @@ fn review_nested_boundaries_and_aggregate_budgets() {
             .iter()
             .any(|record| record.operator.as_ref() == "$(...)" && record.program.as_ref() == "trap"),
         "immediate trap redirect carrier retains capture: {handler_redirect_view:?}"
+    );
+
+    let handler_descriptor_trap = lower(
+        "for x in $(trap 'for ((i=0; i<$LIMIT; i++)); do ((1)); done' EXIT 2>&1); do :; done",
+        ShellDialect::Bash,
+    );
+    let handler_descriptor_loop = handler_descriptor_trap
+        .intents
+        .iter()
+        .position(|intent| intent.program == "for")
+        .expect("synthetic handler loop intent with descriptor metadata");
+    let handler_descriptor_view = handler_descriptor_trap
+        .canonical
+        .command_view(handler_descriptor_loop);
+    assert!(
+        handler_descriptor_view
+            .edges
+            .iter()
+            .any(|fact| fact.relation == "modify" && fact.operator == "2>&"),
+        "deferred handler loop must retain shared descriptor metadata: {handler_descriptor_view:?}"
+    );
+    assert!(
+        !handler_descriptor_view
+            .match_records
+            .iter()
+            .any(|record| record.operator.as_ref() == "$(...)" && record.program.as_ref() == "trap"),
+        "deferred handler loop must not inherit immediate trap capture: {handler_descriptor_view:?}"
+    );
+
+    let find_delete = lower("find -delete", ShellDialect::Bash);
+    let find_view = find_delete.canonical.command_view(0);
+    assert!(
+        find_view.edges.iter().any(|fact| fact.relation == "delete"
+            && fact.unresolved
+            && fact.certainty == "unresolved"),
+        "implicit find -delete target must retain an unresolved canonical delete: {find_view:?}"
+    );
+    let delete_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.canonical_operations.contains("delete")
+        };
+    "#;
+    let delete_result = engine(delete_policy)
+        .check("find -delete", ShellDialect::Bash)
+        .expect("find -delete evaluates");
+    assert!(
+        !delete_result.allowed,
+        "generic canonical delete prohibition must match implicit find -delete"
     );
 
     // Identical provenance IDs with repeated redirects must not exhaust record
