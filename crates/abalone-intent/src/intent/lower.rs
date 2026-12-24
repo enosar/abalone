@@ -871,6 +871,7 @@ pub(super) struct LowerCtx {
     canonical: CanonicalBuilder,
     canonical_parent: Option<OccurrenceId>,
     canonical_streams: HashMap<OccurrenceId, CanonicalStreams>,
+    canonical_command_indices: HashSet<usize>,
 }
 
 impl LowerCtx {
@@ -891,6 +892,7 @@ impl LowerCtx {
             canonical: CanonicalBuilder::new(),
             canonical_parent: None,
             canonical_streams: HashMap::new(),
+            canonical_command_indices: HashSet::new(),
         }
     }
 
@@ -2388,41 +2390,49 @@ impl LowerCtx {
                     );
                 }
                 let intents_after_trap_redirects = self.intents.len();
-                let trap_carrier = trailing.synthetic_carrier.or(action_carrier).or_else(|| {
-                    (intents_before_trap_redirects..intents_after_trap_redirects)
-                        .rev()
-                        .find(|&index| {
-                            self.intent_substitution_depths[index] == self.substitution_depth
-                        })
-                });
+                let mut trap_carriers = Vec::new();
+                let mut add_trap_carrier = |carrier: usize| {
+                    if !trap_carriers.contains(&carrier) {
+                        trap_carriers.push(carrier);
+                    }
+                };
+                if let Some(carrier) = trailing.synthetic_carrier {
+                    add_trap_carrier(carrier);
+                }
+                if let Some(carrier) = action_carrier {
+                    add_trap_carrier(carrier);
+                }
+                for index in intents_before_trap_redirects..intents_after_trap_redirects {
+                    if self.intent_substitution_depths[index] == self.substitution_depth {
+                        add_trap_carrier(index);
+                    }
+                }
                 let carrier_anchor = trap_occurrence.or(existing_trap_boundary);
-                if let Some(carrier) = trap_carrier {
-                    if let Some(occurrence) = carrier_anchor {
+                if let Some(occurrence) = carrier_anchor {
+                    for &carrier in &trap_carriers {
+                        if self.canonical_command_indices.contains(&carrier) {
+                            continue;
+                        }
                         // The trap boundary stays unindexed so handler commands
                         // under it do not inherit a sibling's command index. Add
                         // a leaf carrier occurrence for synthetic trap carriers
                         // (no existing handler occurrence) so shared boundary
                         // facts reach that policy-visible intent without
                         // contaminating handler command views.
-                        let has_carrier_occurrence = self
-                            .canonical
-                            .graph()
-                            .occurrences()
-                            .iter()
-                            .any(|candidate| candidate.command_index == Some(carrier));
-                        if !has_carrier_occurrence {
-                            let remote = self.ssh_remote_depth > 0;
-                            if let Some(carrier_occurrence) = self.canonical.add_occurrence(
-                                Some(occurrence),
-                                CanonicalOccurrenceKind::Compound,
-                                remote,
-                            ) {
-                                self.canonical
-                                    .set_occurrence_command_index(carrier_occurrence, carrier);
-                            }
+                        let remote = self.ssh_remote_depth > 0;
+                        if let Some(carrier_occurrence) = self.canonical.add_occurrence(
+                            Some(occurrence),
+                            CanonicalOccurrenceKind::Compound,
+                            remote,
+                        ) {
+                            self.canonical
+                                .set_occurrence_command_index(carrier_occurrence, carrier);
+                            self.canonical_command_indices.insert(carrier);
                         }
                     }
-                    let trap_overflow_after = self.canonical.overflow_count();
+                }
+                let trap_overflow_after = self.canonical.overflow_count();
+                for carrier in trap_carriers {
                     if let Some(intent) = self.intents.get_mut(carrier) {
                         append_canonical_overflow(
                             trap_overflow_before,
@@ -2491,6 +2501,52 @@ impl LowerCtx {
     }
 
     // Lower a pipeline of commands and compound statements.
+    fn push_pipeline_overflow_intent(
+        &mut self,
+        in_cond: bool,
+        in_sub: bool,
+        in_bg: bool,
+        in_pipeline: bool,
+    ) {
+        let intents = vec![IntentKind::ControlFlowCheck];
+        let mut effects = effects_from_intents(
+            ":pipeline",
+            None,
+            false,
+            EffectInputs {
+                intents: &intents,
+                positional: &[],
+                env_keys: &[],
+                raw_args: &[],
+                unresolved_network_targets: &[],
+            },
+        );
+        effects.push(Effect::Unknown {
+            reason: CANONICAL_EVIDENCE_OVERFLOW_REASON.to_string(),
+        });
+        self.push_intent(CommandIntent {
+            program: ":pipeline".to_string(),
+            family: CoreutilFamily::ShellBuiltin,
+            intents,
+            flavor: EnvironmentFlavor::Auto,
+            delegated_program: None,
+            remote_hosts: Vec::new(),
+            tags: CommandTagSet::EMPTY,
+            effects,
+            flags: Vec::new(),
+            positional_args: Vec::new(),
+            env_keys: Vec::new(),
+            redirects: Vec::new(),
+            variables_used: Vec::new(),
+            has_variable: false,
+            has_command_sub: false,
+            in_pipeline,
+            in_conditional: in_cond,
+            in_subshell: in_sub,
+            in_background: in_bg,
+        });
+    }
+
     fn lower_pipeline(
         &mut self,
         pl: &IrPipeline,
@@ -2516,6 +2572,7 @@ impl LowerCtx {
                     if let Some(occurrence) = occurrence {
                         self.canonical
                             .set_occurrence_command_index(occurrence, command_index);
+                        self.canonical_command_indices.insert(command_index);
                     }
                     let streams = occurrence
                         .and_then(|occurrence| self.canonical_streams.get(&occurrence).cloned());
@@ -2560,6 +2617,7 @@ impl LowerCtx {
                         if let Some(index) = trailing.synthetic_carrier {
                             self.canonical
                                 .set_occurrence_command_index(occurrence, index);
+                            self.canonical_command_indices.insert(index);
                             self.canonical.set_occurrence_metadata(
                                 occurrence,
                                 ":redirect",
@@ -2628,12 +2686,16 @@ impl LowerCtx {
         let connector_overflow_after = self.canonical.overflow_count();
         if connector_overflow_after > connector_overflow_before {
             let pipeline_intents_end = self.intents.len();
-            for index in pipeline_intents_start..pipeline_intents_end {
-                append_canonical_overflow(
-                    connector_overflow_before,
-                    connector_overflow_after,
-                    &mut self.intents[index].effects,
-                );
+            if pipeline_intents_end == pipeline_intents_start {
+                self.push_pipeline_overflow_intent(in_cond, in_sub, in_bg, is_pipe);
+            } else {
+                for index in pipeline_intents_start..pipeline_intents_end {
+                    append_canonical_overflow(
+                        connector_overflow_before,
+                        connector_overflow_after,
+                        &mut self.intents[index].effects,
+                    );
+                }
             }
         }
     }

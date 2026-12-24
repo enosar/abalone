@@ -100,10 +100,13 @@ model.
   before its byte-budget test, connector adjacency is cached per graph behind
   encapsulated topology getters/invalidating mutable accessors, compound capture
   ownership requires an exposed compound stream path to the boundary, synthetic
-  trap carriers inherit exposed trap capture ownership, group connectors exclude
-  stderr consumed by `|&` and instantiate its superseded active-open weakening,
-  and existing ordinary self-duplication preserves active opens while
-  move/absent self-duplication stays conservative. Canonical redirect target evidence uses a
+  trap carriers inherit exposed trap capture ownership with every distinct
+  synthetic prefix/redirect carrier registered under the unindexed boundary,
+  pipeline connector overflow without a command recipient emits a bounded
+  `:pipeline` control-flow carrier, group connectors exclude stderr consumed by
+  `|&` and instantiate its superseded active-open weakening, and existing
+  ordinary self-duplication preserves active opens while move/absent
+  self-duplication stays conservative. Canonical redirect target evidence uses a
   tighter cap than legacy evidence so massive here-string/here-doc payloads
   become unresolved truncated markers instead of starving structural facts.
   Dynamic/truncated and invalid network redirect targets are unresolved using

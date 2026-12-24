@@ -599,8 +599,9 @@ and structured syntax facts) remain as noted below.
   budgets (including independently retained reason copies) with content-interned
   compact correlated records, semantic hash-indexed dedup-before-budget
   provenance, cached stream adjacency behind encapsulated topology accessors,
-  and exposed-path capture ownership (including synthetic trap carriers and
-  `|&` superseded active opens) under compound boundaries, canonical
+  and exposed-path capture ownership (including all synthetic trap carriers,
+  pipeline overflow carriers and `|&` superseded active opens) under compound
+  boundaries, canonical
   target-cap truncation, compound overflow before allocation, pipeline
   connector overflow `Unknown` emission, trap stage-boundary reuse without
   carrier-index ancestry import or listing-provenance loss, active redirect-open

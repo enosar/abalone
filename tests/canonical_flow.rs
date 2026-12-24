@@ -1514,10 +1514,25 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
     );
 
     let pipe_both_open = lower("echo hi 2<>io |& cat", ShellDialect::Bash);
+    let open_facts: Vec<_> = all_facts(&pipe_both_open)
+        .into_iter()
+        .filter(|fact| fact.operator == "2<>")
+        .collect();
+    assert_eq!(
+        open_facts.len(),
+        2,
+        "read/write open must expose two edges before weakening: {open_facts:?}"
+    );
+    assert!(
+        open_facts.iter().all(|fact| fact.certainty == "possible"),
+        "implicit pipe-both stderr duplication must weaken both open edges: {open_facts:?}"
+    );
     let pipe_both_report = pipe_both_open.canonical.project_equivalence();
     assert!(
-        pipe_both_report.iter().all(|projection| !projection.complete),
-        "implicit pipe-both stderr duplication must weaken superseded active opens: {pipe_both_report:?}"
+        pipe_both_report
+            .iter()
+            .any(|projection| !projection.complete),
+        "superseded open must retain an incomplete projection witness: {pipe_both_report:?}"
     );
 
     let both_pipe = lower("{ echo hi |& cat; } 2>err", ShellDialect::Bash);
@@ -1741,6 +1756,23 @@ fn review_pipeline_connector_overflow_reports_unknown() {
         effect,
         Effect::Unknown { reason } if reason.contains("canonical dataflow evidence")
     )));
+
+    let trap_pipeline_script = vec!["trap -p"; 21_200].join(" | ");
+    let trap_syntax =
+        parse_script(&trap_pipeline_script, ShellDialect::Bash).expect("trap pipeline parses");
+    let trap_program = lower_to_intent(&trap_syntax, ShellDialect::Bash);
+    assert!(trap_program.canonical.incomplete);
+    assert!(
+        trap_program
+            .intents
+            .iter()
+            .any(|intent| intent.program == ":pipeline"
+                && intent.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::Unknown { reason } if reason.contains("canonical dataflow evidence")
+                ))),
+        "listing-only pipeline overflow needs a policy-visible synthetic carrier"
+    );
 }
 
 #[test]
@@ -1860,6 +1892,75 @@ fn review_nested_boundaries_and_aggregate_budgets() {
             .any(|record| record.operator.as_ref() == "$(...)" && record.program.as_ref() == "trap"),
         "synthetic trap intent without redirects must retain exposed capture provenance: {prefix_trap_view:?}"
     );
+
+    let combined_trap = lower(
+        "for x in $(X=one trap -p 2>err); do :; done",
+        ShellDialect::Bash,
+    );
+    for program in ["trap", ":redirect"] {
+        let carrier_index = combined_trap
+            .intents
+            .iter()
+            .position(|intent| intent.program == program)
+            .unwrap_or_else(|| panic!("combined trap carrier {program}"));
+        let carrier_view = combined_trap.canonical.command_view(carrier_index);
+        assert!(
+            carrier_view
+                .match_records
+                .iter()
+                .any(|record| record.operator.as_ref() == "$(...)" && record.program.as_ref() == "trap"),
+            "each combined synthetic trap carrier must retain exposed capture provenance: {carrier_view:?}"
+        );
+    }
+
+    let mut cache_mutation = lower(
+        "for x in $( { printf hi; } ); do :; done",
+        ShellDialect::Bash,
+    );
+    let cache_printf = cache_mutation
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("cache mutation printf intent");
+    assert!(cache_mutation
+        .canonical
+        .command_view(cache_printf)
+        .operators
+        .contains(&"$(...)".to_string()));
+    let compound_edges: Vec<usize> = cache_mutation
+        .canonical
+        .edges()
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| {
+            cache_mutation
+                .canonical
+                .provenance()
+                .get(edge.provenance)
+                .is_some_and(|provenance| provenance.operator == "compound")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert!(!compound_edges.is_empty());
+    let non_compound_provenance = cache_mutation
+        .canonical
+        .push_provenance(CanonicalProvenance {
+            occurrence: 0,
+            operator: "neutral".to_string(),
+            raw_target: String::new(),
+            remote: false,
+        });
+    for edge in compound_edges {
+        cache_mutation
+            .canonical
+            .edge_mut(edge)
+            .expect("compound edge")
+            .provenance = non_compound_provenance;
+    }
+    let mutated_view = cache_mutation.canonical.command_view(cache_printf);
+    let cloned_view = cache_mutation.canonical.clone().command_view(cache_printf);
+    assert!(!mutated_view.operators.contains(&"$(...)".to_string()));
+    assert_eq!(mutated_view, cloned_view);
 
     // Identical provenance IDs with repeated redirects must not exhaust record
     // caches before content deduplication.
