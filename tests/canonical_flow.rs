@@ -2981,6 +2981,53 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     assert!(!find_read_view.edges.iter().any(|fact| {
         fact.relation == "read" && (fact.raw_target == "f" || fact.raw_target == "-delete")
     }));
+    let reference_delete = lower("find -newer /tmp/reference -delete", ShellDialect::Bash);
+    let reference_delete_view = reference_delete.canonical.command_view(0);
+    assert!(reference_delete_view.edges.iter().any(|fact| {
+        fact.relation == "delete"
+            && fact.raw_target == "<implicit>"
+            && fact.unresolved
+            && fact.certainty == "unresolved"
+    }));
+    assert!(!reference_delete_view
+        .edges
+        .iter()
+        .any(|fact| { fact.relation == "delete" && fact.raw_target == "/tmp/reference" }));
+    assert!(reference_delete_view.edges.iter().any(|fact| {
+        fact.relation == "read" && fact.raw_target == "/tmp/reference" && !fact.unresolved
+    }));
+    let pattern_boundary_find = lower(
+        "find /tmp -name '-newer' -newer \"$REFERENCE\"",
+        ShellDialect::Bash,
+    );
+    let pattern_boundary_view = pattern_boundary_find.canonical.command_view(0);
+    assert!(pattern_boundary_view.edges.iter().any(|fact| {
+        fact.relation == "read" && fact.raw_target == "$REFERENCE" && fact.unresolved
+    }));
+    assert!(!pattern_boundary_view
+        .edges
+        .iter()
+        .any(|fact| { fact.relation == "read" && fact.raw_target == "-newer" }));
+    for script in [
+        "find -E /tmp -delete",
+        "find -x /tmp -delete",
+        "find -f /tmp -delete",
+    ] {
+        let bsd_find = lower(script, ShellDialect::Bash);
+        let bsd_view = bsd_find.canonical.command_view(0);
+        assert!(
+            bsd_view.edges.iter().any(|fact| {
+                fact.relation == "delete" && fact.raw_target == "/tmp" && !fact.unresolved
+            }),
+            "BSD find root must survive traversal option ({script}): {bsd_view:?}"
+        );
+    }
+    let bsd_reference = lower("find /tmp -Bnewer /tmp/ref -delete", ShellDialect::Bash);
+    let bsd_reference_view = bsd_reference.canonical.command_view(0);
+    assert!(bsd_reference_view.edges.iter().any(|fact| {
+        fact.relation == "read" && fact.raw_target == "/tmp/ref" && !fact.unresolved
+    }));
+
     let implicit_find = lower("find -type f", ShellDialect::Bash);
     let implicit_find_view = implicit_find.canonical.command_view(0);
     assert!(implicit_find_view.edges.iter().any(|fact| {

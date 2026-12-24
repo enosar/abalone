@@ -605,7 +605,8 @@ and structured syntax facts) remain as noted below.
   descriptions, legacy carrier preference and shared-aware membership indexes),
   deferred handler-loop occurrences, implicit `<implicit>` delete/write
   operations, static-word/pending/owner-scoped dynamic descriptor `Unknown`,
-  cached occurrence-metadata hashing, projection edge-visit bounds,
+  cached occurrence/provenance/match identity hashing, projection edge-visit
+  bounds,
   builtin-risk synthetic carriers, combined-output stream links and `|&`
   superseded active opens) under compound boundaries, canonical
   target-cap truncation, compound overflow before allocation, pipeline

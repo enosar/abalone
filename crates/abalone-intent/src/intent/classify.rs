@@ -83,11 +83,12 @@ fn finish_classification(
     }
 }
 
-pub(super) fn find_search_roots(raw_args: &[String]) -> Vec<String> {
+fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
+    let mut roots = Vec::new();
     let mut index = 0usize;
     while index < raw_args.len() {
         let arg = raw_args[index].as_str();
-        if matches!(arg, "-H" | "-L" | "-P") {
+        if arg == "--" {
             index += 1;
             continue;
         }
@@ -101,14 +102,24 @@ pub(super) fn find_search_roots(raw_args: &[String]) -> Vec<String> {
                 continue;
             }
         }
-        break;
-    }
-    if raw_args.get(index).is_some_and(|arg| arg == "--") {
-        index += 1;
-    }
-    let mut roots = Vec::new();
-    while index < raw_args.len() {
-        let arg = raw_args[index].as_str();
+        if arg == "-f" {
+            if let Some(path) = raw_args.get(index + 1) {
+                roots.push(path.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-')
+            && arg.len() > 1
+            && arg[1..]
+                .chars()
+                .all(|ch| matches!(ch, 'H' | 'L' | 'P' | 'E' | 'X' | 'd' | 's' | 'x'))
+        {
+            index += 1;
+            continue;
+        }
         if matches!(arg, "(" | ")" | "!" | "-not" | "-a" | "-o" | ",") {
             break;
         }
@@ -118,27 +129,66 @@ pub(super) fn find_search_roots(raw_args: &[String]) -> Vec<String> {
         roots.push(arg.to_string());
         index += 1;
     }
-    roots
+    (roots, index)
 }
 
-fn find_expression_read_files(raw_args: &[String]) -> Vec<String> {
+pub(super) fn find_search_roots(raw_args: &[String]) -> Vec<String> {
+    find_prefix_scan(raw_args).0
+}
+
+fn find_expression_read_files(raw_args: &[String], mut index: usize) -> Vec<String> {
     let mut files = Vec::new();
-    let mut index = 0usize;
     while index < raw_args.len() {
         let arg = raw_args[index].as_str();
-        let is_newer_xy = arg.starts_with("-newer") && arg.len() == 8;
-        let takes_file = matches!(arg, "-newer" | "-anewer" | "-cnewer" | "-samefile")
-            || (is_newer_xy && !arg.ends_with('t'))
-            || arg == "-files0-from";
-        if takes_file {
-            if let Some(next) = raw_args.get(index + 1) {
-                if !(arg == "-files0-from" && next == "-") {
-                    files.push(next.clone());
+        match arg {
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                index += 1;
+                while index < raw_args.len() {
+                    let token = raw_args[index].as_str();
+                    index += 1;
+                    if matches!(token, ";" | "\\;" | "+") {
+                        break;
+                    }
                 }
             }
-            index = index.saturating_add(2);
-        } else {
-            index += 1;
+            "-fprintf" => {
+                index = index.saturating_add(3);
+            }
+            "-fprint" | "-fprint0" | "-fls" => {
+                index = index.saturating_add(2);
+            }
+            "-newer" | "-anewer" | "-cnewer" | "-samefile" | "-Bnewer" | "-mnewer" => {
+                if let Some(next) = raw_args.get(index + 1) {
+                    files.push(next.clone());
+                }
+                index = index.saturating_add(2);
+            }
+            "-files0-from" => {
+                if let Some(next) = raw_args.get(index + 1) {
+                    if next != "-" {
+                        files.push(next.clone());
+                    }
+                }
+                index = index.saturating_add(2);
+            }
+            _ if arg.starts_with("-newer") && arg.len() == 8 => {
+                if !arg.ends_with('t') {
+                    if let Some(next) = raw_args.get(index + 1) {
+                        files.push(next.clone());
+                    }
+                }
+                index = index.saturating_add(2);
+            }
+            "-name" | "-iname" | "-path" | "-ipath" | "-regex" | "-iregex" | "-wholename"
+            | "-iwholename" | "-lname" | "-ilname" | "-type" | "-xtype" | "-user" | "-group"
+            | "-perm" | "-size" | "-links" | "-inum" | "-fstype" | "-flags" | "-regextype"
+            | "-printf" | "-context" | "-maxdepth" | "-mindepth" | "-used" | "-Btime"
+            | "-mtime" | "-atime" | "-ctime" | "-Bmin" | "-mmin" | "-amin" | "-cmin" => {
+                index = index.saturating_add(2);
+            }
+            _ => {
+                index += 1;
+            }
         }
     }
     files
@@ -208,19 +258,24 @@ pub(super) fn classify_intents(
                 runner: "find -exec".to_string(),
             });
         }
-        let find_search_roots = find_search_roots(raw_args);
+        let (find_search_roots, find_expression_start) = find_prefix_scan(raw_args);
         let find_read_targets: Vec<String> = {
-            let mut targets = find_search_roots.clone();
-            for file in find_expression_read_files(raw_args) {
-                if !targets.contains(&file) {
-                    targets.push(file);
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut targets = Vec::new();
+            for target in find_search_roots
+                .iter()
+                .cloned()
+                .chain(find_expression_read_files(raw_args, find_expression_start))
+            {
+                if seen.insert(target.clone()) {
+                    targets.push(target);
                 }
             }
             targets
         };
         if has_predicate(&["-delete"]) {
             intents.push(IntentKind::DeleteFiles {
-                targets: find_read_targets.clone(),
+                targets: find_search_roots.clone(),
                 recursive: true,
                 force: false,
             });

@@ -2767,7 +2767,7 @@ impl LowerCtx {
         }
         let pipeline_intents_start = self.intents.len();
         let mut pipeline_descriptor_owners: HashSet<OccurrenceId> = HashSet::new();
-        let mut pipeline_descriptor_unrepresented: HashSet<OccurrenceId> = HashSet::new();
+        let mut pipeline_descriptor_unrepresented: Vec<OccurrenceId> = Vec::new();
         let pipeline_occurrences_before = self.canonical.graph().occurrences().len();
         let pipeline_endpoints_before = self.canonical.graph().endpoints().len();
         let pipeline_edges_before = self.canonical.graph().edges().len();
@@ -2843,8 +2843,10 @@ impl LowerCtx {
                                         self.intent_substitution_depths[index]
                                             == self.substitution_depth
                                     });
-                                if !has_immediate_recipient {
-                                    pipeline_descriptor_unrepresented.insert(occurrence);
+                                if !has_immediate_recipient
+                                    && !pipeline_descriptor_unrepresented.contains(&occurrence)
+                                {
+                                    pipeline_descriptor_unrepresented.push(occurrence);
                                 }
                             }
                         }

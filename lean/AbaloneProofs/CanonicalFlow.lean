@@ -1512,6 +1512,7 @@ theorem canonical_flow_consistency_witness :
 #print axioms pipe_both_preserves_stderr
 #print axioms overridden_pipe_not_fully_known
 #print axioms dup_uses_current_binding
+#print axioms dup_chained_binding
 #print axioms dup_snapshot_immutable
 #print axioms generic_write_covers_redirect
 #print axioms matchesExact_sound

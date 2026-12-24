@@ -448,9 +448,11 @@ non-executing analysis actions while literal external `:pipeline` reporting is
 unchanged. Delete
 intents whose usable target list is empty (such as `find -delete`, including
 empty predicate operands; traversal options and `--` are parsed separately and
-expression operators stop roots) retain an unresolved `<implicit>` delete edge; find reads use search roots plus file-bearing expression operands
-(`-newer*` file forms, `-samefile`, `-files0-from`) and emit an unresolved
-`<implicit>` read when no traversal root is supplied; implicit write targets
+expression operators stop roots) retain an unresolved `<implicit>` delete edge; find deletes use only traversal roots while find reads use roots
+plus file-bearing expression operands parsed with predicate arity (skipping
+non-file operands and delegated command arguments; BSD `-E/-x/-f` options and
+`-Bnewer`/`-mnewer` file forms included) and emit an unresolved `<implicit>`
+read when no traversal root is supplied; implicit write targets
 such as `mktemp` retain unresolved `<implicit>` write edges while
 literal filenames like `<implicit>` stay known static targets.
 Descriptor dynamism is determined from the original static word before target
@@ -458,13 +460,15 @@ truncation; dynamic descriptor operands propagate `Effect::Unknown` only to
 owning/policy carriers (including pending enclosing commands, depth-filtered
 trap handler carriers, targeted `:redirect`/same-depth compound carriers, and
 owner-scoped synthetic pipeline carriers whose orphan ownership survives
-truncation, plus recipient-free descriptor owners forced into bounded carrier
-anchors; static arbitrary descriptor text and combined file writes remain
-unchanged), and synthetic pipeline carriers report descriptor uncertainty
-separately from canonical overflow. Unresolved-occurrence checks scan only
-membership-relevant occurrences; view fact hashing/size estimates cache
-per-occurrence metadata, provenance detail hashes, match/target record
-identities and program interning with collision-checked semantic equality; SSH
+truncation, plus recipient-free descriptor owners forced into bounded carrier anchors in
+deterministic occurrence order; static arbitrary descriptor text and combined
+file writes remain unchanged), and synthetic pipeline carriers report
+descriptor uncertainty separately from canonical overflow.
+Unresolved-occurrence checks scan only membership-relevant occurrences; view
+fact hashing/size estimates cache per-occurrence metadata, provenance detail
+hashes, separate match-record and target-record identities (match identity
+independent of raw target) and program interning with collision-checked
+semantic equality; SSH
 folding tracks deduplicated reasons with presence flags outside the remote-intent
 loop. Projection traversal caps total
 edge visits with incomplete reporting, shared-boundary ancestor candidates

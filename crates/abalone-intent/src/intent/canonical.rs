@@ -1523,6 +1523,8 @@ impl CanonicalGraph {
         let mut seen_provenance_identities: HashSet<(Option<OccurrenceId>, &str)> = HashSet::new();
         let mut seen_record_identities: HashSet<(Option<OccurrenceId>, &'static str, &str, &str)> =
             HashSet::new();
+        let mut seen_match_identities: HashSet<(Option<OccurrenceId>, &'static str, &str)> =
+            HashSet::new();
         let empty_metadata = occurrence_metadata(None);
         let empty_detail_hash = occurrence_provenance_detail_hash(None);
         let mut seen_match_records: HashSet<CanonicalMatchRecord> = HashSet::new();
@@ -1584,10 +1586,13 @@ impl CanonicalGraph {
             let delegated_program = occurrence
                 .map(|occurrence| occurrence.delegated_program.as_str())
                 .unwrap_or("");
-            let record_identity = (occurrence_id, relation, operator, raw_target);
-            let record_identity_cached =
-                !records_exhausted && seen_record_identities.contains(&record_identity);
-            if !records_exhausted && !record_identity_cached {
+            let match_identity = (occurrence_id, relation, operator);
+            let match_identity_cached =
+                !records_exhausted && seen_match_identities.contains(&match_identity);
+            let target_identity = (occurrence_id, relation, operator, raw_target);
+            let target_identity_cached =
+                !records_exhausted && seen_record_identities.contains(&target_identity);
+            if !records_exhausted && !(match_identity_cached && target_identity_cached) {
                 let operation_shared = if let Some(operation) =
                     operation_cache.get(relation).cloned()
                 {
@@ -1635,94 +1640,91 @@ impl CanonicalGraph {
                     view.incomplete = true;
                     None
                 };
-                let (program_shared, delegated_shared) = if records_exhausted {
-                    (None, None)
-                } else if let Some((program_arc, delegated_arc)) =
-                    occurrence_program_cache.get(&occurrence_id).cloned()
-                {
-                    (Some(program_arc), Some(delegated_arc))
-                } else {
-                    let program_shared =
-                        if let Some(program_arc) = program_cache.get(program).cloned() {
-                            Some(program_arc)
+                let (program_shared, delegated_shared) =
+                    if records_exhausted || match_identity_cached {
+                        (None, None)
+                    } else if let Some((program_arc, delegated_arc)) =
+                        occurrence_program_cache.get(&occurrence_id).cloned()
+                    {
+                        (Some(program_arc), Some(delegated_arc))
+                    } else {
+                        let program_shared =
+                            if let Some(program_arc) = program_cache.get(program).cloned() {
+                                Some(program_arc)
+                            } else if charge_view_budget(
+                                &mut record_budget,
+                                program.len().saturating_add(96),
+                            ) {
+                                let program_arc: Arc<str> = Arc::from(program);
+                                program_cache.insert(program, Arc::clone(&program_arc));
+                                Some(program_arc)
+                            } else {
+                                records_exhausted = true;
+                                view.match_records_incomplete = true;
+                                view.incomplete = true;
+                                None
+                            };
+                        let delegated_shared = if records_exhausted {
+                            None
+                        } else if let Some(delegated_arc) =
+                            delegated_cache.get(delegated_program).cloned()
+                        {
+                            Some(delegated_arc)
                         } else if charge_view_budget(
                             &mut record_budget,
-                            program.len().saturating_add(96),
+                            delegated_program.len().saturating_add(96),
                         ) {
-                            let program_arc: Arc<str> = Arc::from(program);
-                            program_cache.insert(program, Arc::clone(&program_arc));
-                            Some(program_arc)
+                            let delegated_arc: Arc<str> = Arc::from(delegated_program);
+                            delegated_cache.insert(delegated_program, Arc::clone(&delegated_arc));
+                            Some(delegated_arc)
                         } else {
                             records_exhausted = true;
                             view.match_records_incomplete = true;
                             view.incomplete = true;
                             None
                         };
-                    let delegated_shared = if records_exhausted {
-                        None
-                    } else if let Some(delegated_arc) =
-                        delegated_cache.get(delegated_program).cloned()
-                    {
-                        Some(delegated_arc)
-                    } else if charge_view_budget(
-                        &mut record_budget,
-                        delegated_program.len().saturating_add(96),
-                    ) {
-                        let delegated_arc: Arc<str> = Arc::from(delegated_program);
-                        delegated_cache.insert(delegated_program, Arc::clone(&delegated_arc));
-                        Some(delegated_arc)
-                    } else {
-                        records_exhausted = true;
-                        view.match_records_incomplete = true;
-                        view.incomplete = true;
-                        None
+                        if let (Some(program_arc), Some(delegated_arc)) =
+                            (&program_shared, &delegated_shared)
+                        {
+                            occurrence_program_cache.insert(
+                                occurrence_id,
+                                (Arc::clone(program_arc), Arc::clone(delegated_arc)),
+                            );
+                        }
+                        (program_shared, delegated_shared)
                     };
-                    if let (Some(program_arc), Some(delegated_arc)) =
-                        (&program_shared, &delegated_shared)
-                    {
-                        occurrence_program_cache.insert(
-                            occurrence_id,
-                            (Arc::clone(program_arc), Arc::clone(delegated_arc)),
-                        );
-                    }
-                    (program_shared, delegated_shared)
-                };
-                if let (
-                    Some(operation),
-                    Some(operator_arc),
-                    Some(raw_target_arc),
-                    Some(program_arc),
-                    Some(delegated_arc),
-                ) = (
-                    operation_shared,
-                    operator_shared,
-                    raw_target_shared,
-                    program_shared,
-                    delegated_shared,
-                ) {
-                    let match_record = CanonicalMatchRecord {
-                        operation: Arc::clone(&operation),
-                        operator: Arc::clone(&operator_arc),
-                        program: program_arc,
-                        delegated_program: delegated_arc,
-                    };
-                    if !seen_match_records.contains(&match_record) {
-                        let record_bytes = relation
-                            .len()
-                            .saturating_add(operator.len())
-                            .saturating_add(program.len())
-                            .saturating_add(delegated_program.len())
-                            .saturating_add(160);
-                        if charge_view_budget(&mut record_budget, record_bytes) {
-                            seen_match_records.insert(match_record.clone());
-                            view.match_records.push(match_record);
-                        } else {
-                            records_exhausted = true;
-                            view.match_records_incomplete = true;
-                            view.incomplete = true;
+                if let (Some(operation), Some(operator_arc), Some(raw_target_arc)) =
+                    (operation_shared, operator_shared, raw_target_shared)
+                {
+                    if !match_identity_cached {
+                        if let (Some(program_arc), Some(delegated_arc)) =
+                            (program_shared, delegated_shared)
+                        {
+                            let match_record = CanonicalMatchRecord {
+                                operation: Arc::clone(&operation),
+                                operator: Arc::clone(&operator_arc),
+                                program: program_arc,
+                                delegated_program: delegated_arc,
+                            };
+                            if !seen_match_records.contains(&match_record) {
+                                let record_bytes = relation
+                                    .len()
+                                    .saturating_add(operator.len())
+                                    .saturating_add(program.len())
+                                    .saturating_add(delegated_program.len())
+                                    .saturating_add(160);
+                                if charge_view_budget(&mut record_budget, record_bytes) {
+                                    seen_match_records.insert(match_record.clone());
+                                    view.match_records.push(match_record);
+                                } else {
+                                    records_exhausted = true;
+                                    view.match_records_incomplete = true;
+                                    view.incomplete = true;
+                                }
+                            }
                         }
                     }
-                    if !records_exhausted {
+                    if !records_exhausted && !target_identity_cached {
                         let target_record = CanonicalTargetMatchRecord {
                             operation,
                             operator: Arc::clone(&operator_arc),
@@ -1746,7 +1748,12 @@ impl CanonicalGraph {
                     }
                 }
                 if !records_exhausted {
-                    seen_record_identities.insert(record_identity);
+                    if !match_identity_cached {
+                        seen_match_identities.insert(match_identity);
+                    }
+                    if !target_identity_cached {
+                        seen_record_identities.insert(target_identity);
+                    }
                 }
             }
             let provenance_identity = (occurrence_id, operator);
