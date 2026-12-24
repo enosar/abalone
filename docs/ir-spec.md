@@ -435,9 +435,11 @@ overflow marked incomplete/`Unknown`. Pending enclosing command occurrences
 count as future indexed owners during orphan detection. Orphan/connector scans
 use pipeline-local or post-boundary occurrence slices, and command views use
 cached occurrence, endpoint-owner and candidate-edge ownership indexes
-(including stream-exposed owners reached through compound connectors); facade
+(including stream-exposed owners and unindexed shared-boundary ancestors, with
+child-specific compound connectors excluded from endpoint indexing); facade
 evaluation reuses the evaluated view while validating command resources before
-materializing it. Endpoint-less
+materializing it. Capture ownership checks output and input endpoints with OR
+so an unindexed owner owning both ends is recognized in either direction. Endpoint-less
 synthetic carriers derive exposure from their parent boundary for any boundary
 kind. Legacy loop/trap evidence prefers real command carriers (using the synthetic
 marker predicate, so literal external `:pipeline` commands keep priority) over

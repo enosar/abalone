@@ -578,16 +578,24 @@ impl EdgeIndex {
                     .or_default()
                     .push(edge_index);
             }
-            let owners = [
-                graph
-                    .endpoints
-                    .get(edge.source)
-                    .and_then(|endpoint| endpoint.owner),
-                graph
-                    .endpoints
-                    .get(edge.target)
-                    .and_then(|endpoint| endpoint.owner),
-            ];
+            let is_compound = graph
+                .provenance
+                .get(edge.provenance)
+                .is_some_and(|provenance| provenance.operator == "compound");
+            let owners = if is_compound {
+                [None, None]
+            } else {
+                [
+                    graph
+                        .endpoints
+                        .get(edge.source)
+                        .and_then(|endpoint| endpoint.owner),
+                    graph
+                        .endpoints
+                        .get(edge.target)
+                        .and_then(|endpoint| endpoint.owner),
+                ]
+            };
             let mut seen = [None, None];
             for owner in owners.into_iter().flatten() {
                 if seen.contains(&Some(owner)) {
@@ -876,6 +884,16 @@ impl<'a> CommandMembership<'a> {
                 stack.extend(children.iter().copied());
             }
         }
+        for &ancestor in &self.target_ancestors {
+            if self
+                .graph
+                .occurrences
+                .get(ancestor)
+                .is_some_and(|occurrence| occurrence.command_index.is_none())
+            {
+                endpoint_relevant.insert(ancestor);
+            }
+        }
         if let Some(exposure) = &self.exposure {
             provenance_relevant.extend(exposure.exposed_output.iter().copied());
             provenance_relevant.extend(exposure.exposed_input.iter().copied());
@@ -1020,25 +1038,20 @@ impl<'a> CommandMembership<'a> {
         let Some(exposure) = self.exposure.as_ref() else {
             return false;
         };
-        if self
+        let source_matches = self
             .graph
             .endpoints
             .get(edge.source)
             .and_then(|endpoint| endpoint.owner)
-            == Some(owner)
-        {
-            return exposure.exposed_output.contains(&owner);
-        }
-        if self
+            == Some(owner);
+        let target_matches = self
             .graph
             .endpoints
             .get(edge.target)
             .and_then(|endpoint| endpoint.owner)
-            == Some(owner)
-        {
-            return exposure.exposed_input.contains(&owner);
-        }
-        false
+            == Some(owner);
+        (source_matches && exposure.exposed_output.contains(&owner))
+            || (target_matches && exposure.exposed_input.contains(&owner))
     }
 
     fn occurrence_visible(&mut self, occurrence: OccurrenceId) -> bool {

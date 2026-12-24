@@ -116,7 +116,9 @@ model.
   synthetic marker predicate, synthetic pipeline actions are described
   non-executing, pending enclosing commands count as future indexed owners,
   command views use cached occurrence/endpoint/edge ownership indexes including
-  stream-exposed owners and facade evaluation reuses the evaluated view,
+  stream-exposed owners and unindexed shared-boundary ancestors while compound
+  child connectors stay provenance-indexed only, capture exposure checks both
+  endpoint directions, and facade evaluation reuses the evaluated view,
   combined redirects connect streams to the combined endpoint, SSH remote
   effect folding deduplicates canonical-overflow `Unknown` markers, group connectors exclude stderr consumed by
   `|&` and instantiate its superseded active-open weakening, and existing

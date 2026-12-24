@@ -2015,8 +2015,16 @@ fn review_pipeline_connector_overflow_reports_unknown() {
             .any(|intent| intent.program == ":pipeline"),
         "pending enclosing command must represent its nested capture"
     );
-    let pending_echo_view = pending_capture.canonical.command_view(0);
-    assert!(pending_echo_view.operators.contains(&"$(...)".to_string()));
+    let pending_echo = pending_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("pending enclosing echo intent");
+    let pending_echo_view = pending_capture.canonical.command_view(pending_echo);
+    assert!(pending_echo_view
+        .match_records
+        .iter()
+        .any(|record| record.operator.as_ref() == "$(...)" && record.program.as_ref() == "trap"));
     let mut repeated_pending_script = "echo".to_string();
     for _ in 0..17 {
         repeated_pending_script.push_str(" \"$(for x in $(trap -p); do :; done)\"");
@@ -2080,6 +2088,81 @@ fn review_pipeline_connector_overflow_reports_unknown() {
             .operators
             .contains(&"$(...)".to_string()),
         "candidate edges must include stream-exposed owners outside ancestry: {stream_exposed_view:?}"
+    );
+
+    let mut inbound_capture = CanonicalGraph::new();
+    let inbound_command = inbound_capture.push_occurrence(manual_occurrence(Some(0), "echo"));
+    let inbound_boundary = inbound_capture.push_occurrence(manual_occurrence(None, "group"));
+    let inbound_command_in = manual_endpoint(
+        &mut inbound_capture,
+        CanonicalEndpointKind::Stream,
+        inbound_command,
+        "0",
+    );
+    let inbound_boundary_in = manual_endpoint(
+        &mut inbound_capture,
+        CanonicalEndpointKind::Stream,
+        inbound_boundary,
+        "0",
+    );
+    let inbound_boundary_out = manual_endpoint(
+        &mut inbound_capture,
+        CanonicalEndpointKind::Stream,
+        inbound_boundary,
+        "1",
+    );
+    manual_edge(
+        &mut inbound_capture,
+        inbound_boundary,
+        CanonicalOperation::StreamTransfer,
+        inbound_boundary_in,
+        inbound_command_in,
+        CanonicalAccessMode::Transfer,
+        CanonicalCertainty::Known,
+        "compound",
+        "",
+    );
+    manual_edge(
+        &mut inbound_capture,
+        inbound_boundary,
+        CanonicalOperation::StreamTransfer,
+        inbound_boundary_out,
+        inbound_boundary_in,
+        CanonicalAccessMode::Transfer,
+        CanonicalCertainty::Known,
+        ">(...)",
+        "",
+    );
+    let inbound_view = inbound_capture.command_view(0);
+    assert!(
+        inbound_view.operators.contains(&">(...)".to_string()),
+        "both capture endpoint directions must be checked: {inbound_view:?}"
+    );
+
+    let shared_pipe = lower("echo hi | { cat <in >out; }", ShellDialect::Bash);
+    let shared_cat = shared_pipe
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("redirected group cat");
+    let shared_cat_view = shared_pipe.canonical.command_view(shared_cat);
+    assert!(
+        shared_cat_view.operators.contains(&"|".to_string()),
+        "shared pipe boundary must reach unexposed group descendant: {shared_cat_view:?}"
+    );
+    let shared_pipe_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.program == "cat" && context.canonical_operators.contains("|")
+        };
+    "#;
+    assert!(
+        !engine(shared_pipe_policy)
+            .check("echo hi | { cat <in >out; }", ShellDialect::Bash)
+            .expect("shared pipe group evaluates")
+            .allowed,
+        "shared-boundary pipe prohibition must match redirected group cat"
     );
 
     let ssh_capture_pipeline = lower(
