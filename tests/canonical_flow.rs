@@ -1943,6 +1943,82 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             .contains(&"$(...)".to_string()),
         "group stderr alias must expose captured stderr to child view: {group_redirect_view:?}"
     );
+    let indexed_group_alias = lower(
+        "echo \"$( { ls missing >/dev/null; } 2>&1 3>audit )\"",
+        ShellDialect::Bash,
+    );
+    let indexed_group_ls = indexed_group_alias
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("indexed group alias ls");
+    let indexed_group_view = indexed_group_alias.canonical.command_view(indexed_group_ls);
+    assert!(
+        indexed_group_view.operators.contains(&"$(...)".to_string()),
+        "indexed compound boundary must retain exposed capture: {indexed_group_view:?}"
+    );
+    let inherited_descriptor = lower(
+        "echo \"$( { ls missing >/dev/null 2>&3; } 3>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let inherited_ls = inherited_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("inherited descriptor ls");
+    let inherited_view = inherited_descriptor.canonical.command_view(inherited_ls);
+    assert!(
+        inherited_view.operators.contains(&"$(...)".to_string()),
+        "child must inherit enclosing group nonstandard descriptor capture: {inherited_view:?}"
+    );
+    let nested_inherited_descriptor = lower(
+        "echo \"$( { { ls missing >/dev/null 2>&3; } } 3>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let nested_inherited_ls = nested_inherited_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("nested inherited descriptor ls");
+    let nested_inherited_view = nested_inherited_descriptor
+        .canonical
+        .command_view(nested_inherited_ls);
+    assert!(
+        nested_inherited_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "nested child must inherit enclosing nonstandard descriptor capture: {nested_inherited_view:?}"
+    );
+    let closed_group_descriptor = lower(
+        "echo \"$( { printf hi 2>&-; } 2>&1 1>&- )\"",
+        ShellDialect::Bash,
+    );
+    let closed_printf = closed_group_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("closed group printf");
+    let closed_view = closed_group_descriptor
+        .canonical
+        .command_view(closed_printf);
+    assert!(
+        !closed_view.operators.contains(&"$(...)".to_string()),
+        "closed group stdout descriptor must not reconnect child output to capture: {closed_view:?}"
+    );
+    let group_stderr_capture = lower(
+        "echo \"$( { ls missing >/dev/null; } 2>&1 1>&- )\"",
+        ShellDialect::Bash,
+    );
+    let group_stderr_ls = group_stderr_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("group stderr capture ls");
+    let group_stderr_view = group_stderr_capture.canonical.command_view(group_stderr_ls);
+    assert!(
+        group_stderr_view.operators.contains(&"$(...)".to_string()),
+        "closed stdout must not hide a separate captured stderr alias: {group_stderr_view:?}"
+    );
     let group_no_redirect = lower(
         "echo \"$( { ls missing >/dev/null; } )\"",
         ShellDialect::Bash,
@@ -2140,6 +2216,50 @@ fn review_projection_dedup_exhaustion_and_view_materialization_bounds() {
     assert!(view.incomplete);
     assert!(view.edges.len() < 12);
     assert!(view.operations.contains(&"write".to_string()));
+
+    // Semantically identical shared-boundary redirects are deduplicated in
+    // the edge index so every child view does not rescan the full group tail.
+    let mut repeated_redirect_script = "{ ".to_string();
+    for index in 0..60 {
+        if index > 0 {
+            repeated_redirect_script.push_str("; ");
+        }
+        repeated_redirect_script.push_str(&format!("echo c{index}"));
+    }
+    repeated_redirect_script.push_str("; }");
+    for _ in 0..400 {
+        repeated_redirect_script.push_str(" 2>&1");
+    }
+    let repeated_redirect = lower(&repeated_redirect_script, ShellDialect::Bash);
+    assert!(!repeated_redirect
+        .intents
+        .iter()
+        .any(|intent| intent.has_unknown()));
+    for index in 0..60 {
+        let program = "echo";
+        let command = repeated_redirect
+            .intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| intent.program == program)
+            .nth(index)
+            .map(|(index, _)| index)
+            .expect("repeated redirect echo command");
+        let command_view = repeated_redirect.canonical.command_view(command);
+        assert!(
+            command_view.edges.iter().any(|fact| fact.operator == "2>&"),
+            "shared-boundary redirect fact must remain visible"
+        );
+        assert_eq!(
+            command_view
+                .edges
+                .iter()
+                .filter(|fact| fact.operator == "2>&")
+                .count(),
+            1,
+            "shared-boundary redirect facts must deduplicate per view"
+        );
+    }
 }
 
 #[test]
@@ -2375,6 +2495,32 @@ fn review_pipeline_connector_overflow_reports_unknown() {
         .operators
         .contains(&"$(...)".to_string()));
     assert!(grouped_capture_view.operators.contains(&"2>&".to_string()));
+
+    let stderr_capture = lower(
+        "for x in $( { ls missing >/dev/null; } 2>&1 ); do :; done",
+        ShellDialect::Bash,
+    );
+    assert!(
+        !stderr_capture
+            .intents
+            .iter()
+            .any(|intent| intent.program == ":pipeline"),
+        "stderr-exposed compound producer must not create orphan pipeline carrier"
+    );
+    assert!(!stderr_capture
+        .intents
+        .iter()
+        .any(|intent| intent.has_unknown()));
+    let stderr_capture_ls = stderr_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("stderr capture ls");
+    assert!(stderr_capture
+        .canonical
+        .command_view(stderr_capture_ls)
+        .operators
+        .contains(&"$(...)".to_string()));
 
     let mut repeated_capture_script = "echo".to_string();
     for _ in 0..17 {
@@ -3110,6 +3256,16 @@ fn review_nested_boundaries_and_aggregate_budgets() {
                 fact.relation == "delete" && fact.raw_target == "/tmp" && !fact.unresolved
             }),
             "BSD find root must survive traversal option ({script}): {bsd_view:?}"
+        );
+    }
+    let bsd_option_predicate = lower("find -E -fstype /second -delete", ShellDialect::Bash);
+    let bsd_option_view = bsd_option_predicate.canonical.command_view(0);
+    for expected in ["stype", "/second"] {
+        assert!(
+            bsd_option_view.edges.iter().any(|fact| {
+                fact.relation == "delete" && fact.raw_target == expected && !fact.unresolved
+            }),
+            "BSD option phase attached root {expected} must be preserved: {bsd_option_view:?}"
         );
     }
     let bsd_attached_predicate =

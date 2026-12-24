@@ -131,6 +131,9 @@ fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
             while cursor < rest.len() {
                 let ch = rest.as_bytes()[cursor] as char;
                 if matches!(ch, 'H' | 'L' | 'P' | 'E' | 'X' | 'd' | 's' | 'x') {
+                    if matches!(ch, 'E' | 'X' | 'd' | 's' | 'x') {
+                        bsd_option_phase = true;
+                    }
                     cursor += 1;
                     continue;
                 }

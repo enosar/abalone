@@ -111,20 +111,25 @@ model.
   delete endpoints, target-less write intents retain unresolved `<implicit>`
   writes while literal marker names stay known (find deletes use roots only;
   reads parse roots plus predicate-arity-aware file operands and implicit
-  traversal reads, including BSD clustered/attached `-f` opening a BSD option
-  phase where following `-f...` tokens (including `-fstype`) parse as attached
-  roots until `--`/first operand while default `-f...` predicates break,
-  punctuation roots, `-xattrname`, and exec-vs-ok terminators), dynamic
+  traversal reads, including BSD clustered/attached `-f` or unambiguous BSD
+  traversal options (`-E`, `-X`, `-d`, `-s`, `-x`) opening a BSD option phase
+  where following `-f...` tokens (including `-fstype`) parse as attached roots
+  until `--`/first operand while default `-f...` predicates break, punctuation
+  roots, `-xattrname`, and exec-vs-ok terminators), dynamic
   descriptors are detected from original static-word metadata before truncation
   and propagate `Unknown` only to relevant pending, depth-filtered handler,
   targeted redirect and owner-scoped synthetic carriers (orphan truncation
   preserves descriptor ownership and recipient-free owners force anchors in
   occurrence order), substitution capture respects surviving descriptor
   aliases through compound connectors composed with enclosing group final
-  descriptor bindings after group redirects and implicit `|&` overwrites, and
+  descriptor bindings after group redirects (including inherited nonstandard child descriptors across nested compounds and omitting connectors for closed group bindings) and implicit `|&` overwrites, and
   endpoint-level capture exposure includes stdout/stderr/process-input
-  endpoints so captured stderr survives compound boundaries without fabricated
-  capture for uncaptured redirected streams; occurrence metadata/provenance/match/target identities are
+  endpoints and indexed compound boundaries when an exposed path reaches the
+  boundary so captured stderr survives compound boundaries without fabricated
+  capture for uncaptured redirected streams; orphan detection uses the same
+  endpoint-level stderr exposure, shared-boundary edge index entries are
+  semantically deduplicated, and numbered redirect prefixes normalize for Lean
+  semantic classification while preserving provenance spelling; occurrence metadata/provenance/match/target identities are
   cached with collision-checked equality, SSH dedup flags live outside the
   remote-intent loop,
   projection edge visits are bounded,

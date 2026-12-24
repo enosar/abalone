@@ -553,6 +553,27 @@ impl EndpointIndex {
     }
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct SharedEdgeDedupKey {
+    source: String,
+    target: String,
+    source_kind: CanonicalEndpointKind,
+    target_kind: CanonicalEndpointKind,
+    source_unresolved: bool,
+    target_unresolved: bool,
+    source_owner: Option<OccurrenceId>,
+    target_owner: Option<OccurrenceId>,
+    operation: CanonicalOperation,
+    access: CanonicalAccessMode,
+    append: bool,
+    certainty: CanonicalCertainty,
+    unresolved: bool,
+    remote: bool,
+    provenance_owner: Option<OccurrenceId>,
+    operator: String,
+    raw_target: String,
+}
+
 #[derive(Debug, Default)]
 struct EdgeIndex {
     by_provenance: HashMap<OccurrenceId, Vec<usize>>,
@@ -563,17 +584,74 @@ struct EdgeIndex {
 impl EdgeIndex {
     fn from_graph(graph: &CanonicalGraph) -> Self {
         let mut index = Self::default();
+        let mut seen_provenance: HashMap<OccurrenceId, HashSet<SharedEdgeDedupKey>> =
+            HashMap::new();
+        let mut seen_endpoint: HashMap<OccurrenceId, HashSet<SharedEdgeDedupKey>> = HashMap::new();
+        let mut seen_shared_endpoint: HashMap<OccurrenceId, HashSet<SharedEdgeDedupKey>> =
+            HashMap::new();
         for (edge_index, edge) in graph.edges.iter().enumerate() {
             let provenance = graph.provenance.get(edge.provenance);
             let operator = provenance
                 .map(|provenance| provenance.operator.as_str())
                 .unwrap_or("");
-            if let Some(owner) = provenance.map(|provenance| provenance.occurrence) {
-                index
-                    .by_provenance
-                    .entry(owner)
-                    .or_default()
-                    .push(edge_index);
+            let provenance_owner = provenance.map(|provenance| provenance.occurrence);
+            let owner_kind = provenance
+                .and_then(|provenance| graph.occurrences.get(provenance.occurrence))
+                .map(|occurrence| occurrence.kind);
+            let is_shared_boundary = operator != "compound"
+                && (matches!(operator, "|" | "|&")
+                    || (owner_kind.is_some_and(|kind| kind != CanonicalOccurrenceKind::Command)
+                        && !operator.is_empty()
+                        && !matches!(operator, "command" | "$(...)" | "<(...)" | ">(...)")));
+            let shared_key = is_shared_boundary.then(|| {
+                let source = graph.endpoints.get(edge.source);
+                let target = graph.endpoints.get(edge.target);
+                let occurrence_remote = provenance
+                    .and_then(|provenance| graph.occurrences.get(provenance.occurrence))
+                    .is_some_and(|occurrence| occurrence.remote);
+                SharedEdgeDedupKey {
+                    source: graph.endpoint_label_or_unknown(edge.source),
+                    target: graph.endpoint_label_or_unknown(edge.target),
+                    source_kind: source
+                        .map(|endpoint| endpoint.kind)
+                        .unwrap_or(CanonicalEndpointKind::Unknown),
+                    target_kind: target
+                        .map(|endpoint| endpoint.kind)
+                        .unwrap_or(CanonicalEndpointKind::Unknown),
+                    source_unresolved: source.is_some_and(|endpoint| endpoint.unresolved),
+                    target_unresolved: target.is_some_and(|endpoint| endpoint.unresolved),
+                    source_owner: source.and_then(|endpoint| endpoint.owner),
+                    target_owner: target.and_then(|endpoint| endpoint.owner),
+                    operation: edge.operation,
+                    access: edge.mode,
+                    append: edge.append || edge.mode == CanonicalAccessMode::Append,
+                    certainty: edge.certainty,
+                    unresolved: graph.edge_fact_unresolved(edge),
+                    remote: edge.remote
+                        || provenance.is_some_and(|provenance| provenance.remote)
+                        || occurrence_remote,
+                    provenance_owner,
+                    operator: operator.to_string(),
+                    raw_target: provenance
+                        .map(|provenance| provenance.raw_target.clone())
+                        .unwrap_or_default(),
+                }
+            });
+            if let Some(owner) = provenance_owner {
+                let keep = match &shared_key {
+                    Some(key) => seen_provenance
+                        .entry(owner)
+                        .or_default()
+                        .insert(key.clone()),
+                    None => true,
+                };
+                if keep {
+                    index
+                        .by_provenance
+                        .entry(owner)
+                        .or_default()
+                        .push(edge_index);
+                }
             }
             if operator == "compound" {
                 continue;
@@ -588,13 +666,6 @@ impl EdgeIndex {
                     .get(edge.target)
                     .and_then(|endpoint| endpoint.owner),
             ];
-            let owner_kind = provenance
-                .and_then(|provenance| graph.occurrences.get(provenance.occurrence))
-                .map(|occurrence| occurrence.kind);
-            let is_shared_boundary = matches!(operator, "|" | "|&")
-                || (owner_kind.is_some_and(|kind| kind != CanonicalOccurrenceKind::Command)
-                    && !operator.is_empty()
-                    && !matches!(operator, "command" | "$(...)" | "<(...)" | ">(...)"));
             let mut seen = [None, None];
             for owner in owners.into_iter().flatten() {
                 if seen.contains(&Some(owner)) {
@@ -603,13 +674,28 @@ impl EdgeIndex {
                 if let Some(slot) = seen.iter_mut().find(|slot| slot.is_none()) {
                     *slot = Some(owner);
                 }
-                index.by_endpoint.entry(owner).or_default().push(edge_index);
+                let keep_endpoint = match &shared_key {
+                    Some(key) => seen_endpoint.entry(owner).or_default().insert(key.clone()),
+                    None => true,
+                };
+                if keep_endpoint {
+                    index.by_endpoint.entry(owner).or_default().push(edge_index);
+                }
                 if is_shared_boundary {
-                    index
-                        .by_shared_endpoint
-                        .entry(owner)
-                        .or_default()
-                        .push(edge_index);
+                    let keep_shared = match &shared_key {
+                        Some(key) => seen_shared_endpoint
+                            .entry(owner)
+                            .or_default()
+                            .insert(key.clone()),
+                        None => true,
+                    };
+                    if keep_shared {
+                        index
+                            .by_shared_endpoint
+                            .entry(owner)
+                            .or_default()
+                            .push(edge_index);
+                    }
                 }
             }
         }
@@ -1156,12 +1242,15 @@ impl<'a> CommandMembership<'a> {
                     if self.owner_chain_matches_command(owner) {
                         return true;
                     }
-                    let owner_unindexed = self
-                        .graph
-                        .occurrences
-                        .get(owner)
+                    let owner_occurrence = self.graph.occurrences.get(owner);
+                    let owner_unindexed = owner_occurrence
                         .is_some_and(|occurrence| occurrence.command_index.is_none());
-                    if owner_unindexed && self.owner_capture_exposed(owner, edge) {
+                    let owner_compound_boundary = owner_occurrence.is_some_and(|occurrence| {
+                        occurrence.kind != CanonicalOccurrenceKind::Command
+                    });
+                    if (owner_unindexed || owner_compound_boundary)
+                        && self.owner_capture_exposed(owner, edge)
+                    {
                         return true;
                     }
                 }
@@ -1363,6 +1452,13 @@ impl CanonicalGraph {
     fn occurrence_index(&self) -> &OccurrenceIndex {
         self.occurrence_index
             .get_or_init(|| OccurrenceIndex::from_graph(self))
+    }
+
+    pub(crate) fn child_occurrences_of(&self, occurrence: OccurrenceId) -> Option<&[OccurrenceId]> {
+        self.occurrence_index()
+            .children
+            .get(&occurrence)
+            .map(Vec::as_slice)
     }
 
     fn endpoint_index(&self) -> &EndpointIndex {

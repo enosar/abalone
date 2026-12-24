@@ -213,29 +213,40 @@ inductive RedirectKind where
   | other
   deriving Repr, DecidableEq
 
+/-- Drop a leading decimal descriptor prefix while preserving the operator
+suffix for semantic classification. -/
+def dropDescriptorDigits : List Char → List Char
+  | [] => []
+  | c :: cs =>
+      if c == '0' || c == '1' || c == '2' || c == '3' || c == '4' ||
+          c == '5' || c == '6' || c == '7' || c == '8' || c == '9' then
+        dropDescriptorDigits cs
+      else
+        c :: cs
+
+/-- Normalize numbered descriptor prefixes for semantic redirect
+classification without changing provenance operator spelling. -/
+def normalizeRedirectOperator (operator : String) : String :=
+  let stripped := dropDescriptorDigits operator.toList
+  if stripped.isEmpty then operator else String.mk stripped
+
 /-- Parse a redirect operator without target context. -/
 def parseRedirectKind (operator : String) : RedirectKind :=
-  if operator == "<" then .stdinRead
-  else if operator == ">" then .stdoutTruncate
-  else if operator == ">|" then .stdoutClobber
-  else if operator == ">>" then .stdoutAppend
-  else if operator == "<>" then .readWrite
-  else if operator == "&>" then .combinedTruncate
-  else if operator == "&>>" then .combinedAppend
-  else if operator == "<&" then .duplicateIn
-  else if operator == "0<&" then .duplicateIn
-  else if operator == "2<&" then .duplicateIn
-  else if operator == ">&" then .duplicateOut
-  else if operator == "1>&" then .duplicateOut
-  else if operator == "2>&" then .duplicateOut
-  else if operator == "<&-" then .closeIn
-  else if operator == "2<&-" then .closeIn
-  else if operator == ">&-" then .closeOut
-  else if operator == "1>&-" then .closeOut
-  else if operator == "2>&-" then .closeOut
-  else if operator == "<<" then .hereDocument
-  else if operator == "<<-" then .hereDocument
-  else if operator == "<<<" then .hereString
+  let op := normalizeRedirectOperator operator
+  if op == "<" then .stdinRead
+  else if op == ">" then .stdoutTruncate
+  else if op == ">|" then .stdoutClobber
+  else if op == ">>" then .stdoutAppend
+  else if op == "<>" then .readWrite
+  else if op == "&>" then .combinedTruncate
+  else if op == "&>>" then .combinedAppend
+  else if op == "<&" then .duplicateIn
+  else if op == ">&" then .duplicateOut
+  else if op == "<&-" then .closeIn
+  else if op == ">&-" then .closeOut
+  else if op == "<<" then .hereDocument
+  else if op == "<<-" then .hereDocument
+  else if op == "<<<" then .hereString
   else .other
 
 /-- Reducible string-prefix check (kernel-reducible unlike `String.startsWith`). -/
@@ -429,6 +440,26 @@ theorem redirect_projection_sound :
     (redirectEdges (Provenance.simple "sh" "2>&-") "2>&-"
         (streamEndpoint "2") (fileEndpoint "out.txt")).all
       (fun e => e.operation != .write) = true ∧
+    -- numbered descriptor prefixes normalize for classification while
+    -- preserving original operator provenance
+    redirectKindFor "2>" (fileEndpoint "out.txt") = .stdoutTruncate ∧
+    redirectOperationsFor "2>" (fileEndpoint "out.txt") = [.write] ∧
+    redirectAccessMode "2>" = .write ∧
+    redirectKindFor "2>|" (fileEndpoint "out.txt") = .stdoutClobber ∧
+    redirectOperationsFor "2>|" (fileEndpoint "out.txt") = [.write] ∧
+    redirectAccessMode "2>|" = .clobber ∧
+    redirectKindFor "2>>" (fileEndpoint "out.txt") = .stdoutAppend ∧
+    redirectOperationsFor "2>>" (fileEndpoint "out.txt") = [.write] ∧
+    redirectAccessMode "2>>" = .append ∧
+    redirectKindFor "3<>" (fileEndpoint "inout.txt") = .readWrite ∧
+    redirectOperationsFor "3<>" (fileEndpoint "inout.txt") = [.read, .write] ∧
+    redirectAccessMode "3<>" = .readWrite ∧
+    redirectKindFor "2>&" (streamEndpoint "2") = .duplicateOut ∧
+    redirectKindFor "2<&" (streamEndpoint "2") = .duplicateIn ∧
+    redirectKindFor "3<&-" (streamEndpoint "3") = .closeIn ∧
+    (redirectEdges (Provenance.simple "sh" "2>") "2>"
+        (streamEndpoint "2") (fileEndpoint "out.txt")).map
+      (fun e => e.provenance.operator) = ["2>"] ∧
     -- `/dev/tcp` and `/dev/udp` are network endpoints, not file effects
     redirectKindFor ">" (networkEndpoint "/dev/tcp/example.org/443") = .networkTcp ∧
     redirectKindFor ">" (networkEndpoint "/dev/udp/example.org/53") = .networkUdp ∧
