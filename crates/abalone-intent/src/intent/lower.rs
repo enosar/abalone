@@ -1795,6 +1795,7 @@ impl LowerCtx {
             .graph()
             .occurrences()
             .iter()
+            .skip(group.saturating_add(1))
             .filter(|occurrence| {
                 occurrence.parent == Some(group)
                     && matches!(
@@ -1981,7 +1982,7 @@ impl LowerCtx {
             if self.intent_substitution_depths[index] != depth {
                 continue;
             }
-            if self.intents[index].program == ":pipeline" {
+            if self.intents[index].is_synthetic_pipeline_marker() {
                 if synthetic_fallback.is_none() {
                     synthetic_fallback = Some(index);
                 }
@@ -2904,9 +2905,7 @@ impl LowerCtx {
                         .get(endpoint)
                         .and_then(|endpoint| endpoint.owner)
                     {
-                        if exposure_owners.contains(&owner) {
-                            exposed_output.insert(owner);
-                        }
+                        exposed_output.insert(owner);
                     }
                     if let Some(next) = outgoing.get(&endpoint) {
                         stack.extend(next.iter().copied());
@@ -2924,9 +2923,7 @@ impl LowerCtx {
                         .get(endpoint)
                         .and_then(|endpoint| endpoint.owner)
                     {
-                        if exposure_owners.contains(&owner) {
-                            exposed_input.insert(owner);
-                        }
+                        exposed_input.insert(owner);
                     }
                     if let Some(previous) = incoming.get(&endpoint) {
                         stack.extend(previous.iter().copied());
@@ -2947,16 +2944,35 @@ impl LowerCtx {
                 let is_represented = match graph.occurrences().get(owner) {
                     Some(occurrence) if occurrence.command_index.is_some() => true,
                     Some(_) if is_capture(&provenance.operator) => {
-                        let source_owner = graph
-                            .endpoints()
-                            .get(edge.source)
-                            .and_then(|endpoint| endpoint.owner);
-                        let target_owner = graph
-                            .endpoints()
-                            .get(edge.target)
-                            .and_then(|endpoint| endpoint.owner);
-                        (source_owner == Some(owner) && exposed_output.contains(&owner))
-                            || (target_owner == Some(owner) && exposed_input.contains(&owner))
+                        let mut current = Some(owner);
+                        let mut depth = 0usize;
+                        let mut indexed_ancestor = false;
+                        while let Some(id) = current {
+                            let Some(node) = graph.occurrences().get(id) else {
+                                break;
+                            };
+                            if node.command_index.is_some() {
+                                indexed_ancestor = true;
+                                break;
+                            }
+                            current = node.parent;
+                            depth += 1;
+                            if depth > graph.occurrences().len() {
+                                break;
+                            }
+                        }
+                        indexed_ancestor || {
+                            let source_owner = graph
+                                .endpoints()
+                                .get(edge.source)
+                                .and_then(|endpoint| endpoint.owner);
+                            let target_owner = graph
+                                .endpoints()
+                                .get(edge.target)
+                                .and_then(|endpoint| endpoint.owner);
+                            (source_owner == Some(owner) && exposed_output.contains(&owner))
+                                || (target_owner == Some(owner) && exposed_input.contains(&owner))
+                        }
                     }
                     Some(occurrence) => {
                         if represented.contains(&owner) {
@@ -4562,6 +4578,7 @@ impl LowerCtx {
             .graph()
             .occurrences()
             .iter()
+            .skip(substitution.saturating_add(1))
             .filter(|occurrence| {
                 occurrence.parent == Some(substitution)
                     && matches!(

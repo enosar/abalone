@@ -507,6 +507,81 @@ impl StreamAdjacency {
     }
 }
 
+#[derive(Debug, Default)]
+struct OccurrenceIndex {
+    by_command: HashMap<usize, Vec<OccurrenceId>>,
+    children: HashMap<OccurrenceId, Vec<OccurrenceId>>,
+    unresolved: Vec<OccurrenceId>,
+}
+
+impl OccurrenceIndex {
+    fn from_graph(graph: &CanonicalGraph) -> Self {
+        let mut index = Self::default();
+        for occurrence in &graph.occurrences {
+            if let Some(command_index) = occurrence.command_index {
+                index
+                    .by_command
+                    .entry(command_index)
+                    .or_default()
+                    .push(occurrence.id);
+            }
+            if let Some(parent) = occurrence.parent {
+                index
+                    .children
+                    .entry(parent)
+                    .or_default()
+                    .push(occurrence.id);
+            }
+            if occurrence.unresolved {
+                index.unresolved.push(occurrence.id);
+            }
+        }
+        index
+    }
+}
+
+#[derive(Debug, Default)]
+struct EdgeIndex {
+    by_occurrence: HashMap<OccurrenceId, Vec<usize>>,
+}
+
+impl EdgeIndex {
+    fn from_graph(graph: &CanonicalGraph) -> Self {
+        let mut index = Self::default();
+        for (edge_index, edge) in graph.edges.iter().enumerate() {
+            let owners = [
+                graph
+                    .provenance
+                    .get(edge.provenance)
+                    .map(|provenance| provenance.occurrence),
+                graph
+                    .endpoints
+                    .get(edge.source)
+                    .and_then(|endpoint| endpoint.owner),
+                graph
+                    .endpoints
+                    .get(edge.target)
+                    .and_then(|endpoint| endpoint.owner),
+            ];
+            let mut seen = [None, None, None];
+            for owner in owners.into_iter().flatten() {
+                if seen.contains(&Some(owner)) {
+                    continue;
+                }
+                if let Some(slot) = seen.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some(owner);
+                }
+                index
+                    .by_occurrence
+                    .entry(owner)
+                    .or_default()
+                    .push(edge_index);
+            }
+        }
+        index
+    }
+}
+
 /// Complete canonical dataflow graph attached to an [`IntentProgram`].
 pub struct CanonicalGraph {
     occurrences: Vec<CanonicalOccurrence>,
@@ -517,6 +592,8 @@ pub struct CanonicalGraph {
     /// prevented complete graph construction.
     pub incomplete: bool,
     stream_adjacency: OnceLock<StreamAdjacency>,
+    occurrence_index: OnceLock<OccurrenceIndex>,
+    edge_index: OnceLock<EdgeIndex>,
 }
 
 impl std::fmt::Debug for CanonicalGraph {
@@ -541,6 +618,8 @@ impl Clone for CanonicalGraph {
             edges: self.edges.clone(),
             incomplete: self.incomplete,
             stream_adjacency: OnceLock::new(),
+            occurrence_index: OnceLock::new(),
+            edge_index: OnceLock::new(),
         }
     }
 }
@@ -566,6 +645,8 @@ impl Default for CanonicalGraph {
             edges: Vec::new(),
             incomplete: false,
             stream_adjacency: OnceLock::new(),
+            occurrence_index: OnceLock::new(),
+            edge_index: OnceLock::new(),
         }
     }
 }
@@ -594,18 +675,21 @@ impl CanonicalGraph {
     /// Mutable endpoint access that invalidates derived stream adjacency.
     pub fn endpoint_mut(&mut self, id: EndpointId) -> Option<&mut CanonicalEndpoint> {
         self.stream_adjacency = OnceLock::new();
+        self.edge_index = OnceLock::new();
         self.endpoints.get_mut(id)
     }
 
     /// Mutable edge access that invalidates derived stream adjacency.
     pub fn edge_mut(&mut self, id: usize) -> Option<&mut CanonicalEdge> {
         self.stream_adjacency = OnceLock::new();
+        self.edge_index = OnceLock::new();
         self.edges.get_mut(id)
     }
 
     /// Mutable provenance access that invalidates derived stream adjacency.
     pub fn provenance_mut(&mut self, id: ProvenanceId) -> Option<&mut CanonicalProvenance> {
         self.stream_adjacency = OnceLock::new();
+        self.edge_index = OnceLock::new();
         self.provenance.get_mut(id)
     }
 }
@@ -713,23 +797,30 @@ impl<'a> CommandMembership<'a> {
     fn new(graph: &'a CanonicalGraph, command_index: usize) -> Self {
         let mut target_ancestors = HashSet::new();
         let mut target_occurrences = Vec::new();
-        for occurrence in &graph.occurrences {
-            if occurrence.command_index == Some(command_index) {
-                target_occurrences.push(occurrence.id);
-                let mut current = occurrence.parent;
-                let mut depth = 0usize;
-                while let Some(id) = current {
-                    if !target_ancestors.insert(id) {
-                        break;
-                    }
-                    let Some(parent) = graph.occurrences.get(id) else {
-                        break;
-                    };
-                    current = parent.parent;
-                    depth += 1;
-                    if depth > graph.occurrences.len() {
-                        break;
-                    }
+        let indexed = graph
+            .occurrence_index()
+            .by_command
+            .get(&command_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for &occurrence_id in indexed {
+            let Some(occurrence) = graph.occurrences.get(occurrence_id) else {
+                continue;
+            };
+            target_occurrences.push(occurrence.id);
+            let mut current = occurrence.parent;
+            let mut depth = 0usize;
+            while let Some(id) = current {
+                if !target_ancestors.insert(id) {
+                    break;
+                }
+                let Some(parent) = graph.occurrences.get(id) else {
+                    break;
+                };
+                current = parent.parent;
+                depth += 1;
+                if depth > graph.occurrences.len() {
+                    break;
                 }
             }
         }
@@ -741,6 +832,32 @@ impl<'a> CommandMembership<'a> {
             target_occurrences,
             exposure: None,
         }
+    }
+
+    fn candidate_edges(&self) -> Vec<usize> {
+        let occurrence_index = self.graph.occurrence_index();
+        let mut relevant = self.target_ancestors.clone();
+        let mut stack = self.target_occurrences.clone();
+        let mut seen_descendants = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen_descendants.insert(id) {
+                continue;
+            }
+            relevant.insert(id);
+            if let Some(children) = occurrence_index.children.get(&id) {
+                stack.extend(children.iter().copied());
+            }
+        }
+        let edge_index = self.graph.edge_index();
+        let mut candidates = Vec::new();
+        for owner in relevant {
+            if let Some(edges) = edge_index.by_occurrence.get(&owner) {
+                candidates.extend(edges.iter().copied());
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates
     }
 
     // Returns `(chain_has_any_command_index, chain_matches_view_command)`.
@@ -1118,9 +1235,20 @@ impl CanonicalGraph {
             .get_or_init(|| StreamAdjacency::from_graph(self))
     }
 
+    fn occurrence_index(&self) -> &OccurrenceIndex {
+        self.occurrence_index
+            .get_or_init(|| OccurrenceIndex::from_graph(self))
+    }
+
+    fn edge_index(&self) -> &EdgeIndex {
+        self.edge_index.get_or_init(|| EdgeIndex::from_graph(self))
+    }
+
     /// Append an occurrence and return its stable index.
     pub fn push_occurrence(&mut self, mut occurrence: CanonicalOccurrence) -> OccurrenceId {
         self.stream_adjacency = OnceLock::new();
+        self.occurrence_index = OnceLock::new();
+        self.edge_index = OnceLock::new();
         let id = self.occurrences.len();
         occurrence.id = id;
         self.occurrences.push(occurrence);
@@ -1130,6 +1258,7 @@ impl CanonicalGraph {
     /// Append an endpoint and return its stable index.
     pub fn push_endpoint(&mut self, endpoint: CanonicalEndpoint) -> EndpointId {
         self.stream_adjacency = OnceLock::new();
+        self.edge_index = OnceLock::new();
         let id = self.endpoints.len();
         self.endpoints.push(endpoint);
         id
@@ -1138,6 +1267,7 @@ impl CanonicalGraph {
     /// Append provenance and return its stable index.
     pub fn push_provenance(&mut self, provenance: CanonicalProvenance) -> ProvenanceId {
         self.stream_adjacency = OnceLock::new();
+        self.edge_index = OnceLock::new();
         let id = self.provenance.len();
         self.provenance.push(provenance);
         id
@@ -1146,6 +1276,7 @@ impl CanonicalGraph {
     /// Append a directed edge.
     pub fn push_edge(&mut self, edge: CanonicalEdge) -> usize {
         self.stream_adjacency = OnceLock::new();
+        self.edge_index = OnceLock::new();
         let id = self.edges.len();
         self.edges.push(edge);
         id
@@ -1264,16 +1395,10 @@ impl CanonicalGraph {
             ..CanonicalCommandView::default()
         };
         let mut membership = CommandMembership::new(self, command_index);
-        if self
-            .occurrences
-            .iter()
-            .any(|occurrence| occurrence.unresolved)
-        {
-            for occurrence in &self.occurrences {
-                if occurrence.unresolved && membership.occurrence_visible(occurrence.id) {
-                    view.unresolved = true;
-                    break;
-                }
+        for &occurrence_id in &self.occurrence_index().unresolved {
+            if membership.occurrence_visible(occurrence_id) {
+                view.unresolved = true;
+                break;
             }
         }
         let mut seen_fact_hashes: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -1291,7 +1416,11 @@ impl CanonicalGraph {
         let mut records_exhausted = false;
         let mut provenance_bytes = 0usize;
         let mut materialized_bytes = 0usize;
-        for edge in &self.edges {
+        let candidate_edges = membership.candidate_edges();
+        for edge_index in candidate_edges {
+            let Some(edge) = self.edges.get(edge_index) else {
+                continue;
+            };
             if !membership.edge_visible(edge) {
                 continue;
             }
@@ -1878,6 +2007,7 @@ impl CanonicalBuilder {
         slot.flags = flags.to_vec();
         slot.args = args.to_vec();
         slot.unresolved |= unresolved;
+        self.graph.occurrence_index = OnceLock::new();
     }
 
     pub(crate) fn set_occurrence_command_index(
@@ -1888,6 +2018,7 @@ impl CanonicalBuilder {
         if let Some(slot) = self.graph.occurrences.get_mut(occurrence) {
             slot.command_index = Some(command_index);
         }
+        self.graph.occurrence_index = OnceLock::new();
     }
 
     pub(crate) fn add_endpoint(
@@ -2052,6 +2183,8 @@ impl CanonicalBuilder {
         self.graph.edges.append(&mut remote.edges);
         self.graph.incomplete |= remote.incomplete;
         self.graph.stream_adjacency = OnceLock::new();
+        self.graph.occurrence_index = OnceLock::new();
+        self.graph.edge_index = OnceLock::new();
         true
     }
 

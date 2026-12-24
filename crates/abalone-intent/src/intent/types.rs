@@ -519,7 +519,7 @@ impl CommandIntent {
             })
     }
 
-    fn is_synthetic_pipeline_marker(&self) -> bool {
+    pub(crate) fn is_synthetic_pipeline_marker(&self) -> bool {
         self.program == ":pipeline"
             && self.family == CoreutilFamily::ShellBuiltin
             && self.delegated_program.is_none()

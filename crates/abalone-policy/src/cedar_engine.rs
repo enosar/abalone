@@ -252,13 +252,14 @@ impl CedarValidator {
     ) -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
         let command_index = single_command_index(intent, intent_prog)?;
         let mut view_budget = CanonicalViewBudget::evaluation();
-        self.evaluate_single_command_feedback_at(
+        self.evaluate_single_command_feedback_at_with_view(
             command_index,
             intent,
             intent_prog,
             risk,
             &mut view_budget,
         )
+        .1
     }
 
     /// Evaluate one command while charging a shared aggregate canonical-view
@@ -271,145 +272,176 @@ impl CedarValidator {
         risk: &RiskScore,
         view_budget: &mut CanonicalViewBudget,
     ) -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
-        let command_index = single_command_index(intent, intent_prog)?;
-        self.evaluate_single_command_feedback_at(
-            command_index,
+        self.evaluate_single_command_feedback_budgeted_with_view(
             intent,
             intent_prog,
             risk,
             view_budget,
         )
+        .1
     }
 
-    fn evaluate_single_command_feedback_at(
+    /// Evaluate execute feedback and return the materialized canonical view for
+    /// callers that retain it, avoiding a second membership traversal.
+    #[allow(clippy::type_complexity)]
+    pub fn evaluate_single_command_feedback_budgeted_with_view(
+        &self,
+        intent: &CommandIntent,
+        intent_prog: &IntentProgram,
+        risk: &RiskScore,
+        view_budget: &mut CanonicalViewBudget,
+    ) -> (
+        Option<CanonicalCommandView>,
+        Result<(Vec<String>, Vec<String>), ValidationViolation>,
+    ) {
+        let command_index = match single_command_index(intent, intent_prog) {
+            Ok(index) => index,
+            Err(error) => return (None, Err(error)),
+        };
+        let (canonical_view, result) = self.evaluate_single_command_feedback_at_with_view(
+            command_index,
+            intent,
+            intent_prog,
+            risk,
+            view_budget,
+        );
+        (Some(canonical_view), result)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn evaluate_single_command_feedback_at_with_view(
         &self,
         command_index: usize,
         intent: &CommandIntent,
         intent_prog: &IntentProgram,
         risk: &RiskScore,
         view_budget: &mut CanonicalViewBudget,
-    ) -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
-        let action_execute =
-            EntityUid::from_str(r#"Abalone::Action::"execute""#).expect("valid static action uid");
-
-        let escaped_prog = intent.program.replace('\\', "\\\\").replace('"', "\\\"");
-        let resource_str = format!(r#"Abalone::Command::"{escaped_prog}""#);
-        let resource = EntityUid::from_str(&resource_str).map_err(|e| {
-            ValidationViolation::new(
-                "cedar_resource",
-                format!("invalid command entity `{}`: {e}", intent.program),
-            )
-        })?;
-
+    ) -> (
+        CanonicalCommandView,
+        Result<(Vec<String>, Vec<String>), ValidationViolation>,
+    ) {
         let canonical_view = intent_prog
             .canonical
             .command_view_budgeted(command_index, view_budget);
-        let context = build_command_context(intent, intent_prog, risk, &canonical_view)
-            .map_err(|e| ValidationViolation::new("cedar_context", e))?;
+        let result = (|| -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
+            let action_execute = EntityUid::from_str(r#"Abalone::Action::"execute""#)
+                .expect("valid static action uid");
+            let escaped_prog = intent.program.replace('\\', "\\\\").replace('"', "\\\"");
+            let resource_str = format!(r#"Abalone::Command::"{escaped_prog}""#);
+            let resource = EntityUid::from_str(&resource_str).map_err(|e| {
+                ValidationViolation::new(
+                    "cedar_resource",
+                    format!("invalid command entity `{}`: {e}", intent.program),
+                )
+            })?;
+            let context = build_command_context(intent, intent_prog, risk, &canonical_view)
+                .map_err(|e| ValidationViolation::new("cedar_context", e))?;
 
-        let request = Request::new(
-            self.principal.clone(),
-            action_execute,
-            resource,
-            context,
-            self.schema.as_ref(),
-        )
-        .map_err(|e| {
-            ValidationViolation::new(
-                "cedar_request",
-                format!("failed to construct Cedar request: {e}"),
+            let request = Request::new(
+                self.principal.clone(),
+                action_execute,
+                resource,
+                context,
+                self.schema.as_ref(),
             )
-        })?;
+            .map_err(|e| {
+                ValidationViolation::new(
+                    "cedar_request",
+                    format!("failed to construct Cedar request: {e}"),
+                )
+            })?;
 
-        let response = self
-            .authorizer
-            .is_authorized(&request, &self.policy_set, &self.entities);
+            let response =
+                self.authorizer
+                    .is_authorized(&request, &self.policy_set, &self.entities);
 
-        let errors: Vec<String> = response
-            .diagnostics()
-            .errors()
-            .map(|e| e.to_string())
-            .collect();
-        if !errors.is_empty() {
-            let diagnostic = errors.join("; ");
-            if !view_budget.charge_view(&canonical_view) {
+            let errors: Vec<String> = response
+                .diagnostics()
+                .errors()
+                .map(|e| e.to_string())
+                .collect();
+            if !errors.is_empty() {
+                let diagnostic = errors.join("; ");
+                if !view_budget.charge_view(&canonical_view) {
+                    return Err(ValidationViolation::new(
+                        "cedar_context",
+                        "canonical reason-fact materialization budget exceeded",
+                    ));
+                }
+                let mut facts = DecisionFacts::for_command_with_view(intent, &canonical_view);
+                facts.evaluation_diagnostic = Some(diagnostic.clone());
+                let reason = DecisionReason::new(
+                    ReasonCode::ExecuteEvaluationDiagnostic,
+                    facts,
+                    Vec::new(),
+                    Vec::new(),
+                );
                 return Err(ValidationViolation::new(
-                    "cedar_context",
-                    "canonical reason-fact materialization budget exceeded",
-                ));
-            }
-            let mut facts = DecisionFacts::for_command_with_view(intent, &canonical_view);
-            facts.evaluation_diagnostic = Some(diagnostic.clone());
-            let reason = DecisionReason::new(
-                ReasonCode::ExecuteEvaluationDiagnostic,
-                facts,
-                Vec::new(),
-                Vec::new(),
-            );
-            return Err(ValidationViolation::new(
-                "cedar_evaluation",
-                format!(
+                    "cedar_evaluation",
+                    format!(
                     "command `{}` (intent: {}) had Cedar policy evaluation errors: {diagnostic}",
                     intent.program,
                     intent.primary_intent_name(),
                 ),
-            )
-            .with_reason(reason));
-        }
-
-        let feedback = self.policy_feedback(&response);
-        let policy_ids = feedback.policy_ids.clone();
-        let explanations = feedback.explanations();
-
-        if response.decision() != Decision::Allow {
-            if !view_budget.charge_view(&canonical_view) {
-                return Err(ValidationViolation::new(
-                    "cedar_context",
-                    "canonical reason-fact materialization budget exceeded",
-                ));
-            }
-            let facts = DecisionFacts::for_command_with_view(intent, &canonical_view);
-            let reason = if !policy_ids.is_empty() {
-                DecisionReason::new(
-                    ReasonCode::ExecuteForbid,
-                    facts,
-                    policy_ids.clone(),
-                    feedback.annotations.clone(),
                 )
-            } else {
-                DecisionReason::new(
-                    ReasonCode::ExecuteNoMatchingPermit,
-                    facts,
-                    Vec::new(),
-                    Vec::new(),
-                )
-            };
-            let detail = if !policy_ids.is_empty() {
-                let mut detail = format!(
-                    "command `{}` (intent: {}) denied by Cedar policy {}",
-                    intent.program,
-                    intent.primary_intent_name(),
-                    policy_ids.join(", ")
-                );
-                if !explanations.is_empty() {
-                    detail.push_str(": ");
-                    detail.push_str(&explanations.join("; "));
-                }
-                detail
-            } else {
-                format!(
-                    "command `{}` (intent: {}) denied (no matching permit policy)",
-                    intent.program,
-                    intent.primary_intent_name()
-                )
-            };
-
-            return Err(ValidationViolation::new("cedar_deny", detail)
-                .with_policy_feedback(policy_ids, explanations)
                 .with_reason(reason));
-        }
+            }
 
-        Ok((policy_ids, explanations))
+            let feedback = self.policy_feedback(&response);
+            let policy_ids = feedback.policy_ids.clone();
+            let explanations = feedback.explanations();
+
+            if response.decision() != Decision::Allow {
+                if !view_budget.charge_view(&canonical_view) {
+                    return Err(ValidationViolation::new(
+                        "cedar_context",
+                        "canonical reason-fact materialization budget exceeded",
+                    ));
+                }
+                let facts = DecisionFacts::for_command_with_view(intent, &canonical_view);
+                let reason = if !policy_ids.is_empty() {
+                    DecisionReason::new(
+                        ReasonCode::ExecuteForbid,
+                        facts,
+                        policy_ids.clone(),
+                        feedback.annotations.clone(),
+                    )
+                } else {
+                    DecisionReason::new(
+                        ReasonCode::ExecuteNoMatchingPermit,
+                        facts,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
+                let detail = if !policy_ids.is_empty() {
+                    let mut detail = format!(
+                        "command `{}` (intent: {}) denied by Cedar policy {}",
+                        intent.program,
+                        intent.primary_intent_name(),
+                        policy_ids.join(", ")
+                    );
+                    if !explanations.is_empty() {
+                        detail.push_str(": ");
+                        detail.push_str(&explanations.join("; "));
+                    }
+                    detail
+                } else {
+                    format!(
+                        "command `{}` (intent: {}) denied (no matching permit policy)",
+                        intent.program,
+                        intent.primary_intent_name()
+                    )
+                };
+
+                return Err(ValidationViolation::new("cedar_deny", detail)
+                    .with_policy_feedback(policy_ids, explanations)
+                    .with_reason(reason));
+            }
+
+            Ok((policy_ids, explanations))
+        })();
+        (canonical_view, result)
     }
 
     /// Evaluate Cedar `Action::"syntax"` on Layer 1 Syntax IR and return any violations.
@@ -481,13 +513,16 @@ impl CedarValidator {
         merge_unique(&mut explanations, syntax_explanations);
 
         for (command_index, intent) in intent_prog.intents.iter().enumerate() {
-            match self.evaluate_single_command_feedback_at(
-                command_index,
-                intent,
-                intent_prog,
-                risk,
-                view_budget,
-            ) {
+            match self
+                .evaluate_single_command_feedback_at_with_view(
+                    command_index,
+                    intent,
+                    intent_prog,
+                    risk,
+                    view_budget,
+                )
+                .1
+            {
                 Ok((ids, exps)) => {
                     merge_unique(&mut policy_ids, ids);
                     merge_unique(&mut explanations, exps);

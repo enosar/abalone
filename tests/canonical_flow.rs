@@ -1987,6 +1987,51 @@ fn review_pipeline_connector_overflow_reports_unknown() {
         .contains(&"$(...)".to_string()));
     assert!(grouped_capture_view.operators.contains(&"2>&".to_string()));
 
+    let mut repeated_capture_script = "echo".to_string();
+    for _ in 0..17 {
+        repeated_capture_script.push_str(" \"$( { printf hi; } )\"");
+    }
+    let repeated_capture = lower(&repeated_capture_script, ShellDialect::Bash);
+    assert!(
+        !repeated_capture
+            .intents
+            .iter()
+            .any(|intent| intent.program == ":pipeline"),
+        "reachable compound capture owners must not create pipeline carriers"
+    );
+    assert!(!repeated_capture
+        .intents
+        .iter()
+        .any(|intent| intent.has_unknown()));
+
+    let ssh_capture_pipeline = lower(
+        "ssh prod 'echo $(printf hi)' | ((1)) 2>&1",
+        ShellDialect::Bash,
+    );
+    let ssh_capture_view = ssh_capture_pipeline
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ssh")
+        .map(|index| ssh_capture_pipeline.canonical.command_view(index))
+        .expect("ssh view");
+    assert!(ssh_capture_view.operators.contains(&"$(...)".to_string()));
+    let ssh_capture_carriers: Vec<_> = ssh_capture_pipeline
+        .intents
+        .iter()
+        .enumerate()
+        .filter(|(_, intent)| intent.program == ":pipeline")
+        .map(|(index, _)| index)
+        .collect();
+    assert!(!ssh_capture_carriers.is_empty());
+    for index in ssh_capture_carriers {
+        let view = ssh_capture_pipeline.canonical.command_view(index);
+        assert!(view.operators.contains(&"2>&".to_string()));
+        assert!(
+            !view.operators.contains(&"$(...)".to_string()),
+            "local carrier must not inherit remote capture: {view:?}"
+        );
+    }
+
     let ssh_mixed_pipeline = lower("ssh prod 'echo hi |& cat' | ((1)) 2>&1", ShellDialect::Bash);
     let ssh_mixed_carriers: Vec<_> = ssh_mixed_pipeline
         .intents
@@ -2043,6 +2088,31 @@ fn review_pipeline_connector_overflow_reports_unknown() {
             .expect("loop evidence evaluates")
             .allowed,
         "loop header evidence must stay attached to the existing command carrier"
+    );
+
+    let literal_loop_script = "for ((i=0; i<$LIMIT; i++)); do :pipeline; echo ok; done";
+    let literal_loop = lower(literal_loop_script, ShellDialect::Bash);
+    let literal_carrier = literal_loop
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":pipeline")
+        .expect("literal :pipeline intent");
+    assert!(literal_carrier
+        .variables_used
+        .contains(&"LIMIT".to_string()));
+    let literal_loop_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.program == ":pipeline" && context.variables.contains("LIMIT")
+        };
+    "#;
+    assert!(
+        !engine(literal_loop_policy)
+            .check(literal_loop_script, ShellDialect::Bash)
+            .expect("literal pipeline evidence evaluates")
+            .allowed,
+        "literal :pipeline command must keep its evidence carrier priority"
     );
 
     let eval_permit = r#"

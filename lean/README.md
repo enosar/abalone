@@ -600,8 +600,9 @@ and structured syntax facts) remain as noted below.
   compact correlated records, semantic hash-indexed dedup-before-budget
   provenance, cached stream adjacency behind encapsulated topology accessors,
   and exposed-path capture ownership (including all synthetic trap carriers,
-  filtered pipeline/canonical-operation carriers (capture exposure-aware,
-  non-executing descriptions, legacy carrier preference), deferred handler-loop
+  filtered pipeline/canonical-operation carriers (full capture exposure,
+  indexed-ancestor awareness, non-executing descriptions, legacy carrier
+  preference and evaluated-view/ownership caches), deferred handler-loop
   occurrences, implicit `<implicit>` delete operations, combined-output stream
   links and `|&` superseded active opens) under compound boundaries, canonical
   target-cap truncation, compound overflow before allocation, pipeline

@@ -273,20 +273,43 @@ impl Abalone {
             for a in &actions {
                 all_actions.push(format!("{program_label}: {a}"));
             }
-            let evaluation_result = self.validator.evaluate_single_command_feedback_budgeted(
-                intent,
-                &intent_ir,
-                &risk,
-                &mut view_budget,
-            );
-            let canonical = intent_ir
-                .canonical
-                .command_view_budgeted(command_index, &mut view_budget);
-            if canonical.view_budget_exhausted {
-                return Err(AbaloneError::CedarSpec(
-                    "canonical command view aggregate materialization budget exceeded".to_string(),
-                ));
-            }
+            let (evaluated_view, evaluation_result) = self
+                .validator
+                .evaluate_single_command_feedback_budgeted_with_view(
+                    intent,
+                    &intent_ir,
+                    &risk,
+                    &mut view_budget,
+                );
+            let canonical = match evaluated_view {
+                Some(view) => {
+                    if view.view_budget_exhausted {
+                        return Err(AbaloneError::CedarSpec(
+                            "canonical command view aggregate materialization budget exceeded"
+                                .to_string(),
+                        ));
+                    }
+                    if !view_budget.charge_view(&view) {
+                        return Err(AbaloneError::CedarSpec(
+                            "canonical command view aggregate materialization budget exceeded"
+                                .to_string(),
+                        ));
+                    }
+                    view
+                }
+                None => {
+                    let canonical = intent_ir
+                        .canonical
+                        .command_view_budgeted(command_index, &mut view_budget);
+                    if canonical.view_budget_exhausted {
+                        return Err(AbaloneError::CedarSpec(
+                            "canonical command view aggregate materialization budget exceeded"
+                                .to_string(),
+                        ));
+                    }
+                    canonical
+                }
+            };
             let (violation, cmd_policy_ids, cmd_explanations, cmd_reasons) = match evaluation_result
             {
                 Ok((ids, exps)) => (None, ids, exps, Vec::new()),

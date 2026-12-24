@@ -110,11 +110,14 @@ model.
   retain unresolved `<implicit>` delete endpoints while literal marker names
   stay known, command-less/orphan non-compound canonical operations get a
   bounded `:pipeline` carrier anchored only to genuinely unrepresented owners
-  (capture exposure-aware; truncation fails closed), endpoint-less carriers
-  derive exposure from any boundary parent, legacy evidence prefers real
-  command carriers over `:pipeline`, synthetic pipeline actions are described
-  non-executing, combined redirects connect streams to the combined endpoint,
-  SSH remote effect folding deduplicates canonical-overflow `Unknown` markers, group connectors exclude stderr consumed by
+  (capture exposure records all reached owners and indexed ancestors;
+  truncation fails closed), endpoint-less carriers derive exposure from any
+  boundary parent, legacy evidence prefers real command carriers via the
+  synthetic marker predicate, synthetic pipeline actions are described
+  non-executing, command views use cached occurrence/edge ownership indexes and
+  facade evaluation reuses the evaluated view, combined redirects connect
+  streams to the combined endpoint, SSH remote effect folding deduplicates
+  canonical-overflow `Unknown` markers, group connectors exclude stderr consumed by
   `|&` and instantiate its superseded active-open weakening, and existing
   ordinary self-duplication preserves active opens while move/absent
   self-duplication stays conservative. Canonical redirect target evidence uses a
