@@ -1103,7 +1103,7 @@ fn review_trap_and_compound_boundary_edges_are_policy_visible() {
             occurrence.kind == CanonicalOccurrenceKind::Trap && occurrence.program == "trap"
         })
         .expect("trap redirect boundary occurrence");
-    assert!(trap_occ.command_index.is_some());
+    assert!(trap_occ.command_index.is_none());
     assert!(trap.canonical.edges.iter().any(|edge| {
         edge.operation == CanonicalOperation::Write
             && trap
@@ -1203,6 +1203,62 @@ fn review_trap_and_compound_boundary_edges_are_policy_visible() {
             .all(|fact| fact.certainty == "possible"),
         "trap redirect must override both pipeline routes: {trap_pipe_facts:?}"
     );
+
+    let handler_trap = lower("trap 'echo hi; rm file' EXIT 2>&1", ShellDialect::Bash);
+    let echo_index = handler_trap
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("handler echo intent");
+    let rm_index = handler_trap
+        .intents
+        .iter()
+        .position(|intent| intent.program == "rm")
+        .expect("handler rm intent");
+    let echo_view = handler_trap.canonical.command_view(echo_index);
+    let rm_view = handler_trap.canonical.command_view(rm_index);
+    assert!(
+        !echo_view.operations.contains(&"delete".to_string()),
+        "trap carrier must not import sibling handler effects: {echo_view:?}"
+    );
+    assert!(rm_view.operations.contains(&"delete".to_string()));
+    assert!(echo_view.edges.iter().any(|fact| fact.operator == "2>&"));
+    assert!(rm_view.edges.iter().any(|fact| fact.operator == "2>&"));
+
+    let mixed_pipe = lower("echo hi | { cat; }", ShellDialect::Bash);
+    assert_eq!(mixed_pipe.intents.len(), 2);
+    for index in 0..mixed_pipe.intents.len() {
+        let view = mixed_pipe.canonical.command_view(index);
+        assert!(
+            view.edges.iter().any(|fact| fact.operator == "|"),
+            "compound consumer must see pipe boundary: index {index}: {view:?}"
+        );
+    }
+
+    let nested = lower("{ { echo hi; }; cat; }", ShellDialect::Bash);
+    let nested_echo = nested
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("nested echo intent");
+    let nested_cat = nested
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("nested cat intent");
+    let nested_echo_view = nested.canonical.command_view(nested_echo);
+    let nested_cat_view = nested.canonical.command_view(nested_cat);
+    assert!(nested_echo_view
+        .edges
+        .iter()
+        .any(|fact| fact.operator == "compound" && fact.program.is_empty()));
+    assert!(
+        !nested_cat_view
+            .edges
+            .iter()
+            .any(|fact| fact.operator == "compound" && fact.program.is_empty()),
+        "nested sibling connector must not leak through shared group: {nested_cat_view:?}"
+    );
 }
 
 #[test]
@@ -1265,6 +1321,34 @@ fn review_dynamic_occurrence_and_substitution_overrides_are_conservative() {
             .iter()
             .any(|fact| fact.operator == ">(...)"),
         "neither overridden first stage nor internal later stage may capture process input"
+    );
+
+    for script in ["echo \"$(trap -p)\"", "echo \"$(printf hi | trap -p)\""] {
+        let trap_listing = lower(script, ShellDialect::Bash);
+        assert!(
+            all_facts(&trap_listing)
+                .iter()
+                .any(|fact| fact.operator == "$(...)"),
+            "trap listing output must reach substitution capture: {script}"
+        );
+    }
+
+    let grouped_sub = lower(
+        "echo \"$( { printf hi | cat >out; } )\"",
+        ShellDialect::Bash,
+    );
+    let grouped_facts = all_facts(&grouped_sub);
+    assert!(
+        !grouped_facts.iter().any(|fact| {
+            fact.operator == "compound" && fact.program == "printf" && fact.source == "stdout"
+        }),
+        "internal pipeline stdout must not connect to group output: {grouped_facts:?}"
+    );
+    assert!(
+        !grouped_facts.iter().any(|fact| {
+            fact.operator == "compound" && fact.program == "cat" && fact.source == "stdout"
+        }),
+        "redirected final stage stdout must not connect to group output"
     );
 }
 
@@ -1362,6 +1446,54 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             .all(|projection| !projection.complete),
         "combined redirect must invalidate prior individual descriptor opens: {combined_report:?}"
     );
+
+    let cat_redirect = lower("cat input 0>out", ShellDialect::Bash);
+    let cat_report = cat_redirect.canonical.project_equivalence();
+    assert!(
+        cat_report.is_empty(),
+        "independent operand/redirect route: {cat_report:?}"
+    );
+    let tee_redirect = lower("tee out 1<in", ShellDialect::Bash);
+    let tee_report = tee_redirect.canonical.project_equivalence();
+    assert!(
+        tee_report.is_empty(),
+        "independent redirect/operand route: {tee_report:?}"
+    );
+
+    let moved_closed = lower("echo 1<>a 3>&1- 3>&-", ShellDialect::Bash);
+    let moved_closed_report = moved_closed.canonical.project_equivalence();
+    assert!(
+        moved_closed_report
+            .iter()
+            .all(|projection| !projection.complete),
+        "descriptor move source close must invalidate active opens: {moved_closed_report:?}"
+    );
+
+    let dup_then_write = lower("echo hi 2>&1 2>out", ShellDialect::Bash);
+    let dup_snapshot = all_facts(&dup_then_write)
+        .into_iter()
+        .find(|fact| fact.operator == "2>&")
+        .expect("duplication before target rebind");
+    assert_eq!(dup_snapshot.certainty, "known");
+    assert!(!dup_then_write.canonical.command_view(0).incomplete);
+
+    let close_then_write = lower("echo hi 3>&- 3>out", ShellDialect::Bash);
+    let close_fact = all_facts(&close_then_write)
+        .into_iter()
+        .find(|fact| fact.operator == "3>&-")
+        .expect("closure before target rebind");
+    assert_eq!(close_fact.certainty, "known");
+    assert!(!close_then_write.canonical.command_view(0).incomplete);
+
+    let self_dup = lower("echo 3>&3 4>&3", ShellDialect::Bash);
+    let self_dup_facts: Vec<_> = all_facts(&self_dup)
+        .into_iter()
+        .filter(|fact| fact.operator == "3>&" || fact.operator == "4>&")
+        .collect();
+    assert_eq!(self_dup_facts.len(), 2);
+    assert!(self_dup_facts
+        .iter()
+        .all(|fact| fact.unresolved && fact.certainty == "unresolved"));
 }
 
 #[test]
@@ -1560,6 +1692,21 @@ fn review_pipeline_connector_overflow_reports_unknown() {
             )
         })
     }));
+
+    let compound_script = format!("{script}; {{ :; }} >out");
+    let compound_syntax =
+        parse_script(&compound_script, ShellDialect::Sh).expect("overflow compound parses");
+    let compound_program = lower_to_intent(&compound_syntax, ShellDialect::Sh);
+    let synthetic = compound_program
+        .intents
+        .iter()
+        .rev()
+        .find(|intent| intent.program == ":redirect")
+        .expect("compound trailing redirect carrier");
+    assert!(synthetic.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Unknown { reason } if reason.contains("canonical dataflow evidence")
+    )));
 }
 
 #[test]
@@ -1596,8 +1743,101 @@ fn review_materialization_preserves_correlated_cedar_and_target_boundaries() {
     let program = lower(&script, ShellDialect::Bash);
     let view = program.canonical.command_view(0);
     assert!(view.target_match_records.iter().any(|record| {
-        record.operation == "write" && record.operator == ">" && record.target == "blocked.txt"
+        record.operation.as_ref() == "write"
+            && record.operator.as_ref() == ">"
+            && record.target.as_ref() == "blocked.txt"
     }));
+
+    // Distinct operators/targets with expensive shared args exhaust edge-fact
+    // materialization, yet both correlated Cedar record sets stay exact.
+    let mut distinct_script = format!("echo {long_arg}");
+    for fd in 1..=16 {
+        distinct_script.push_str(&format!(" {fd}>file{fd}"));
+    }
+    let distinct = lower(&distinct_script, ShellDialect::Bash);
+    let distinct_view = distinct.canonical.command_view(0);
+    assert!(distinct_view.incomplete);
+    assert!(distinct_view.edges.len() < 16);
+    assert!(!distinct_view.match_records_incomplete);
+    assert!(distinct_view.match_records.iter().any(|record| {
+        record.operation.as_ref() == "write"
+            && record.operator.as_ref() == "16>"
+            && record.program.as_ref() == "echo"
+    }));
+    assert!(distinct_view.target_match_records.iter().any(|record| {
+        record.operation.as_ref() == "write"
+            && record.operator.as_ref() == "16>"
+            && record.target.as_ref() == "file16"
+    }));
+    for policy in [
+        r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource);
+            forbid(principal, action == Abalone::Action::"execute", resource) when {
+                context.canonical_matches.contains({
+                    operation: "write",
+                    operator: "16>",
+                    program: "echo",
+                    delegated_program: ""
+                })
+            };
+        "#,
+        r#"
+            permit(principal, action == Abalone::Action::"syntax", resource);
+            permit(principal, action == Abalone::Action::"execute", resource);
+            forbid(principal, action == Abalone::Action::"execute", resource) when {
+                context.canonical_target_matches.contains({
+                    operation: "write",
+                    operator: "16>",
+                    target: "file16"
+                })
+            };
+        "#,
+    ] {
+        let result = engine(policy)
+            .check(&distinct_script, ShellDialect::Bash)
+            .expect("distinct pressure script parses");
+        assert!(
+            !result.allowed,
+            "correlated record must survive edge-fact cap: {policy}"
+        );
+    }
+
+    // Correlated record materialization with a huge program repeated across
+    // distinct operators must fail closed instead of amplifying memory.
+    let huge_program = "p".repeat(65_536);
+    let redirects = (1..=4096)
+        .map(|fd| format!("{fd}>out"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let huge_script = format!("{huge_program} {redirects}");
+    let huge_program_lowered = lower(&huge_script, ShellDialect::Bash);
+    let huge_view = huge_program_lowered.canonical.command_view(0);
+    assert!(huge_view.match_records_incomplete);
+    assert!(huge_view.incomplete);
+    assert!(huge_view.match_records.len() < 4096);
+    let permit_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    if let Ok(result) = engine(permit_policy).check(&huge_script, ShellDialect::Bash) {
+        assert!(
+            !result.allowed,
+            "record-budget exhaustion must fail closed rather than allow"
+        );
+    }
+
+    let unresolved_cmd = lower("$CMD <>io", ShellDialect::Sh);
+    let unresolved_report = unresolved_cmd.canonical.project_equivalence();
+    assert!(
+        unresolved_report
+            .iter()
+            .all(|projection| !projection.complete),
+        "unresolved occurrence owners must make projections incomplete: {unresolved_report:?}"
+    );
+    assert!(unresolved_report
+        .iter()
+        .any(|projection| projection.input == "file:io" && !projection.complete));
 
     let exact_target = "a".repeat(4096);
     let exact_script = format!("echo hi >{exact_target}");

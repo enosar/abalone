@@ -497,6 +497,12 @@ fn build_command_context(
     command_index: usize,
 ) -> Result<Context, String> {
     let canonical_view = prog.canonical.command_view(command_index);
+    if canonical_view.match_records_incomplete {
+        return Err(
+            "canonical correlated match records exceeded the bounded materialization budget"
+                .to_string(),
+        );
+    }
     let canonical_operations_expr = RestrictedExpression::new_set(
         canonical_view
             .operations
@@ -517,19 +523,19 @@ fn build_command_context(
             RestrictedExpression::new_record([
                 (
                     "operation".to_string(),
-                    RestrictedExpression::new_string(record.operation.clone()),
+                    RestrictedExpression::new_string(record.operation.to_string()),
                 ),
                 (
                     "operator".to_string(),
-                    RestrictedExpression::new_string(record.operator.clone()),
+                    RestrictedExpression::new_string(record.operator.to_string()),
                 ),
                 (
                     "program".to_string(),
-                    RestrictedExpression::new_string(record.program.clone()),
+                    RestrictedExpression::new_string(record.program.to_string()),
                 ),
                 (
                     "delegated_program".to_string(),
-                    RestrictedExpression::new_string(record.delegated_program.clone()),
+                    RestrictedExpression::new_string(record.delegated_program.to_string()),
                 ),
             ])
             .map_err(|e| format!("canonical match record error: {e}"))?,
@@ -540,15 +546,15 @@ fn build_command_context(
             RestrictedExpression::new_record([
                 (
                     "operation".to_string(),
-                    RestrictedExpression::new_string(record.operation.clone()),
+                    RestrictedExpression::new_string(record.operation.to_string()),
                 ),
                 (
                     "operator".to_string(),
-                    RestrictedExpression::new_string(record.operator.clone()),
+                    RestrictedExpression::new_string(record.operator.to_string()),
                 ),
                 (
                     "target".to_string(),
-                    RestrictedExpression::new_string(record.target.clone()),
+                    RestrictedExpression::new_string(record.target.to_string()),
                 ),
             ])
             .map_err(|e| format!("canonical target record error: {e}"))?,

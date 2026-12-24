@@ -595,12 +595,15 @@ and structured syntax facts) remain as noted below.
   filesystem/cwd resolution, byte-for-byte equivalence, compound branch control
   flow, trap/function immediacy, descriptor binding generations, or
   command-specific transformations/execution sinks (#8/#9). Rust graph and
-  per-view materialization budgets, compact correlated match records,
-  canonical target-cap truncation, pipeline connector overflow `Unknown`
-  emission, trap stage-boundary reuse, active descriptor-route weakening,
-  pipeline-stage substitution exposure, SSH scope merging, projection search
-  exhaustion reporting, and Cedar record projection are adapter requirements
-  checked by deterministic tests in `tests/canonical_flow.rs` and the
+  per-view fact/provenance/record materialization budgets with interned compact
+  correlated records, canonical target-cap truncation, compound overflow before
+  allocation, pipeline connector overflow `Unknown` emission, trap
+  stage-boundary reuse without carrier-index ancestry import, active
+  redirect-open tracking (preserving modifications/snapshots/command-origin
+  endpoints), union boundary vs child-connector membership, pipeline-stage
+  substitution exposure, SSH scope merging, projection search exhaustion
+  reporting, and Cedar record projection are adapter requirements checked by
+  deterministic tests in `tests/canonical_flow.rs` and the
   `property_canonical_graph_invariants_match_lean_canonical_flow` /
   `property_canonical_budget_overflow_is_policy_visible_unknown` properties.
 - Mapping paths for decision reasons are the retained Rust surfaces:

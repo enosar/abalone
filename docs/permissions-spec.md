@@ -344,7 +344,10 @@ For each `CommandIntent` in `IntentProgram`:
   - `canonical_target_matches`: Cedar set of correlated records `{operation,
     operator, target}` built from `target_match_records` using bounded raw
     target evidence and retained even when expensive edge-fact materialization
-    is capped.
+    is capped. If compact record materialization itself exceeds its bounded
+    budget, `CanonicalCommandView.match_records_incomplete` is set and Cedar
+    context construction fails closed instead of silently omitting exact
+    facts.
 
 Strict custom Cedar schemas must add these fields; schema-less policies are
 unaffected. Execute reason facts expose the same edge/provenance data via
@@ -406,7 +409,9 @@ order, output access semantics, and per-projection completeness.
 projection-state search. Per-command canonical fact materialization is also
 bounded; overflow sets `canonical_incomplete` rather than materializing
 unbounded cloned flags/args, while compact correlated match records remain
-available for exact Cedar rules. Unresolved occurrence evidence participates
+available for exact Cedar rules (shared interned strings; bounded effective
+record bytes fail closed). Provenance fact materialization is bounded with
+`canonical_incomplete` on overflow. Unresolved occurrence evidence participates
 in projection completeness. It is not byte-for-byte equivalence and does not
 imply execution; decode/plumbing alone never emits an `execute` operation.
 

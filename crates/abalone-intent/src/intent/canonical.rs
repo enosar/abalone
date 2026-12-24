@@ -8,6 +8,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Stable index of an occurrence in a [`CanonicalGraph`].
 pub type OccurrenceId = usize;
@@ -23,6 +24,8 @@ const CANONICAL_MAX_EDGES: usize = 262_144;
 const CANONICAL_MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
 const CANONICAL_MAX_PROJECTION_STATES: usize = 16_384;
 const CANONICAL_MAX_VIEW_FACT_BYTES: usize = 1024 * 1024;
+const CANONICAL_MAX_VIEW_RECORD_BYTES: usize = 4 * 1024 * 1024;
+const CANONICAL_MAX_VIEW_PROVENANCE_BYTES: usize = 1024 * 1024;
 
 /// Canonical semantic operation vocabulary used by edges and policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -291,19 +294,19 @@ pub struct ProvenanceFact {
 /// before and independently of bounded full edge-fact materialization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CanonicalMatchRecord {
-    pub operation: String,
-    pub operator: String,
-    pub program: String,
-    pub delegated_program: String,
+    pub operation: Arc<str>,
+    pub operator: Arc<str>,
+    pub program: Arc<str>,
+    pub delegated_program: Arc<str>,
 }
 
 /// Compact correlated target match record for Cedar
 /// `canonical_target_matches`; independent of full edge-fact materialization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CanonicalTargetMatchRecord {
-    pub operation: String,
-    pub operator: String,
-    pub target: String,
+    pub operation: Arc<str>,
+    pub operator: Arc<str>,
+    pub target: Arc<str>,
 }
 
 /// Per-command canonical view used by evaluation and structured reasons.
@@ -318,6 +321,10 @@ pub struct CanonicalCommandView {
     pub operations: Vec<String>,
     pub operators: Vec<String>,
     pub provenance: Vec<ProvenanceFact>,
+    /// True when compact correlated record materialization exceeded its
+    /// bounded budget. Evaluation must fail closed rather than silently drop
+    /// exact matches.
+    pub match_records_incomplete: bool,
     pub unresolved: bool,
     pub incomplete: bool,
 }
@@ -386,6 +393,22 @@ pub struct CanonicalGraph {
     /// Bounded canonical evidence overflowed or a remote/group analysis gap
     /// prevented complete graph construction.
     pub incomplete: bool,
+}
+
+fn charge_view_budget(remaining: &mut usize, bytes: usize) -> bool {
+    if bytes <= *remaining {
+        *remaining -= bytes;
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeViewScope {
+    OwnerOnly,
+    SharedBoundary,
+    ChildConnector,
 }
 
 struct CommandMembership<'a> {
@@ -465,6 +488,10 @@ impl<'a> CommandMembership<'a> {
     }
 
     fn occurrence_visible(&mut self, occurrence: OccurrenceId) -> bool {
+        self.owner_matches_command(occurrence)
+    }
+
+    fn owner_matches_command(&mut self, occurrence: OccurrenceId) -> bool {
         let (has_command_index, matches) = self.chain_info(occurrence);
         if has_command_index {
             matches
@@ -473,23 +500,47 @@ impl<'a> CommandMembership<'a> {
         }
     }
 
+    fn edge_scope(&self, edge: &CanonicalEdge) -> EdgeViewScope {
+        let provenance = self.graph.provenance.get(edge.provenance);
+        let operator = provenance
+            .map(|provenance| provenance.operator.as_str())
+            .unwrap_or("");
+        // Group-body connectors are child-specific; their provenance owner is
+        // the child occurrence, and their shared parent endpoint must not make
+        // them visible to sibling commands (or nested unindexed siblings).
+        if operator == "compound" {
+            return EdgeViewScope::ChildConnector;
+        }
+        if matches!(operator, "|" | "|&") {
+            return EdgeViewScope::SharedBoundary;
+        }
+        let owner_kind = provenance
+            .and_then(|provenance| self.graph.occurrences.get(provenance.occurrence))
+            .map(|occurrence| occurrence.kind);
+        if owner_kind.is_some_and(|kind| kind != CanonicalOccurrenceKind::Command)
+            && !operator.is_empty()
+            && !matches!(operator, "command" | "$(...)" | "<(...)" | ">(...)")
+        {
+            return EdgeViewScope::SharedBoundary;
+        }
+        EdgeViewScope::OwnerOnly
+    }
+
     fn edge_visible(&mut self, edge: &CanonicalEdge) -> bool {
         let provenance_owner = self
             .graph
             .provenance
             .get(edge.provenance)
             .map(|provenance| provenance.occurrence);
-        let mut provenance_indexed = false;
-        if let Some(owner) = provenance_owner {
-            let (has_command_index, matches) = self.chain_info(owner);
-            if has_command_index {
-                provenance_indexed = true;
-                if matches {
-                    return true;
-                }
-            } else if self.target_ancestors.contains(&owner) {
-                return true;
-            }
+        // Child-specific group connectors follow the child provenance owner
+        // only. Shared boundary edges (pipes, group redirects) attach to every
+        // side's command carrier, including an indexed producer paired with an
+        // unindexed compound consumer.
+        if self.edge_scope(edge) == EdgeViewScope::ChildConnector {
+            return provenance_owner.is_some_and(|owner| self.owner_matches_command(owner));
+        }
+        if provenance_owner.is_some_and(|owner| self.owner_matches_command(owner)) {
+            return true;
         }
         let source_owner = self
             .graph
@@ -501,17 +552,10 @@ impl<'a> CommandMembership<'a> {
             .endpoints
             .get(edge.target)
             .and_then(|endpoint| endpoint.owner);
-        for owner in [source_owner, target_owner].into_iter().flatten() {
-            let (has_command_index, matches) = self.chain_info(owner);
-            if has_command_index {
-                if matches {
-                    return true;
-                }
-            } else if !provenance_indexed && self.target_ancestors.contains(&owner) {
-                return true;
-            }
-        }
-        false
+        [source_owner, target_owner]
+            .into_iter()
+            .flatten()
+            .any(|owner| self.owner_matches_command(owner))
     }
 }
 
@@ -750,6 +794,13 @@ impl CanonicalGraph {
         let mut seen_operations: HashSet<String> = HashSet::new();
         let mut seen_operators: HashSet<String> = HashSet::new();
         let mut seen_provenance: HashSet<ProvenanceFact> = HashSet::new();
+        let mut occurrence_text_cache: HashMap<OccurrenceId, (Arc<str>, Arc<str>)> = HashMap::new();
+        let mut provenance_text_cache: HashMap<ProvenanceId, (Arc<str>, Arc<str>)> = HashMap::new();
+        let mut operation_cache: HashMap<&'static str, Arc<str>> = HashMap::new();
+        let empty_arc: Arc<str> = Arc::from("");
+        let mut record_budget = CANONICAL_MAX_VIEW_RECORD_BYTES;
+        let mut records_exhausted = false;
+        let mut provenance_bytes = 0usize;
         let mut materialized_bytes = 0usize;
         for edge in &self.edges {
             if !membership.edge_visible(edge) {
@@ -782,8 +833,8 @@ impl CanonicalGraph {
                 view.operations.push(relation.to_string());
             }
             let operator_string = operator.to_string();
-            if seen_operators.insert(operator_string.clone()) {
-                view.operators.push(operator_string.clone());
+            if seen_operators.insert(operator_string) {
+                view.operators.push(operator.to_string());
             }
             let program = occurrence
                 .map(|occurrence| occurrence.program.as_str())
@@ -791,33 +842,147 @@ impl CanonicalGraph {
             let delegated_program = occurrence
                 .map(|occurrence| occurrence.delegated_program.as_str())
                 .unwrap_or("");
-            let match_record = CanonicalMatchRecord {
-                operation: relation.to_string(),
-                operator: operator.to_string(),
-                program: program.to_string(),
-                delegated_program: delegated_program.to_string(),
-            };
-            if seen_match_records.insert(match_record.clone()) {
-                view.match_records.push(match_record);
-            }
-            let target_record = CanonicalTargetMatchRecord {
-                operation: relation.to_string(),
-                operator: operator.to_string(),
-                target: raw_target.to_string(),
-            };
-            if seen_target_match_records.insert(target_record.clone()) {
-                view.target_match_records.push(target_record);
-            }
-            let provenance_fact = ProvenanceFact {
-                origin: operator_string,
-                detail: if delegated_program.is_empty() {
-                    program.to_string()
+            if !records_exhausted {
+                let operation_shared = if let Some(operation) =
+                    operation_cache.get(relation).cloned()
+                {
+                    Some(operation)
+                } else if charge_view_budget(&mut record_budget, relation.len().saturating_add(96))
+                {
+                    let operation: Arc<str> = Arc::from(relation);
+                    operation_cache.insert(relation, Arc::clone(&operation));
+                    Some(operation)
                 } else {
-                    format!("{program} -> {delegated_program}")
-                },
+                    records_exhausted = true;
+                    view.match_records_incomplete = true;
+                    view.incomplete = true;
+                    None
+                };
+                let provenance_shared = if records_exhausted {
+                    None
+                } else if let Some(text) = provenance_text_cache.get(&edge.provenance).cloned() {
+                    Some(text)
+                } else if charge_view_budget(
+                    &mut record_budget,
+                    operator
+                        .len()
+                        .saturating_add(raw_target.len())
+                        .saturating_add(128),
+                ) {
+                    let text = (Arc::<str>::from(operator), Arc::<str>::from(raw_target));
+                    provenance_text_cache.insert(edge.provenance, text.clone());
+                    Some(text)
+                } else {
+                    records_exhausted = true;
+                    view.match_records_incomplete = true;
+                    view.incomplete = true;
+                    None
+                };
+                let occurrence_shared = if records_exhausted {
+                    None
+                } else if let Some(id) = provenance.map(|p| p.occurrence) {
+                    if let Some(text) = occurrence_text_cache.get(&id).cloned() {
+                        Some(text)
+                    } else if charge_view_budget(
+                        &mut record_budget,
+                        program
+                            .len()
+                            .saturating_add(delegated_program.len())
+                            .saturating_add(128),
+                    ) {
+                        let text = (
+                            Arc::<str>::from(program),
+                            Arc::<str>::from(delegated_program),
+                        );
+                        occurrence_text_cache.insert(id, text.clone());
+                        Some(text)
+                    } else {
+                        records_exhausted = true;
+                        view.match_records_incomplete = true;
+                        view.incomplete = true;
+                        None
+                    }
+                } else {
+                    Some((Arc::clone(&empty_arc), Arc::clone(&empty_arc)))
+                };
+                if let (Some(operation), Some(provenance_text), Some(occurrence_text)) =
+                    (operation_shared, provenance_shared, occurrence_shared)
+                {
+                    let match_record = CanonicalMatchRecord {
+                        operation: Arc::clone(&operation),
+                        operator: Arc::clone(&provenance_text.0),
+                        program: Arc::clone(&occurrence_text.0),
+                        delegated_program: Arc::clone(&occurrence_text.1),
+                    };
+                    if !seen_match_records.contains(&match_record) {
+                        let record_bytes = relation
+                            .len()
+                            .saturating_add(operator.len())
+                            .saturating_add(program.len())
+                            .saturating_add(delegated_program.len())
+                            .saturating_add(160);
+                        if charge_view_budget(&mut record_budget, record_bytes) {
+                            seen_match_records.insert(match_record.clone());
+                            view.match_records.push(match_record);
+                        } else {
+                            records_exhausted = true;
+                            view.match_records_incomplete = true;
+                            view.incomplete = true;
+                        }
+                    }
+                    if !records_exhausted {
+                        let target_record = CanonicalTargetMatchRecord {
+                            operation,
+                            operator: Arc::clone(&provenance_text.0),
+                            target: Arc::clone(&provenance_text.1),
+                        };
+                        if !seen_target_match_records.contains(&target_record) {
+                            let record_bytes = relation
+                                .len()
+                                .saturating_add(operator.len())
+                                .saturating_add(raw_target.len())
+                                .saturating_add(128);
+                            if charge_view_budget(&mut record_budget, record_bytes) {
+                                seen_target_match_records.insert(target_record.clone());
+                                view.target_match_records.push(target_record);
+                            } else {
+                                records_exhausted = true;
+                                view.match_records_incomplete = true;
+                                view.incomplete = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let provenance_detail_len = if delegated_program.is_empty() {
+                program.len()
+            } else {
+                program
+                    .len()
+                    .saturating_add(4)
+                    .saturating_add(delegated_program.len())
             };
-            if seen_provenance.insert(provenance_fact.clone()) {
-                view.provenance.push(provenance_fact);
+            let provenance_fact_bytes = operator
+                .len()
+                .saturating_add(provenance_detail_len)
+                .saturating_add(128);
+            if provenance_bytes.saturating_add(provenance_fact_bytes)
+                <= CANONICAL_MAX_VIEW_PROVENANCE_BYTES
+            {
+                let provenance_fact = ProvenanceFact {
+                    origin: operator.to_string(),
+                    detail: if delegated_program.is_empty() {
+                        program.to_string()
+                    } else {
+                        format!("{program} -> {delegated_program}")
+                    },
+                };
+                if seen_provenance.insert(provenance_fact.clone()) {
+                    provenance_bytes = provenance_bytes.saturating_add(provenance_fact_bytes);
+                    view.provenance.push(provenance_fact);
+                }
+            } else {
+                view.incomplete = true;
             }
             let source_label = self.endpoint_label_or_unknown(edge.source);
             let target_label = self.endpoint_label_or_unknown(edge.target);

@@ -368,19 +368,24 @@ stream layer used to correlate operations with exact provenance:
 
 Lowering records command-origin intents before redirect merging, processes
 redirects left-to-right with a descriptor binding map (so `2>&1` snapshots the
-current destination of fd 1; Bash `n>&m-` moves snapshot then close fd `m`;
-chained duplication from absent/closed descriptors stays unresolved), connects
-pipe stages (`|` stdout→stdin; `|&` adds stderr→stdin and treats explicit
-stdout overrides as overriding both routes), creates typed heredoc/here-string/
-command-substitution/process-substitution endpoints (respecting explicit child
-stream overrides and only externally exposed pipeline stages), reuses the
-pipeline trap boundary for trap redirects so stage bindings reach `|`/`|&`
-routes, attaches compound redirects to their exact boundary occurrence, and
-merges SSH remote facts under the outer SSH carrier with `remote = true`
-(remote occurrence command indices are cleared). Each descriptor tracks only
-its active redirect-open edge IDs; rebinding weakens only those superseded
-routes (so `cat <a 0>b` cannot form a complete path) without rewriting
-command-origin effects, descriptor snapshots, or boundary connectors. Combined
+current destination of fd 1; Bash `n>&m-` moves snapshot then close fd `m`,
+invalidating active open routes for the closed source; chained duplication from
+absent/closed descriptors stays unresolved and self-duplication resolves its
+source before creating the target endpoint), connects pipe stages (`|`
+stdout→stdin; `|&` adds stderr→stdin and treats explicit stdout overrides as
+overriding both routes), creates typed heredoc/here-string/command-substitution/
+process-substitution endpoints (respecting explicit child stream overrides and
+only externally exposed pipeline stages), reuses the pipeline trap boundary for
+trap redirects so stage bindings reach `|`/`|&` routes, attaches compound
+redirects to their exact boundary occurrence, and merges SSH remote facts under
+the outer SSH carrier with `remote = true` (remote occurrence command indices
+are cleared). Command-origin file-effect endpoints are separate from descriptor
+routing stream endpoints (while retaining the same policy-visible labels), so
+independent command operands cannot fabricate paths through shared fd labels.
+Each descriptor tracks only active redirect-open edge IDs: rebinding weakens
+those superseded routes (so `cat <a 0>b` cannot form a complete path) while
+preserving command-origin effects, descriptor snapshots, closures, and boundary
+connectors; modification edges are not registered as active opens, and combined
 output replacement invalidates active opens for both fds 1 and 2.
 Dynamic/truncated and invalid `/dev/tcp`/`/dev/udp` targets are `unresolved`
 using the same host validation as legacy network intents. Canonical evidence has independent count/byte
@@ -388,30 +393,37 @@ budgets; overflow retains known facts, sets `CanonicalGraph.incomplete`, and
 emits `Effect::Unknown`. Canonical redirect target copies are bounded more
 tightly than legacy redirect evidence: oversized targets (for example huge
 here-string payloads) become the fail-closed truncated marker and unresolved
-endpoint/edge rather than crowding structural facts. Per-command fact
-materialization has its own bounded budget (`incomplete = true` on overflow)
-so shared occurrence flags/args are never multiplied without bound.
+endpoint/edge rather than crowding structural facts. Per-command fact and
+provenance materialization have separate bounded budgets (`incomplete = true`
+on overflow) so shared occurrence flags/args and repeated metadata are never
+multiplied without bound.
 
 `CanonicalGraph::command_view(command_index)` returns a command's
 `CanonicalCommandView` (`edges`, `match_records`, `target_match_records`,
-`operations`, `operators`, `provenance`, `unresolved`, `incomplete`). Unresolved
-occurrences set `unresolved` even with no edges (including edge-free remote
-uncertainty through the SSH ancestor chain), unresolved occurrence evidence
-propagates into edge facts and projection completeness, and unowned
-compound/pipeline boundary edges are associated with appropriate descendant
-command carriers while child-specific connectors do not replicate across
-siblings. Membership uses one precomputed command-ancestry set per view.
-Compact correlated `match_records`/`target_match_records` are built
-independently of bounded full edge-fact materialization and deduplicated before
-charging the budget, so exact Cedar matching cannot be lost under duplicate
-pressures.
+`match_records_incomplete`, `operations`, `operators`, `provenance`,
+`unresolved`, `incomplete`). Unresolved occurrences set `unresolved` even with
+no edges (including edge-free remote uncertainty through the SSH ancestor
+chain), unresolved occurrence evidence propagates into edge facts and
+projection completeness, and boundary membership is explicit: shared
+boundary edges (pipes, group redirects) attach to each side's command carrier
+(including indexed producer/unindexed compound consumer), while child-specific
+group connectors follow only the child provenance owner, preventing nested
+sibling leaks. Membership uses one precomputed command-ancestry set per view.
+Trap handler commands stay under an unindexed boundary so a synthetic trap
+carrier does not import sibling handler effects. Compact correlated
+`match_records`/`target_match_records` are built independently of bounded full
+edge-fact materialization, deduplicated before charging the budget, and share
+interned occurrence/provenance strings as `Arc<str>`; their effective
+per-record strings are bounded (`match_records_incomplete = true`), and Cedar
+evaluation fails closed on that flag rather than silently missing exact
+matches.
 `CanonicalGraph::project_equivalence()` returns a
 `CanonicalProjectionReport { projections, incomplete }` for semantic read →
 ordered decode/encode → write projections over connected directed paths only,
 retaining input endpoint identity, transformation order, output access
 semantics, and per-projection completeness while erasing output filename,
 transparent plumbing, and exact operator/program spelling (which remain on the
-original edge/provenance facts). `original edge/provenance facts). `report.incomplete` is true when the graph is
+original edge/provenance facts). `report.incomplete` is true when the graph is
 incomplete or the bounded projection-state search is exhausted; callers must
 not treat a truncated list as exhaustive. Occurrence unresolved flags also
 count against projection completeness. This is a relationship projection,

@@ -86,29 +86,38 @@ model.
   occurrence metadata cannot multiply quadratically; overflow sets
   `CanonicalCommandView.incomplete`. Deduplication happens before charging the
   cap, and compact correlated `match_records`/`target_match_records` are built
-  independently so bounded edge facts never hide exact Cedar rules. Canonical
-  redirect target evidence uses a tighter cap than legacy evidence so massive
-  here-string/here-doc payloads become unresolved truncated markers instead of
-  starving structural facts. Dynamic/truncated and invalid network redirect
-  targets are unresolved using shared host validation; they cannot establish a
-  known complete path. Decoding/plumbing alone never emits an
+  independently with interned `Arc<str>` occurrence/provenance strings and a
+  bounded effective per-record budget; budget exhaustion sets
+  `match_records_incomplete` and Cedar evaluation fails closed rather than
+  hiding exact matches. Provenance fact materialization is separately bounded
+  with `incomplete` on overflow. Canonical redirect target evidence uses a
+  tighter cap than legacy evidence so massive here-string/here-doc payloads
+  become unresolved truncated markers instead of starving structural facts.
+  Dynamic/truncated and invalid network redirect targets are unresolved using
+  shared host validation; they cannot establish a known complete path. Decoding/plumbing alone never emits an
   `execute` edge; execution sinks remain owned by issue #8.
 - **Boundary and uncertainty semantics.** Trap-owned redirects are recorded on
-  the pipeline stage's trap boundary occurrence associated with a
-  policy-visible carrier, so pipe connectors see the redirect bindings; compound
-  trailing redirects bind to the exact synthetic `:redirect` carrier emitted.
-  Unowned compound/pipeline boundary facts are visible through precomputed
-  command ancestry without replicating child-specific connectors across
-  siblings, unresolved occurrences propagate into views/edge facts and even
-  edge-free remote uncertainty reaches the SSH carrier, remote SSH occurrence
-  command indices are cleared on merge, and Bash descriptor moves/closures plus
-  chained uncertainty remain conservative. Explicit redirects override both
-  `|&` routes when stdout is redirected. Only active redirect-open edge IDs per
-  descriptor are weakened when rebound, preserving independent command-origin
-  effects, descriptor snapshots, and boundary connectors; combined-output
-  replacement invalidates active opens for both fds. Substitution capture
-  connects only externally exposed pipeline stages whose streams are not
-  overridden.
+  the pipeline stage's unindexed trap boundary occurrence; a leaf synthetic
+  carrier occurrence (parented under the boundary) makes synthetic intents
+  policy-visible without making handler commands inherit a sibling carrier's
+  index, and handler commands see shared trap redirect edges through boundary
+  ancestry. Shared boundary edges (pipes/group redirects) are distinguished
+  from child-specific `compound` connectors, which follow only the child
+  provenance owner, so nested sibling connectors do not leak; group connectors
+  also respect pipeline first/last exposure and immediate trap boundaries
+  participate in substitution capture. Unowned boundary facts use precomputed
+  command ancestry without sibling replication, unresolved occurrences
+  propagate into views/edge facts (including edge-free remote uncertainty and
+  projection completeness), remote SSH occurrence command indices are cleared
+  on merge, and Bash descriptor moves/closures plus chained uncertainty remain
+  conservative. Explicit redirects override both `|&` routes when stdout is
+  redirected. Only active redirect-open edge IDs per descriptor are weakened
+  when rebound; modifications and closures are not registered as active opens,
+  moves invalidate active opens for the closed source, self-duplication reads
+  pre-binding state before target creation, and command-origin effects use
+  endpoints distinct from descriptor routing. Combined-output replacement
+  invalidates active opens for both fds. Substitution capture connects only
+  externally exposed pipeline stages whose streams are not overridden.
 - **Semantic equivalence projection.** `CanonicalGraph::project_equivalence`
   returns `CanonicalProjectionReport { projections, incomplete }` over
   connected directed paths from a File read, through transparent

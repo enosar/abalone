@@ -62,6 +62,10 @@ struct CanonicalStreams {
     /// them; command-origin effects, descriptor snapshots, and boundary
     /// connectors are not rewritten.
     active_redirect_edges: HashMap<u32, Vec<usize>>,
+    /// Descriptor-like stream endpoints used only by command-origin file
+    /// effects (operand reads/writes), kept distinct from descriptor routing
+    /// endpoints so independent operands cannot fabricate connected paths.
+    command_fds: HashMap<u32, EndpointId>,
     pipeline_first: bool,
     pipeline_last: bool,
 }
@@ -938,11 +942,32 @@ impl LowerCtx {
                 fds,
                 bindings,
                 active_redirect_edges: HashMap::new(),
+                command_fds: HashMap::new(),
                 pipeline_first: true,
                 pipeline_last: true,
             },
         );
         Some(occurrence)
+    }
+
+    fn canonical_ensure_command_endpoint(
+        &mut self,
+        occurrence: OccurrenceId,
+        streams: &mut CanonicalStreams,
+        fd: u32,
+    ) -> Option<EndpointId> {
+        if let Some(&endpoint) = streams.command_fds.get(&fd) {
+            return Some(endpoint);
+        }
+        let value = fd.to_string();
+        let endpoint = self.canonical.add_endpoint(
+            CanonicalEndpointKind::Stream,
+            Some(occurrence),
+            &value,
+            false,
+        )?;
+        streams.command_fds.insert(fd, endpoint);
+        Some(endpoint)
     }
 
     fn canonical_ensure_fd_endpoint(
@@ -1363,13 +1388,27 @@ impl LowerCtx {
                             } else {
                                 1
                             });
+                    let operand = canonical_descriptor_operand(&raw_target, dialect);
+                    let source_fd_for_binding = match operand {
+                        Some(CanonicalDescriptorOperand::Duplicate(fd))
+                        | Some(CanonicalDescriptorOperand::Move(fd)) => Some(fd),
+                        _ => None,
+                    };
+                    // Read the source binding before creating the target stream
+                    // endpoint, which inserts a default binding for an absent
+                    // target fd (notably self-duplication `3>&3`).
+                    let source_binding_before =
+                        source_fd_for_binding.and_then(|fd| streams.bindings.get(&fd).copied());
                     let Some(target_stream) =
                         self.canonical_ensure_fd_endpoint(occurrence, &mut streams, target_fd)
                     else {
                         continue;
                     };
+                    // Replacing the target descriptor supersedes its active open
+                    // route; the modification edge itself is historical and is not
+                    // registered as an active open for later weakening.
                     self.canonical_weaken_active_redirect_edges(&mut streams, &[target_fd]);
-                    match canonical_descriptor_operand(&raw_target, dialect) {
+                    match operand {
                         Some(CanonicalDescriptorOperand::Close) => {
                             let Some(closed) = self.canonical.add_endpoint(
                                 CanonicalEndpointKind::Closed,
@@ -1379,7 +1418,7 @@ impl LowerCtx {
                             ) else {
                                 continue;
                             };
-                            let edge = self.canonical_add_edge(
+                            let _ = self.canonical_add_edge(
                                 occurrence,
                                 CanonicalOperation::Modify,
                                 target_stream,
@@ -1391,11 +1430,7 @@ impl LowerCtx {
                                 target_unresolved,
                                 remote,
                             );
-                            Self::canonical_set_active_redirect_edges(
-                                &mut streams,
-                                &[target_fd],
-                                &[edge],
-                            );
+                            streams.active_redirect_edges.remove(&target_fd);
                             streams.bindings.insert(target_fd, None);
                         }
                         Some(
@@ -1407,52 +1442,52 @@ impl LowerCtx {
                                 CanonicalDescriptorOperand::Move(fd) => (fd, true),
                                 CanonicalDescriptorOperand::Close => continue,
                             };
-                            let binding = streams.bindings.get(&source_fd).copied();
-                            let (source_ep, unresolved, certainty, target_binding) = match binding {
-                                Some(Some(source_ep)) => {
-                                    let source_unresolved = self
-                                        .canonical
-                                        .graph()
-                                        .endpoints
-                                        .get(source_ep)
-                                        .is_some_and(|endpoint| endpoint.unresolved);
-                                    let unresolved = target_unresolved || source_unresolved;
-                                    let certainty = if unresolved {
-                                        CanonicalCertainty::Unresolved
-                                    } else {
-                                        target_certainty
-                                    };
-                                    (source_ep, unresolved, certainty, Some(source_ep))
-                                }
-                                Some(None) => {
-                                    let Some(closed) = self.canonical.add_endpoint(
-                                        CanonicalEndpointKind::Closed,
-                                        Some(occurrence),
-                                        "",
-                                        false,
-                                    ) else {
-                                        continue;
-                                    };
-                                    (closed, true, CanonicalCertainty::Unresolved, None)
-                                }
-                                None => {
-                                    let Some(source_ep) = self.canonical.add_endpoint(
-                                        CanonicalEndpointKind::Stream,
-                                        Some(occurrence),
-                                        &source_fd.to_string(),
-                                        true,
-                                    ) else {
-                                        continue;
-                                    };
-                                    (
-                                        source_ep,
-                                        true,
-                                        CanonicalCertainty::Unresolved,
-                                        Some(source_ep),
-                                    )
-                                }
-                            };
-                            let edge = self.canonical_add_edge(
+                            let (source_ep, unresolved, certainty, target_binding) =
+                                match source_binding_before {
+                                    Some(Some(source_ep)) => {
+                                        let source_unresolved = self
+                                            .canonical
+                                            .graph()
+                                            .endpoints
+                                            .get(source_ep)
+                                            .is_some_and(|endpoint| endpoint.unresolved);
+                                        let unresolved = target_unresolved || source_unresolved;
+                                        let certainty = if unresolved {
+                                            CanonicalCertainty::Unresolved
+                                        } else {
+                                            target_certainty
+                                        };
+                                        (source_ep, unresolved, certainty, Some(source_ep))
+                                    }
+                                    Some(None) => {
+                                        let Some(closed) = self.canonical.add_endpoint(
+                                            CanonicalEndpointKind::Closed,
+                                            Some(occurrence),
+                                            "",
+                                            false,
+                                        ) else {
+                                            continue;
+                                        };
+                                        (closed, true, CanonicalCertainty::Unresolved, None)
+                                    }
+                                    None => {
+                                        let Some(source_ep) = self.canonical.add_endpoint(
+                                            CanonicalEndpointKind::Stream,
+                                            Some(occurrence),
+                                            &source_fd.to_string(),
+                                            true,
+                                        ) else {
+                                            continue;
+                                        };
+                                        (
+                                            source_ep,
+                                            true,
+                                            CanonicalCertainty::Unresolved,
+                                            Some(source_ep),
+                                        )
+                                    }
+                                };
+                            let _ = self.canonical_add_edge(
                                 occurrence,
                                 CanonicalOperation::Modify,
                                 source_ep,
@@ -1464,13 +1499,14 @@ impl LowerCtx {
                                 unresolved,
                                 remote,
                             );
-                            Self::canonical_set_active_redirect_edges(
-                                &mut streams,
-                                &[target_fd],
-                                &[edge],
-                            );
+                            streams.active_redirect_edges.remove(&target_fd);
                             streams.bindings.insert(target_fd, target_binding);
                             if is_move {
+                                self.canonical_weaken_active_redirect_edges(
+                                    &mut streams,
+                                    &[source_fd],
+                                );
+                                streams.active_redirect_edges.remove(&source_fd);
                                 streams.bindings.insert(source_fd, None);
                             }
                         }
@@ -1483,7 +1519,7 @@ impl LowerCtx {
                             ) else {
                                 continue;
                             };
-                            let edge = self.canonical_add_edge(
+                            let _ = self.canonical_add_edge(
                                 occurrence,
                                 CanonicalOperation::Modify,
                                 target_stream,
@@ -1495,11 +1531,7 @@ impl LowerCtx {
                                 true,
                                 remote,
                             );
-                            Self::canonical_set_active_redirect_edges(
-                                &mut streams,
-                                &[target_fd],
-                                &[edge],
-                            );
+                            streams.active_redirect_edges.remove(&target_fd);
                             streams.bindings.insert(target_fd, None);
                         }
                     }
@@ -1515,12 +1547,20 @@ impl LowerCtx {
         command_intents: &[IntentKind],
         remote: bool,
     ) {
-        let Some(streams) = self.canonical_streams.get(&occurrence).cloned() else {
+        let Some(mut streams) = self.canonical_streams.get(&occurrence).cloned() else {
             return;
         };
         for intent in command_intents {
             match intent {
                 IntentKind::ReadFiles { targets } => {
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    let Some(command_stdin) =
+                        self.canonical_ensure_command_endpoint(occurrence, &mut streams, 0)
+                    else {
+                        continue;
+                    };
                     for target in targets {
                         if target.is_empty() {
                             continue;
@@ -1549,7 +1589,7 @@ impl LowerCtx {
                             occurrence,
                             CanonicalOperation::Read,
                             file_ep,
-                            streams.stdin,
+                            command_stdin,
                             provenance,
                             CanonicalAccessMode::Read,
                             false,
@@ -1560,6 +1600,14 @@ impl LowerCtx {
                     }
                 }
                 IntentKind::WriteFiles { targets, append } => {
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    let Some(command_stdout) =
+                        self.canonical_ensure_command_endpoint(occurrence, &mut streams, 1)
+                    else {
+                        continue;
+                    };
                     for target in targets {
                         if target.is_empty() {
                             continue;
@@ -1592,7 +1640,7 @@ impl LowerCtx {
                         let _ = self.canonical_add_edge(
                             occurrence,
                             CanonicalOperation::Write,
-                            streams.stdout,
+                            command_stdout,
                             file_ep,
                             provenance,
                             mode,
@@ -1692,6 +1740,7 @@ impl LowerCtx {
                 _ => {}
             }
         }
+        self.canonical_streams.insert(occurrence, streams);
     }
 
     fn canonical_connect_group_body(&mut self, group: OccurrenceId, conservative: bool) {
@@ -1708,6 +1757,7 @@ impl LowerCtx {
                             | CanonicalOccurrenceKind::Compound
                             | CanonicalOccurrenceKind::Subshell
                             | CanonicalOccurrenceKind::BraceGroup
+                            | CanonicalOccurrenceKind::Trap
                     )
             })
             .map(|occurrence| occurrence.id)
@@ -1740,7 +1790,7 @@ impl LowerCtx {
                 child_streams.bindings.get(&1).copied().flatten() == Some(child_streams.stdout);
             let stderr_unoverridden =
                 child_streams.bindings.get(&2).copied().flatten() == Some(child_streams.stderr);
-            if stdin_unoverridden {
+            if child_streams.pipeline_first && stdin_unoverridden {
                 let _ = self.canonical_add_edge(
                     group,
                     CanonicalOperation::StreamTransfer,
@@ -1754,7 +1804,7 @@ impl LowerCtx {
                     remote,
                 );
             }
-            if stdout_unoverridden {
+            if child_streams.pipeline_last && stdout_unoverridden {
                 let _ = self.canonical_add_edge(
                     group,
                     CanonicalOperation::StreamTransfer,
@@ -2327,8 +2377,30 @@ impl LowerCtx {
                             self.ssh_remote_depth > 0,
                         );
                         if let Some(carrier) = trap_carrier {
-                            self.canonical
-                                .set_occurrence_command_index(occurrence, carrier);
+                            // The trap boundary stays unindexed so handler
+                            // commands under it do not inherit a sibling's
+                            // command index. Add a leaf carrier occurrence for
+                            // synthetic trap carriers (no existing handler
+                            // occurrence) so shared boundary facts reach that
+                            // policy-visible intent without contaminating
+                            // handler command views.
+                            let has_carrier_occurrence = self
+                                .canonical
+                                .graph()
+                                .occurrences
+                                .iter()
+                                .any(|candidate| candidate.command_index == Some(carrier));
+                            if !has_carrier_occurrence {
+                                let remote = self.ssh_remote_depth > 0;
+                                if let Some(carrier_occurrence) = self.canonical.add_occurrence(
+                                    Some(occurrence),
+                                    CanonicalOccurrenceKind::Compound,
+                                    remote,
+                                ) {
+                                    self.canonical
+                                        .set_occurrence_command_index(carrier_occurrence, carrier);
+                                }
+                            }
                         }
                     }
                     let trap_overflow_after = self.canonical.overflow_count();
@@ -2433,6 +2505,7 @@ impl LowerCtx {
                     element_streams.push(occurrence.zip(streams));
                 }
                 IrPipelineElement::Compound { stmt, redirects } => {
+                    let overflow_before = self.canonical.overflow_count();
                     let reserved_redirects = self.reserve_redirect_evidence(redirects, false);
                     let group_occurrence = self
                         .canonical_begin_occurrence(canonical_occurrence_kind_for_statement(stmt));
@@ -2440,7 +2513,6 @@ impl LowerCtx {
                     if let Some(occurrence) = group_occurrence {
                         self.canonical_parent = Some(occurrence);
                     }
-                    let overflow_before = self.canonical.overflow_count();
                     let intents_before = self.intents.len();
                     self.lower_statement(stmt, in_cond, in_sub, in_bg, is_pipe);
                     if let Some(occurrence) = group_occurrence {
@@ -4066,6 +4138,7 @@ impl LowerCtx {
                             | CanonicalOccurrenceKind::Compound
                             | CanonicalOccurrenceKind::Subshell
                             | CanonicalOccurrenceKind::BraceGroup
+                            | CanonicalOccurrenceKind::Trap
                     )
             })
             .filter_map(|occurrence| {
