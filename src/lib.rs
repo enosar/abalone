@@ -275,7 +275,8 @@ impl Abalone {
             }
             let (evaluated_view, evaluation_result) = self
                 .validator
-                .evaluate_single_command_feedback_budgeted_with_view(
+                .evaluate_single_command_feedback_budgeted_at_with_view(
+                    command_index,
                     intent,
                     &intent_ir,
                     &risk,

@@ -298,6 +298,45 @@ impl CedarValidator {
             Ok(index) => index,
             Err(error) => return (None, Err(error)),
         };
+        self.evaluate_single_command_feedback_budgeted_at_with_view(
+            command_index,
+            intent,
+            intent_prog,
+            risk,
+            view_budget,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn evaluate_single_command_feedback_budgeted_at_with_view(
+        &self,
+        command_index: usize,
+        intent: &CommandIntent,
+        intent_prog: &IntentProgram,
+        risk: &RiskScore,
+        view_budget: &mut CanonicalViewBudget,
+    ) -> (
+        Option<CanonicalCommandView>,
+        Result<(Vec<String>, Vec<String>), ValidationViolation>,
+    ) {
+        let Some(candidate) = intent_prog.intents.get(command_index) else {
+            return (
+                None,
+                Err(ValidationViolation::new(
+                    "cedar_command_index",
+                    format!("command intent index {command_index} is out of range"),
+                )),
+            );
+        };
+        if !std::ptr::eq(candidate, intent) {
+            return (
+                None,
+                Err(ValidationViolation::new(
+                    "cedar_command_index",
+                    "indexed command intent reference does not match the intent program",
+                )),
+            );
+        }
         self.evaluate_single_command_feedback_at_with_view(
             command_index,
             intent,

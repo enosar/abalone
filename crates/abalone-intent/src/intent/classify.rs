@@ -147,9 +147,14 @@ pub(super) fn classify_intents(
                 runner: "find -exec".to_string(),
             });
         }
+        let find_search_roots: Vec<String> = raw_args
+            .iter()
+            .take_while(|arg| !arg.starts_with('-') || arg.as_str() == "-")
+            .cloned()
+            .collect();
         if has_predicate(&["-delete"]) {
             intents.push(IntentKind::DeleteFiles {
-                targets: positional.to_vec(),
+                targets: find_search_roots.clone(),
                 recursive: true,
                 force: false,
             });

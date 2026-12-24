@@ -447,9 +447,15 @@ new `:pipeline` carriers, and synthetic pipeline carriers are described as
 non-executing analysis actions while literal external `:pipeline` reporting is
 unchanged. Delete
 intents whose usable target list is empty (such as `find -delete`, including
-empty predicate operands) retain an unresolved `<implicit>` delete edge while
-literal filenames like `<implicit>` stay known static targets; SSH remote effect
-folding deduplicates the canonical-overflow `Unknown` marker. Combined `&>`/`&>>`
+empty predicate operands but excluding predicate arguments as roots) retain an
+unresolved `<implicit>` delete edge; implicit write targets such as `mktemp`
+retain unresolved `<implicit>` write edges while literal filenames like
+`<implicit>` stay known static targets. Dynamic descriptor operands propagate
+`Effect::Unknown` to policy carriers (static arbitrary descriptor text remains
+description-only), projection traversal caps total edge visits with incomplete
+reporting, shared-boundary ancestor candidates exclude capture/substitution
+sibling amplification, and SSH remote effect folding deduplicates the
+canonical-overflow `Unknown` marker. Combined `&>`/`&>>`
 redirects connect both producer streams to the combined endpoint before the
 file/network write. Connector adjacency is cached per graph
 rather than rebuilt for each bounded view; graph topology vectors are

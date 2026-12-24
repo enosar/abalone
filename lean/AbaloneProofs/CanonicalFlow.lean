@@ -195,6 +195,7 @@ def genericWrite (g : Graph) : Bool :=
 inductive RedirectKind where
   | stdinRead
   | stdoutTruncate
+  | stdoutClobber
   | stdoutAppend
   | readWrite
   | combinedTruncate
@@ -216,7 +217,7 @@ inductive RedirectKind where
 def parseRedirectKind (operator : String) : RedirectKind :=
   if operator == "<" then .stdinRead
   else if operator == ">" then .stdoutTruncate
-  else if operator == ">|" then .stdoutTruncate
+  else if operator == ">|" then .stdoutClobber
   else if operator == ">>" then .stdoutAppend
   else if operator == "<>" then .readWrite
   else if operator == "&>" then .combinedTruncate
@@ -266,6 +267,7 @@ here-strings are typed input transfers, not file opens. -/
 def RedirectKind.operations : RedirectKind → List Operation
   | .stdinRead => [.read]
   | .stdoutTruncate => [.write]
+  | .stdoutClobber => [.write]
   | .stdoutAppend => [.write]
   | .readWrite => [.read, .write]
   | .combinedTruncate => [.write]
@@ -284,7 +286,8 @@ def RedirectKind.operations : RedirectKind → List Operation
 
 def RedirectKind.accessMode : RedirectKind → AccessMode
   | .stdinRead => .read
-  | .stdoutTruncate => .clobber
+  | .stdoutTruncate => .write
+  | .stdoutClobber => .clobber
   | .stdoutAppend => .append
   | .readWrite => .readWrite
   | .combinedTruncate => .clobber
@@ -317,6 +320,7 @@ def RedirectKind.defaultFd : RedirectKind → Nat
 
 def RedirectKind.isFileWrite : RedirectKind → Bool
   | .stdoutTruncate => true
+  | .stdoutClobber => true
   | .stdoutAppend => true
   | .readWrite => true
   | .combinedTruncate => true
@@ -393,7 +397,7 @@ theorem redirect_projection_sound :
     redirectDefaultFd "<" = 0 ∧
     -- `>` and `>|` write truncating/clobbering on default fd 1
     redirectOperationsFor ">" (fileEndpoint "out.txt") = [.write] ∧
-    redirectAccessMode ">" = .clobber ∧
+    redirectAccessMode ">" = .write ∧
     redirectDefaultFd ">" = 1 ∧
     redirectOperationsFor ">|" (fileEndpoint "out.txt") = [.write] ∧
     redirectAccessMode ">|" = .clobber ∧
@@ -513,7 +517,7 @@ def overriddenPipeGraph (producer consumer : String) (fileTarget : Endpoint)
     { operation := .write,
       source := streamEndpoint (producer ++ ".stdout"),
       target := fileTarget,
-      accessMode := .clobber,
+      accessMode := .write,
       certainty := .possible,
       unresolved := false,
       provenance := { p with operator := ">", rawTarget := fileTarget.value } }
@@ -715,7 +719,7 @@ def witnessCurlWriteEdge : Edge :=
   { operation := .write,
     source := streamEndpoint "stdout",
     target := fileEndpoint "out.txt",
-    accessMode := .clobber,
+    accessMode := .write,
     provenance := Provenance.simple "curl" ">" }
 
 def witnessTeeAppendEdge : Edge :=
@@ -890,7 +894,7 @@ def projectionReadEdge (input : String) (stream : String) : Edge :=
     provenance := Provenance.simple "cat" "<" }
 
 def projectionWriteEdge (stream : String) (output : String)
-    (program operator : String) (access : AccessMode := .clobber)
+    (program operator : String) (access : AccessMode := .write)
     (append : Bool := false) : Edge :=
   { operation := .write,
     source := streamEndpoint stream,
@@ -1027,7 +1031,7 @@ while exact provenance witnesses remain distinct on the original edges. -/
 theorem projection_ignores_output_name :
     let rd := projectionReadEdge "in.txt" "s0"
     let wrA := projectionWriteEdge "s0" "out-a.txt" "cat" ">"
-    let wrB := projectionWriteEdge "s0" "out-b.txt" "tee" ">|"
+    let wrB := projectionWriteEdge "s0" "out-b.txt" "tee" ">|" .clobber
     let gA : Graph := { edges := [rd, wrA] }
     let gB : Graph := { edges := [rd, wrB] }
     projectPath gA [rd, wrA] = projectPath gB [rd, wrB] ∧
@@ -1117,7 +1121,7 @@ theorem equivalence_preserves_provenance_witnesses :
       { projectionReadEdge "in.txt" "s0" with
           provenance := Provenance.simple "head" "<" }
     let wrA := projectionWriteEdge "s0" "out.txt" "cat" ">"
-    let wrB := projectionWriteEdge "s0" "out.txt" "tee" ">|"
+    let wrB := projectionWriteEdge "s0" "out.txt" "tee" ">|" .clobber
     let gA : Graph := { edges := [rdA, wrA] }
     let gB : Graph := { edges := [rdB, wrB] }
     projectPath gA [rdA, wrA] = projectPath gB [rdB, wrB] ∧
@@ -1188,7 +1192,7 @@ theorem unresolved_marks_unknown :
        { operation := .write,
          source := streamEndpoint "s0",
          target := fileEndpoint "$TARGET" (unresolved := true),
-         accessMode := .clobber,
+         accessMode := .write,
          certainty := .possible,
          unresolved := true,
          provenance := Provenance.simple "sh" ">" }
@@ -1205,7 +1209,7 @@ theorem unresolved_marks_unknown :
        { operation := .write,
          source := streamEndpoint "s0",
          target := { kind := .unknown, value := "$(mktemp)", unresolved := true },
-         accessMode := .clobber,
+         accessMode := .write,
          certainty := .unresolved,
          unresolved := true,
          provenance := Provenance.simple "sh" ">" }
@@ -1367,7 +1371,7 @@ def compoundGroupRedirectEdge : Edge :=
   { operation := .write,
     source := compoundGroupEndpoint,
     target := fileEndpoint "group.out",
-    accessMode := .clobber,
+    accessMode := .write,
     provenance := Provenance.simple "if" ">" }
 
 def compoundBoundaryWitness : Graph :=
@@ -1467,7 +1471,7 @@ theorem canonical_flow_consistency_witness :
        { operation := .write,
          source := streamEndpoint "s0",
          target := fileEndpoint "$TARGET" (unresolved := true),
-         accessMode := .clobber,
+         accessMode := .write,
          certainty := .possible,
          unresolved := true,
          provenance := Provenance.simple "sh" ">" }

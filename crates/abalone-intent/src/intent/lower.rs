@@ -50,6 +50,8 @@ const CANONICAL_EVIDENCE_OVERFLOW_REASON: &str =
     "canonical dataflow evidence exceeded the bounded synthesis budget";
 const CANONICAL_IMPLICIT_TARGET: &str = "<implicit>";
 const CANONICAL_CARRIER_ANCHOR_LIMIT: usize = 16;
+const DYNAMIC_DESCRIPTOR_UNKNOWN_REASON: &str =
+    "dynamic descriptor redirect target could not be resolved statically";
 
 #[derive(Clone)]
 struct CanonicalStreams {
@@ -184,7 +186,7 @@ fn canonical_program_unresolved(program: &str) -> bool {
         || program.contains(">(")
 }
 
-fn canonical_delete_targets(targets: &[String]) -> Vec<Option<&str>> {
+fn canonical_implicit_targets(targets: &[String]) -> Vec<Option<&str>> {
     if targets.iter().all(String::is_empty) {
         vec![None]
     } else {
@@ -193,6 +195,19 @@ fn canonical_delete_targets(targets: &[String]) -> Vec<Option<&str>> {
             .filter(|target| !target.is_empty())
             .map(|target| Some(target.as_str()))
             .collect()
+    }
+}
+
+fn append_unknown_reason(effects: &mut Vec<Effect>, reason: &str) {
+    if !effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Unknown { reason: existing } if existing == reason
+        )
+    }) {
+        effects.push(Effect::Unknown {
+            reason: reason.to_string(),
+        });
     }
 }
 
@@ -1097,10 +1112,11 @@ impl LowerCtx {
         redirects: &[IrRedirect],
         dialect: ShellDialect,
         remote: bool,
-    ) {
+    ) -> bool {
         let Some(mut streams) = self.canonical_streams.get(&occurrence).cloned() else {
-            return;
+            return false;
         };
+        let mut unresolved_descriptor = false;
         for redirect in redirects {
             let (bounded_target, bounded_truncated) = bounded_redirect_target(&redirect.target);
             let effective = lower_redirect_with_target(redirect, dialect, bounded_target.clone());
@@ -1579,6 +1595,9 @@ impl LowerCtx {
                                 true,
                                 remote,
                             );
+                            if canonical_program_unresolved(&raw_target) {
+                                unresolved_descriptor = true;
+                            }
                             streams.active_redirect_edges.remove(&target_fd);
                             streams.bindings.insert(target_fd, None);
                         }
@@ -1587,6 +1606,7 @@ impl LowerCtx {
             }
         }
         self.canonical_streams.insert(occurrence, streams);
+        unresolved_descriptor
     }
 
     fn canonical_record_command_edges(
@@ -1648,19 +1668,16 @@ impl LowerCtx {
                     }
                 }
                 IntentKind::WriteFiles { targets, append } => {
-                    if targets.is_empty() {
-                        continue;
-                    }
                     let Some(command_stdout) =
                         self.canonical_ensure_command_endpoint(occurrence, &mut streams, 1)
                     else {
                         continue;
                     };
-                    for target in targets {
-                        if target.is_empty() {
-                            continue;
-                        }
-                        let unresolved = canonical_file_target_unresolved(target);
+                    for target in canonical_implicit_targets(targets) {
+                        let (target, unresolved) = match target {
+                            Some(target) => (target, canonical_file_target_unresolved(target)),
+                            None => (CANONICAL_IMPLICIT_TARGET, true),
+                        };
                         let Some(file_ep) = self.canonical.add_endpoint(
                             CanonicalEndpointKind::File,
                             Some(occurrence),
@@ -1739,7 +1756,7 @@ impl LowerCtx {
                     }
                 }
                 IntentKind::DeleteFiles { targets, .. } => {
-                    for target in canonical_delete_targets(targets) {
+                    for target in canonical_implicit_targets(targets) {
                         let (target, unresolved) = match target {
                             Some(target) => (target, canonical_file_target_unresolved(target)),
                             None => (CANONICAL_IMPLICIT_TARGET, true),
@@ -2415,6 +2432,8 @@ impl LowerCtx {
                     end: redirect_carrier.end,
                     depth: redirect_carrier.depth,
                 };
+                let redirect_snapshot_start = redirect_carrier_snapshot.start;
+                let redirect_snapshot_end = redirect_carrier_snapshot.end;
                 match trailing.evidence {
                     Some(evidence) if handler_without_carrier => {
                         self.push_trap_synthetic_evidence_intent(
@@ -2447,14 +2466,16 @@ impl LowerCtx {
                     }
                     None => {}
                 }
-                if let Some(occurrence) = trap_occurrence {
+                let trap_unresolved_descriptor = if let Some(occurrence) = trap_occurrence {
                     self.canonical_record_redirects(
                         occurrence,
                         &trap.redirects,
                         self.dialect,
                         self.ssh_remote_depth > 0,
-                    );
-                }
+                    )
+                } else {
+                    false
+                };
                 let intents_after_trap_redirects = self.intents.len();
                 let mut trap_carriers = Vec::new();
                 let mut add_trap_carrier = |carrier: usize| {
@@ -2473,6 +2494,23 @@ impl LowerCtx {
                 for index in intents_before_trap_redirects..intents_after_trap_redirects {
                     if self.intent_substitution_depths[index] == self.substitution_depth {
                         add_trap_carrier(index);
+                    }
+                }
+                if trap_unresolved_descriptor {
+                    for &carrier in &trap_carriers {
+                        if let Some(intent) = self.intents.get_mut(carrier) {
+                            append_unknown_reason(
+                                &mut intent.effects,
+                                DYNAMIC_DESCRIPTOR_UNKNOWN_REASON,
+                            );
+                        }
+                    }
+                    let redirect_end = redirect_snapshot_end.min(self.intents.len());
+                    for index in redirect_snapshot_start..redirect_end {
+                        append_unknown_reason(
+                            &mut self.intents[index].effects,
+                            DYNAMIC_DESCRIPTOR_UNKNOWN_REASON,
+                        );
                     }
                 }
                 let carrier_anchor = trap_occurrence.or(existing_trap_boundary);
@@ -2725,8 +2763,9 @@ impl LowerCtx {
                         reserved_redirects,
                     );
                     let intents_after = self.intents.len();
+                    let mut compound_unresolved_descriptor = false;
                     if let Some(occurrence) = group_occurrence {
-                        self.canonical_record_redirects(
+                        compound_unresolved_descriptor = self.canonical_record_redirects(
                             occurrence,
                             redirects,
                             self.dialect,
@@ -2764,6 +2803,12 @@ impl LowerCtx {
                             overflow_after,
                             &mut self.intents[index].effects,
                         );
+                        if compound_unresolved_descriptor {
+                            append_unknown_reason(
+                                &mut self.intents[index].effects,
+                                DYNAMIC_DESCRIPTOR_UNKNOWN_REASON,
+                            );
+                        }
                     }
                     self.canonical_parent = previous_parent;
                     let streams = group_occurrence
@@ -2806,6 +2851,7 @@ impl LowerCtx {
         let pipeline_intents_end = self.intents.len();
         let mut orphan_anchors = Vec::new();
         let mut anchors_truncated = false;
+        let mut pipeline_unresolved_descriptor = false;
         if pipeline_edges_after > pipeline_edges_before {
             let graph = self.canonical.graph();
             let pending_commands = &self.pending_command_occurrences;
@@ -2940,6 +2986,12 @@ impl LowerCtx {
                 let Some(provenance) = graph.provenance().get(edge.provenance) else {
                     continue;
                 };
+                if edge.certainty == CanonicalCertainty::Unresolved
+                    && canonical_program_unresolved(&provenance.raw_target)
+                    && (provenance.operator.ends_with(">&") || provenance.operator.ends_with("<&"))
+                {
+                    pipeline_unresolved_descriptor = true;
+                }
                 if provenance.operator == "compound" {
                     continue;
                 }
@@ -3025,14 +3077,23 @@ impl LowerCtx {
                 );
             }
         }
+        if pipeline_unresolved_descriptor && pipeline_intents_end > pipeline_intents_start {
+            for index in pipeline_intents_start..pipeline_intents_end {
+                append_unknown_reason(
+                    &mut self.intents[index].effects,
+                    DYNAMIC_DESCRIPTOR_UNKNOWN_REASON,
+                );
+            }
+        }
         if !orphan_anchors.is_empty()
             || anchors_truncated
-            || (pipeline_intents_end == pipeline_intents_start && pipeline_overflow)
+            || (pipeline_intents_end == pipeline_intents_start
+                && (pipeline_overflow || pipeline_unresolved_descriptor))
         {
             self.push_pipeline_carrier(
                 &orphan_anchors,
                 anchors_truncated,
-                pipeline_overflow,
+                pipeline_overflow || pipeline_unresolved_descriptor,
                 in_cond,
                 in_sub,
                 in_bg,
@@ -4393,7 +4454,9 @@ impl LowerCtx {
             );
             let remote = self.ssh_remote_depth > 0;
             self.canonical_record_command_edges(occurrence, &command_intents, remote);
-            self.canonical_record_redirects(occurrence, &cmd.redirects, self.dialect, remote);
+            if self.canonical_record_redirects(occurrence, &cmd.redirects, self.dialect, remote) {
+                append_unknown_reason(&mut intent.effects, DYNAMIC_DESCRIPTOR_UNKNOWN_REASON);
+            }
         }
         if ssh_remote {
             self.attach_ssh_remote_command(&mut intent, &raw_args, canonical_occurrence);

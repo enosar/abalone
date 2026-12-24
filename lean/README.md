@@ -280,7 +280,7 @@ fields documented in [`docs/ir-spec.md`](../docs/ir-spec.md).
   transform order, output access semantics (`truncate`/`append`/`readWrite`),
   append, and completeness while erasing output filename, transparent plumbing,
   and exact operator/program spelling.
-- Redirect mapping: `<` read, `>`/`>|` clobber write, `>>` append, `<>` read+
+- Redirect mapping: `<` read, `>` write, `>|` clobber write, `>>` append, `<>` read+
   write, `&>`/`&>>` combined output write, `>&file` combined write preserving
   operator provenance, descriptor duplication/closure modeled as `modify` with
   current-binding snapshots, heredocs/here-strings as typed transfers, and
@@ -602,10 +602,11 @@ and structured syntax facts) remain as noted below.
   and exposed-path capture ownership (including all synthetic trap carriers,
   filtered pipeline/canonical-operation carriers (full capture exposure,
   indexed-ancestor awareness, pending enclosing owners, non-executing
-  descriptions, legacy carrier preference and bidirectional captured/compound-
-  aware membership indexes), deferred handler-loop occurrences, implicit
-  `<implicit>` delete operations, combined-output stream links and `|&`
-  superseded active opens) under compound boundaries, canonical
+  descriptions, legacy carrier preference and shared-aware membership indexes),
+  deferred handler-loop occurrences, implicit `<implicit>` delete/write
+  operations, dynamic descriptor `Unknown`, projection edge-visit bounds,
+  combined-output stream links and `|&` superseded active opens) under compound
+  boundaries, canonical
   target-cap truncation, compound overflow before allocation, pipeline
   connector overflow `Unknown` emission, trap stage-boundary reuse without
   carrier-index ancestry import or listing-provenance loss, active redirect-open

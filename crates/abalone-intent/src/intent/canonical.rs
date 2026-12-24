@@ -561,41 +561,44 @@ impl EndpointIndex {
 struct EdgeIndex {
     by_provenance: HashMap<OccurrenceId, Vec<usize>>,
     by_endpoint: HashMap<OccurrenceId, Vec<usize>>,
+    by_shared_endpoint: HashMap<OccurrenceId, Vec<usize>>,
 }
 
 impl EdgeIndex {
     fn from_graph(graph: &CanonicalGraph) -> Self {
         let mut index = Self::default();
         for (edge_index, edge) in graph.edges.iter().enumerate() {
-            if let Some(owner) = graph
-                .provenance
-                .get(edge.provenance)
-                .map(|provenance| provenance.occurrence)
-            {
+            let provenance = graph.provenance.get(edge.provenance);
+            let operator = provenance
+                .map(|provenance| provenance.operator.as_str())
+                .unwrap_or("");
+            if let Some(owner) = provenance.map(|provenance| provenance.occurrence) {
                 index
                     .by_provenance
                     .entry(owner)
                     .or_default()
                     .push(edge_index);
             }
-            let is_compound = graph
-                .provenance
-                .get(edge.provenance)
-                .is_some_and(|provenance| provenance.operator == "compound");
-            let owners = if is_compound {
-                [None, None]
-            } else {
-                [
-                    graph
-                        .endpoints
-                        .get(edge.source)
-                        .and_then(|endpoint| endpoint.owner),
-                    graph
-                        .endpoints
-                        .get(edge.target)
-                        .and_then(|endpoint| endpoint.owner),
-                ]
-            };
+            if operator == "compound" {
+                continue;
+            }
+            let owners = [
+                graph
+                    .endpoints
+                    .get(edge.source)
+                    .and_then(|endpoint| endpoint.owner),
+                graph
+                    .endpoints
+                    .get(edge.target)
+                    .and_then(|endpoint| endpoint.owner),
+            ];
+            let owner_kind = provenance
+                .and_then(|provenance| graph.occurrences.get(provenance.occurrence))
+                .map(|occurrence| occurrence.kind);
+            let is_shared_boundary = matches!(operator, "|" | "|&")
+                || (owner_kind.is_some_and(|kind| kind != CanonicalOccurrenceKind::Command)
+                    && !operator.is_empty()
+                    && !matches!(operator, "command" | "$(...)" | "<(...)" | ">(...)"));
             let mut seen = [None, None];
             for owner in owners.into_iter().flatten() {
                 if seen.contains(&Some(owner)) {
@@ -605,6 +608,13 @@ impl EdgeIndex {
                     *slot = Some(owner);
                 }
                 index.by_endpoint.entry(owner).or_default().push(edge_index);
+                if is_shared_boundary {
+                    index
+                        .by_shared_endpoint
+                        .entry(owner)
+                        .or_default()
+                        .push(edge_index);
+                }
             }
         }
         index
@@ -871,6 +881,7 @@ impl<'a> CommandMembership<'a> {
         self.ensure_exposure();
         let occurrence_index = self.graph.occurrence_index();
         let mut provenance_relevant = self.target_ancestors.clone();
+        let mut ancestor_endpoint_relevant = HashSet::new();
         let mut endpoint_relevant = HashSet::new();
         let mut stack = self.target_occurrences.clone();
         let mut seen_descendants = HashSet::new();
@@ -891,7 +902,7 @@ impl<'a> CommandMembership<'a> {
                 .get(ancestor)
                 .is_some_and(|occurrence| occurrence.command_index.is_none())
             {
-                endpoint_relevant.insert(ancestor);
+                ancestor_endpoint_relevant.insert(ancestor);
             }
         }
         if let Some(exposure) = &self.exposure {
@@ -909,6 +920,11 @@ impl<'a> CommandMembership<'a> {
         }
         for owner in endpoint_relevant {
             if let Some(edges) = edge_index.by_endpoint.get(&owner) {
+                candidates.extend(edges.iter().copied());
+            }
+        }
+        for owner in ancestor_endpoint_relevant {
+            if let Some(edges) = edge_index.by_shared_endpoint.get(&owner) {
                 candidates.extend(edges.iter().copied());
             }
         }
@@ -1870,6 +1886,7 @@ impl CanonicalGraph {
         };
         let mut seen_projections: HashSet<CanonicalProjection> = HashSet::new();
         let mut explored_states = 0usize;
+        let mut explored_edges = 0usize;
         let mut search_incomplete = false;
         'reads: for (start_index, start) in self.edges.iter().enumerate() {
             if start.operation != CanonicalOperation::Read {
@@ -1900,6 +1917,11 @@ impl CanonicalGraph {
                     continue;
                 };
                 for &edge_index in edge_indices {
+                    explored_edges = explored_edges.saturating_add(1);
+                    if explored_edges > CANONICAL_MAX_PROJECTION_STATES {
+                        search_incomplete = true;
+                        break 'reads;
+                    }
                     if edge_index == start_index {
                         continue;
                     }

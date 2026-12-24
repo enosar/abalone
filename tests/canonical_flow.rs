@@ -1599,6 +1599,49 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
                 })
     }));
 
+    let dynamic_descriptor = lower("echo hi 2>&\"$FD\"", ShellDialect::Bash);
+    let dynamic_descriptor_view = dynamic_descriptor.canonical.command_view(0);
+    assert!(dynamic_descriptor_view.unresolved);
+    assert!(dynamic_descriptor_view
+        .edges
+        .iter()
+        .any(|fact| fact.relation == "modify" && fact.unresolved));
+    assert!(dynamic_descriptor.intents[0]
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Unknown { .. })));
+    let unknown_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.has_unknown
+        };
+    "#;
+    assert!(
+        !engine(unknown_policy)
+            .check("echo hi 2>&\"$FD\"", ShellDialect::Bash)
+            .expect("dynamic descriptor evaluates")
+            .allowed,
+        "dynamic descriptor must emit policy-visible Unknown"
+    );
+
+    let sibling_substitution = lower("echo \"$(printf a; printf b)\"", ShellDialect::Bash);
+    let first_printf = sibling_substitution
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("first printf intent");
+    let first_printf_view = sibling_substitution.canonical.command_view(first_printf);
+    assert_eq!(
+        first_printf_view
+            .match_records
+            .iter()
+            .filter(|record| record.operator.as_ref() == "$(...)")
+            .count(),
+        1,
+        "child view must not collect sibling capture edges: {first_printf_view:?}"
+    );
+
     let both_pipe = lower("{ echo hi |& cat; } 2>err", ShellDialect::Bash);
     assert!(!all_facts(&both_pipe).iter().any(|fact| {
         fact.operator == "compound" && fact.program == "echo" && fact.source == "stderr"
@@ -2612,6 +2655,53 @@ fn review_nested_boundaries_and_aggregate_budgets() {
                 && fact.certainty == "known"),
         "literal <implicit> filename must remain a known static path: {literal_marker_view:?}"
     );
+    let predicate_delete = lower("find -type f -delete", ShellDialect::Bash);
+    let predicate_delete_view = predicate_delete.canonical.command_view(0);
+    assert!(
+        predicate_delete_view.edges.iter().any(|fact| {
+            fact.relation == "delete"
+                && fact.raw_target == "<implicit>"
+                && fact.unresolved
+                && fact.certainty == "unresolved"
+        }),
+        "find predicate operand must not become a known delete root: {predicate_delete_view:?}"
+    );
+    let explicit_find_delete = lower("find /tmp -type f -delete", ShellDialect::Bash);
+    let explicit_find_view = explicit_find_delete.canonical.command_view(0);
+    assert!(
+        explicit_find_view.edges.iter().any(|fact| {
+            fact.relation == "delete"
+                && fact.raw_target == "/tmp"
+                && !fact.unresolved
+                && fact.certainty == "known"
+        }),
+        "explicit find search root must stay known: {explicit_find_view:?}"
+    );
+    let mktemp = lower("mktemp", ShellDialect::Bash);
+    let mktemp_view = mktemp.canonical.command_view(0);
+    assert!(
+        mktemp_view.edges.iter().any(|fact| {
+            fact.relation == "write"
+                && fact.raw_target == "<implicit>"
+                && fact.unresolved
+                && fact.certainty == "unresolved"
+        }),
+        "mktemp implicit file target must retain an unresolved write: {mktemp_view:?}"
+    );
+    let write_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.canonical_operations.contains("write")
+        };
+    "#;
+    assert!(
+        !engine(write_policy)
+            .check("mktemp", ShellDialect::Bash)
+            .expect("mktemp evaluates")
+            .allowed,
+        "generic canonical write prohibition must match implicit mktemp write"
+    );
 
     // Identical provenance IDs with repeated redirects must not exhaust record
     // caches before content deduplication.
@@ -2862,4 +2952,46 @@ fn review_materialization_preserves_correlated_cedar_and_target_boundaries() {
     assert!(oversized_fact.unresolved);
     assert_eq!(oversized_fact.certainty, "unresolved");
     assert_eq!(oversized_fact.target, "file:<truncated redirect target>");
+}
+
+#[test]
+fn projection_bounds_total_edge_visits() {
+    let mut graph = CanonicalGraph::new();
+    let occurrence = graph.push_occurrence(manual_occurrence(Some(0), "cat"));
+    let stream = manual_endpoint(&mut graph, CanonicalEndpointKind::Stream, occurrence, "0");
+    for index in 0..9_000 {
+        let file = manual_endpoint(
+            &mut graph,
+            CanonicalEndpointKind::File,
+            occurrence,
+            &format!("f{index}"),
+        );
+        manual_edge(
+            &mut graph,
+            occurrence,
+            CanonicalOperation::Read,
+            file,
+            stream,
+            CanonicalAccessMode::Read,
+            CanonicalCertainty::Known,
+            "<",
+            &format!("f{index}"),
+        );
+        manual_edge(
+            &mut graph,
+            occurrence,
+            CanonicalOperation::Write,
+            stream,
+            file,
+            CanonicalAccessMode::Write,
+            CanonicalCertainty::Known,
+            ">",
+            &format!("f{index}"),
+        );
+    }
+    let report = graph.project_equivalence();
+    assert!(
+        report.incomplete,
+        "edge visit cap must mark projection incomplete"
+    );
 }
