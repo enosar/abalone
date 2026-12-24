@@ -31,7 +31,11 @@ Rust.  Each definition maps to the retained source paths documented below.
   URL-length/conservative-unknown model (#11), symbolic prior-command state and
   cross-command facts (#12), and history repetition signature/count/run model
   (#13).
-- `AbaloneProofs.lean`: library root importing all six modules.
+- `AbaloneProofs/Hardening.lean`: malformed partial-command validation rules
+  (#38), conservative indirect-execution evidence (#39), exported/declaration
+  environment keys (#40), alias/unalias shell-state evidence (#41), and
+  proxy/cloud environment policy coverage (#42).
+- `AbaloneProofs.lean`: library root importing all seven modules.
 
 ## Model (`AbaloneProofs/Invariants.lean`)
 
@@ -377,6 +381,62 @@ See the Rust correspondence and limitations below.
   network model does not model HTTP wire behavior/DNS/runtime payload content;
   history is symbolic lexical state without cwd/`..`/filesystem/output; and
   builtin options are statically approximated.
+
+## Model (`AbaloneProofs/Hardening.lean`, issues #38–#42)
+
+- Parser malformed partial commands (#38): `CommandShape`, `ScriptToken`,
+  `ScriptForm`, `hasLeadingSemicolon`, `hasEmptySemicolonSlot`,
+  `hasDanglingBackgroundSemicolon`, `hasUnclosedExtendedTest`,
+  `validateTokens`, and `validateScriptForm` model rejection of leading `;`,
+  adjacent `; ;`, `cmd & ; cmd`, and unclosed `[[` with or without a trailing
+  newline, while accepting trailing single `;`, newline separators, and closed
+  extended tests. `malformed_partial_commands_witness`,
+  `valid_partial_controls_accepted`, and the four named rejection lemmas are
+  checked with `decide`/`simp`.
+- Indirect execution evidence (#39): `IndirectRoute`, `IndirectEvidence`,
+  `routeEvidence`, `directEvidence`, `WriteMissCategory`, and
+  `writeMissEvidenceOK` model conservative unresolved write/read plus unknown
+  evidence for dynamic shell text, printf-pipe shell input, source stdin, and
+  script paths; shell stdin file redirects (including mixed heredoc/file
+  redirects) and awk output command pipes map to the same conservative
+  script/awk evidence; unresolved write plus unknown for
+  `awk system`; unresolved read plus unknown for `awk getline`; and no
+  unresolved evidence for benign direct `ls`. `all_write_miss_categories_have_write_evidence`,
+  `indirect_write_miss_categories_witness`, `dynamic_route_evidence_witness`,
+  `indirect_read_evidence_witness`, `every_indirect_route_has_policy_evidence`,
+  and `benign_ls_no_unresolved_evidence` cover the route matrix.
+- Export/declaration environment keys (#40): `EnvDeclaration`,
+  `DeclarationKind`, `isValidEnvIdentifier`, `isDynamicEnvName`,
+  `declaredKey?`, `exportedEnvKeys`, `lowerDeclaration`, and `lowerExport`
+  model valid identifier extraction and invalid/dynamic omission.
+  `exported_keys_reach_intent_and_effect`, `declared_key_none_of_invalid`,
+  `declared_key_none_of_dynamic`, `declared_key_of_valid_non_dynamic`,
+  `export_env_keys_witness`, and
+  `export_invalid_and_dynamic_omitted_witness` show keys reach both model
+  outputs.
+- Alias/unalias dangerous state (#41): `AliasOp`, `AliasEvidence`,
+  `aliasEvidence`, `strictAllows`, and `strictAllowsScript` model alias/unalias
+  unknown+mutation evidence and strict deny-unknown decisions.
+  `alias_unalias_strictly_denied` and `alias_dangerous_state_witness` cover
+  alias, unalias, and benign `ls`.
+- Proxy/cloud environment policies (#42): `proxyCloudKeys`,
+  `keysIntersectProxyCloud`, `EnvironmentObservation`, `envPolicy`, and
+  `combinedPolicy` model an env-key deny policy and an env-and-network combined
+  policy. `envPolicy_denies_iff`, `combinedPolicy_denies_iff`,
+  `non_network_proxy_env_denied_by_env_policy`,
+  `network_only_allowed_by_both`, `env_and_network_denied_by_both`, and
+  `proxy_cloud_policy_witness` cover the key set and policy conjunction.
+- `hardening_consistency_witness` combines executable checks across #38–#42;
+  `#print axioms` is emitted for every key theorem/witness with no `sorry`,
+  `admit`, or custom axioms.
+- Mapping limits: #38 is a token-level validator, not the Rust lexer/parser;
+  #39 abstracts evidence labels and route collapse rather than evaluating shell
+  content or inner file paths; #40 abstracts declaration LHS identifiers and
+  does not model duplicate merging or option parsing; #41 abstracts policy
+  denial rather than Cedar evaluation or alias expansion; #42 abstracts exact
+  uppercase key intersection and policy decisions rather than Cedar adapters.
+  Rust correspondence is by-definition; executable coverage lives in
+  `tests/hardening_issues.rs`.
 
 ## Model (`AbaloneProofs/SshRemote.lean`)
 
@@ -744,5 +804,5 @@ All affected proof modules can be checked together with:
 forge-check lean -- lean/AbaloneProofs/Invariants.lean \
   lean/AbaloneProofs/ShellSyntax.lean lean/AbaloneProofs/SshRemote.lean \
   lean/AbaloneProofs/DecisionReasons.lean lean/AbaloneProofs/CanonicalFlow.lean \
-  lean/AbaloneProofs/RemainingFeatures.lean
+  lean/AbaloneProofs/RemainingFeatures.lean lean/AbaloneProofs/Hardening.lean
 ```

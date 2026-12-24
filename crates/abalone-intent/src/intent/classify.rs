@@ -326,6 +326,67 @@ fn awk_program_has_system_or_pipe(program: &str) -> bool {
         || program.contains("/dev/udp/")
 }
 
+fn awk_program_has_getline(program: &str) -> bool {
+    program.contains("getline")
+}
+
+/// Detect awk output pipes such as `print "x" | "sh"` and gawk `|& "cmd"`.
+/// Logical `||` and ordinary comparisons are ignored; context-quoted output
+/// pipes are conservatively treated as arbitrary command execution.
+fn awk_program_has_command_pipe(program: &str) -> bool {
+    let bytes = program.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'|' {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'|') {
+            i += 2;
+            continue;
+        }
+        let mut j = i + 1;
+        if bytes.get(j) == Some(&b'&') {
+            j += 1;
+        }
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extract literal `getline < "file"` targets from an awk program. Any
+/// `getline` route is additionally reported with the unresolved target by the
+/// caller because pipe/dynamic stdin reads cannot be resolved statically.
+fn awk_program_getline_targets(program: &str) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for segment in program.split("getline").skip(1) {
+        let segment = segment.split([';', '\n', '}']).next().unwrap_or("");
+        let Some(lt) = segment.find('<') else {
+            continue;
+        };
+        let after = segment[lt + 1..].trim_start();
+        let mut chars = after.chars();
+        let Some(quote) = chars.next().filter(|ch| matches!(ch, '"' | '\'')) else {
+            continue;
+        };
+        if let Some(end) = after[1..].find(quote) {
+            if end > 0 {
+                let target = after[1..1 + end].to_string();
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+    }
+    targets
+}
+
 fn awk_program_write_targets(program: &str) -> Vec<String> {
     let mut targets = Vec::new();
     let bytes = program.as_bytes();
@@ -1174,14 +1235,14 @@ pub(super) fn classify_intents(
         let mut intents = vec![IntentKind::ArbitraryExec {
             runner: format!("{name} program"),
         }];
-        if !file_targets.is_empty() {
-            intents.push(IntentKind::ReadFiles {
-                targets: file_targets,
-            });
-        }
+        let mut read_targets = file_targets;
         let mut write_targets = Vec::new();
+        let mut system_seen = false;
+        let mut getline_seen = false;
+        let mut output_pipe_seen = false;
         for program in &program_texts {
-            if awk_program_has_system_or_pipe(program) {
+            let command_pipe = awk_program_has_command_pipe(program);
+            if awk_program_has_system_or_pipe(program) || command_pipe {
                 intents.insert(
                     0,
                     IntentKind::ArbitraryExec {
@@ -1189,11 +1250,40 @@ pub(super) fn classify_intents(
                     },
                 );
             }
+            if program.contains("system(") {
+                system_seen = true;
+            }
+            if command_pipe {
+                output_pipe_seen = true;
+            }
+            if awk_program_has_getline(program) {
+                getline_seen = true;
+                for target in awk_program_getline_targets(program) {
+                    if !read_targets.contains(&target) {
+                        read_targets.push(target);
+                    }
+                }
+            }
             for target in awk_program_write_targets(program) {
                 if !write_targets.contains(&target) {
                     write_targets.push(target);
                 }
             }
+        }
+        if (getline_seen || output_pipe_seen)
+            && !read_targets.contains(&UNRESOLVED_FILE_TARGET.to_string())
+        {
+            read_targets.push(UNRESOLVED_FILE_TARGET.to_string());
+        }
+        if (system_seen || output_pipe_seen)
+            && !write_targets.contains(&UNRESOLVED_FILE_TARGET.to_string())
+        {
+            write_targets.push(UNRESOLVED_FILE_TARGET.to_string());
+        }
+        if !read_targets.is_empty() {
+            intents.push(IntentKind::ReadFiles {
+                targets: read_targets,
+            });
         }
         if !write_targets.is_empty() {
             intents.push(IntentKind::WriteFiles {

@@ -4,3 +4,4 @@ import AbaloneProofs.SshRemote
 import AbaloneProofs.ShellSyntax
 import AbaloneProofs.CanonicalFlow
 import AbaloneProofs.RemainingFeatures
+import AbaloneProofs.Hardening

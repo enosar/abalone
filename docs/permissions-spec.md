@@ -318,7 +318,11 @@ For each `CommandIntent` in `IntentProgram`:
     `has_network_listen`, `has_port_bind`, `has_file_write`, `has_file_delete`,
     `has_unknown`: Cedar booleans.
   - `flags`, `args`, `variables`, `env_keys`, `redirect_targets`: Cedar string
-    sets (`args` contains positional arguments).
+    sets (`args` contains positional arguments). `env_keys` includes prefix
+    assignments, `env VAR=...` wrapper assignments, and declaration-builtin
+    keys (`export`, `declare`, `readonly`, `local`, `typeset`, `set`, `read`,
+    `getopts`, etc.) for this command; environment state is not propagated to
+    later commands in the script.
   - `arg_count`, `risk_score`: Cedar longs (`risk_score` is in `0..=99`).
   - `has_pipe`, `has_conditional`, `has_redirect`, `has_write_redirect`,
     `has_variable`, `has_command_sub`, `in_subshell`, `in_background`: Cedar

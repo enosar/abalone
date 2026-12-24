@@ -384,6 +384,17 @@ fn literal_shell_stdin_script(redirects: &[abalone_syntax::ir::IrRedirect]) -> O
     None
 }
 
+/// Return the last `< file` stdin redirect, if any. Mixed redirects are applied
+/// left-to-right by the shell; a later file redirect overrides an earlier
+/// heredoc/here-string, so callers keep conservative unresolved script evidence
+/// for both routes.
+fn last_stdin_file_redirect(redirects: &[abalone_syntax::ir::IrRedirect]) -> Option<String> {
+    redirects.iter().rev().find_map(|redirect| {
+        (redirect.kind == abalone_syntax::ir::RedirectKind::Stdin)
+            .then(|| redirect.target.display_text())
+    })
+}
+
 fn truncated_label(value: &str) -> String {
     value.chars().take(128).collect()
 }
@@ -452,10 +463,10 @@ fn find_exec_commands(raw_args: &[String]) -> Vec<String> {
     commands
 }
 
-fn shell_pipe_literal_input(left: &IrCommand, right: &IrCommand) -> Option<String> {
+fn shell_pipe_literal_input(left: &IrCommand, right: &IrCommand) -> Option<(String, bool)> {
     let left_program = left.program.as_ref()?.display_text();
     let left_base = left_program.rsplit('/').next().unwrap_or(&left_program);
-    if left_base != "echo" {
+    if !matches!(left_base, "echo" | "printf") {
         return None;
     }
     if !left.args.iter().all(IrWord::is_fully_static) {
@@ -470,13 +481,66 @@ fn shell_pipe_literal_input(left: &IrCommand, right: &IrCommand) -> Option<Strin
     if !matches!(shell_invocation(&right_raw), ShellInvocation::Stdin) {
         return None;
     }
+    if left_base == "printf" {
+        let args: Vec<String> = left.args.iter().map(IrWord::display_text).collect();
+        if args.len() != 1 {
+            return None;
+        }
+        let text = decode_printf_escapes(&args[0]);
+        return (!text.is_empty()).then_some((text, true));
+    }
     let text = left
         .args
         .iter()
         .map(IrWord::display_text)
         .collect::<Vec<_>>()
         .join(" ");
-    (!text.is_empty()).then_some(text)
+    (!text.is_empty()).then_some((text, false))
+}
+
+fn command_is_shell_stdin(command: &IrCommand) -> bool {
+    let Some(program) = command.program.as_ref() else {
+        return false;
+    };
+    let program = program.display_text();
+    let base = program.rsplit('/').next().unwrap_or(&program);
+    if !is_shell_interpreter(base) {
+        return false;
+    }
+    let raw: Vec<String> = command.args.iter().map(IrWord::display_text).collect();
+    matches!(shell_invocation(&raw), ShellInvocation::Stdin)
+}
+
+/// Statically decode the backslash escapes that `printf` emits for a single
+/// format operand. Unsupported/extra format operands are rejected by callers
+/// and handled by conservative unresolved shell evidence.
+fn decode_printf_escapes(format: &str) -> String {
+    let mut out = String::with_capacity(format.len());
+    let mut chars = format.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000c}'),
+            Some('v') => out.push('\u{000b}'),
+            Some('a') => out.push('\u{0007}'),
+            Some('\\') => out.push('\\'),
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn dynamic_heredoc_body(body: &str) -> bool {
@@ -494,6 +558,76 @@ fn append_unknown_reason(effects: &mut Vec<Effect>, reason: &str) {
             reason: reason.to_string(),
         });
     }
+}
+
+fn ensure_file_read_path(effects: &mut Vec<Effect>, path: &str) {
+    let target = path.to_string();
+    if let Some(Effect::FileRead { paths }) = effects
+        .iter_mut()
+        .find(|effect| matches!(effect, Effect::FileRead { .. }))
+    {
+        if !paths.contains(&target) {
+            paths.push(target);
+        }
+    } else {
+        effects.push(Effect::FileRead {
+            paths: vec![target],
+        });
+    }
+}
+
+fn ensure_file_write_path(effects: &mut Vec<Effect>, path: &str) {
+    let target = path.to_string();
+    if let Some(Effect::FileWrite {
+        paths,
+        append: false,
+    }) = effects
+        .iter_mut()
+        .find(|effect| matches!(effect, Effect::FileWrite { append: false, .. }))
+    {
+        if !paths.contains(&target) {
+            paths.push(target);
+        }
+    } else {
+        effects.push(Effect::FileWrite {
+            paths: vec![target],
+            append: false,
+        });
+    }
+}
+
+fn ensure_unresolved_read_write(effects: &mut Vec<Effect>) {
+    ensure_file_read_path(effects, UNRESOLVED_FILE_TARGET);
+    ensure_file_write_path(effects, UNRESOLVED_FILE_TARGET);
+}
+
+/// Conservative file evidence for a shell/script route whose executed content
+/// is not statically analyzed or is dynamic: it may read or write anywhere.
+fn mark_unresolved_shell_route(effects: &mut Vec<Effect>, reason: &str) {
+    ensure_unresolved_read_write(effects);
+    append_unknown_reason(effects, reason);
+}
+
+/// Record the script file read plus conservative evidence for an unanalyzed
+/// shell/source script body, whose commands may read or write any path.
+fn mark_unanalyzed_script_route(effects: &mut Vec<Effect>, path: &str, label: &str) {
+    let target = if path.is_empty()
+        || path == UNRESOLVED_FILE_TARGET
+        || path.contains('$')
+        || path.contains('`')
+        || path.contains("<(")
+        || path.contains(">(")
+    {
+        UNRESOLVED_FILE_TARGET
+    } else {
+        path
+    };
+    ensure_file_read_path(effects, target);
+    ensure_unresolved_read_write(effects);
+    append_unknown_reason(
+        effects,
+        &format!("{label} script content is not statically analyzed"),
+    );
 }
 
 fn append_canonical_overflow(overflow_before: u64, overflow_after: u64, effects: &mut Vec<Effect>) {
@@ -5032,10 +5166,14 @@ impl LowerCtx {
                     }
                     let mut pending_requests = pending_requests;
                     if element_index > 0 {
+                        let mut handled_static_pipe = false;
                         if let Some(IrPipelineElement::Command(left_cmd)) =
                             pl.elements.get(element_index - 1)
                         {
-                            if let Some(script) = shell_pipe_literal_input(left_cmd, cmd) {
+                            if let Some((script, printf_route)) =
+                                shell_pipe_literal_input(left_cmd, cmd)
+                            {
+                                handled_static_pipe = true;
                                 let nested = self.attach_shell_text(
                                     &mut intent,
                                     &script,
@@ -5044,7 +5182,22 @@ impl LowerCtx {
                                     self.ssh_remote_depth > 0,
                                 );
                                 pending_requests.extend(nested);
+                                if printf_route {
+                                    // `printf` formatting is conservatively
+                                    // treated as unresolved shell-pipe input
+                                    // even when its literal format decodes.
+                                    mark_unresolved_shell_route(
+                                        &mut intent.effects,
+                                        "printf shell pipe route is conservatively unresolved",
+                                    );
+                                }
                             }
+                        }
+                        if !handled_static_pipe && command_is_shell_stdin(cmd) {
+                            mark_unresolved_shell_route(
+                                &mut intent.effects,
+                                "shell stdin pipeline input is conservatively unresolved",
+                            );
                         }
                     }
                     let command_index = self.intents.len();
@@ -7125,6 +7278,21 @@ impl LowerCtx {
             .next()
             .is_some_and(|name| name == "find")
             || delegated_program.as_deref() == Some("find");
+        // Declaration builtins (export/declare/readonly/local/set/read/...)
+        // contribute keys through `Effect::EnvMutation` inside
+        // `effects_from_intents`; mirror those keys into the command's
+        // policy-visible `env_keys` so Cedar context includes both syntax
+        // forms (prefix/env still come from the initial env_keys seeding).
+        for effect in &effects {
+            if let Effect::EnvMutation { keys } = effect {
+                for key in keys {
+                    if !env_keys_seen.contains(key.as_str()) {
+                        env_keys_seen.insert(key.clone());
+                        env_keys.push(key.clone());
+                    }
+                }
+            }
+        }
         let mut intent = CommandIntent {
             program,
             family,
@@ -7225,9 +7393,65 @@ impl LowerCtx {
                                 remote,
                             );
                             pending_network_requests.extend(nested);
+                            if let Some(path) = last_stdin_file_redirect(&cmd.redirects) {
+                                mark_unanalyzed_script_route(
+                                    &mut intent.effects,
+                                    &path,
+                                    "shell stdin",
+                                );
+                            }
+                        } else if let Some(path) = cmd.redirects.iter().rev().find_map(|redirect| {
+                            (redirect.kind == RedirectKind::Stdin)
+                                .then(|| redirect.target.display_text())
+                        }) {
+                            // `sh < script`: the shell executes the redirected
+                            // file contents, so keep both its file-read path and
+                            // conservative unresolved read/write evidence.
+                            mark_unanalyzed_script_route(&mut intent.effects, &path, "shell stdin");
+                        } else {
+                            mark_unresolved_shell_route(
+                                &mut intent.effects,
+                                "shell stdin script source is conservatively unresolved",
+                            );
                         }
                     }
-                    ShellInvocation::Script(_) => {}
+                    ShellInvocation::Script(path) => {
+                        mark_unanalyzed_script_route(&mut intent.effects, &path, "shell");
+                    }
+                }
+            } else if effective_lower == "source" || effective_lower == "." {
+                let path = raw_args.first().cloned().unwrap_or_default();
+                let stdin_target =
+                    path.is_empty() || path == "/dev/stdin" || path.starts_with("/dev/fd/");
+                if stdin_target {
+                    if let Some(body) = literal_shell_stdin_script(&cmd.redirects) {
+                        let nested = self.attach_shell_text(
+                            &mut intent,
+                            &body,
+                            canonical_occurrence,
+                            "source stdin",
+                            remote,
+                        );
+                        pending_network_requests.extend(nested);
+                        // A sourced stdin/here-string body is still a shell
+                        // script route: conservatively retain unresolved
+                        // read/write evidence even after lowering static parts.
+                        mark_unresolved_shell_route(
+                            &mut intent.effects,
+                            "source stdin script execution is conservatively unresolved",
+                        );
+                        if let Some(path) = last_stdin_file_redirect(&cmd.redirects) {
+                            mark_unanalyzed_script_route(
+                                &mut intent.effects,
+                                &path,
+                                "source stdin",
+                            );
+                        }
+                    } else {
+                        mark_unanalyzed_script_route(&mut intent.effects, &path, "source");
+                    }
+                } else {
+                    mark_unanalyzed_script_route(&mut intent.effects, &path, "source");
                 }
             } else if effective_lower == "su" {
                 if let Some(script) = su_command_string(&raw_args) {
@@ -7328,32 +7552,34 @@ impl LowerCtx {
         remote: bool,
     ) -> Vec<NetworkRequestOccurrence> {
         const MAX_SHELL_EXEC_DEPTH: usize = 4;
-        if script.contains('$')
+        let dynamic = script.contains('$')
             || script.contains('`')
             || script.contains("{{")
             || script.contains("}}")
             || script.contains("<(")
-            || script.contains(">(")
-        {
-            intent.effects.push(Effect::Unknown {
-                reason: format!("{label} command string is dynamic"),
-            });
-            self.canonical.force_incomplete();
-            return Vec::new();
-        }
+            || script.contains(">(");
         if self.shell_exec_depth >= MAX_SHELL_EXEC_DEPTH {
-            intent.effects.push(Effect::Unknown {
-                reason: "shell interpreter nesting limit exceeded".to_string(),
-            });
+            mark_unresolved_shell_route(
+                &mut intent.effects,
+                "shell interpreter nesting limit exceeded",
+            );
             self.canonical.force_incomplete();
             return Vec::new();
         }
         let program = match abalone_syntax::parse_script(script, self.dialect) {
             Ok(program) => program,
             Err(_) => {
-                intent.effects.push(Effect::Unknown {
-                    reason: format!("{label} command string could not be parsed"),
-                });
+                append_unknown_reason(
+                    &mut intent.effects,
+                    &format!("{label} command string could not be parsed"),
+                );
+                if dynamic {
+                    ensure_unresolved_read_write(&mut intent.effects);
+                    append_unknown_reason(
+                        &mut intent.effects,
+                        &format!("{label} command string is dynamic"),
+                    );
+                }
                 self.canonical.force_incomplete();
                 return Vec::new();
             }
@@ -7362,12 +7588,23 @@ impl LowerCtx {
         nested.shell_exec_depth = self.shell_exec_depth + 1;
         nested.ssh_remote_depth = self.ssh_remote_depth;
         nested.lower_program(&program, false, false, false, false);
-        if nested.intents.iter().any(|nested_intent| {
+        let nested_program_dynamic = nested.intents.iter().any(|nested_intent| {
             nested_intent.program.contains('$') || nested_intent.program.contains('`')
-        }) {
-            intent.effects.push(Effect::Unknown {
-                reason: format!("{label} nested command program is dynamic"),
-            });
+        });
+        if nested_program_dynamic {
+            ensure_unresolved_read_write(&mut intent.effects);
+            append_unknown_reason(
+                &mut intent.effects,
+                &format!("{label} nested command program is dynamic"),
+            );
+            self.canonical.force_incomplete();
+        }
+        if dynamic {
+            ensure_unresolved_read_write(&mut intent.effects);
+            append_unknown_reason(
+                &mut intent.effects,
+                &format!("{label} command string is dynamic"),
+            );
             self.canonical.force_incomplete();
         }
         let nested_requests = std::mem::take(&mut nested.network_requests);

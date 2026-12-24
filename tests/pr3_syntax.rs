@@ -3460,11 +3460,24 @@ fn trap_handler_strict_separators_propagate_into_substitutions() {
         round_trip(&program, ShellDialect::Bash);
     }
 
-    // Normal (non-handler) parsing keeps its existing non-strict behavior.
-    parse_script("echo $(echo a && ; echo b)", ShellDialect::Bash)
-        .expect("normal scripts must retain non-strict substitution parsing");
+    // Normal (non-handler) parsing now applies the same fail-closed separator
+    // rule through nested substitutions; valid forms remain accepted.
+    for script in [
+        "echo $(echo a && ; echo b)",
+        "echo $(echo a || ; echo b)",
+        "echo $(echo a | ; cat)",
+        "echo $(echo a\n; echo b)",
+        "echo `echo a && ; echo b`",
+        "echo \"$(echo a && ; echo b)\"",
+    ] {
+        let err = parse_script(script, ShellDialect::Bash)
+            .expect_err("malformed nested substitution must fail closed");
+        assert!(!err.message.is_empty(), "{script:?}: {err}");
+    }
     parse_script("echo $(echo a; echo b)", ShellDialect::Bash)
-        .expect("normal nested substitutions must still parse");
+        .expect("valid nested substitutions must still parse");
+    parse_script("echo $(echo a && echo b)", ShellDialect::Bash)
+        .expect("valid nested lists must still parse");
 }
 
 #[test]

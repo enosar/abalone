@@ -2831,6 +2831,9 @@ pub(super) fn effects_from_intents(
     }
 
     let mut unknown_reasons: Vec<String> = Vec::new();
+    if matches!(effective_name, "alias" | "unalias") {
+        unknown_reasons.push("shell alias table mutation is not statically resolvable".to_string());
+    }
     if intents
         .iter()
         .any(|intent| matches!(intent, IntentKind::ExternalCommand))

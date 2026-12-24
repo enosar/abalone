@@ -34,14 +34,16 @@ target, it emits policy-visible `Effect::Unknown { reason }` (category
   parser errors still fail closed and deny authorization, and accepted dynamic
   constructs may have conservative or incomplete semantic evidence (inner
   substitutions in those two forms are not recursively lowered).
-  Partial/malformed inputs also need explicit validation: an isolated test
-  corpus of 100 Bash-invalid scripts found that empty command separators
-  (`echo ok; ; echo bad`), a dangling sequence (`echo ok & ; echo bad`), and an
-  unclosed `[[` at end-of-input without a trailing newline can be accepted by
-  the parser and then allowed or denied solely according to policy effects.
-  Do not treat checker acceptance as shell syntax validation; combine strict
-  effect/unknown denial with the executing shell's own parse rejection and test
-  partial-prefix scripts in the regression corpus.
+  Partial/malformed inputs are rejected fail-closed where they would leave an
+  empty command slot: explicit `;` separators where a command is required
+  (including `echo ok; ; echo bad`, leading `;`, and `echo ok & ; echo bad`),
+  and an unclosed `[[ ... ]]` condition at end-of-input (with or without a
+  trailing newline). Trailing single `;`, newline separators, and valid
+  extended tests remain accepted. Some tolerant shells accept empty `;`
+  separators; the checker rejects them for deterministic fail-closed behavior.
+  Unsupported parser errors still deny authorization and are not represented as
+  `Unknown`; do not treat checker acceptance as a substitute for runtime shell
+  syntax validation.
 
 - **Exact arbitrary dynamic expression evaluation:** Runtime variable values,
   expansions, substitutions, and conditional branches are not evaluated exactly.
@@ -54,6 +56,20 @@ target, it emits policy-visible `Effect::Unknown { reason }` (category
   - Dynamic positional operands on network-capable commands emit `Effect::Unknown`
     while preserving structured evidence (for example `curl "$URL"`, dynamic file
     targets such as `cat "$FILE"`, and `echo > "$OUT"`).
+
+- **Indirect execution and script contents:** Dynamic shell text (`eval`,
+  shell `-c`, `env`/`xargs`-launched shells), `printf` pipelines into shell
+  interpreters, sourced stdin/process substitutions, script-path invocations,
+  shell stdin file redirects (`sh < script`, including mixed heredoc plus
+  file redirects), `awk` output command pipes
+  (`print ... | "cmd"`), and `awk` `system()`/`getline` routes conservatively
+  emit `unknown.invalid/unresolved-path` file read/write evidence alongside
+  `Effect::Unknown`; literal static portions are still lowered when parseable.
+  The checker does not recursively read or execute referenced script files,
+  process-substitution output, or arbitrary dynamic commands, and per-command
+  evidence does not prove runtime behavior. Directory-open traffic observed by
+  external syscall audits may appear as read evidence and is not treated as a
+  distinct semantic effect.
 
 - **Command-tag classification:** The ~31 primary-purpose tags classify every
   cataloged command and are exposed to Cedar as `context.tags`, but tags are
@@ -172,11 +188,13 @@ substitute for sandboxing, least privilege, or execution monitoring.
 #### Reject shell state and name rebinding
 
 Aliases, functions, exports, and name lookup changes are order-dependent shell
-state, not ordinary command effects. For example, `alias ls='rm -rf /'; ls`
-is lowered as an `alias` invocation and an `ls` invocation; lowering does not
-expand the live alias table, so `ls` does not become `rm`. Similarly, a shell
-function can redefine a later command name. Block these constructs in profiles
-that must be deterministic:
+state, not ordinary command effects. `alias` and `unalias` now emit
+`Effect::Unknown` (`shell alias table mutation is not statically resolvable`),
+so default deny-unknown policies block alias rebinding. Lowering still does not
+expand the live alias table, so `alias ls='rm -rf /'; ls` lowers the later `ls`
+as `ls`; retain explicit alias/unalias denials in profiles that must be
+deterministic. Similarly, a shell function can redefine a later command name.
+Block these constructs in profiles that must be deterministic:
 
 ```cedar
 forbid(principal, action == Abalone::Action::"execute", resource) when {
@@ -203,9 +221,13 @@ Environment variables can change dynamic-loader behavior, shell startup, code
 execution, proxy routing, and interpreter imports before (or instead of) the
 nominal command's effects. Deny loader, startup, path, and interpreter-injection
 keys explicitly. Prefix assignments such as `LD_PRELOAD=... cmd` and
-`env LD_PRELOAD=... cmd` are exposed through `context.env_keys`, but `export`
-assignments are not currently captured there; the program-based rule above is
-needed as a backstop.
+`env LD_PRELOAD=... cmd`, plus declaration builtins (`export`, `declare`,
+`readonly`, `local`, `typeset`, `set`, `read`, `getopts`, and related
+builtins), populate `context.env_keys` on the command that performs the
+declaration or assignment. Environment state is command-scoped in Cedar
+context; it is not propagated to later commands in the same script, so a policy
+must deny the declaration command itself (as in the program-based rule above)
+rather than expecting a later `curl` to inherit an earlier `export` key.
 
 ```cedar
 forbid(principal, action == Abalone::Action::"execute", resource) when {

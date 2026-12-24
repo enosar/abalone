@@ -265,6 +265,8 @@ valid because it lost no connector identity.
     wrappers.
   - `env_keys`, `redirects`, `variables_used`, `has_variable` — variable
     presence is retained even when bounded name storage omits an oversized name.
+    `env_keys` includes prefix and wrapper environment assignments plus
+    declaration/export builtin keys for that command (not later commands).
   - `has_command_sub`, `in_pipeline`, `in_conditional`, `in_subshell`,
     `in_background`.
 - `RedirectIntent { fd: Option<u32>, kind: RedirectKind, target: String, is_write: bool, network_operation: Option<NetworkOperation>, network_operations: Vec<NetworkOperation> }`.

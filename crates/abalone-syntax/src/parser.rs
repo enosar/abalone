@@ -299,7 +299,10 @@ impl WordSourceMap {
 ///   process substitutions (`<(...)`, `>(...)`), and ANSI-C quotes (`$'...'`)
 /// - Redirections (`<`, `>`, `>>`, `2>`, `2>&1`, `&>`, `&>>`, `<<<`, `<<`, `<<-`)
 pub fn parse_script(input: &str, dialect: ShellDialect) -> Result<IrProgram, ParseError> {
-    parse_script_inner(input, dialect, false)
+    // Explicit semicolons where a command is required are rejected for every
+    // shell script (matching fail-closed handling of trap handlers); the
+    // Fish front end uses its own grammar and parser path.
+    parse_script_inner(input, dialect, true)
 }
 
 // Parse a statically decoded trap handler program. Genuine no-op handlers
@@ -324,14 +327,11 @@ fn parse_trap_handler_script(input: &str, dialect: ShellDialect) -> Result<IrPro
     parse_tokenized_script(input, dialect, &tokens, true)
 }
 
-// Build the diagnostic used when an explicit `;` appears where a trap-handler
-// statement is required. Newlines remain ordinary separators and a trailing
-// `;` after a real command stays accepted.
-fn trap_handler_semicolon_error() -> ParseError {
-    ParseError::new(
-        "unexpected `;` separator where a trap handler command is required",
-        None,
-    )
+// Build the diagnostic used when an explicit `;` appears where a command is
+// required. Newlines remain ordinary separators and a trailing `;` after a
+// real command stays accepted.
+fn unexpected_semicolon_error() -> ParseError {
+    ParseError::new("unexpected `;` separator where a command is required", None)
 }
 
 fn tokenize_script(
@@ -475,7 +475,7 @@ impl<'a> Parser<'a> {
         while let Some(Token::Semi { explicit }) = self.peek() {
             let explicit = *explicit;
             if explicit && saw_separator {
-                return Err(trap_handler_semicolon_error());
+                return Err(unexpected_semicolon_error());
             }
             saw_separator = true;
             self.pos += 1;
@@ -487,7 +487,7 @@ impl<'a> Parser<'a> {
     // current position in a strict trap-handler program.
     fn reject_explicit_semi_where_command_required(&self) -> Result<(), ParseError> {
         if self.strict_semicolons && matches!(self.peek(), Some(Token::Semi { explicit: true })) {
-            return Err(trap_handler_semicolon_error());
+            return Err(unexpected_semicolon_error());
         }
         Ok(())
     }
@@ -513,7 +513,18 @@ impl<'a> Parser<'a> {
         let mut statements = Vec::new();
         if self.strict_semicolons {
             self.skip_newline_semis();
-            self.reject_explicit_semi_where_command_required()?;
+            if matches!(self.peek(), Some(Token::Semi { explicit: true }))
+                && self.tokens[self.pos..]
+                    .iter()
+                    .all(|token| matches!(token, Token::Semi { .. }))
+            {
+                // Separator-only input should still report the empty-program
+                // diagnostic (with its source span) rather than treating the
+                // separators as an executable statement.
+                self.pos = self.tokens.len();
+            } else {
+                self.reject_explicit_semi_where_command_required()?;
+            }
         } else {
             self.skip_semis();
         }
@@ -1456,6 +1467,14 @@ impl<'a> Parser<'a> {
     // Parse a single pipeline stage (command or compound statement), including
     // trailing compound redirections but not `|` separators.
     fn parse_pipeline_element(&mut self) -> Result<IrPipelineElement, ParseError> {
+        // The tokenizer only enters the extended-test scanner when `[[` is
+        // followed by whitespace (or a newline). At EOF it otherwise becomes a
+        // bare command word, which would incorrectly accept an unterminated
+        // `[[ ... ]]` condition. Reject it in command position; `echo [[` and
+        // assignment operands remain ordinary words.
+        if self.peek_keyword().as_deref() == Some("[[") {
+            return Err(ParseError::new("unterminated `[[ ... ]]`", None));
+        }
         if self.is_time_subshell_start() {
             self.pos += 1; // `time`
             let stmt = Box::new(self.parse_subshell()?);
