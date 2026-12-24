@@ -97,10 +97,8 @@ struct CanonicalStreams {
 }
 
 fn canonical_file_target_unresolved(target: &str) -> bool {
-    target == "."
-        || target == "./"
-        || target.ends_with("/.")
-        || target.ends_with("/./")
+    target == UNRESOLVED_FILE_TARGET
+        || target.split('/').any(|part| part == "..")
         || target == TRUNCATED_REDIRECT_TARGET
         || target.contains('$')
         || target.contains('`')

@@ -389,6 +389,7 @@ pub(super) fn classify_intents(
     if name == "dd" {
         let mut reads = Vec::new();
         let mut writes = Vec::new();
+        let mut dynamic_operand = false;
         for arg in raw_args {
             if let Some(path) = arg.strip_prefix("if=") {
                 if !path.is_empty() {
@@ -398,6 +399,14 @@ pub(super) fn classify_intents(
                 if !path.is_empty() {
                     writes.push(path.to_string());
                 }
+            } else if arg.contains('$')
+                || arg.contains('`')
+                || arg.contains("<(")
+                || arg.contains(">(")
+                || arg.contains("{{")
+                || arg.contains("}}")
+            {
+                dynamic_operand = true;
             }
         }
         let mut intents = Vec::new();
@@ -409,6 +418,9 @@ pub(super) fn classify_intents(
                 targets: writes,
                 append: false,
             });
+        }
+        if dynamic_operand {
+            intents.push(IntentKind::ExternalCommand);
         }
         return finish_classification(intents, redirects);
     }
@@ -441,6 +453,17 @@ pub(super) fn classify_intents(
             },
         );
         return finish_classification(intents, redirects);
+    }
+
+    if name == "journalctl" && raw_args.iter().any(|arg| arg.starts_with("--vacuum")) {
+        return finish_classification(
+            vec![IntentKind::DeleteFiles {
+                targets: vec![UNRESOLVED_FILE_TARGET.to_string()],
+                recursive: false,
+                force: true,
+            }],
+            redirects,
+        );
     }
 
     if name == "systemctl" {
@@ -484,11 +507,18 @@ pub(super) fn classify_intents(
     }
 
     if matches!(name, "python" | "python3") {
-        if let Some(targets) = python_json_tool_targets(raw_args) {
-            return finish_classification(
-                vec![IntentKind::ReadFiles { targets }, IntentKind::TextOutput],
-                redirects,
-            );
+        if let Some((reads, writes)) = python_json_tool_targets(raw_args) {
+            let mut intents = vec![IntentKind::TextOutput];
+            if !reads.is_empty() {
+                intents.push(IntentKind::ReadFiles { targets: reads });
+            }
+            if !writes.is_empty() {
+                intents.push(IntentKind::WriteFiles {
+                    targets: writes,
+                    append: false,
+                });
+            }
+            return finish_classification(intents, redirects);
         }
     }
 
@@ -511,28 +541,49 @@ pub(super) fn classify_intents(
         {
             subcommand = "version".to_string();
         }
+        let branch_mutating = sub_positional.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-d" | "-D"
+                    | "--delete"
+                    | "-m"
+                    | "-M"
+                    | "--move"
+                    | "-c"
+                    | "-C"
+                    | "--copy"
+                    | "-f"
+                    | "--force"
+                    | "-u"
+                    | "--set-upstream-to"
+                    | "--unset-upstream"
+                    | "-t"
+                    | "--track"
+                    | "--edit-description"
+            )
+        });
+        let branch_list_requested = sub_positional.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-l" | "--list"
+                    | "-a"
+                    | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--show-current"
+                    | "--contains"
+                    | "--no-contains"
+                    | "--merged"
+                    | "--no-merged"
+            )
+        });
+        let branch_has_operands = sub_positional.iter().any(|arg| !arg.starts_with('-'));
         let branch_read = subcommand == "branch"
-            && !sub_positional.iter().any(|arg| {
-                matches!(
-                    arg.as_str(),
-                    "-d" | "-D"
-                        | "--delete"
-                        | "-m"
-                        | "-M"
-                        | "--move"
-                        | "-c"
-                        | "-C"
-                        | "--copy"
-                        | "-f"
-                        | "--force"
-                        | "-u"
-                        | "--set-upstream-to"
-                        | "--unset-upstream"
-                        | "-t"
-                        | "--track"
-                        | "--edit-description"
-                )
-            });
+            && !branch_mutating
+            && (branch_list_requested || !branch_has_operands);
         let mut intents = Vec::new();
         if branch_read || matches!(subcommand.as_str(), "version" | "help") {
             if branch_read {
@@ -541,6 +592,15 @@ pub(super) fn classify_intents(
                 });
             } else {
                 intents.push(IntentKind::SystemInspect);
+            }
+            if git_execution_override(raw_args) {
+                intents.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+                intents.insert(
+                    0,
+                    IntentKind::ArbitraryExec {
+                        runner: "git execution override".to_string(),
+                    },
+                );
             }
             return finish_classification(intents, redirects);
         }
@@ -1780,7 +1840,7 @@ fn mapfile_callback(raw_args: &[String]) -> bool {
     parse_mapfile_args(raw_args).callback
 }
 
-fn python_json_tool_targets(raw_args: &[String]) -> Option<Vec<String>> {
+fn python_json_tool_targets(raw_args: &[String]) -> Option<(Vec<String>, Vec<String>)> {
     let mut module = false;
     let mut json_tool = false;
     let mut targets = Vec::new();
@@ -1825,7 +1885,14 @@ fn python_json_tool_targets(raw_args: &[String]) -> Option<Vec<String>> {
         }
         i += 1;
     }
-    (module && json_tool).then_some(targets)
+    if !(module && json_tool) {
+        return None;
+    }
+    if targets.len() <= 1 {
+        return Some((targets, Vec::new()));
+    }
+    let writes = targets.split_off(1);
+    Some((targets, writes))
 }
 
 fn sed_script_is_print_only(script: &str) -> bool {

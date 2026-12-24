@@ -631,9 +631,42 @@ fn merge_unique(target: &mut Vec<String>, values: Vec<String>) {
 }
 
 // Build the Cedar Context record for a Layer 2 `CommandIntent` execute request.
+fn normalize_policy_path(path: &str) -> String {
+    if path.is_empty() || path.contains('$') || path.contains("://") {
+        return path.to_string();
+    }
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    if absolute {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
 fn is_block_device_path(path: &str) -> bool {
-    let path = path.strip_prefix("of=").unwrap_or(path);
-    let Some(rest) = path.strip_prefix("/dev/") else {
+    let raw = path.strip_prefix("of=").unwrap_or(path);
+    let normalized = normalize_policy_path(raw);
+    let Some(rest) = normalized.strip_prefix("/dev/") else {
         return false;
     };
     let first = rest.split('/').next().unwrap_or(rest);
@@ -681,6 +714,9 @@ fn has_git_push_rewrite(intent: &CommandIntent) -> bool {
     if !is_git {
         return false;
     }
+    let Some(push_index) = intent.positional_args.iter().position(|arg| arg == "push") else {
+        return false;
+    };
     let force_flag = intent.flags.iter().any(|flag| {
         matches!(
             flag.as_str(),
@@ -697,9 +733,6 @@ fn has_git_push_rewrite(intent: &CommandIntent) -> bool {
     if force_flag {
         return true;
     }
-    let Some(push_index) = intent.positional_args.iter().position(|arg| arg == "push") else {
-        return false;
-    };
     let mut seen_remote = false;
     for arg in intent.positional_args.iter().skip(push_index + 1) {
         if arg.starts_with('-') {
@@ -720,10 +753,27 @@ fn has_git_push_rewrite(intent: &CommandIntent) -> bool {
 }
 
 fn has_truncate_write(intent: &CommandIntent) -> bool {
-    intent
-        .effects
-        .iter()
-        .any(|effect| matches!(effect, Effect::FileWrite { append: false, .. }))
+    let program = intent.effective_program();
+    if program == "truncate" {
+        return true;
+    }
+    if program == "tee"
+        && !intent
+            .flags
+            .iter()
+            .any(|flag| matches!(flag.as_str(), "-a" | "--append"))
+    {
+        return true;
+    }
+    intent.redirects.iter().any(|redirect| {
+        matches!(
+            redirect.kind,
+            abalone_syntax::ir::RedirectKind::StdoutTruncate
+                | abalone_syntax::ir::RedirectKind::StdoutClobber
+                | abalone_syntax::ir::RedirectKind::ReadWrite
+                | abalone_syntax::ir::RedirectKind::StdoutStderrTruncate
+        )
+    })
 }
 
 fn affected_path_ancestors(paths: &[String]) -> Vec<String> {
@@ -731,7 +781,7 @@ fn affected_path_ancestors(paths: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     for path in paths {
         if path.is_empty()
-            || path.starts_with("unknown.invalid/")
+            || path == "unknown.invalid/unresolved-path"
             || path.contains('$')
             || path == "-"
         {
@@ -778,7 +828,7 @@ fn affected_file_names(paths: &[String]) -> Vec<String> {
     for path in paths {
         if path.is_empty()
             || path == "/"
-            || path.starts_with("unknown.invalid/")
+            || path == "unknown.invalid/unresolved-path"
             || path.contains('$')
         {
             continue;

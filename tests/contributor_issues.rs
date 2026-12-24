@@ -208,3 +208,63 @@ fn issue20_common_wrappers_lower_and_expose_inner_commands() {
     assert!(check(policy, "sudo ls /srv/data"));
     assert!(!check(policy, "timeout 20 rm -rf /srv/data"));
 }
+
+#[test]
+fn review_round_counterexamples_stay_closed_and_precise() {
+    let strict = include_str!("../examples/policies/01-deny-dangerous-and-unknown.cedar");
+    for script in [
+        "dd if=image of=/./dev/sda",
+        "python3 -m json.tool input.json /dev/sda",
+        "journalctl --vacuum-time=1s",
+        "git -c core.pager=helper branch -a",
+        "out=of=/dev/sda; dd if=image \"$out\"",
+    ] {
+        assert!(!check(strict, script), "{script} must be denied");
+    }
+    assert!(check(strict, "git ls-files -d"));
+    let setsid = lower("setsid -f rm ls");
+    assert!(
+        setsid.intents.iter().any(|kind| matches!(
+            kind,
+            IntentKind::DeleteFiles { targets, .. } if targets == &vec!["ls".to_string()]
+        )),
+        "{:?}",
+        setsid.intents
+    );
+    let flock = lower("flock -- ls rm /srv/data");
+    assert!(
+        flock.intents.iter().any(|kind| matches!(
+            kind,
+            IntentKind::DeleteFiles { targets, .. } if targets.contains(&"/srv/data".to_string())
+        )),
+        "{:?}",
+        flock.intents
+    );
+    assert!(lower("git -c core.pager=helper branch -a")
+        .intents
+        .iter()
+        .any(|kind| matches!(kind, IntentKind::ArbitraryExec { .. })));
+    let branch_create = lower("git branch feature");
+    assert!(
+        branch_create
+            .intents
+            .iter()
+            .any(|kind| matches!(kind, IntentKind::WriteFiles { .. })),
+        "{:?}",
+        branch_create.intents
+    );
+    let file_names_policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.file_names.contains(".env") };
+    "#;
+    assert!(!check(file_names_policy, "cat unknown.invalid/.env"));
+    let truncate_policy = r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.has_truncate };
+    "#;
+    assert!(check(truncate_policy, "touch existing.txt"));
+    assert!(check(truncate_policy, "mkdir directory"));
+    assert!(!check(truncate_policy, "truncate -s 0 existing.txt"));
+}

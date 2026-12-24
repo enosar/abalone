@@ -62,6 +62,10 @@ Issues #15–#20 (reported against `ba44f59`) covered:
 - Wrappers beyond those listed (for example `su -c` command strings and
   `find -exec` delegated programs) continue through existing unknown/exec
   evidence.
+- Follow-up review findings are tracked in issues #25–#29: dynamic arithmetic
+  in loop/case words, dynamic heredoc bodies on compound statements,
+  Docker/Podman wrapper network operands, ancestor-set materialization bounds,
+  and quoted-heredoc expansion-mode precision.
 - Existing Lean models were not extended for these new context fields and
   parser cases; this is a documented formalization gap for follow-up.
 

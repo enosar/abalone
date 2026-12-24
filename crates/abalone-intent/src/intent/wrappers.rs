@@ -308,6 +308,9 @@ fn wrapper_command_after_options(
         let arg = &current[i];
         if arg == "--" {
             i += 1;
+            if skip_positional > 0 {
+                i = (i + skip_positional).min(current.len());
+            }
             break;
         }
         if reject_lookup && matches!(arg.as_str(), "-v" | "-V" | "--version") {
@@ -391,7 +394,8 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
             let command = current.get(i)?.clone();
             Some((command, i + 1))
         }
-        "nohup" | "setsid" | "time" => wrapper_command_after_options(
+        "nohup" | "setsid" => wrapper_command_after_options(current, &[], "", 0, false),
+        "time" => wrapper_command_after_options(
             current,
             &[
                 "--format",
