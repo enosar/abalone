@@ -1053,6 +1053,78 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
         "compound read-write redirect must preserve stdout-to-file connectivity: {:?}",
         readwrite_output.canonical.edges()
     );
+    let readwrite_process_output = lower("{ printf x; } 1<> >(cat)", ShellDialect::Bash);
+    let readwrite_process_printf = readwrite_process_output
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("read-write process printf");
+    let readwrite_process_occurrence = readwrite_process_output
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(readwrite_process_printf))
+        .expect("read-write process printf occurrence")
+        .id;
+    let readwrite_process_stdout = readwrite_process_output
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(readwrite_process_occurrence)
+                && endpoint.value == "1"
+        })
+        .expect("read-write process stdout");
+    let readwrite_process_endpoint = readwrite_process_output
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionOutput)
+        .expect("read-write process endpoint");
+    let mut readwrite_process_reachable = vec![readwrite_process_stdout];
+    let mut readwrite_process_seen = HashSet::new();
+    let mut readwrite_process_connected = false;
+    while let Some(endpoint) = readwrite_process_reachable.pop() {
+        if endpoint == readwrite_process_endpoint {
+            readwrite_process_connected = true;
+            break;
+        }
+        if !readwrite_process_seen.insert(endpoint) {
+            continue;
+        }
+        for edge in readwrite_process_output.canonical.edges() {
+            if edge.source == endpoint
+                && matches!(
+                    edge.operation,
+                    CanonicalOperation::StreamTransfer | CanonicalOperation::Write
+                )
+            {
+                readwrite_process_reachable.push(edge.target);
+            }
+        }
+    }
+    assert!(
+        readwrite_process_connected,
+        "compound read-write process redirect must preserve stdout-to-process connectivity: {:?}",
+        readwrite_process_output.canonical.edges()
+    );
+    let nested_orphan_alias = lower(
+        "for x in >( { { read -u 3 v </dev/null; }; } 3<&0 ); do :; done",
+        ShellDialect::Bash,
+    );
+    let nested_orphan_read = nested_orphan_alias
+        .intents
+        .iter()
+        .position(|intent| intent.program == "read")
+        .expect("nested orphan read");
+    let nested_orphan_view = nested_orphan_alias
+        .canonical
+        .command_view(nested_orphan_read);
+    assert!(
+        nested_orphan_view.operators.contains(&">(...)".to_string()),
+        "nested inherited alias must survive loop-word orphan analysis: {nested_orphan_view:?}"
+    );
     let inherited_pipeline_stdout = lower("{ { printf x; } | cat; } 1<in", ShellDialect::Bash);
     let inherited_pipeline_printf = inherited_pipeline_stdout
         .intents
