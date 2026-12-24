@@ -273,6 +273,18 @@ impl DecisionFacts {
         Self::for_command_with_canonical(intent, Some(view))
     }
 
+    /// Derive structured facts reusing an already-materialized canonical view.
+    #[must_use]
+    pub(crate) fn for_command_with_view(
+        intent: &CommandIntent,
+        view: &CanonicalCommandView,
+    ) -> Self {
+        let mut facts = Self::for_command_with_canonical(intent, None);
+        facts.canonical_edges = Some(view.edges.clone());
+        facts.provenance = Some(view.provenance.clone());
+        facts
+    }
+
     fn for_command_with_canonical(
         intent: &CommandIntent,
         canonical: Option<CanonicalCommandView>,

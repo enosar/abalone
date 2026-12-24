@@ -347,7 +347,11 @@ For each `CommandIntent` in `IntentProgram`:
     is capped. If compact record materialization itself exceeds its bounded
     budget, `CanonicalCommandView.match_records_incomplete` is set and Cedar
     context construction fails closed instead of silently omitting exact
-    facts.
+    facts (content-interned cache entries avoid repeated-identical redirect
+    amplification). Aggregate view materialization across an evaluation is
+    bounded; exhaustion sets `CanonicalCommandView.view_budget_exhausted` and
+    returns a fail-closed context error instead of retaining unbounded
+    per-command copies.
 
 Strict custom Cedar schemas must add these fields; schema-less policies are
 unaffected. Execute reason facts expose the same edge/provenance data via

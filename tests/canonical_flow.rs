@@ -1325,12 +1325,22 @@ fn review_dynamic_occurrence_and_substitution_overrides_are_conservative() {
 
     for script in ["echo \"$(trap -p)\"", "echo \"$(printf hi | trap -p)\""] {
         let trap_listing = lower(script, ShellDialect::Bash);
+        let facts = all_facts(&trap_listing);
         assert!(
-            all_facts(&trap_listing)
+            facts
                 .iter()
-                .any(|fact| fact.operator == "$(...)"),
-            "trap listing output must reach substitution capture: {script}"
+                .any(|fact| fact.operator == "$(...)" && fact.program == "trap"),
+            "trap listing output must reach substitution capture with program provenance: {script}"
         );
+        let outer_index = trap_listing
+            .intents
+            .iter()
+            .position(|intent| intent.program == "echo")
+            .expect("outer echo intent");
+        let outer_view = trap_listing.canonical.command_view(outer_index);
+        assert!(outer_view.match_records.iter().any(|record| {
+            record.operator.as_ref() == "$(...)" && record.program.as_ref() == "trap"
+        }));
     }
 
     let grouped_sub = lower(
@@ -1707,6 +1717,85 @@ fn review_pipeline_connector_overflow_reports_unknown() {
         effect,
         Effect::Unknown { reason } if reason.contains("canonical dataflow evidence")
     )));
+}
+
+#[test]
+fn review_nested_boundaries_and_aggregate_budgets() {
+    // Unindexed boundary under an indexed outer carrier must still reach
+    // boundary-owning descendant commands and synthetic trap carriers.
+    let nested_pipe = lower("echo \"$(echo hi | { cat; })\"", ShellDialect::Bash);
+    let cat_index = nested_pipe
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("nested cat intent");
+    let cat_view = nested_pipe.canonical.command_view(cat_index);
+    assert!(
+        cat_view.edges.iter().any(|fact| fact.operator == "|"),
+        "indexed outer ancestor must not hide inner pipe boundary: {cat_view:?}"
+    );
+
+    let nested_trap = lower("echo \"$(trap - EXIT >out)\"", ShellDialect::Bash);
+    let trap_redirect_index = nested_trap
+        .intents
+        .iter()
+        .position(|intent| intent.program == ":redirect")
+        .expect("nested trap synthetic redirect carrier");
+    let trap_view = nested_trap.canonical.command_view(trap_redirect_index);
+    assert!(
+        trap_view
+            .edges
+            .iter()
+            .any(|fact| fact.relation == "write" && fact.raw_target == "out"),
+        "indexed outer ancestor must not hide trap redirect carrier fact: {trap_view:?}"
+    );
+
+    // An unindexed capture endpoint must not leak a sibling producer's capture
+    // edge into a redirected command's view.
+    let sibling_sub = lower(
+        "for x in $(printf hi; cat >out); do :; done",
+        ShellDialect::Bash,
+    );
+    let redirected_cat = sibling_sub
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("redirected cat intent");
+    let redirected_view = sibling_sub.canonical.command_view(redirected_cat);
+    assert!(
+        !redirected_view.operators.contains(&"$(...)".to_string()),
+        "unowned capture endpoint must not attach to sibling command: {redirected_view:?}"
+    );
+
+    // Identical provenance IDs with repeated redirects must not exhaust record
+    // caches before content deduplication.
+    let repeated = format!("echo hi{}", " 2>&1".repeat(33_000));
+    let repeated_program = lower(&repeated, ShellDialect::Bash);
+    let repeated_view = repeated_program.canonical.command_view(0);
+    assert!(!repeated_view.match_records_incomplete);
+    assert_eq!(repeated_view.match_records.len(), 1);
+    assert_eq!(repeated_view.target_match_records.len(), 1);
+
+    // Retained per-command views across a large group are bounded fail-closed.
+    let huge_arg = "x".repeat(262_144);
+    let group_body = vec![":"; 4096].join("; ");
+    let aggregate_script = format!("echo {huge_arg} | {{ {group_body}; }}");
+    let permit_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    assert!(
+        engine(permit_policy)
+            .evaluate(&aggregate_script, ShellDialect::Bash)
+            .is_err(),
+        "aggregate canonical view budget must fail closed"
+    );
+    assert!(
+        engine(permit_policy)
+            .check(&aggregate_script, ShellDialect::Bash)
+            .is_err(),
+        "check must fail closed when aggregate canonical view budget is exhausted"
+    );
 }
 
 #[test]

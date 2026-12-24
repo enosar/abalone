@@ -26,6 +26,7 @@ const CANONICAL_MAX_PROJECTION_STATES: usize = 16_384;
 const CANONICAL_MAX_VIEW_FACT_BYTES: usize = 1024 * 1024;
 const CANONICAL_MAX_VIEW_RECORD_BYTES: usize = 4 * 1024 * 1024;
 const CANONICAL_MAX_VIEW_PROVENANCE_BYTES: usize = 1024 * 1024;
+const CANONICAL_MAX_AGGREGATE_VIEW_BYTES: usize = 64 * 1024 * 1024;
 
 /// Canonical semantic operation vocabulary used by edges and policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -325,8 +326,36 @@ pub struct CanonicalCommandView {
     /// bounded budget. Evaluation must fail closed rather than silently drop
     /// exact matches.
     pub match_records_incomplete: bool,
+    /// True when an aggregate view materialization budget was exhausted before
+    /// this view could be retained; evaluation fails closed.
+    pub view_budget_exhausted: bool,
     pub unresolved: bool,
     pub incomplete: bool,
+}
+
+/// Bounded aggregate budget for retaining or evaluating multiple per-command
+/// canonical views (for example `Abalone::evaluate`'s retained command views).
+#[derive(Debug, Clone)]
+pub struct CanonicalViewBudget {
+    remaining_bytes: usize,
+    exhausted: bool,
+}
+
+impl CanonicalViewBudget {
+    /// Create a fresh aggregate evaluation budget.
+    #[must_use]
+    pub fn evaluation() -> Self {
+        Self {
+            remaining_bytes: CANONICAL_MAX_AGGREGATE_VIEW_BYTES,
+            exhausted: false,
+        }
+    }
+
+    /// Whether the aggregate budget is exhausted.
+    #[must_use]
+    pub fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
 }
 
 /// Output access semantics retained by the semantic equivalence projection.
@@ -402,6 +431,74 @@ fn charge_view_budget(remaining: &mut usize, bytes: usize) -> bool {
     } else {
         false
     }
+}
+
+fn view_string_bytes(value: &str) -> usize {
+    value.len().saturating_add(32)
+}
+
+fn view_string_vec_bytes(values: &[String]) -> usize {
+    values
+        .iter()
+        .map(|value| value.len().saturating_add(32))
+        .sum::<usize>()
+        .saturating_add(32)
+}
+
+fn canonical_view_retained_bytes(view: &CanonicalCommandView) -> usize {
+    const VIEW_OVERHEAD: usize = 256;
+    let edges = view.edges.iter().fold(0usize, |total, fact| {
+        total.saturating_add(VIEW_OVERHEAD).saturating_add(
+            view_string_bytes(&fact.source)
+                .saturating_add(view_string_bytes(&fact.relation))
+                .saturating_add(view_string_bytes(&fact.target))
+                .saturating_add(view_string_bytes(&fact.operator))
+                .saturating_add(view_string_bytes(&fact.program))
+                .saturating_add(view_string_bytes(&fact.delegated_program))
+                .saturating_add(view_string_vec_bytes(&fact.flags))
+                .saturating_add(view_string_vec_bytes(&fact.args))
+                .saturating_add(view_string_bytes(&fact.raw_target))
+                .saturating_add(view_string_bytes(&fact.access))
+                .saturating_add(view_string_bytes(&fact.certainty)),
+        )
+    });
+    let match_records = view.match_records.iter().fold(0usize, |total, record| {
+        total.saturating_add(VIEW_OVERHEAD).saturating_add(
+            view_string_bytes(&record.operation)
+                .saturating_add(view_string_bytes(&record.operator))
+                .saturating_add(view_string_bytes(&record.program))
+                .saturating_add(view_string_bytes(&record.delegated_program)),
+        )
+    });
+    let target_records = view
+        .target_match_records
+        .iter()
+        .fold(0usize, |total, record| {
+            total.saturating_add(VIEW_OVERHEAD).saturating_add(
+                view_string_bytes(&record.operation)
+                    .saturating_add(view_string_bytes(&record.operator))
+                    .saturating_add(view_string_bytes(&record.target)),
+            )
+        });
+    let provenance = view.provenance.iter().fold(0usize, |total, fact| {
+        total
+            .saturating_add(VIEW_OVERHEAD)
+            .saturating_add(view_string_bytes(&fact.origin))
+            .saturating_add(view_string_bytes(&fact.detail))
+    });
+    let operations = view.operations.iter().fold(0usize, |total, operation| {
+        total.saturating_add(view_string_bytes(operation))
+    });
+    let operators = view.operators.iter().fold(0usize, |total, operator| {
+        total.saturating_add(view_string_bytes(operator))
+    });
+    VIEW_OVERHEAD
+        .saturating_add(edges)
+        .saturating_add(match_records)
+        .saturating_add(target_records)
+        .saturating_add(provenance)
+        .saturating_add(operations)
+        .saturating_add(operators)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -492,12 +589,23 @@ impl<'a> CommandMembership<'a> {
     }
 
     fn owner_matches_command(&mut self, occurrence: OccurrenceId) -> bool {
-        let (has_command_index, matches) = self.chain_info(occurrence);
-        if has_command_index {
-            matches
-        } else {
-            self.target_ancestors.contains(&occurrence)
+        let (_, matches) = self.chain_info(occurrence);
+        if matches {
+            return true;
         }
+        // Only an unindexed boundary occurrence itself can stand for a
+        // descendant command carrier. An indexed outer ancestor must not hide
+        // an inner unindexed boundary's descendant relationship.
+        let owner_unindexed = self
+            .graph
+            .occurrences
+            .get(occurrence)
+            .is_some_and(|candidate| candidate.command_index.is_none());
+        owner_unindexed && self.target_ancestors.contains(&occurrence)
+    }
+
+    fn owner_chain_matches_command(&mut self, occurrence: OccurrenceId) -> bool {
+        self.chain_info(occurrence).1
     }
 
     fn edge_scope(&self, edge: &CanonicalEdge) -> EdgeViewScope {
@@ -536,26 +644,49 @@ impl<'a> CommandMembership<'a> {
         // only. Shared boundary edges (pipes, group redirects) attach to every
         // side's command carrier, including an indexed producer paired with an
         // unindexed compound consumer.
-        if self.edge_scope(edge) == EdgeViewScope::ChildConnector {
-            return provenance_owner.is_some_and(|owner| self.owner_matches_command(owner));
+        match self.edge_scope(edge) {
+            EdgeViewScope::ChildConnector => {
+                provenance_owner.is_some_and(|owner| self.owner_matches_command(owner))
+            }
+            EdgeViewScope::OwnerOnly => {
+                if provenance_owner.is_some_and(|owner| self.owner_chain_matches_command(owner)) {
+                    return true;
+                }
+                let source_owner = self
+                    .graph
+                    .endpoints
+                    .get(edge.source)
+                    .and_then(|endpoint| endpoint.owner);
+                let target_owner = self
+                    .graph
+                    .endpoints
+                    .get(edge.target)
+                    .and_then(|endpoint| endpoint.owner);
+                [source_owner, target_owner]
+                    .into_iter()
+                    .flatten()
+                    .any(|owner| self.owner_chain_matches_command(owner))
+            }
+            EdgeViewScope::SharedBoundary => {
+                if provenance_owner.is_some_and(|owner| self.owner_matches_command(owner)) {
+                    return true;
+                }
+                let source_owner = self
+                    .graph
+                    .endpoints
+                    .get(edge.source)
+                    .and_then(|endpoint| endpoint.owner);
+                let target_owner = self
+                    .graph
+                    .endpoints
+                    .get(edge.target)
+                    .and_then(|endpoint| endpoint.owner);
+                [source_owner, target_owner]
+                    .into_iter()
+                    .flatten()
+                    .any(|owner| self.owner_matches_command(owner))
+            }
         }
-        if provenance_owner.is_some_and(|owner| self.owner_matches_command(owner)) {
-            return true;
-        }
-        let source_owner = self
-            .graph
-            .endpoints
-            .get(edge.source)
-            .and_then(|endpoint| endpoint.owner);
-        let target_owner = self
-            .graph
-            .endpoints
-            .get(edge.target)
-            .and_then(|endpoint| endpoint.owner);
-        [source_owner, target_owner]
-            .into_iter()
-            .flatten()
-            .any(|owner| self.owner_matches_command(owner))
     }
 }
 
@@ -794,10 +925,11 @@ impl CanonicalGraph {
         let mut seen_operations: HashSet<String> = HashSet::new();
         let mut seen_operators: HashSet<String> = HashSet::new();
         let mut seen_provenance: HashSet<ProvenanceFact> = HashSet::new();
-        let mut occurrence_text_cache: HashMap<OccurrenceId, (Arc<str>, Arc<str>)> = HashMap::new();
-        let mut provenance_text_cache: HashMap<ProvenanceId, (Arc<str>, Arc<str>)> = HashMap::new();
+        let mut program_cache: HashMap<&str, Arc<str>> = HashMap::new();
+        let mut delegated_cache: HashMap<&str, Arc<str>> = HashMap::new();
+        let mut operator_cache: HashMap<&str, Arc<str>> = HashMap::new();
+        let mut raw_target_cache: HashMap<&str, Arc<str>> = HashMap::new();
         let mut operation_cache: HashMap<&'static str, Arc<str>> = HashMap::new();
-        let empty_arc: Arc<str> = Arc::from("");
         let mut record_budget = CANONICAL_MAX_VIEW_RECORD_BYTES;
         let mut records_exhausted = false;
         let mut provenance_bytes = 0usize;
@@ -858,61 +990,88 @@ impl CanonicalGraph {
                     view.incomplete = true;
                     None
                 };
-                let provenance_shared = if records_exhausted {
+                let operator_shared = if records_exhausted {
                     None
-                } else if let Some(text) = provenance_text_cache.get(&edge.provenance).cloned() {
-                    Some(text)
-                } else if charge_view_budget(
-                    &mut record_budget,
-                    operator
-                        .len()
-                        .saturating_add(raw_target.len())
-                        .saturating_add(128),
-                ) {
-                    let text = (Arc::<str>::from(operator), Arc::<str>::from(raw_target));
-                    provenance_text_cache.insert(edge.provenance, text.clone());
-                    Some(text)
+                } else if let Some(operator) = operator_cache.get(operator).cloned() {
+                    Some(operator)
+                } else if charge_view_budget(&mut record_budget, operator.len().saturating_add(96))
+                {
+                    let operator_arc: Arc<str> = Arc::from(operator);
+                    operator_cache.insert(operator, Arc::clone(&operator_arc));
+                    Some(operator_arc)
                 } else {
                     records_exhausted = true;
                     view.match_records_incomplete = true;
                     view.incomplete = true;
                     None
                 };
-                let occurrence_shared = if records_exhausted {
+                let raw_target_shared = if records_exhausted {
                     None
-                } else if let Some(id) = provenance.map(|p| p.occurrence) {
-                    if let Some(text) = occurrence_text_cache.get(&id).cloned() {
-                        Some(text)
-                    } else if charge_view_budget(
-                        &mut record_budget,
-                        program
-                            .len()
-                            .saturating_add(delegated_program.len())
-                            .saturating_add(128),
-                    ) {
-                        let text = (
-                            Arc::<str>::from(program),
-                            Arc::<str>::from(delegated_program),
-                        );
-                        occurrence_text_cache.insert(id, text.clone());
-                        Some(text)
-                    } else {
-                        records_exhausted = true;
-                        view.match_records_incomplete = true;
-                        view.incomplete = true;
-                        None
-                    }
+                } else if let Some(target) = raw_target_cache.get(raw_target).cloned() {
+                    Some(target)
+                } else if charge_view_budget(
+                    &mut record_budget,
+                    raw_target.len().saturating_add(96),
+                ) {
+                    let target_arc: Arc<str> = Arc::from(raw_target);
+                    raw_target_cache.insert(raw_target, Arc::clone(&target_arc));
+                    Some(target_arc)
                 } else {
-                    Some((Arc::clone(&empty_arc), Arc::clone(&empty_arc)))
+                    records_exhausted = true;
+                    view.match_records_incomplete = true;
+                    view.incomplete = true;
+                    None
                 };
-                if let (Some(operation), Some(provenance_text), Some(occurrence_text)) =
-                    (operation_shared, provenance_shared, occurrence_shared)
+                let program_shared = if records_exhausted {
+                    None
+                } else if let Some(program_arc) = program_cache.get(program).cloned() {
+                    Some(program_arc)
+                } else if charge_view_budget(&mut record_budget, program.len().saturating_add(96)) {
+                    let program_arc: Arc<str> = Arc::from(program);
+                    program_cache.insert(program, Arc::clone(&program_arc));
+                    Some(program_arc)
+                } else {
+                    records_exhausted = true;
+                    view.match_records_incomplete = true;
+                    view.incomplete = true;
+                    None
+                };
+                let delegated_shared = if records_exhausted {
+                    None
+                } else if let Some(delegated_arc) = delegated_cache.get(delegated_program).cloned()
                 {
+                    Some(delegated_arc)
+                } else if charge_view_budget(
+                    &mut record_budget,
+                    delegated_program.len().saturating_add(96),
+                ) {
+                    let delegated_arc: Arc<str> = Arc::from(delegated_program);
+                    delegated_cache.insert(delegated_program, Arc::clone(&delegated_arc));
+                    Some(delegated_arc)
+                } else {
+                    records_exhausted = true;
+                    view.match_records_incomplete = true;
+                    view.incomplete = true;
+                    None
+                };
+                if let (
+                    Some(operation),
+                    Some(operator_arc),
+                    Some(raw_target_arc),
+                    Some(program_arc),
+                    Some(delegated_arc),
+                ) = (
+                    operation_shared,
+                    operator_shared,
+                    raw_target_shared,
+                    program_shared,
+                    delegated_shared,
+                ) {
                     let match_record = CanonicalMatchRecord {
                         operation: Arc::clone(&operation),
-                        operator: Arc::clone(&provenance_text.0),
-                        program: Arc::clone(&occurrence_text.0),
-                        delegated_program: Arc::clone(&occurrence_text.1),
+                        operator: Arc::clone(&operator_arc),
+                        program: program_arc,
+                        delegated_program: delegated_arc,
                     };
                     if !seen_match_records.contains(&match_record) {
                         let record_bytes = relation
@@ -933,8 +1092,8 @@ impl CanonicalGraph {
                     if !records_exhausted {
                         let target_record = CanonicalTargetMatchRecord {
                             operation,
-                            operator: Arc::clone(&provenance_text.0),
-                            target: Arc::clone(&provenance_text.1),
+                            operator: Arc::clone(&operator_arc),
+                            target: Arc::clone(&raw_target_arc),
                         };
                         if !seen_target_match_records.contains(&target_record) {
                             let record_bytes = relation
@@ -1061,6 +1220,37 @@ impl CanonicalGraph {
             view.edges.push(fact);
             seen_fact_hashes.entry(hash).or_default().push(index);
         }
+        view
+    }
+
+    /// Build a command view while charging an aggregate materialization
+    /// budget shared across an evaluation. Exhaustion returns a fail-closed
+    /// marker view (`view_budget_exhausted`) instead of retaining unbounded
+    /// copies across commands.
+    #[must_use]
+    pub fn command_view_budgeted(
+        &self,
+        command_index: usize,
+        budget: &mut CanonicalViewBudget,
+    ) -> CanonicalCommandView {
+        if budget.exhausted {
+            return CanonicalCommandView {
+                incomplete: true,
+                view_budget_exhausted: true,
+                ..CanonicalCommandView::default()
+            };
+        }
+        let view = self.command_view(command_index);
+        let bytes = canonical_view_retained_bytes(&view);
+        if bytes > budget.remaining_bytes {
+            budget.exhausted = true;
+            return CanonicalCommandView {
+                incomplete: true,
+                view_budget_exhausted: true,
+                ..CanonicalCommandView::default()
+            };
+        }
+        budget.remaining_bytes -= bytes;
         view
     }
 

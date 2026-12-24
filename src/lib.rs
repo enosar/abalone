@@ -47,9 +47,9 @@ pub use intent::{
     CanonicalCommandView, CanonicalEdge, CanonicalEdgeFact, CanonicalEndpoint,
     CanonicalEndpointKind, CanonicalGraph, CanonicalMatchRecord, CanonicalOccurrence,
     CanonicalOccurrenceKind, CanonicalOperation, CanonicalOutputAccess, CanonicalProjection,
-    CanonicalProjectionReport, CanonicalProvenance, CanonicalTargetMatchRecord, CommandIntent,
-    Effect, EndpointId, IntentKind, IntentProgram, OccurrenceId, ProvenanceFact, ProvenanceId,
-    RedirectIntent,
+    CanonicalProjectionReport, CanonicalProvenance, CanonicalTargetMatchRecord,
+    CanonicalViewBudget, CommandIntent, Effect, EndpointId, IntentKind, IntentProgram,
+    OccurrenceId, ProvenanceFact, ProvenanceId, RedirectIntent,
 };
 pub use ir::{
     DynamicExpression, DynamicKind, EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction,
@@ -248,6 +248,8 @@ impl Abalone {
             self.validator.evaluate_syntax_feedback(&syntax_ir, dialect);
         reject_predecision_violation(&syntax_violations)?;
         let mut commands = Vec::with_capacity(intent_ir.intents.len());
+        let mut evaluation_budget = CanonicalViewBudget::evaluation();
+        let mut canonical_view_budget = CanonicalViewBudget::evaluation();
         let mut all_actions = Vec::new();
         let mut any_cmd_denied = false;
         let mut reasons: Vec<DecisionReason> = syntax_violations
@@ -261,21 +263,32 @@ impl Abalone {
             for a in &actions {
                 all_actions.push(format!("{program_label}: {a}"));
             }
-            let (violation, cmd_policy_ids, cmd_explanations, cmd_reasons) = match self
-                .validator
-                .evaluate_single_command_feedback(intent, &intent_ir, &risk)
-            {
-                Ok((ids, exps)) => (None, ids, exps, Vec::new()),
-                Err(violation) => {
-                    reject_predecision_violation(std::slice::from_ref(&violation))?;
-                    let ids = violation.policy_ids.clone();
-                    let exps = violation.explanations.clone();
-                    let cmd_reasons = normalize_reasons(
-                        violation.reason.as_deref().cloned().into_iter().collect(),
-                    );
-                    (Some(violation), ids, exps, cmd_reasons)
-                }
-            };
+            let (violation, cmd_policy_ids, cmd_explanations, cmd_reasons) =
+                match self.validator.evaluate_single_command_feedback_budgeted(
+                    intent,
+                    &intent_ir,
+                    &risk,
+                    &mut evaluation_budget,
+                ) {
+                    Ok((ids, exps)) => (None, ids, exps, Vec::new()),
+                    Err(violation) => {
+                        reject_predecision_violation(std::slice::from_ref(&violation))?;
+                        let ids = violation.policy_ids.clone();
+                        let exps = violation.explanations.clone();
+                        let cmd_reasons = normalize_reasons(
+                            violation.reason.as_deref().cloned().into_iter().collect(),
+                        );
+                        (Some(violation), ids, exps, cmd_reasons)
+                    }
+                };
+            let canonical = intent_ir
+                .canonical
+                .command_view_budgeted(command_index, &mut canonical_view_budget);
+            if canonical.view_budget_exhausted {
+                return Err(AbaloneError::CedarSpec(
+                    "canonical command view aggregate materialization budget exceeded".to_string(),
+                ));
+            }
             let cmd_allowed = violation.is_none();
             extend_unique(&mut policy_ids, &cmd_policy_ids);
             extend_unique(&mut explanations, &cmd_explanations);
@@ -294,7 +307,7 @@ impl Abalone {
                 affected_paths: intent.affected_paths(),
                 affected_ports: intent.affected_ports(),
                 network_targets: intent.network_targets(),
-                canonical: intent_ir.canonical.command_view(command_index),
+                canonical,
                 allowed: cmd_allowed,
                 violation,
                 reasons: cmd_reasons,

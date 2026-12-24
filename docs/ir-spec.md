@@ -385,8 +385,11 @@ independent command operands cannot fabricate paths through shared fd labels.
 Each descriptor tracks only active redirect-open edge IDs: rebinding weakens
 those superseded routes (so `cat <a 0>b` cannot form a complete path) while
 preserving command-origin effects, descriptor snapshots, closures, and boundary
-connectors; modification edges are not registered as active opens, and combined
-output replacement invalidates active opens for both fds 1 and 2.
+connectors; modification edges are not registered as active opens (so historical
+duplication/closure facts stay known on later target rebinding), move source
+closures invalidate active opens for the closed source, self-duplication reads
+the pre-redirection binding state, and combined output replacement invalidates
+active opens for both fds 1 and 2.
 Dynamic/truncated and invalid `/dev/tcp`/`/dev/udp` targets are `unresolved`
 using the same host validation as legacy network intents. Canonical evidence has independent count/byte
 budgets; overflow retains known facts, sets `CanonicalGraph.incomplete`, and
@@ -400,23 +403,29 @@ multiplied without bound.
 
 `CanonicalGraph::command_view(command_index)` returns a command's
 `CanonicalCommandView` (`edges`, `match_records`, `target_match_records`,
-`match_records_incomplete`, `operations`, `operators`, `provenance`,
-`unresolved`, `incomplete`). Unresolved occurrences set `unresolved` even with
-no edges (including edge-free remote uncertainty through the SSH ancestor
-chain), unresolved occurrence evidence propagates into edge facts and
-projection completeness, and boundary membership is explicit: shared
-boundary edges (pipes, group redirects) attach to each side's command carrier
-(including indexed producer/unindexed compound consumer), while child-specific
-group connectors follow only the child provenance owner, preventing nested
-sibling leaks. Membership uses one precomputed command-ancestry set per view.
-Trap handler commands stay under an unindexed boundary so a synthetic trap
-carrier does not import sibling handler effects. Compact correlated
-`match_records`/`target_match_records` are built independently of bounded full
-edge-fact materialization, deduplicated before charging the budget, and share
-interned occurrence/provenance strings as `Arc<str>`; their effective
-per-record strings are bounded (`match_records_incomplete = true`), and Cedar
-evaluation fails closed on that flag rather than silently missing exact
-matches.
+`match_records_incomplete`, `view_budget_exhausted`, `operations`, `operators`,
+`provenance`, `unresolved`, `incomplete`). Unresolved occurrences set
+`unresolved` even with no edges (including edge-free remote uncertainty through
+the SSH ancestor chain), unresolved occurrence evidence propagates into edge
+facts and projection completeness, and boundary membership is explicit:
+shared boundary edges (pipes, group redirects) attach to each side's command
+carrier (including indexed producer/unindexed compound consumer) and check an
+unindexed boundary owner directly even beneath an indexed outer ancestor,
+child-specific group connectors follow only the child provenance owner, and
+owner-only edges use endpoint fallback only through indexed ancestor chains
+(not unindexed capture endpoints), preventing nested sibling leaks. Membership
+uses one precomputed command-ancestry set per view. Trap handler commands stay
+under an unindexed boundary so a synthetic trap carrier does not import sibling
+handler effects; non-redirect trap boundaries still carry `"trap"` metadata for
+listing captures. Compact correlated `match_records`/`target_match_records`
+are built independently of bounded full edge-fact materialization, content-
+interned as `Arc<str>` (identical redirects share cache charges), deduplicated
+before per-record budget charges, and bounded by effective record bytes
+(`match_records_incomplete = true`), and Cedar evaluation fails closed on that
+flag rather than silently missing exact matches. An aggregate 64 MiB view
+materialization budget spans evaluation/reason/retained views; exhaustion sets
+`view_budget_exhausted` and fails closed instead of retaining per-command copies
+across large groups.
 `CanonicalGraph::project_equivalence()` returns a
 `CanonicalProjectionReport { projections, incomplete }` for semantic read →
 ordered decode/encode → write projections over connected directed paths only,

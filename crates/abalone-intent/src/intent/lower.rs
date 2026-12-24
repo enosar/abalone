@@ -2152,37 +2152,47 @@ impl LowerCtx {
                 self.has_conditionals = true;
                 let trap_has_redirects = !trap.redirects.is_empty();
                 let trap_overflow_before = self.canonical.overflow_count();
-                let trap_occurrence =
-                    if trap_has_redirects {
-                        // The parser wraps a trap in a pipeline Compound element,
-                        // whose outer Trap boundary occurrence and streams are
-                        // used by the surrounding pipeline stage. Reuse that
-                        // boundary so trap redirects update the actual stage
-                        // bindings instead of a disconnected duplicate occurrence.
-                        let existing_boundary =
-                            self.canonical_parent.filter(|&id| {
-                                self.canonical.graph().occurrences.get(id).is_some_and(
-                                    |occurrence| occurrence.kind == CanonicalOccurrenceKind::Trap,
-                                )
-                            });
-                        let occurrence = existing_boundary.or_else(|| {
-                            self.canonical_begin_occurrence(CanonicalOccurrenceKind::Trap)
-                        });
-                        if let Some(occurrence) = occurrence {
-                            self.canonical.set_occurrence_metadata(
-                                occurrence,
-                                "trap",
-                                "trap",
-                                "",
-                                &[],
-                                &[],
-                                false,
-                            );
-                        }
-                        occurrence
-                    } else {
-                        None
-                    };
+                // The parser wraps a trap in a pipeline Compound element, whose
+                // outer Trap boundary occurrence and streams are used by the
+                // surrounding pipeline stage. Reuse that boundary so trap
+                // redirects update the actual stage bindings and even
+                // non-redirect listing boundaries carry `"trap"` provenance.
+                let existing_trap_boundary = self.canonical_parent.filter(|&id| {
+                    self.canonical
+                        .graph()
+                        .occurrences
+                        .get(id)
+                        .is_some_and(|occurrence| occurrence.kind == CanonicalOccurrenceKind::Trap)
+                });
+                let trap_occurrence = if trap_has_redirects {
+                    let occurrence = existing_trap_boundary
+                        .or_else(|| self.canonical_begin_occurrence(CanonicalOccurrenceKind::Trap));
+                    if let Some(occurrence) = occurrence {
+                        self.canonical.set_occurrence_metadata(
+                            occurrence,
+                            "trap",
+                            "trap",
+                            "",
+                            &[],
+                            &[],
+                            false,
+                        );
+                    }
+                    occurrence
+                } else {
+                    if let Some(occurrence) = existing_trap_boundary {
+                        self.canonical.set_occurrence_metadata(
+                            occurrence,
+                            "trap",
+                            "trap",
+                            "",
+                            &[],
+                            &[],
+                            false,
+                        );
+                    }
+                    None
+                };
                 let reserved_redirects = self.reserve_redirect_evidence(&trap.redirects, true);
                 // Prefix assignment substitutions and the trap action lower in
                 // source order, but their metadata and effectful targets share

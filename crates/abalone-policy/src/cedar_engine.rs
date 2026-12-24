@@ -6,7 +6,9 @@ use cedar_policy::{
     RestrictedExpression, Schema,
 };
 
-use abalone_intent::intent::{CommandIntent, Effect, IntentProgram};
+use abalone_intent::intent::{
+    CanonicalCommandView, CanonicalViewBudget, CommandIntent, Effect, IntentProgram,
+};
 use abalone_scorer::RiskScore;
 use abalone_syntax::ir::{
     IrListOp, IrPipelineElement, IrProgram, IrStatement, IrWord, ShellDialect,
@@ -249,7 +251,34 @@ impl CedarValidator {
         risk: &RiskScore,
     ) -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
         let command_index = single_command_index(intent, intent_prog)?;
-        self.evaluate_single_command_feedback_at(command_index, intent, intent_prog, risk)
+        let mut view_budget = CanonicalViewBudget::evaluation();
+        self.evaluate_single_command_feedback_at(
+            command_index,
+            intent,
+            intent_prog,
+            risk,
+            &mut view_budget,
+        )
+    }
+
+    /// Evaluate one command while charging a shared aggregate canonical-view
+    /// materialization budget; used by facade evaluation to bound retained
+    /// per-command views and reasons.
+    pub fn evaluate_single_command_feedback_budgeted(
+        &self,
+        intent: &CommandIntent,
+        intent_prog: &IntentProgram,
+        risk: &RiskScore,
+        view_budget: &mut CanonicalViewBudget,
+    ) -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
+        let command_index = single_command_index(intent, intent_prog)?;
+        self.evaluate_single_command_feedback_at(
+            command_index,
+            intent,
+            intent_prog,
+            risk,
+            view_budget,
+        )
     }
 
     fn evaluate_single_command_feedback_at(
@@ -258,6 +287,7 @@ impl CedarValidator {
         intent: &CommandIntent,
         intent_prog: &IntentProgram,
         risk: &RiskScore,
+        view_budget: &mut CanonicalViewBudget,
     ) -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
         let action_execute =
             EntityUid::from_str(r#"Abalone::Action::"execute""#).expect("valid static action uid");
@@ -271,7 +301,10 @@ impl CedarValidator {
             )
         })?;
 
-        let context = build_command_context(intent, intent_prog, risk, command_index)
+        let canonical_view = intent_prog
+            .canonical
+            .command_view_budgeted(command_index, view_budget);
+        let context = build_command_context(intent, intent_prog, risk, &canonical_view)
             .map_err(|e| ValidationViolation::new("cedar_context", e))?;
 
         let request = Request::new(
@@ -299,8 +332,7 @@ impl CedarValidator {
             .collect();
         if !errors.is_empty() {
             let diagnostic = errors.join("; ");
-            let mut facts =
-                DecisionFacts::for_command_in_program(intent, intent_prog, command_index);
+            let mut facts = DecisionFacts::for_command_with_view(intent, &canonical_view);
             facts.evaluation_diagnostic = Some(diagnostic.clone());
             let reason = DecisionReason::new(
                 ReasonCode::ExecuteEvaluationDiagnostic,
@@ -324,7 +356,7 @@ impl CedarValidator {
         let explanations = feedback.explanations();
 
         if response.decision() != Decision::Allow {
-            let facts = DecisionFacts::for_command_in_program(intent, intent_prog, command_index);
+            let facts = DecisionFacts::for_command_with_view(intent, &canonical_view);
             let reason = if !policy_ids.is_empty() {
                 DecisionReason::new(
                     ReasonCode::ExecuteForbid,
@@ -416,6 +448,7 @@ impl CedarValidator {
         let mut violations = Vec::new();
         let mut policy_ids = Vec::new();
         let mut explanations = Vec::new();
+        let mut view_budget = CanonicalViewBudget::evaluation();
 
         // Layer 1: Evaluate Cedar against core shell Syntax IR (`Action::"syntax"`).
         let (syntax_ids, syntax_explanations) =
@@ -424,8 +457,13 @@ impl CedarValidator {
         merge_unique(&mut explanations, syntax_explanations);
 
         for (command_index, intent) in intent_prog.intents.iter().enumerate() {
-            match self.evaluate_single_command_feedback_at(command_index, intent, intent_prog, risk)
-            {
+            match self.evaluate_single_command_feedback_at(
+                command_index,
+                intent,
+                intent_prog,
+                risk,
+                &mut view_budget,
+            ) {
                 Ok((ids, exps)) => {
                     merge_unique(&mut policy_ids, ids);
                     merge_unique(&mut explanations, exps);
@@ -494,9 +532,11 @@ fn build_command_context(
     intent: &CommandIntent,
     prog: &IntentProgram,
     risk: &RiskScore,
-    command_index: usize,
+    canonical_view: &CanonicalCommandView,
 ) -> Result<Context, String> {
-    let canonical_view = prog.canonical.command_view(command_index);
+    if canonical_view.view_budget_exhausted {
+        return Err("canonical command view aggregate materialization budget exceeded".to_string());
+    }
     if canonical_view.match_records_incomplete {
         return Err(
             "canonical correlated match records exceeded the bounded materialization budget"

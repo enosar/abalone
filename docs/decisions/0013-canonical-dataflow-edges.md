@@ -89,8 +89,12 @@ model.
   independently with interned `Arc<str>` occurrence/provenance strings and a
   bounded effective per-record budget; budget exhaustion sets
   `match_records_incomplete` and Cedar evaluation fails closed rather than
-  hiding exact matches. Provenance fact materialization is separately bounded
-  with `incomplete` on overflow. Canonical redirect target evidence uses a
+  hiding exact matches; cache entries are content-interned so repeated
+  identical redirects do not consume the budget. Provenance fact
+  materialization is separately bounded with `incomplete` on overflow. An
+  aggregate 64 MiB view budget spans evaluation, reason facts, and retained
+  facade command views; exhaustion sets `view_budget_exhausted` and returns a
+  fail-closed error rather than retaining unbounded cross-view copies. Canonical redirect target evidence uses a
   tighter cap than legacy evidence so massive here-string/here-doc payloads
   become unresolved truncated markers instead of starving structural facts.
   Dynamic/truncated and invalid network redirect targets are unresolved using
@@ -100,10 +104,13 @@ model.
   the pipeline stage's unindexed trap boundary occurrence; a leaf synthetic
   carrier occurrence (parented under the boundary) makes synthetic intents
   policy-visible without making handler commands inherit a sibling carrier's
-  index, and handler commands see shared trap redirect edges through boundary
-  ancestry. Shared boundary edges (pipes/group redirects) are distinguished
+  index, handler commands see shared trap redirect edges through boundary
+  ancestry, and non-redirect trap boundaries retain `"trap"` provenance for
+  listing captures. Shared boundary edges (pipes/group redirects) are distinguished
   from child-specific `compound` connectors, which follow only the child
-  provenance owner, so nested sibling connectors do not leak; group connectors
+  provenance owner, and owner-only endpoints admit only indexed-chain
+  attribution, so nested sibling/capture leaks do not occur; unindexed boundary
+  owners remain visible beneath indexed outer ancestors; group connectors
   also respect pipeline first/last exposure and immediate trap boundaries
   participate in substitution capture. Unowned boundary facts use precomputed
   command ancestry without sibling replication, unresolved occurrences
@@ -117,7 +124,9 @@ model.
   pre-binding state before target creation, and command-origin effects use
   endpoints distinct from descriptor routing. Combined-output replacement
   invalidates active opens for both fds. Substitution capture connects only
-  externally exposed pipeline stages whose streams are not overridden.
+  externally exposed pipeline stages whose streams are not overridden, and
+  compound body connectors respect pipeline exposure and immediate trap
+  listing boundaries.
 - **Semantic equivalence projection.** `CanonicalGraph::project_equivalence`
   returns `CanonicalProjectionReport { projections, incomplete }` over
   connected directed paths from a File read, through transparent
