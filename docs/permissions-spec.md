@@ -352,7 +352,9 @@ For each `CommandIntent` in `IntentProgram`:
     bounded; retained command views, violation/command reasons, normalized
     reason copies, and check reasons share one budget, and exhaustion sets
     `CanonicalCommandView.view_budget_exhausted` or returns a fail-closed error
-    instead of retaining unbounded per-command copies.
+    instead of retaining unbounded per-command copies. Same-descriptor ordinary
+    self-duplication preserves active opens; move/absent self-duplication stays
+    conservative.
 
 Strict custom Cedar schemas must add these fields; schema-less policies are
 unaffected. Execute reason facts expose the same edge/provenance data via

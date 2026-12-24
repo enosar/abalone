@@ -1828,7 +1828,7 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         "check must fail closed when aggregate canonical view budget is exhausted"
     );
 
-    let denied_body = vec![":"; 128].join("; ");
+    let denied_body = vec![":"; 90].join("; ");
     let denied_script = format!("echo {huge_arg} | {{ {denied_body}; }}");
     let deny_policy = r#"
         permit(principal, action == Abalone::Action::"syntax", resource);
@@ -1842,6 +1842,12 @@ fn review_nested_boundaries_and_aggregate_budgets() {
             .evaluate(&denied_script, ShellDialect::Bash)
             .is_err(),
         "retained violation/command reasons must share the aggregate budget"
+    );
+    assert!(
+        engine(deny_policy)
+            .check(&denied_script, ShellDialect::Bash)
+            .is_err(),
+        "retained check reasons must share the aggregate budget"
     );
 }
 

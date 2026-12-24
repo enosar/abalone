@@ -414,9 +414,11 @@ shared boundary edges (pipes, group redirects) attach to each side's command
 carrier (including indexed producer/unindexed compound consumer) and check an
 unindexed boundary owner directly even beneath an indexed outer ancestor,
 child-specific group connectors follow only the child provenance owner, and
-owner-only provenance keeps unindexed compound-producer ownership while endpoint
-fallback uses only indexed ancestor chains (not unindexed capture endpoints),
-preventing nested sibling leaks. Membership uses one precomputed
+owner-only provenance keeps unindexed compound-producer ownership only when an
+exposed compound stream path reaches that production boundary (so redirected
+children do not inherit capture facts), while endpoint fallback uses only
+indexed ancestor chains (not unindexed capture endpoints), preventing nested
+sibling leaks. Membership uses one precomputed
 command-ancestry set per view. Trap handler commands stay
 under an unindexed boundary so a synthetic trap carrier does not import sibling
 handler effects; non-redirect trap boundaries still carry `"trap"` metadata for
@@ -425,8 +427,9 @@ are built independently of bounded full edge-fact materialization, content-
 interned as `Arc<str>` (identical redirects share cache charges), deduplicated
 before per-record budget charges, and bounded by effective record bytes
 (`match_records_incomplete = true`), and Cedar evaluation fails closed on that
-flag rather than silently missing exact matches. Deduplication is checked
-before provenance-budget charging (including large duplicate program evidence).
+flag rather than silently missing exact matches. Provenance deduplication uses
+hash-indexed borrowed keys before byte-budget charging (including large
+duplicate program evidence and saturated-budget duplicate lookups).
 An aggregate 64 MiB view materialization budget spans evaluation contexts,
 retained per-command views, violation/command reasons, normalized reason copies,
 and check-result reasons; exhaustion sets `view_budget_exhausted` and fails

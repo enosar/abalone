@@ -572,18 +572,28 @@ enum EdgeViewScope {
     ChildConnector,
 }
 
+#[derive(Default)]
+struct StreamExposure {
+    exposed_output: HashSet<OccurrenceId>,
+    exposed_input: HashSet<OccurrenceId>,
+}
+
 struct CommandMembership<'a> {
     graph: &'a CanonicalGraph,
     command_index: usize,
     chain_memo: HashMap<OccurrenceId, (bool, bool)>,
     target_ancestors: HashSet<OccurrenceId>,
+    target_occurrences: Vec<OccurrenceId>,
+    exposure: Option<StreamExposure>,
 }
 
 impl<'a> CommandMembership<'a> {
     fn new(graph: &'a CanonicalGraph, command_index: usize) -> Self {
         let mut target_ancestors = HashSet::new();
+        let mut target_occurrences = Vec::new();
         for occurrence in &graph.occurrences {
             if occurrence.command_index == Some(command_index) {
+                target_occurrences.push(occurrence.id);
                 let mut current = occurrence.parent;
                 let mut depth = 0usize;
                 while let Some(id) = current {
@@ -606,6 +616,8 @@ impl<'a> CommandMembership<'a> {
             command_index,
             chain_memo: HashMap::new(),
             target_ancestors,
+            target_occurrences,
+            exposure: None,
         }
     }
 
@@ -646,6 +658,103 @@ impl<'a> CommandMembership<'a> {
             self.chain_memo.insert(id, info);
         }
         info
+    }
+
+    fn ensure_exposure(&mut self) {
+        if self.exposure.is_some() {
+            return;
+        }
+        let mut outgoing: HashMap<EndpointId, Vec<EndpointId>> = HashMap::new();
+        let mut incoming: HashMap<EndpointId, Vec<EndpointId>> = HashMap::new();
+        for edge in &self.graph.edges {
+            let is_compound = self
+                .graph
+                .provenance
+                .get(edge.provenance)
+                .is_some_and(|provenance| provenance.operator == "compound");
+            if is_compound {
+                outgoing.entry(edge.source).or_default().push(edge.target);
+                incoming.entry(edge.target).or_default().push(edge.source);
+            }
+        }
+        let mut stdout_starts = Vec::new();
+        let mut stdin_starts = Vec::new();
+        for (id, endpoint) in self.graph.endpoints.iter().enumerate() {
+            let belongs_to_target = endpoint
+                .owner
+                .is_some_and(|owner| self.target_occurrences.contains(&owner));
+            if belongs_to_target && endpoint.kind == CanonicalEndpointKind::Stream {
+                if endpoint.value == "1" {
+                    stdout_starts.push(id);
+                } else if endpoint.value == "0" {
+                    stdin_starts.push(id);
+                }
+            }
+        }
+        let mut exposure = StreamExposure::default();
+        let mut stack = stdout_starts;
+        let mut seen = HashSet::new();
+        while let Some(endpoint_id) = stack.pop() {
+            if !seen.insert(endpoint_id) {
+                continue;
+            }
+            if let Some(owner) = self
+                .graph
+                .endpoints
+                .get(endpoint_id)
+                .and_then(|endpoint| endpoint.owner)
+            {
+                exposure.exposed_output.insert(owner);
+            }
+            if let Some(next) = outgoing.get(&endpoint_id) {
+                stack.extend(next.iter().copied());
+            }
+        }
+        let mut stack = stdin_starts;
+        let mut seen = HashSet::new();
+        while let Some(endpoint_id) = stack.pop() {
+            if !seen.insert(endpoint_id) {
+                continue;
+            }
+            if let Some(owner) = self
+                .graph
+                .endpoints
+                .get(endpoint_id)
+                .and_then(|endpoint| endpoint.owner)
+            {
+                exposure.exposed_input.insert(owner);
+            }
+            if let Some(previous) = incoming.get(&endpoint_id) {
+                stack.extend(previous.iter().copied());
+            }
+        }
+        self.exposure = Some(exposure);
+    }
+
+    fn owner_capture_exposed(&mut self, owner: OccurrenceId, edge: &CanonicalEdge) -> bool {
+        self.ensure_exposure();
+        let Some(exposure) = self.exposure.as_ref() else {
+            return false;
+        };
+        if self
+            .graph
+            .endpoints
+            .get(edge.source)
+            .and_then(|endpoint| endpoint.owner)
+            == Some(owner)
+        {
+            return exposure.exposed_output.contains(&owner);
+        }
+        if self
+            .graph
+            .endpoints
+            .get(edge.target)
+            .and_then(|endpoint| endpoint.owner)
+            == Some(owner)
+        {
+            return exposure.exposed_input.contains(&owner);
+        }
+        false
     }
 
     fn occurrence_visible(&mut self, occurrence: OccurrenceId) -> bool {
@@ -713,8 +822,18 @@ impl<'a> CommandMembership<'a> {
                 provenance_owner.is_some_and(|owner| self.owner_matches_command(owner))
             }
             EdgeViewScope::OwnerOnly => {
-                if provenance_owner.is_some_and(|owner| self.owner_matches_command(owner)) {
-                    return true;
+                if let Some(owner) = provenance_owner {
+                    if self.owner_chain_matches_command(owner) {
+                        return true;
+                    }
+                    let owner_unindexed = self
+                        .graph
+                        .occurrences
+                        .get(owner)
+                        .is_some_and(|occurrence| occurrence.command_index.is_none());
+                    if owner_unindexed && self.owner_capture_exposed(owner, edge) {
+                        return true;
+                    }
                 }
                 let source_owner = self
                     .graph
@@ -752,6 +871,14 @@ impl<'a> CommandMembership<'a> {
             }
         }
     }
+}
+
+fn hash_provenance_fields(origin: &str, program: &str, delegated_program: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    origin.hash(&mut hasher);
+    program.hash(&mut hasher);
+    delegated_program.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn provenance_fact_matches(
@@ -1015,7 +1142,7 @@ impl CanonicalGraph {
         let mut seen_target_match_records: HashSet<CanonicalTargetMatchRecord> = HashSet::new();
         let mut seen_operations: HashSet<String> = HashSet::new();
         let mut seen_operators: HashSet<String> = HashSet::new();
-        let mut seen_provenance: HashSet<ProvenanceFact> = HashSet::new();
+        let mut seen_provenance_hashes: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut program_cache: HashMap<&str, Arc<str>> = HashMap::new();
         let mut delegated_cache: HashMap<&str, Arc<str>> = HashMap::new();
         let mut operator_cache: HashMap<&str, Arc<str>> = HashMap::new();
@@ -1216,7 +1343,20 @@ impl CanonicalGraph {
                 .len()
                 .saturating_add(provenance_detail_len)
                 .saturating_add(128);
-            if provenance_bytes.saturating_add(provenance_fact_bytes)
+            let provenance_hash = hash_provenance_fields(operator, program, delegated_program);
+            let provenance_duplicate =
+                seen_provenance_hashes
+                    .get(&provenance_hash)
+                    .is_some_and(|indices| {
+                        indices.iter().any(|&index| {
+                            view.provenance.get(index).is_some_and(|fact| {
+                                provenance_fact_matches(fact, operator, program, delegated_program)
+                            })
+                        })
+                    });
+            if provenance_duplicate {
+                // No new retained evidence.
+            } else if provenance_bytes.saturating_add(provenance_fact_bytes)
                 <= CANONICAL_MAX_VIEW_PROVENANCE_BYTES
             {
                 let provenance_fact = ProvenanceFact {
@@ -1227,15 +1367,14 @@ impl CanonicalGraph {
                         format!("{program} -> {delegated_program}")
                     },
                 };
-                if seen_provenance.insert(provenance_fact.clone()) {
-                    provenance_bytes = provenance_bytes.saturating_add(provenance_fact_bytes);
-                    view.provenance.push(provenance_fact);
-                }
-            } else if !view
-                .provenance
-                .iter()
-                .any(|fact| provenance_fact_matches(fact, operator, program, delegated_program))
-            {
+                let index = view.provenance.len();
+                provenance_bytes = provenance_bytes.saturating_add(provenance_fact_bytes);
+                view.provenance.push(provenance_fact);
+                seen_provenance_hashes
+                    .entry(provenance_hash)
+                    .or_default()
+                    .push(index);
+            } else {
                 view.incomplete = true;
             }
             let source_label = self.endpoint_label_or_unknown(edge.source);
