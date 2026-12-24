@@ -5456,12 +5456,14 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     }));
     let files0_delete = lower("find -files0-from /tmp/roots -delete", ShellDialect::Bash);
     let files0_delete_view = files0_delete.canonical.command_view(0);
-    assert!(files0_delete_view.edges.iter().any(|fact| {
-        fact.relation == "delete"
-            && fact.raw_target == "."
-            && fact.source == "file:."
-            && !fact.unresolved
-    }));
+    assert!(files0_delete_view
+        .edges
+        .iter()
+        .any(|fact| { fact.relation == "delete" && fact.unresolved }));
+    assert!(!files0_delete_view
+        .edges
+        .iter()
+        .any(|fact| fact.relation == "delete" && fact.raw_target == "."));
     assert!(!files0_delete_view
         .edges
         .iter()

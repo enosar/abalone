@@ -9,6 +9,9 @@ pub struct IntentProgram {
     pub dialect: ShellDialect,
     pub hints: IntentHints,
     pub intents: Vec<CommandIntent>,
+    /// Parallel literal delegated executable paths before wrapper basename
+    /// normalization, used for history execution matching.
+    pub delegated_paths: Vec<Option<String>>,
     pub has_pipes: bool,
     pub has_conditionals: bool,
     pub has_subshells: bool,

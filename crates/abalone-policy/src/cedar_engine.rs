@@ -1071,73 +1071,66 @@ fn build_command_context(
             ])
             .map_err(|e| format!("network request match record error: {e}"))?,
         );
-        for payload in &request.payloads {
+        for link in &request.payload_links {
+            let payload = link.category;
             if seen_payloads.insert(payload.as_str().to_string()) {
                 network_payloads.push(payload.as_str().to_string());
             }
-            let sources: Vec<&str> = if request.payload_sources.is_empty() {
-                vec![""]
-            } else {
-                request.payload_sources.iter().map(String::as_str).collect()
-            };
-            for source in sources {
-                payload_records.push(
-                    RestrictedExpression::new_record([
-                        (
-                            "program".to_string(),
-                            RestrictedExpression::new_string(request.program.clone()),
-                        ),
-                        (
-                            "delegated_program".to_string(),
-                            RestrictedExpression::new_string(request.delegated_program.clone()),
-                        ),
-                        (
-                            "host".to_string(),
-                            RestrictedExpression::new_string(request.host.clone()),
-                        ),
-                        (
-                            "method".to_string(),
-                            RestrictedExpression::new_string(request.method.clone()),
-                        ),
-                        (
-                            "direction".to_string(),
-                            RestrictedExpression::new_string(
-                                request.direction.as_str().to_string(),
-                            ),
-                        ),
-                        (
-                            "payload".to_string(),
-                            RestrictedExpression::new_string(payload.as_str().to_string()),
-                        ),
-                        (
-                            "source".to_string(),
-                            RestrictedExpression::new_string(source.to_string()),
-                        ),
-                    ])
-                    .map_err(|e| format!("network payload record error: {e}"))?,
-                );
-                payload_matches.push(
-                    RestrictedExpression::new_record([
-                        (
-                            "program".to_string(),
-                            RestrictedExpression::new_string(request.program.clone()),
-                        ),
-                        (
-                            "delegated_program".to_string(),
-                            RestrictedExpression::new_string(request.delegated_program.clone()),
-                        ),
-                        (
-                            "payload".to_string(),
-                            RestrictedExpression::new_string(payload.as_str().to_string()),
-                        ),
-                        (
-                            "source".to_string(),
-                            RestrictedExpression::new_string(source.to_string()),
-                        ),
-                    ])
-                    .map_err(|e| format!("network payload match record error: {e}"))?,
-                );
-            }
+            let source = link.source.as_str();
+            payload_records.push(
+                RestrictedExpression::new_record([
+                    (
+                        "program".to_string(),
+                        RestrictedExpression::new_string(request.program.clone()),
+                    ),
+                    (
+                        "delegated_program".to_string(),
+                        RestrictedExpression::new_string(request.delegated_program.clone()),
+                    ),
+                    (
+                        "host".to_string(),
+                        RestrictedExpression::new_string(request.host.clone()),
+                    ),
+                    (
+                        "method".to_string(),
+                        RestrictedExpression::new_string(request.method.clone()),
+                    ),
+                    (
+                        "direction".to_string(),
+                        RestrictedExpression::new_string(request.direction.as_str().to_string()),
+                    ),
+                    (
+                        "payload".to_string(),
+                        RestrictedExpression::new_string(payload.as_str().to_string()),
+                    ),
+                    (
+                        "source".to_string(),
+                        RestrictedExpression::new_string(source.to_string()),
+                    ),
+                ])
+                .map_err(|e| format!("network payload record error: {e}"))?,
+            );
+            payload_matches.push(
+                RestrictedExpression::new_record([
+                    (
+                        "program".to_string(),
+                        RestrictedExpression::new_string(request.program.clone()),
+                    ),
+                    (
+                        "delegated_program".to_string(),
+                        RestrictedExpression::new_string(request.delegated_program.clone()),
+                    ),
+                    (
+                        "payload".to_string(),
+                        RestrictedExpression::new_string(payload.as_str().to_string()),
+                    ),
+                    (
+                        "source".to_string(),
+                        RestrictedExpression::new_string(source.to_string()),
+                    ),
+                ])
+                .map_err(|e| format!("network payload match record error: {e}"))?,
+            );
         }
     }
     let network_request_records_expr = RestrictedExpression::new_set(request_records);

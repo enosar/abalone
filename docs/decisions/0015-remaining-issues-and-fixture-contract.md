@@ -97,6 +97,17 @@ cases or documented issues.
   and inherited nonstandard connectors preserve both directions; exposure
   traversal blocks sibling amplification with bounds; `affected_path_ancestors`
   and `file_names` materialization are byte/count-bounded and fail closed.
+- **Review hardening:** request extraction is gated to network-capable
+  commands and enforces occurrence/retained-byte budgets before cloning
+  destination metadata; payload links preserve category/source correlation;
+  history admission is bounded before parsing/lowering and applies the
+  configured risk threshold to prior denial; denied/conditional/remote
+  transitions preserve possible downloaded provenance; pipeline downloads
+  propagate through canonical stream edges; octal/`-x` chmod modes, dd
+  descriptor/operand bridges, shell `-c` option clusters, dynamic shell text,
+  mount bulk operations, find `-files0-from`, wrapper launcher option prefixes,
+  and delegated literal paths are handled conservatively. Dedicated negative
+  coverage lives in `tests/review_hardening.rs`.
 - **Lean 4:** `lean/AbaloneProofs/RemainingFeatures.lean` models builtin stream
   projection/execution ownership, base64 equivalence and write→execute path,
   network direction/payload/length/conservative unknown, history state
@@ -130,6 +141,6 @@ traversal are bounded; tests+fictures make the intended contract executable.
   [`lean/README.md`](../../lean/README.md).
 - Rust/tests: `crates/abalone-intent/src/intent/{request.rs,history.rs,lower.rs,classify.rs,canonical.rs,effects.rs,wrappers.rs}`,
   `crates/abalone-policy/src/cedar_engine.rs`, `src/lib.rs`,
-  `tests/{builtin_stream_flow.rs,network_requests.rs,history_analysis.rs,policy_fixtures.rs,remaining_issues.rs,contributor_issues.rs,canonical_flow.rs}`.
+  `tests/{builtin_stream_flow.rs,network_requests.rs,history_analysis.rs,policy_fixtures.rs,remaining_issues.rs,contributor_issues.rs,canonical_flow.rs,review_hardening.rs}`.
 - Fixtures: [`tests/fixtures/policy_cases/README.md`](../../tests/fixtures/policy_cases/README.md).
 - Docs: [IR Spec](../ir-spec.md), [Permissions](../permissions-spec.md), [Security Model](../security-model.md), [Known Gaps](../known-gaps.md).

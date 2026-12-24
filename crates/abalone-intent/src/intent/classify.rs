@@ -1064,7 +1064,10 @@ pub(super) fn classify_intents(
             });
         }
         let (mut find_search_roots, find_expression_start) = find_prefix_scan(raw_args);
-        if find_search_roots.is_empty() {
+        let find_files0_from = raw_args
+            .iter()
+            .any(|arg| arg == "-files0-from" || arg.starts_with("-files0-from="));
+        if find_search_roots.is_empty() && !find_files0_from {
             find_search_roots.push(".".to_string());
         }
         let find_read_targets: Vec<String> = {
@@ -1190,7 +1193,23 @@ pub(super) fn classify_intents(
                     targets: positional.to_vec(),
                 });
             }
-        } else if positional.is_empty() && matches!(name, "mount" | "umount") {
+        } else if positional.is_empty()
+            && matches!(name, "mount" | "umount")
+            && !flags.iter().any(|flag| {
+                matches!(
+                    flag.as_str(),
+                    "-a" | "--all"
+                        | "-f"
+                        | "--fake"
+                        | "-l"
+                        | "--lazy"
+                        | "--force"
+                        | "--move"
+                        | "--bind"
+                        | "--rbind"
+                )
+            })
+        {
             intents.push(IntentKind::SystemInspect);
         } else {
             intents.push(IntentKind::PrivilegeEscalation);

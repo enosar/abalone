@@ -513,8 +513,19 @@ impl Abalone {
         dialect: ShellDialect,
         hints: IntentHints,
     ) -> Vec<PriorCommandInput> {
-        let mut inputs = Vec::with_capacity(history.len());
-        for raw in history {
+        const MAX_HISTORY_INPUTS: usize = 4_096;
+        const MAX_HISTORY_INPUT_BYTES: usize = 4 * 1024 * 1024;
+        let mut inputs = Vec::with_capacity(history.len().min(MAX_HISTORY_INPUTS));
+        let mut admitted_bytes = 0usize;
+        let mut truncated = false;
+        for (index, raw) in history.iter().enumerate() {
+            if index >= MAX_HISTORY_INPUTS
+                || admitted_bytes.saturating_add(raw.len()) > MAX_HISTORY_INPUT_BYTES
+            {
+                truncated = true;
+                break;
+            }
+            admitted_bytes = admitted_bytes.saturating_add(raw.len());
             match parse_script(raw, dialect) {
                 Ok(syntax_ir) => {
                     let intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
@@ -526,14 +537,27 @@ impl Abalone {
                         &risk,
                         &mut view_budget,
                     );
+                    let risk_denied = self
+                        .validator
+                        .max_risk_score()
+                        .is_some_and(|max| risk.score() > max);
                     inputs.push(PriorCommandInput {
                         program: Some(intent_ir),
-                        denied: !violations.is_empty(),
+                        denied: !violations.is_empty() || risk_denied,
                         malformed: false,
+                        incomplete: false,
                     });
                 }
                 Err(_) => inputs.push(PriorCommandInput::malformed_input()),
             }
+        }
+        if truncated {
+            inputs.push(PriorCommandInput {
+                program: None,
+                denied: false,
+                malformed: false,
+                incomplete: true,
+            });
         }
         inputs
     }

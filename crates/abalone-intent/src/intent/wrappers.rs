@@ -353,9 +353,17 @@ fn wrapper_command_after_options(
     Some((command, i + 1))
 }
 
-fn wrapper_control_flag(current: &[String], short_chars: &str, long_flags: &[&str]) -> bool {
-    for arg in current {
-        if arg == "--" {
+fn wrapper_leading_control_flag(
+    current: &[String],
+    short_chars: &str,
+    long_flags: &[&str],
+    value_options: &[&str],
+    short_value_chars: &str,
+) -> bool {
+    let mut i = 0usize;
+    while i < current.len() {
+        let arg = &current[i];
+        if arg == "--" || !arg.starts_with('-') || arg == "-" {
             break;
         }
         if arg.starts_with("--") {
@@ -363,12 +371,25 @@ fn wrapper_control_flag(current: &[String], short_chars: &str, long_flags: &[&st
             if long_flags.contains(&name) {
                 return true;
             }
+            if value_options.contains(&name) && !arg.contains('=') {
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
-        if arg.starts_with('-') && arg != "-" && arg[1..].chars().any(|ch| short_chars.contains(ch))
-        {
-            return true;
+        let short = &arg[1..];
+        let mut consumes_next = false;
+        for (offset, ch) in short.char_indices() {
+            if short_chars.contains(ch) {
+                return true;
+            }
+            if short_value_chars.contains(ch) {
+                consumes_next = offset + ch.len_utf8() == short.len();
+                break;
+            }
         }
+        i += if consumes_next { 2 } else { 1 };
     }
     false
 }
@@ -469,7 +490,7 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
         ),
         "builtin" => wrapper_command_after_options(current, &[], "", 0, false),
         "taskset" => {
-            if wrapper_control_flag(current, "p", &["--pid"]) {
+            if wrapper_leading_control_flag(current, "p", &["--pid"], &["--cpu-list"], "c") {
                 return None;
             }
             let mut i = 0usize;
@@ -513,17 +534,25 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
             Some((command, i + 1))
         }
         "ionice" => {
-            if wrapper_control_flag(
+            if wrapper_leading_control_flag(
                 current,
                 "pPuhV",
                 &["--pid", "--pgid", "--uid", "--help", "--version"],
+                &["--class", "--classdata"],
+                "cn",
             ) {
                 return None;
             }
             wrapper_command_after_options(current, &["--class", "--classdata"], "cn", 0, false)
         }
         "chrt" => {
-            if wrapper_control_flag(current, "pmhV", &["--pid", "--max", "--help", "--version"]) {
+            if wrapper_leading_control_flag(
+                current,
+                "pmhV",
+                &["--pid", "--max", "--help", "--version"],
+                &["--sched-runtime", "--sched-period", "--sched-deadline"],
+                "TPD",
+            ) {
                 return None;
             }
             wrapper_command_after_options(
@@ -752,6 +781,8 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
 
 pub(super) struct WrapperResolution {
     pub(super) delegated_program: Option<String>,
+    /// Literal delegated executable path before wrapper basename normalization.
+    pub(super) delegated_path: Option<String>,
     /// Raw argument slices for wrapper-specific network analysis (docker/
     /// podman global options before `exec`, including after outer wrappers).
     pub(super) network_segments: Vec<(String, Vec<String>)>,
@@ -779,9 +810,27 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     let mut unknown_applet = None;
     let mut installer_targets = None;
     let mut network_segments = Vec::new();
+    let mut delegated_path: Option<String> = None;
+    let mut iterations = 0usize;
     loop {
+        iterations += 1;
+        if iterations > 16 {
+            unresolved_runner = Some(current_name.clone());
+            resolved = true;
+            break;
+        }
         if matches!(current_name.as_str(), "docker" | "podman" | "kubectl") {
-            network_segments.push((current_name.clone(), current.to_vec()));
+            let suffix_bytes = current
+                .iter()
+                .map(|arg| arg.len().saturating_add(8))
+                .sum::<usize>();
+            if network_segments.len() < 8 && suffix_bytes <= 1_048_576 {
+                network_segments.push((current_name.clone(), current.to_vec()));
+            } else if network_segments.len() >= 8 || suffix_bytes > 1_048_576 {
+                unresolved_runner = Some(current_name.clone());
+                resolved = true;
+                break;
+            }
         }
         if current_name == "busybox" {
             match parse_busybox_raw(current) {
@@ -841,6 +890,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
                 break;
             }
             if let Some((command_name, next)) = parsed.command {
+                delegated_path = Some(command_name.clone());
                 let base = command_name
                     .rsplit('/')
                     .next()
@@ -855,6 +905,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
             break;
         }
         if let Some((command_name, next)) = wrapper_inner_command(&current_name, current) {
+            delegated_path = Some(command_name.clone());
             let base = command_name
                 .rsplit('/')
                 .next()
@@ -876,6 +927,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
         .then_some(current_name);
     Some(WrapperResolution {
         delegated_program,
+        delegated_path,
         network_segments,
         unknown_applet,
         installer_targets,

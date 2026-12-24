@@ -599,11 +599,15 @@ is never a real path or hostname. See
 `IntentProgram.network_requests: Vec<NetworkRequestOccurrence>` retains ordered
 request-level facts before target deduplication (issue #11). Each occurrence
 carries command/occurrence indices, outer `program` and wrapper-resolved
-`delegated_program`, normalized destination `host`, normalized `method`,
+`delegated_program` (with parallel `IntentProgram.delegated_paths` retaining
+the literal pre-normalization wrapper target for history matching), normalized
+destination `host`, normalized `method`,
 `NetworkRequestDirection` (`send`, `receive`, `bidirectional`, `listen`,
 `resolve`), outward `payloads` (`url_query`, `header`, `cookie`, `auth`, `body`,
 `form`, `file`, `stdin`, `config`) with `payload_sources` (`url`, `literal`,
-`stdin`, `file:<path>`), credential-redacted `raw_url`, literal UTF-8
+`stdin`, `file:<path>`) and correlated `payload_links` pairs (Cedar projects
+only these actual category/source associations, not a Cartesian product),
+credential-redacted `raw_url`, literal UTF-8
 `url_bytes: Option<usize>` (`None` for dynamic/unresolved targets),
 `unresolved`, request option `flags`, and explicit `ports`. Proxy/resolver
 endpoints are not emitted as application request occurrences. `curl` segments

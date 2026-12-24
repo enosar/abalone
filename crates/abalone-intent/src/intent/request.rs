@@ -75,6 +75,13 @@ impl std::fmt::Display for NetworkPayloadCategory {
     }
 }
 
+/// One actual payload-category to source association.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkPayloadLink {
+    pub category: NetworkPayloadCategory,
+    pub source: String,
+}
+
 /// One ordered network request occurrence retained before target deduplication.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NetworkRequestOccurrence {
@@ -94,6 +101,8 @@ pub struct NetworkRequestOccurrence {
     pub payloads: Vec<NetworkPayloadCategory>,
     /// Correlated payload source links (`url`, `literal`, `stdin`, `file:path`).
     pub payload_sources: Vec<String>,
+    /// Actual correlated category/source pairs; Cedar projects only these.
+    pub payload_links: Vec<NetworkPayloadLink>,
     /// Raw destination/URL spelling retained for exact rules and diagnostics.
     pub raw_url: String,
     /// Literal UTF-8 URL byte length; `None` for dynamic/unresolved targets.
@@ -210,16 +219,50 @@ fn payload_source_for_value(value: &str) -> String {
     }
 }
 
+fn file_backed_value(value: &str) -> Option<String> {
+    if value == "-" || value == "@-" {
+        return Some("stdin".to_string());
+    }
+    if let Some(path) = value.strip_prefix('@') {
+        if !path.is_empty() {
+            return Some(format!("file:{path}"));
+        }
+    }
+    if let Some((_, path)) = value.split_once('@') {
+        if !path.is_empty() && !value.starts_with("http://") && !value.starts_with("https://") {
+            return Some(format!("file:{path}"));
+        }
+    }
+    if let Some((_, path)) = value.split_once("=<") {
+        if !path.is_empty() {
+            return Some(format!("file:{path}"));
+        }
+    }
+    if let Some(path) = value.strip_prefix('<') {
+        if !path.is_empty() {
+            return Some(format!("file:{path}"));
+        }
+    }
+    None
+}
+
 fn add_payload(
     payloads: &mut Vec<NetworkPayloadCategory>,
     sources: &mut Vec<String>,
+    links: &mut Vec<NetworkPayloadLink>,
     category: NetworkPayloadCategory,
     source: String,
 ) {
     let mut seen = payloads.iter().copied().collect::<HashSet<_>>();
     push_unique(payloads, &mut seen, category);
     if !sources.contains(&source) {
-        sources.push(source);
+        sources.push(source.clone());
+    }
+    if !links
+        .iter()
+        .any(|link| link.category == category && link.source == source)
+    {
+        links.push(NetworkPayloadLink { category, source });
     }
 }
 
@@ -275,6 +318,7 @@ struct HttpDetails {
     method: String,
     payloads: Vec<NetworkPayloadCategory>,
     payload_sources: Vec<String>,
+    payload_links: Vec<NetworkPayloadLink>,
     force_get: bool,
 }
 
@@ -282,6 +326,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
     let mut method = String::new();
     let mut payloads = Vec::new();
     let mut sources = Vec::new();
+    let mut payload_links = Vec::new();
     let mut force_get = false;
     let mut has_data = false;
     let value_flags = crate::network::value_flags_for(effective);
@@ -308,7 +353,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                     None
                 };
                 match (effective, name) {
-                    ("curl" | "wget", "--request") | ("curl", "--method") => {
+                    ("curl" | "wget", "--request" | "--method") => {
                         if let Some((v, next)) = value {
                             method = v.to_ascii_uppercase();
                             i = next;
@@ -327,8 +372,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                     }
                     (
                         "curl",
-                        "--data" | "--data-ascii" | "--data-binary" | "--data-raw"
-                        | "--data-urlencode" | "--json",
+                        "--data" | "--data-ascii" | "--data-binary" | "--data-raw" | "--json",
                     )
                     | ("wget", "--post-data" | "--body-data")
                     | ("http" | "https" | "xh", "--raw" | "--form") => {
@@ -338,6 +382,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     NetworkPayloadCategory::UrlQuery,
                                     payload_source_for_value(&v),
                                 );
@@ -345,6 +390,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     NetworkPayloadCategory::Body,
                                     payload_source_for_value(&v),
                                 );
@@ -353,6 +399,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     if v == "-" || v == "@-" {
                                         NetworkPayloadCategory::Stdin
                                     } else {
@@ -365,28 +412,89 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                             continue;
                         }
                     }
-                    ("curl", "--form" | "--form-string") => {
+                    ("curl", "--data-urlencode") => {
                         if let Some((v, next)) = value {
                             has_data = true;
+                            let source =
+                                file_backed_value(&v).unwrap_or_else(|| "literal".to_string());
                             add_payload(
                                 &mut payloads,
                                 &mut sources,
-                                NetworkPayloadCategory::Form,
-                                payload_source_for_value(&v),
+                                &mut payload_links,
+                                NetworkPayloadCategory::Body,
+                                source.clone(),
                             );
-                            if v.contains("@-") {
+                            if source.starts_with("file:") || source == "stdin" {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
-                                    NetworkPayloadCategory::Stdin,
-                                    "stdin".to_string(),
+                                    &mut payload_links,
+                                    if source == "stdin" {
+                                        NetworkPayloadCategory::Stdin
+                                    } else {
+                                        NetworkPayloadCategory::File
+                                    },
+                                    source,
                                 );
-                            } else if let Some(at) = v.find("@") {
+                            }
+                            i = next;
+                            continue;
+                        }
+                    }
+                    ("curl", "--url-query") => {
+                        if let Some((v, next)) = value {
+                            let source =
+                                file_backed_value(&v).unwrap_or_else(|| "literal".to_string());
+                            add_payload(
+                                &mut payloads,
+                                &mut sources,
+                                &mut payload_links,
+                                NetworkPayloadCategory::UrlQuery,
+                                source.clone(),
+                            );
+                            if source.starts_with("file:") || source == "stdin" {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
-                                    NetworkPayloadCategory::File,
-                                    format!("file:{}", &v[at + 1..]),
+                                    &mut payload_links,
+                                    if source == "stdin" {
+                                        NetworkPayloadCategory::Stdin
+                                    } else {
+                                        NetworkPayloadCategory::File
+                                    },
+                                    source,
+                                );
+                            }
+                            i = next;
+                            continue;
+                        }
+                    }
+                    ("curl", "--form" | "--form-string") => {
+                        if let Some((v, next)) = value {
+                            has_data = true;
+                            let backed = if name == "--form" {
+                                file_backed_value(&v)
+                            } else {
+                                None
+                            };
+                            add_payload(
+                                &mut payloads,
+                                &mut sources,
+                                &mut payload_links,
+                                NetworkPayloadCategory::Form,
+                                backed.clone().unwrap_or_else(|| "literal".to_string()),
+                            );
+                            if let Some(source) = backed {
+                                add_payload(
+                                    &mut payloads,
+                                    &mut sources,
+                                    &mut payload_links,
+                                    if source == "stdin" {
+                                        NetworkPayloadCategory::Stdin
+                                    } else {
+                                        NetworkPayloadCategory::File
+                                    },
+                                    source,
                                 );
                             }
                             i = next;
@@ -399,6 +507,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                             add_payload(
                                 &mut payloads,
                                 &mut sources,
+                                &mut payload_links,
                                 NetworkPayloadCategory::File,
                                 upload_source_for_value(&v),
                             );
@@ -406,6 +515,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     NetworkPayloadCategory::Stdin,
                                     "stdin".to_string(),
                                 );
@@ -421,6 +531,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                             add_payload(
                                 &mut payloads,
                                 &mut sources,
+                                &mut payload_links,
                                 NetworkPayloadCategory::Header,
                                 payload_source_for_value(&v),
                             );
@@ -433,6 +544,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                             add_payload(
                                 &mut payloads,
                                 &mut sources,
+                                &mut payload_links,
                                 NetworkPayloadCategory::Cookie,
                                 payload_source_for_value(&v),
                             );
@@ -449,6 +561,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                             add_payload(
                                 &mut payloads,
                                 &mut sources,
+                                &mut payload_links,
                                 NetworkPayloadCategory::Auth,
                                 payload_source_for_value(&v),
                             );
@@ -461,6 +574,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                             add_payload(
                                 &mut payloads,
                                 &mut sources,
+                                &mut payload_links,
                                 NetworkPayloadCategory::Config,
                                 payload_source_for_value(&v),
                             );
@@ -470,7 +584,9 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                     }
                     _ => {}
                 }
-                if value_flags.contains(&name) {
+                if inline.is_some() {
+                    i += 1;
+                } else if value_flags.contains(&name) {
                     i += 2;
                 } else {
                     i += 1;
@@ -510,31 +626,36 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                         ("curl", 'd') => {
                             if let Some(v) = &value {
                                 has_data = true;
+                                let source =
+                                    file_backed_value(v).unwrap_or_else(|| "literal".to_string());
                                 if force_get {
                                     add_payload(
                                         &mut payloads,
                                         &mut sources,
+                                        &mut payload_links,
                                         NetworkPayloadCategory::UrlQuery,
-                                        payload_source_for_value(v),
+                                        source.clone(),
                                     );
                                 } else {
                                     add_payload(
                                         &mut payloads,
                                         &mut sources,
+                                        &mut payload_links,
                                         NetworkPayloadCategory::Body,
-                                        payload_source_for_value(v),
+                                        source.clone(),
                                     );
                                 }
-                                if v.starts_with('@') || v == "-" {
+                                if source.starts_with("file:") || source == "stdin" {
                                     add_payload(
                                         &mut payloads,
                                         &mut sources,
-                                        if v == "-" || v == "@-" {
+                                        &mut payload_links,
+                                        if source == "stdin" {
                                             NetworkPayloadCategory::Stdin
                                         } else {
                                             NetworkPayloadCategory::File
                                         },
-                                        payload_source_for_value(v),
+                                        source,
                                     );
                                 }
                             }
@@ -542,25 +663,25 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                         ("curl", 'F') => {
                             if let Some(v) = &value {
                                 has_data = true;
+                                let backed = file_backed_value(v);
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     NetworkPayloadCategory::Form,
-                                    payload_source_for_value(v),
+                                    backed.clone().unwrap_or_else(|| "literal".to_string()),
                                 );
-                                if v.contains("@-") {
+                                if let Some(source) = backed {
                                     add_payload(
                                         &mut payloads,
                                         &mut sources,
-                                        NetworkPayloadCategory::Stdin,
-                                        "stdin".to_string(),
-                                    );
-                                } else if let Some(at) = v.find('@') {
-                                    add_payload(
-                                        &mut payloads,
-                                        &mut sources,
-                                        NetworkPayloadCategory::File,
-                                        format!("file:{}", &v[at + 1..]),
+                                        &mut payload_links,
+                                        if source == "stdin" {
+                                            NetworkPayloadCategory::Stdin
+                                        } else {
+                                            NetworkPayloadCategory::File
+                                        },
+                                        source,
                                     );
                                 }
                             }
@@ -571,6 +692,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     NetworkPayloadCategory::File,
                                     upload_source_for_value(v),
                                 );
@@ -578,6 +700,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                     add_payload(
                                         &mut payloads,
                                         &mut sources,
+                                        &mut payload_links,
                                         NetworkPayloadCategory::Stdin,
                                         "stdin".to_string(),
                                     );
@@ -589,6 +712,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     NetworkPayloadCategory::Header,
                                     payload_source_for_value(v),
                                 );
@@ -599,6 +723,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     NetworkPayloadCategory::Cookie,
                                     payload_source_for_value(v),
                                 );
@@ -609,6 +734,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     NetworkPayloadCategory::Auth,
                                     payload_source_for_value(v),
                                 );
@@ -619,6 +745,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     NetworkPayloadCategory::Config,
                                     payload_source_for_value(v),
                                 );
@@ -630,6 +757,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 add_payload(
                                     &mut payloads,
                                     &mut sources,
+                                    &mut payload_links,
                                     NetworkPayloadCategory::Auth,
                                     payload_source_for_value(v),
                                 );
@@ -678,6 +806,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                     add_payload(
                         &mut payloads,
                         &mut sources,
+                        &mut payload_links,
                         NetworkPayloadCategory::Header,
                         payload_source_for_value(value.trim()),
                     );
@@ -692,6 +821,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                     add_payload(
                         &mut payloads,
                         &mut sources,
+                        &mut payload_links,
                         if form_flag {
                             NetworkPayloadCategory::Form
                         } else {
@@ -706,6 +836,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                     add_payload(
                         &mut payloads,
                         &mut sources,
+                        &mut payload_links,
                         NetworkPayloadCategory::Form,
                         format!("file:{value}"),
                     );
@@ -750,6 +881,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
         method,
         payloads,
         payload_sources: sources,
+        payload_links,
         force_get,
     }
 }
@@ -766,6 +898,7 @@ fn build_occurrence(
     direction: NetworkRequestDirection,
     payloads: Vec<NetworkPayloadCategory>,
     payload_sources: Vec<String>,
+    payload_links: Vec<NetworkPayloadLink>,
     flags: Vec<String>,
 ) -> NetworkRequestOccurrence {
     let dynamic = is_dynamic(&raw_url) || raw_url.is_empty();
@@ -794,6 +927,7 @@ fn build_occurrence(
         direction,
         payloads,
         payload_sources,
+        payload_links,
         url_bytes,
         raw_url,
         unresolved,
@@ -802,12 +936,95 @@ fn build_occurrence(
     }
 }
 
+const MAX_NETWORK_REQUEST_OCCURRENCES: usize = 4_096;
+const MAX_NETWORK_REQUEST_RETAINED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Ordered request extraction result with explicit budget incompleteness.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NetworkRequestExtraction {
+    pub occurrences: Vec<NetworkRequestOccurrence>,
+    pub incomplete: bool,
+}
+
+fn network_capable_command(program: &str) -> bool {
+    matches!(
+        program,
+        "curl"
+            | "wget"
+            | "http"
+            | "https"
+            | "xh"
+            | "aria2c"
+            | "fetch"
+            | "scp"
+            | "sftp"
+            | "rsync"
+            | "rclone"
+            | "dig"
+            | "dog"
+            | "drill"
+            | "host"
+            | "nslookup"
+            | "getent"
+            | "getaddrinfo"
+            | "whois"
+            | "resolvectl"
+            | "arp"
+            | "arping"
+            | "ndp"
+            | "ssh"
+            | "mosh"
+            | "rlogin"
+            | "rsh"
+            | "nc"
+            | "ncat"
+            | "netcat"
+            | "socat"
+            | "telnet"
+            | "ftp"
+            | "lftp"
+            | "tcpdump"
+            | "tshark"
+            | "nmap"
+            | "masscan"
+            | "rustscan"
+    ) || crate::catalog::lookup_catalog_entry(program).is_some_and(|entry| entry.network_capable())
+}
+
+fn occurrence_budget_ok(
+    requests: &[NetworkRequestOccurrence],
+    retained: usize,
+    estimate: usize,
+) -> bool {
+    requests.len() < MAX_NETWORK_REQUEST_OCCURRENCES
+        && retained.saturating_add(estimate) <= MAX_NETWORK_REQUEST_RETAINED_BYTES
+}
+
+fn retain_request(
+    requests: &mut Vec<NetworkRequestOccurrence>,
+    retained: &mut usize,
+    incomplete: &mut bool,
+    request: NetworkRequestOccurrence,
+) {
+    let size = request.retained_bytes();
+    if requests.len() >= MAX_NETWORK_REQUEST_OCCURRENCES
+        || retained.saturating_add(size) > MAX_NETWORK_REQUEST_RETAINED_BYTES
+    {
+        *incomplete = true;
+        return;
+    }
+    *retained = retained.saturating_add(size);
+    requests.push(request);
+}
+
 fn http_requests(
     outer_program: &str,
     effective_program: &str,
     raw_args: &[String],
-) -> Vec<NetworkRequestOccurrence> {
+) -> NetworkRequestExtraction {
     let mut requests = Vec::new();
+    let mut retained = 0usize;
+    let mut incomplete = false;
     let segments: Vec<&[String]> = if effective_program == "curl" {
         let mut out = Vec::new();
         let mut start = 0usize;
@@ -830,19 +1047,54 @@ fn http_requests(
     };
     for segment in segments {
         let details = collect_http_details(effective_program, segment);
+        let flags = option_flags(segment);
+        let detail_bytes = details
+            .payloads
+            .iter()
+            .map(|category| category.as_str().len() + 24)
+            .sum::<usize>()
+            .saturating_add(
+                details
+                    .payload_sources
+                    .iter()
+                    .map(|source| source.len() + 24)
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                details
+                    .payload_links
+                    .iter()
+                    .map(|link| link.category.as_str().len() + link.source.len() + 48)
+                    .sum::<usize>(),
+            )
+            .saturating_add(flags.iter().map(|flag| flag.len() + 24).sum::<usize>());
+        let base_estimate = 320usize
+            .saturating_add(outer_program.len())
+            .saturating_add(effective_program.len())
+            .saturating_add(details.method.len())
+            .saturating_add(detail_bytes);
         let mut destinations = download_url_candidates(effective_program, segment);
         if destinations.is_empty() {
             destinations = transfer_operand_args(effective_program, segment);
         }
         for destination in destinations {
+            let estimate = base_estimate
+                .saturating_add(destination.len())
+                .saturating_add(destination.len());
+            if !occurrence_budget_ok(&requests, retained, estimate) {
+                incomplete = true;
+                break;
+            }
             let mut payloads = details.payloads.clone();
             let mut sources = details.payload_sources.clone();
+            let mut payload_links = details.payload_links.clone();
             if let Some(query) = destination.split_once('?').map(|(_, query)| query) {
                 let query = query.split('#').next().unwrap_or(query);
                 if !query.is_empty() {
                     add_payload(
                         &mut payloads,
                         &mut sources,
+                        &mut payload_links,
                         NetworkPayloadCategory::UrlQuery,
                         "url".to_string(),
                     );
@@ -857,9 +1109,8 @@ fn http_requests(
             } else {
                 direction_for_method(&method, &payloads)
             };
-            let flags = option_flags(segment);
             let index = requests.len();
-            requests.push(build_occurrence(
+            let occurrence = build_occurrence(
                 0,
                 index,
                 outer_program,
@@ -870,21 +1121,28 @@ fn http_requests(
                 direction,
                 payloads,
                 sources,
-                flags,
-            ));
+                payload_links,
+                flags.clone(),
+            );
+            retain_request(&mut requests, &mut retained, &mut incomplete, occurrence);
         }
     }
-    requests
+    NetworkRequestExtraction {
+        occurrences: requests,
+        incomplete,
+    }
 }
 
 fn transfer_requests(
     outer_program: &str,
     effective_program: &str,
     raw_args: &[String],
-) -> Vec<NetworkRequestOccurrence> {
+) -> NetworkRequestExtraction {
     let operands = transfer_operand_args(effective_program, raw_args);
     let flags = option_flags(raw_args);
     let mut requests = Vec::new();
+    let mut retained = 0usize;
+    let mut incomplete = false;
     let mut remote_positions = Vec::new();
     for (index, operand) in operands.iter().enumerate() {
         if split_scp_remote(operand).is_some() {
@@ -892,7 +1150,9 @@ fn transfer_requests(
         }
     }
     let last_index = operands.len().saturating_sub(1);
-    if !remote_positions.is_empty() {
+    if !remote_positions.is_empty()
+        && matches!(effective_program, "scp" | "sftp" | "rsync" | "rclone")
+    {
         for (index, operand) in remote_positions {
             let source_index = if index == last_index {
                 operands.len().saturating_sub(2)
@@ -910,10 +1170,12 @@ fn transfer_requests(
             };
             let mut payloads = Vec::new();
             let mut sources = Vec::new();
+            let mut payload_links = Vec::new();
             if direction == NetworkRequestDirection::Send {
                 add_payload(
                     &mut payloads,
                     &mut sources,
+                    &mut payload_links,
                     NetworkPayloadCategory::File,
                     source.map_or_else(|| "literal".to_string(), |path| format!("file:{path}")),
                 );
@@ -923,8 +1185,17 @@ fn transfer_requests(
                 NetworkRequestDirection::Receive => "GET",
                 _ => "TRANSFER",
             };
+            let estimate = 320usize
+                .saturating_add(outer_program.len())
+                .saturating_add(effective_program.len())
+                .saturating_add(operand.len().saturating_mul(2))
+                .saturating_add(flags.iter().map(|flag| flag.len() + 24).sum::<usize>());
+            if !occurrence_budget_ok(&requests, retained, estimate) {
+                incomplete = true;
+                break;
+            }
             let occurrence_index = requests.len();
-            requests.push(build_occurrence(
+            let occurrence = build_occurrence(
                 0,
                 occurrence_index,
                 outer_program,
@@ -935,10 +1206,15 @@ fn transfer_requests(
                 direction,
                 payloads,
                 sources,
+                payload_links,
                 flags.clone(),
-            ));
+            );
+            retain_request(&mut requests, &mut retained, &mut incomplete, occurrence);
         }
-        return requests;
+        return NetworkRequestExtraction {
+            occurrences: requests,
+            incomplete,
+        };
     }
     // SSH/remote access, netcat/socat, DNS and generic network commands.
     let dns_tools = [
@@ -972,8 +1248,28 @@ fn transfer_requests(
     if candidates.is_empty() {
         candidates = download_url_candidates(effective_program, raw_args);
     }
+    if is_dns {
+        let mut i = 0usize;
+        while i < raw_args.len() {
+            let arg = &raw_args[i];
+            if arg == "-q" || arg == "--query" {
+                if let Some(value) = raw_args.get(i + 1) {
+                    candidates.insert(0, value.clone());
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--query=") {
+                candidates.insert(0, value.to_string());
+            }
+            i += 1;
+        }
+    }
     if candidates.is_empty() {
-        return requests;
+        return NetworkRequestExtraction {
+            occurrences: requests,
+            incomplete,
+        };
     }
     let record_types = [
         "A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT", "CAA", "ANY", "HTTPS",
@@ -1001,7 +1297,7 @@ fn transfer_requests(
                     .trim_matches(['[', ']']);
                 return crate::network::classify_host(host).is_some();
             }
-            if is_listen_tool && candidate.parse::<u16>().is_ok() {
+            if is_listen_tool && !listen_flag && candidate.parse::<u16>().is_ok() {
                 return false;
             }
             true
@@ -1018,10 +1314,11 @@ fn transfer_requests(
         if candidate.starts_with('-') || candidate == "{}" || candidate == ";" {
             continue;
         }
-        let (method, direction, payloads, sources) = if is_dns {
+        let (method, direction, payloads, sources, payload_links) = if is_dns {
             (
                 "QUERY".to_string(),
                 NetworkRequestDirection::Resolve,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
             )
@@ -1032,13 +1329,16 @@ fn transfer_requests(
                     NetworkRequestDirection::Listen,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                 )
             } else {
                 let mut payloads = Vec::new();
                 let mut sources = Vec::new();
+                let mut payload_links = Vec::new();
                 add_payload(
                     &mut payloads,
                     &mut sources,
+                    &mut payload_links,
                     NetworkPayloadCategory::Stdin,
                     "stdin".to_string(),
                 );
@@ -1047,12 +1347,14 @@ fn transfer_requests(
                     NetworkRequestDirection::Bidirectional,
                     payloads,
                     sources,
+                    payload_links,
                 )
             }
         } else if matches!(effective_program, "ssh" | "mosh" | "rlogin" | "rsh") {
             (
                 "SSH".to_string(),
                 NetworkRequestDirection::Bidirectional,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
             )
@@ -1062,10 +1364,20 @@ fn transfer_requests(
                 NetworkRequestDirection::Receive,
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
             )
         };
+        let estimate = 320usize
+            .saturating_add(outer_program.len())
+            .saturating_add(effective_program.len())
+            .saturating_add(candidate.len().saturating_mul(2))
+            .saturating_add(flags.iter().map(|flag| flag.len() + 24).sum::<usize>());
+        if !occurrence_budget_ok(&requests, retained, estimate) {
+            incomplete = true;
+            break;
+        }
         let occurrence_index = requests.len();
-        requests.push(build_occurrence(
+        let occurrence = build_occurrence(
             0,
             occurrence_index,
             outer_program,
@@ -1076,10 +1388,15 @@ fn transfer_requests(
             direction,
             payloads,
             sources,
+            payload_links,
             flags.clone(),
-        ));
+        );
+        retain_request(&mut requests, &mut retained, &mut incomplete, occurrence);
     }
-    requests
+    NetworkRequestExtraction {
+        occurrences: requests,
+        incomplete,
+    }
 }
 
 /// Extract ordered request occurrences for one lowered command.
@@ -1088,7 +1405,10 @@ pub(crate) fn extract_network_requests(
     outer_program: &str,
     effective_program: &str,
     raw_args: &[String],
-) -> Vec<NetworkRequestOccurrence> {
+) -> NetworkRequestExtraction {
+    if !network_capable_command(effective_program) {
+        return NetworkRequestExtraction::default();
+    }
     if matches!(
         effective_program,
         "curl" | "wget" | "http" | "https" | "xh" | "aria2c" | "fetch"
@@ -1136,25 +1456,39 @@ pub(crate) fn extract_network_requests(
     // destinations, methods, or lengths.
     let flags = option_flags(raw_args);
     let destinations = download_url_candidates(effective_program, raw_args);
-    destinations
-        .into_iter()
-        .enumerate()
-        .map(|(index, destination)| {
-            build_occurrence(
-                0,
-                index,
-                outer_program,
-                effective_program,
-                destination,
-                None,
-                String::new(),
-                NetworkRequestDirection::Bidirectional,
-                Vec::new(),
-                Vec::new(),
-                flags.clone(),
-            )
-        })
-        .collect()
+    let mut requests = Vec::new();
+    let mut retained = 0usize;
+    let mut incomplete = false;
+    for (index, destination) in destinations.into_iter().enumerate() {
+        let estimate = 320usize
+            .saturating_add(outer_program.len())
+            .saturating_add(effective_program.len())
+            .saturating_add(destination.len().saturating_mul(2))
+            .saturating_add(flags.iter().map(|flag| flag.len() + 24).sum::<usize>());
+        if !occurrence_budget_ok(&requests, retained, estimate) {
+            incomplete = true;
+            break;
+        }
+        let occurrence = build_occurrence(
+            0,
+            index,
+            outer_program,
+            effective_program,
+            destination,
+            None,
+            String::new(),
+            NetworkRequestDirection::Bidirectional,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            flags.clone(),
+        );
+        retain_request(&mut requests, &mut retained, &mut incomplete, occurrence);
+    }
+    NetworkRequestExtraction {
+        occurrences: requests,
+        incomplete,
+    }
 }
 
 /// Coverage inventory for cataloged network-capable commands. Each entry maps

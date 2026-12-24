@@ -3,7 +3,7 @@
 //! Pure static analysis over caller-supplied prior command strings. No
 //! filesystem, environment, command output, or runtime policy state is used.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::*;
 
@@ -18,6 +18,8 @@ pub struct PriorCommandInput {
     pub program: Option<IntentProgram>,
     pub denied: bool,
     pub malformed: bool,
+    /// Admission/aggregate budget truncation was observed before lowering.
+    pub incomplete: bool,
 }
 
 impl PriorCommandInput {
@@ -28,6 +30,7 @@ impl PriorCommandInput {
             program: None,
             denied: false,
             malformed: true,
+            incomplete: false,
         }
     }
 }
@@ -297,6 +300,7 @@ fn provenance_contains(provenance: &[String], label: &str) -> bool {
 fn build_prior_request_units(prior: &[PriorCommandInput]) -> Vec<Vec<NetworkRequestOccurrence>> {
     prior
         .iter()
+        .take(MAX_HISTORY_PRIOR_COMMANDS)
         .map(|input| {
             input
                 .program
@@ -338,6 +342,128 @@ fn request_unit_matches(
     (command_matches, occurrence_matches)
 }
 
+fn pipeline_downloads(program: &IntentProgram) -> BTreeMap<usize, String> {
+    let mut downloads: BTreeMap<usize, String> = BTreeMap::new();
+    for request in &program.network_requests {
+        if request.direction == NetworkRequestDirection::Receive {
+            downloads
+                .entry(request.command_index)
+                .or_insert_with(|| request.raw_url.clone());
+        }
+    }
+    if downloads.is_empty() {
+        return downloads;
+    }
+    let graph = &program.canonical;
+    let mut owners: HashMap<_, usize> = HashMap::new();
+    for occurrence in graph.occurrences() {
+        if let Some(command_index) = occurrence.command_index {
+            owners.insert(occurrence.id, command_index);
+        }
+    }
+    let mut changed = true;
+    let mut rounds = 0usize;
+    while changed && rounds < 64 {
+        changed = false;
+        rounds += 1;
+        for edge in graph.edges() {
+            if edge.operation != CanonicalOperation::StreamTransfer {
+                continue;
+            }
+            let provenance = &graph.provenance()[edge.provenance];
+            if !matches!(provenance.operator.as_str(), "|" | "|&") {
+                continue;
+            }
+            let Some(source_occurrence) = graph
+                .endpoints()
+                .get(edge.source)
+                .and_then(|endpoint| endpoint.owner)
+            else {
+                continue;
+            };
+            let Some(target_occurrence) = graph
+                .endpoints()
+                .get(edge.target)
+                .and_then(|endpoint| endpoint.owner)
+            else {
+                continue;
+            };
+            let Some(source_command) = owners.get(&source_occurrence).copied() else {
+                continue;
+            };
+            let Some(target_command) = owners.get(&target_occurrence).copied() else {
+                continue;
+            };
+            if let Some(url) = downloads.get(&source_command).cloned() {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    downloads.entry(target_command)
+                {
+                    entry.insert(url);
+                    changed = true;
+                }
+            }
+        }
+    }
+    downloads
+}
+
+fn chmod_mode_effect(intent: &CommandIntent) -> (bool, bool) {
+    if intent.effective_program() != "chmod" {
+        return (false, false);
+    }
+    let mut set = false;
+    let mut clear = false;
+    for token in intent.flags.iter().chain(intent.positional_args.iter()) {
+        let value = token.trim();
+        if let Some(short) = value.strip_prefix('-') {
+            if !short.is_empty()
+                && short
+                    .chars()
+                    .all(|ch| matches!(ch, 'x' | 'X' | 'R' | 'w' | 'r' | 'v' | 'c' | 'f'))
+                && short.chars().any(|ch| matches!(ch, 'x' | 'X'))
+            {
+                clear = true;
+                continue;
+            }
+        }
+        if value.chars().all(|ch| ch.is_ascii_digit()) && !value.is_empty() {
+            let mode = value.parse::<u32>().unwrap_or(0);
+            let octal = format!("{mode:o}");
+            let permission_digits: String = octal
+                .chars()
+                .rev()
+                .take(3)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let any_execute = permission_digits
+                .chars()
+                .any(|digit| digit.to_digit(8).is_some_and(|value| value & 1 == 1));
+            if any_execute {
+                set = true;
+            } else {
+                clear = true;
+            }
+            continue;
+        }
+        let looks_like_mode = value.contains('+')
+            || value.contains('=')
+            || value.starts_with("-x")
+            || value.starts_with("u+x")
+            || value.starts_with("a+x")
+            || value.starts_with("g+x");
+        if looks_like_mode && value.contains('x') {
+            if value.contains("-x") || value.starts_with("-") {
+                clear = true;
+            } else {
+                set = true;
+            }
+        }
+    }
+    (set, clear)
+}
+
 /// Build symbolic prior state and cross-boundary facts from prior lowered
 /// command strings and the current lowered program.
 #[must_use]
@@ -358,8 +484,24 @@ pub fn build_history_analysis(
     }
     let mut states: BTreeMap<String, PriorPathState> = BTreeMap::new();
     let mut unknown_seen = false;
-    for input in prior.iter().take(MAX_HISTORY_PRIOR_COMMANDS) {
+    for (input_index, input) in prior.iter().enumerate() {
+        if input_index >= MAX_HISTORY_PRIOR_COMMANDS {
+            analysis.incomplete = true;
+        }
         analysis.prior_denied |= input.denied;
+        if input.incomplete {
+            analysis.incomplete = true;
+            analysis.prior_unknown = true;
+            unknown_seen = true;
+            for state in states.values_mut() {
+                state.uncertain = true;
+                state.add_provenance("unknown");
+            }
+            continue;
+        }
+        if input_index >= MAX_HISTORY_PRIOR_COMMANDS {
+            break;
+        }
         if input.malformed || input.program.is_none() {
             analysis.prior_malformed = true;
             analysis.prior_unknown = true;
@@ -371,13 +513,21 @@ pub fn build_history_analysis(
             continue;
         }
         let program = input.program.as_ref().expect("checked Some");
+        let pipeline_downloads = pipeline_downloads(program);
         for (command_index, intent) in program.intents.iter().enumerate() {
+            if !intent.remote_hosts.is_empty() {
+                analysis.prior_unknown = true;
+                continue;
+            }
             let view = program.canonical.command_view(command_index);
             let command_unknown = intent.has_unknown()
                 || view.unresolved
                 || view.incomplete
                 || program.canonical.incomplete;
-            let state_uncertain = command_unknown || intent.in_conditional;
+            let state_uncertain = command_unknown
+                || intent.in_conditional
+                || input.denied
+                || !pipeline_downloads.is_empty();
             if command_unknown {
                 analysis.prior_unknown = true;
                 unknown_seen = true;
@@ -391,17 +541,21 @@ pub fn build_history_analysis(
                 .iter()
                 .filter(|request| request.command_index == command_index)
                 .collect();
-            let downloaded = requests.iter().any(|request| {
-                request.direction == NetworkRequestDirection::Receive
-                    || request.payloads.iter().any(|payload| {
-                        *payload == NetworkPayloadCategory::File
-                            && request.direction == NetworkRequestDirection::Receive
-                    })
+            let pipeline_url = pipeline_downloads.get(&command_index);
+            let downloaded = pipeline_url.is_some()
+                || requests.iter().any(|request| {
+                    request.direction == NetworkRequestDirection::Receive
+                        || request.payloads.iter().any(|payload| {
+                            *payload == NetworkPayloadCategory::File
+                                && request.direction == NetworkRequestDirection::Receive
+                        })
+                });
+            let source_url = pipeline_url.cloned().or_else(|| {
+                requests
+                    .iter()
+                    .find(|request| request.direction == NetworkRequestDirection::Receive)
+                    .map(|request| request.raw_url.clone())
             });
-            let source_url = requests
-                .iter()
-                .find(|request| request.direction == NetworkRequestDirection::Receive)
-                .map(|request| request.raw_url.clone());
             let decoded = view_has_operation(&view, "decode");
             let encoded = view_has_operation(&view, "encode");
             let mut read_paths = Vec::new();
@@ -456,33 +610,43 @@ pub fn build_history_analysis(
             let is_copy = effective == "cp";
             let is_move = effective == "mv";
             let is_install = effective == "install";
-            let exit_bit = effective == "chmod"
-                && (intent.flags.iter().any(|flag| flag.contains('x'))
-                    || intent.positional_args.iter().any(|arg| {
-                        arg.contains('x')
-                            || arg.chars().all(|ch| ch.is_ascii_digit())
-                                && arg.parse::<u32>().ok().is_some_and(|mode| {
-                                    matches!(mode, 100..=777) && ((mode / 10) % 10) & 1 == 1
-                                })
-                    }));
+            let (exec_set, exec_clear) = chmod_mode_effect(intent);
+            let definite_transition =
+                !input.denied && !intent.in_conditional && !command_unknown && !input.incomplete;
             for path in &delete_paths {
-                let prefix = format!("{path}/");
-                states.retain(|candidate, _| {
-                    if path.contains('/') {
-                        candidate != path && !candidate.starts_with(&prefix)
-                    } else {
-                        candidate != path
+                if definite_transition {
+                    let prefix = format!("{path}/");
+                    states.retain(|candidate, _| {
+                        if path.contains('/') {
+                            candidate != path && !candidate.starts_with(&prefix)
+                        } else {
+                            candidate != path
+                        }
+                    });
+                } else {
+                    for (candidate, state) in states.iter_mut() {
+                        if candidate == path || candidate.starts_with(&format!("{path}/")) {
+                            state.uncertain = true;
+                            state.add_provenance("unknown");
+                        }
                     }
-                });
+                }
             }
             for path in &modify_paths {
                 if let Some(state) = states.get_mut(path) {
-                    if exit_bit {
+                    if exec_set {
                         state.executable = true;
+                    }
+                    if exec_clear {
+                        state.executable = false;
+                    }
+                    if !definite_transition {
+                        state.uncertain = true;
+                        state.add_provenance("unknown");
                     }
                     state.written_by_prior_command = true;
                     push_unique_string(&mut state.provenance, "written_by_prior_command");
-                } else if exit_bit {
+                } else if exec_set {
                     states.insert(
                         path.clone(),
                         PriorPathState {
@@ -503,11 +667,14 @@ pub fn build_history_analysis(
                     );
                 }
             }
-            let inherited_labels = read_paths
-                .iter()
-                .filter_map(|(path, _)| states.get(path))
-                .flat_map(|state| state_content_labels(Some(state)))
-                .collect::<HashSet<_>>();
+            let mut inherited_labels: Vec<String> = Vec::new();
+            for (path, _) in &read_paths {
+                if let Some(state) = states.get(path) {
+                    for label in state_content_labels(Some(state)) {
+                        push_unique_string(&mut inherited_labels, &label);
+                    }
+                }
+            }
             let source_state_for_transfer = if is_move || is_copy || is_install {
                 read_paths
                     .iter()
@@ -604,6 +771,19 @@ pub fn build_history_analysis(
                 if state.source_url.is_none() {
                     state.source_url = source_url.clone();
                 }
+                if !definite_transition {
+                    if let Some(previous) = &existing {
+                        for label in &previous.provenance {
+                            state.add_provenance(label);
+                        }
+                        if state.source_url.is_none() {
+                            state.source_url = previous.source_url.clone();
+                        }
+                        state.executable |= previous.executable;
+                        state.uncertain = true;
+                        state.add_provenance("unknown");
+                    }
+                }
                 if states.len() >= MAX_HISTORY_STATES && !states.contains_key(destination) {
                     analysis.incomplete = true;
                     break;
@@ -611,9 +791,18 @@ pub fn build_history_analysis(
                 states.insert(destination.clone(), state);
             }
             if is_move {
-                for (source, _) in &read_paths {
-                    if !write_paths.iter().any(|(dest, _)| dest == source) {
-                        states.remove(source);
+                if definite_transition {
+                    for (source, _) in &read_paths {
+                        if !write_paths.iter().any(|(dest, _)| dest == source) {
+                            states.remove(source);
+                        }
+                    }
+                } else {
+                    for (source, _) in &read_paths {
+                        if let Some(state) = states.get_mut(source) {
+                            state.uncertain = true;
+                            state.add_provenance("unknown");
+                        }
                     }
                 }
             }
@@ -646,15 +835,21 @@ pub fn build_history_analysis(
         let has_execute_edge = view_has_operation(&view, "execute");
         let mut executed_paths: Vec<(String, String)> = Vec::new();
         if has_execute_edge {
-            for entry in &read_paths {
-                if !executed_paths
-                    .iter()
-                    .any(|(existing, _)| existing == &entry.0)
-                {
-                    executed_paths.push(entry.clone());
+            for edge in &view.edges {
+                if edge.relation != "execute" || edge.raw_target.is_empty() {
+                    continue;
+                }
+                if let Some(path) = normalize_history_path(&edge.raw_target) {
+                    if !executed_paths.iter().any(|(existing, _)| existing == &path) {
+                        executed_paths.push((path, edge.raw_target.clone()));
+                    }
                 }
             }
         }
+        let delegated_path = current
+            .delegated_paths
+            .get(command_index)
+            .and_then(|path| path.as_deref());
         for program in [
             intent.program.as_str(),
             intent
@@ -662,7 +857,10 @@ pub fn build_history_analysis(
                 .as_deref()
                 .unwrap_or(intent.program.as_str()),
             intent.effective_program(),
-        ] {
+        ]
+        .into_iter()
+        .chain(delegated_path)
+        {
             if let Some(path) = normalize_history_path(program) {
                 if states.contains_key(&path)
                     && !executed_paths.iter().any(|(existing, _)| existing == &path)
@@ -673,26 +871,29 @@ pub fn build_history_analysis(
         }
         let mut seen_edges: HashSet<(String, String)> = HashSet::new();
         let mut touched_paths: HashSet<String> = HashSet::new();
-        let push_edge = |facts: &mut CommandHistoryFacts,
-                         seen: &mut HashSet<(String, String)>,
-                         relation: &str,
-                         path: &str,
-                         raw: &str,
-                         state: &PriorPathState,
-                         touched: &mut HashSet<String>| {
-            if seen.insert((relation.to_string(), path.to_string()))
-                && facts.edges.len() < MAX_HISTORY_EDGES_PER_COMMAND
-            {
-                facts.edges.push(HistoryEdgeFact {
-                    relation: relation.to_string(),
-                    target: path.to_string(),
-                    raw_target: raw.to_string(),
-                    provenance: state.provenance.clone(),
-                    program: state.program.clone(),
-                    delegated_program: state.delegated_program.clone(),
-                    source_url: state.source_url.clone(),
-                    untrusted_prior: true,
-                });
+        let mut edge_truncated = false;
+        let mut push_edge = |facts: &mut CommandHistoryFacts,
+                             seen: &mut HashSet<(String, String)>,
+                             relation: &str,
+                             path: &str,
+                             raw: &str,
+                             state: &PriorPathState,
+                             touched: &mut HashSet<String>| {
+            if seen.insert((relation.to_string(), path.to_string())) {
+                if facts.edges.len() >= MAX_HISTORY_EDGES_PER_COMMAND {
+                    edge_truncated = true;
+                } else {
+                    facts.edges.push(HistoryEdgeFact {
+                        relation: relation.to_string(),
+                        target: path.to_string(),
+                        raw_target: raw.to_string(),
+                        provenance: state.provenance.clone(),
+                        program: state.program.clone(),
+                        delegated_program: state.delegated_program.clone(),
+                        source_url: state.source_url.clone(),
+                        untrusted_prior: true,
+                    });
+                }
             }
             touched.insert(path.to_string());
         };
@@ -762,6 +963,9 @@ pub fn build_history_analysis(
         facts
             .touched_states
             .sort_by(|left, right| left.path.cmp(&right.path));
+        if edge_truncated {
+            analysis.incomplete = true;
+        }
 
         // #13 repetition analysis for this current command's concrete request
         // signatures.
@@ -783,13 +987,10 @@ pub fn build_history_analysis(
         let mut max_requests = None;
         let mut max_run = None;
         for (signature, representative) in signature_order.iter().zip(signature_current.iter()) {
-            let (_, current_matches) = request_unit_matches(
-                &current_requests
-                    .iter()
-                    .map(|request| (*request).clone())
-                    .collect::<Vec<_>>(),
-                signature,
-            );
+            let current_matches = current_requests
+                .iter()
+                .filter(|request| network_signature(request).as_ref() == Some(signature))
+                .count();
             let mut total = current_matches;
             let mut run = if current_matches > 0 { 1usize } else { 0usize };
             let mut run_open = current_matches > 0;

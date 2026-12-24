@@ -1389,16 +1389,15 @@ impl<'a> CommandMembership<'a> {
         // owners remain traversable so captures attached through a shared
         // boundary stay policy-visible.
         let mut blocked_siblings: HashSet<OccurrenceId> = HashSet::new();
+        let occurrence_index = graph.occurrence_index();
         for ancestor in self
             .target_ancestors
             .iter()
             .copied()
             .chain(self.target_occurrences.iter().copied())
         {
-            for child in graph.occurrences() {
-                if child.parent == Some(ancestor) {
-                    blocked_siblings.insert(child.id);
-                }
+            if let Some(children) = occurrence_index.children.get(&ancestor) {
+                blocked_siblings.extend(children.iter().copied());
             }
         }
         for target in self

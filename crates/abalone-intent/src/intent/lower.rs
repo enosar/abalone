@@ -286,66 +286,75 @@ enum ShellInvocation {
 }
 
 fn shell_invocation(raw_args: &[String]) -> ShellInvocation {
+    const SHELL_OPTION_CHARS: &str = "abefhiklmnoprstuvxBCDEHPT";
     let mut i = 0usize;
-    let mut end_options = false;
+    let mut command_mode = false;
     while i < raw_args.len() {
         let arg = &raw_args[i];
-        if !end_options {
-            if arg == "--" {
-                end_options = true;
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg == "-c" || arg == "--command" {
+            command_mode = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-s" {
+            return ShellInvocation::Stdin;
+        }
+        if arg.starts_with("--") {
+            if matches!(arg.as_str(), "--rcfile" | "--init-file") {
+                i += 2;
+            } else {
                 i += 1;
-                continue;
             }
-            if arg == "-c" || arg == "--command" {
-                if let Some(command) = raw_args.get(i + 1) {
-                    return ShellInvocation::Command(command.clone());
-                }
-                return ShellInvocation::Stdin;
-            }
-            if arg == "-s" {
-                return ShellInvocation::Stdin;
-            }
-            if arg.starts_with("--") {
-                if matches!(arg.as_str(), "--rcfile" | "--init-file") {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if arg.starts_with('-') && arg != "-" {
-                let short = &arg[1..];
-                let chars: Vec<char> = short.chars().collect();
-                for (offset, ch) in chars.iter().enumerate() {
-                    match ch {
-                        'c' => {
-                            let rest: String = chars[offset + 1..].iter().collect();
-                            if !rest.is_empty() {
-                                return ShellInvocation::Command(rest);
-                            }
-                            if let Some(command) = raw_args.get(i + 1) {
-                                return ShellInvocation::Command(command.clone());
-                            }
-                            return ShellInvocation::Stdin;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let short = &arg[1..];
+            let chars: Vec<char> = short.chars().collect();
+            let mut offset = 0usize;
+            while offset < chars.len() {
+                let ch = chars[offset];
+                let rest: String = chars[offset + 1..].iter().collect();
+                match ch {
+                    'c' => {
+                        command_mode = true;
+                        if !rest.is_empty() && rest.chars().any(|c| !SHELL_OPTION_CHARS.contains(c))
+                        {
+                            return ShellInvocation::Command(rest);
                         }
-                        's' => return ShellInvocation::Stdin,
-                        'o' => {
-                            let rest: String = chars[offset + 1..].iter().collect();
-                            if rest.is_empty() {
-                                i += 1;
-                            }
-                            break;
-                        }
-                        _ => {}
                     }
+                    's' => return ShellInvocation::Stdin,
+                    'o' => {
+                        if rest.is_empty() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
-                i += 1;
-                continue;
+                offset += 1;
             }
+            i += 1;
+            continue;
+        }
+        if command_mode {
+            return ShellInvocation::Command(arg.clone());
         }
         if arg == "-" {
             return ShellInvocation::Stdin;
         }
+        return ShellInvocation::Script(arg.clone());
+    }
+    if command_mode {
+        if let Some(command) = raw_args.get(i) {
+            return ShellInvocation::Command(command.clone());
+        }
+        return ShellInvocation::Stdin;
+    }
+    if let Some(arg) = raw_args.get(i) {
         return ShellInvocation::Script(arg.clone());
     }
     ShellInvocation::Stdin
@@ -1147,6 +1156,7 @@ pub fn lower_to_intent_with_hints(
         dialect: ctx.dialect,
         hints: ctx.hints,
         intents: ctx.intents,
+        delegated_paths: ctx.delegated_paths,
         has_pipes: ctx.has_pipes,
         has_conditionals: ctx.has_conditionals,
         has_subshells: ctx.has_subshells,
@@ -1165,6 +1175,8 @@ pub(super) struct LowerCtx {
     // each intent was produced. Handler-program commands are lowered at the
     // trap's depth while substitution commands are lowered one level deeper.
     intent_substitution_depths: Vec<usize>,
+    delegated_paths: Vec<Option<String>>,
+    pending_delegated_path: Option<String>,
     substitution_depth: usize,
     // Pre-reserved effectful redirect targets (keyed by IR address) collected
     // across sibling nested substitutions of an enclosing redirect target.
@@ -1198,6 +1210,8 @@ impl LowerCtx {
             hints,
             intents: Vec::new(),
             intent_substitution_depths: Vec::new(),
+            delegated_paths: Vec::new(),
+            pending_delegated_path: None,
             substitution_depth: 0,
             reserved_effectful_targets: HashMap::new(),
             redirect_target_prescan_active: false,
@@ -1226,6 +1240,8 @@ impl LowerCtx {
     fn push_intent(&mut self, intent: CommandIntent) {
         self.intent_substitution_depths
             .push(self.substitution_depth);
+        self.delegated_paths
+            .push(self.pending_delegated_path.take());
         self.intents.push(intent);
     }
 
@@ -2899,18 +2915,25 @@ impl LowerCtx {
         occurrence: OccurrenceId,
         path: &str,
         unresolved: bool,
+        remote: bool,
     ) -> Option<EndpointId> {
-        if let Some((id, _)) =
-            self.canonical
-                .graph()
-                .endpoints()
-                .iter()
-                .enumerate()
-                .find(|(_, endpoint)| {
-                    endpoint.kind == CanonicalEndpointKind::File
-                        && endpoint.value == path
-                        && endpoint.unresolved == unresolved
-                })
+        let graph = self.canonical.graph();
+        if let Some((id, _)) = graph
+            .endpoints()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, endpoint)| {
+                endpoint.kind == CanonicalEndpointKind::File
+                    && endpoint.value == path
+                    && endpoint.unresolved == unresolved
+                    && endpoint.owner.is_none_or(|owner| {
+                        graph
+                            .occurrences()
+                            .get(owner)
+                            .is_some_and(|candidate| candidate.remote == remote)
+                    })
+            })
         {
             return Some(id);
         }
@@ -3056,6 +3079,40 @@ impl LowerCtx {
                         CanonicalOperation::StreamTransfer,
                         stdin_ep,
                         stdout_ep,
+                        "command",
+                        "",
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        remote,
+                    );
+                }
+            }
+        }
+        if effective == "dd" {
+            let has_if = raw_args.iter().any(|arg| arg.starts_with("if="));
+            let has_of = raw_args.iter().any(|arg| arg.starts_with("of="));
+            if !has_if && streams.explicit_bindings.contains(&0) {
+                if let Some(command_input) = command_stdin {
+                    let _ = self.canonical_add_fact_edge(
+                        occurrence,
+                        CanonicalOperation::StreamTransfer,
+                        stream_stdin,
+                        command_input,
+                        "command",
+                        "",
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        remote,
+                    );
+                }
+            }
+            if !has_of && streams.explicit_bindings.contains(&1) {
+                if let Some(command_output) = command_stdout {
+                    let _ = self.canonical_add_fact_edge(
+                        occurrence,
+                        CanonicalOperation::StreamTransfer,
+                        command_output,
+                        stream_stdout,
                         "command",
                         "",
                         CanonicalAccessMode::Transfer,
@@ -3216,8 +3273,8 @@ impl LowerCtx {
                     } else {
                         path.as_str()
                     };
-                    if let Some(file_ep) =
-                        self.canonical_shared_file_endpoint(occurrence, path_value, unresolved)
+                    if let Some(file_ep) = self
+                        .canonical_shared_file_endpoint(occurrence, path_value, unresolved, remote)
                     {
                         if let Some(target) = exec_target(self, effective) {
                             let _ = self.canonical_add_fact_edge(
@@ -3277,9 +3334,12 @@ impl LowerCtx {
             } else {
                 path.as_str()
             };
-            if let Some(file_ep) =
-                self.canonical_shared_file_endpoint(occurrence, path_value, unresolved)
-            {
+            if let Some(file_ep) = self.canonical_shared_file_endpoint(
+                occurrence,
+                path_value,
+                unresolved,
+                self.ssh_remote_depth > 0,
+            ) {
                 if let Some(target) = self.canonical.add_endpoint(
                     CanonicalEndpointKind::Execution,
                     Some(occurrence),
@@ -4947,6 +5007,7 @@ impl LowerCtx {
                                     &script,
                                     occurrence,
                                     "shell pipe",
+                                    self.ssh_remote_depth > 0,
                                 );
                                 pending_requests.extend(nested);
                             }
@@ -6475,6 +6536,7 @@ impl LowerCtx {
         let mut wrapper_installer_targets = None;
         let mut wrapper_unresolved_runner = None;
         let mut wrapper_network_segments: Vec<(String, Vec<String>)> = Vec::new();
+        self.pending_delegated_path = None;
         if cmd.program.is_some()
             && matches!(
                 base_name.as_str(),
@@ -6518,6 +6580,7 @@ impl LowerCtx {
                     }
                 }
                 delegated_program = resolved.delegated_program;
+                self.pending_delegated_path = resolved.delegated_path;
                 wrapper_programs = resolved.programs;
                 wrapper_unknown_applet = resolved.unknown_applet.is_some();
                 wrapper_installer_targets = resolved.installer_targets;
@@ -6785,6 +6848,24 @@ impl LowerCtx {
             {
                 if matches!(wrapper_name.as_str(), "env" | "busybox") {
                     continue;
+                }
+                if matches!(
+                    wrapper_name.as_str(),
+                    "taskset" | "ionice" | "chrt" | "ssh-agent"
+                ) {
+                    let runner = format!("{wrapper_name} delegated command");
+                    let kind = IntentKind::ArbitraryExec {
+                        runner: runner.clone(),
+                    };
+                    if !intents.iter().any(|intent| {
+                        matches!(intent, IntentKind::ArbitraryExec { runner: existing } if existing == &runner)
+                    }) && !intents
+                        .iter()
+                        .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. }))
+                    {
+                        intents.insert(0, kind.clone());
+                        command_intents.insert(0, kind);
+                    }
                 }
                 let Some(entry) =
                     catalog::lookup_catalog_entry_with_flavor(wrapper_name, self.hints.flavor)
@@ -7078,8 +7159,13 @@ impl LowerCtx {
             if effective_lower == "eval" {
                 let script = raw_args.join(" ");
                 if !script.is_empty() {
-                    let nested =
-                        self.attach_shell_text(&mut intent, &script, canonical_occurrence, "eval");
+                    let nested = self.attach_shell_text(
+                        &mut intent,
+                        &script,
+                        canonical_occurrence,
+                        "eval",
+                        remote,
+                    );
                     pending_network_requests.extend(nested);
                 }
             } else if is_shell_interpreter(&effective_lower) {
@@ -7090,6 +7176,7 @@ impl LowerCtx {
                             &script,
                             canonical_occurrence,
                             "shell -c",
+                            remote,
                         );
                         pending_network_requests.extend(nested);
                     }
@@ -7100,6 +7187,7 @@ impl LowerCtx {
                                 &body,
                                 canonical_occurrence,
                                 "shell stdin",
+                                remote,
                             );
                             pending_network_requests.extend(nested);
                         }
@@ -7108,8 +7196,13 @@ impl LowerCtx {
                 }
             } else if effective_lower == "su" {
                 if let Some(script) = su_command_string(&raw_args) {
-                    let nested =
-                        self.attach_shell_text(&mut intent, &script, canonical_occurrence, "su -c");
+                    let nested = self.attach_shell_text(
+                        &mut intent,
+                        &script,
+                        canonical_occurrence,
+                        "su -c",
+                        remote,
+                    );
                     pending_network_requests.extend(nested);
                 }
             } else if effective_lower == "find" {
@@ -7119,6 +7212,7 @@ impl LowerCtx {
                         &script,
                         canonical_occurrence,
                         "find -exec",
+                        remote,
                     );
                     pending_network_requests.extend(nested);
                 }
@@ -7140,6 +7234,7 @@ impl LowerCtx {
                             &body,
                             canonical_occurrence,
                             "ssh shell stdin",
+                            true,
                         );
                         pending_network_requests.extend(nested);
                     }
@@ -7158,9 +7253,16 @@ impl LowerCtx {
         self.canonical_parent = previous_canonical_parent;
         let outer_program = intent.program.clone();
         let effective_program = intent.effective_program().to_string();
-        let own_requests =
+        let own_extraction =
             super::request::extract_network_requests(&outer_program, &effective_program, &raw_args);
-        pending_network_requests.extend(own_requests);
+        pending_network_requests.extend(own_extraction.occurrences);
+        if own_extraction.incomplete {
+            append_unknown_reason(
+                &mut intent.effects,
+                "network request evidence budget exceeded",
+            );
+            self.canonical.force_incomplete();
+        }
         const MAX_NETWORK_REQUEST_OCCURRENCES: usize = 4096;
         if pending_network_requests.len() > MAX_NETWORK_REQUEST_OCCURRENCES {
             pending_network_requests.truncate(MAX_NETWORK_REQUEST_OCCURRENCES);
@@ -7183,8 +7285,22 @@ impl LowerCtx {
         script: &str,
         outer_occurrence: Option<OccurrenceId>,
         label: &str,
+        remote: bool,
     ) -> Vec<NetworkRequestOccurrence> {
         const MAX_SHELL_EXEC_DEPTH: usize = 4;
+        if script.contains('$')
+            || script.contains('`')
+            || script.contains("{{")
+            || script.contains("}}")
+            || script.contains("<(")
+            || script.contains(">(")
+        {
+            intent.effects.push(Effect::Unknown {
+                reason: format!("{label} command string is dynamic"),
+            });
+            self.canonical.force_incomplete();
+            return Vec::new();
+        }
         if self.shell_exec_depth >= MAX_SHELL_EXEC_DEPTH {
             intent.effects.push(Effect::Unknown {
                 reason: "shell interpreter nesting limit exceeded".to_string(),
@@ -7218,7 +7334,7 @@ impl LowerCtx {
         let nested_canonical = std::mem::take(&mut nested.canonical).into_graph();
         if !self
             .canonical
-            .merge_remote_graph(nested_canonical, outer_occurrence, false)
+            .merge_remote_graph(nested_canonical, outer_occurrence, remote)
         {
             self.canonical.force_incomplete();
             intent.effects.push(Effect::Unknown {
