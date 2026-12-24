@@ -427,8 +427,15 @@ pipeline-entry overflow (including stage allocation before connectors) with no
 emitted command intent adds one bounded `:pipeline` control-flow carrier with
 `Effect::Unknown`. Command-less pipelines with non-compound canonical operations
 (including non-overflow pipe/descriptor edges owned by unrepresented boundaries)
-add one bounded `:pipeline` carrier anchoring up to 16 unindexed owners, with
-truncation or owner-allocation overflow marked incomplete/`Unknown`. Delete
+add one bounded `:pipeline` carrier anchoring up to 16 genuinely unrepresented
+owners (capture edges use compound-stream exposure, not ancestry alone;
+compound plumbing and represented remote owners are skipped), with truncation
+or owner-allocation overflow marked incomplete/`Unknown`. Endpoint-less
+synthetic carriers derive exposure from their parent boundary for any boundary
+kind. Legacy loop/trap evidence prefers real command carriers over new
+`:pipeline` carriers, and synthetic pipeline carriers are described as
+non-executing analysis actions while literal external `:pipeline` reporting is
+unchanged. Delete
 intents whose usable target list is empty (such as `find -delete`, including
 empty predicate operands) retain an unresolved `<implicit>` delete edge while
 literal filenames like `<implicit>` stay known static targets; SSH remote effect

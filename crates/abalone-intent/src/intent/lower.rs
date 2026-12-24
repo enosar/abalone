@@ -1976,7 +1976,20 @@ impl LowerCtx {
     }
 
     fn first_intent_at_depth(&self, start: usize, end: usize, depth: usize) -> Option<usize> {
-        (start..end).find(|&index| self.intent_substitution_depths[index] == depth)
+        let mut synthetic_fallback = None;
+        for index in start..end {
+            if self.intent_substitution_depths[index] != depth {
+                continue;
+            }
+            if self.intents[index].program == ":pipeline" {
+                if synthetic_fallback.is_none() {
+                    synthetic_fallback = Some(index);
+                }
+                continue;
+            }
+            return Some(index);
+        }
+        synthetic_fallback
     }
 
     // Lower all statements in an `IrProgram` into `CommandIntent`s.
@@ -2553,36 +2566,17 @@ impl LowerCtx {
     }
 
     // Lower a pipeline of commands and compound statements.
+    #[allow(clippy::too_many_arguments)]
     fn push_pipeline_carrier(
         &mut self,
-        edge_start: usize,
+        anchors: &[OccurrenceId],
+        truncated: bool,
         overflow: bool,
         in_cond: bool,
         in_sub: bool,
         in_bg: bool,
         in_pipeline: bool,
     ) {
-        let anchors = {
-            let graph = self.canonical.graph();
-            let mut anchors = Vec::new();
-            for edge in &graph.edges()[edge_start..] {
-                let Some(provenance) = graph.provenance().get(edge.provenance) else {
-                    continue;
-                };
-                let owner = provenance.occurrence;
-                if graph
-                    .occurrences()
-                    .get(owner)
-                    .is_some_and(|occurrence| occurrence.command_index.is_none())
-                    && !anchors.contains(&owner)
-                {
-                    anchors.push(owner);
-                }
-            }
-            anchors
-        };
-        let truncated = anchors.len() > CANONICAL_CARRIER_ANCHOR_LIMIT;
-        let anchors = &anchors[..anchors.len().min(CANONICAL_CARRIER_ANCHOR_LIMIT)];
         let intents = vec![IntentKind::ControlFlowCheck];
         let mut effects = effects_from_intents(
             ":pipeline",
@@ -2627,7 +2621,7 @@ impl LowerCtx {
             self.canonical.force_incomplete();
         }
         let overflow_before = self.canonical.overflow_count();
-        for &anchor in anchors {
+        for &anchor in anchors.iter().take(CANONICAL_CARRIER_ANCHOR_LIMIT) {
             let remote = self.ssh_remote_depth > 0;
             if let Some(occurrence) = self.canonical.add_occurrence(
                 Some(anchor),
@@ -2677,6 +2671,8 @@ impl LowerCtx {
             self.has_pipes = true;
         }
         let pipeline_intents_start = self.intents.len();
+        let pipeline_occurrences_before = self.canonical.graph().occurrences().len();
+        let pipeline_endpoints_before = self.canonical.graph().endpoints().len();
         let pipeline_edges_before = self.canonical.graph().edges().len();
         let pipeline_overflow_before = self.canonical.overflow_count();
         let mut element_streams: Vec<Option<(OccurrenceId, CanonicalStreams)>> =
@@ -2805,12 +2801,13 @@ impl LowerCtx {
         let pipeline_overflow_after = self.canonical.overflow_count();
         let pipeline_overflow = pipeline_overflow_after > pipeline_overflow_before;
         let pipeline_intents_end = self.intents.len();
-        let (orphan_edges, meaningful_edges_added) = if pipeline_edges_after > pipeline_edges_before
-        {
+        let mut orphan_anchors = Vec::new();
+        let mut anchors_truncated = false;
+        if pipeline_edges_after > pipeline_edges_before {
             let graph = self.canonical.graph();
             let intent_range = pipeline_intents_start..pipeline_intents_end;
             let mut represented = HashSet::new();
-            for occurrence in graph.occurrences() {
+            for occurrence in &graph.occurrences()[pipeline_occurrences_before..] {
                 if occurrence
                     .command_index
                     .is_some_and(|index| intent_range.contains(&index))
@@ -2832,8 +2829,113 @@ impl LowerCtx {
                     }
                 }
             }
-            let mut orphan = false;
-            let mut meaningful = false;
+            let is_capture = |operator: &str| matches!(operator, "$(...)" | "<(...)" | ">(...)");
+            let needs_exposure = graph.edges()[pipeline_edges_before..].iter().any(|edge| {
+                let Some(provenance) = graph.provenance().get(edge.provenance) else {
+                    return false;
+                };
+                is_capture(&provenance.operator)
+                    && graph
+                        .occurrences()
+                        .get(provenance.occurrence)
+                        .is_some_and(|occurrence| occurrence.command_index.is_none())
+            });
+            let (exposed_output, exposed_input) = if needs_exposure {
+                let mut owners_with_endpoints = HashSet::new();
+                for endpoint in &graph.endpoints()[pipeline_endpoints_before..] {
+                    if let Some(owner) = endpoint.owner {
+                        owners_with_endpoints.insert(owner);
+                    }
+                }
+                let mut exposure_owners = HashSet::new();
+                for occurrence in &graph.occurrences()[pipeline_occurrences_before..] {
+                    if occurrence
+                        .command_index
+                        .is_some_and(|index| intent_range.contains(&index))
+                    {
+                        exposure_owners.insert(occurrence.id);
+                        if !owners_with_endpoints.contains(&occurrence.id) {
+                            if let Some(parent) = occurrence.parent {
+                                exposure_owners.insert(parent);
+                            }
+                        }
+                    }
+                }
+                let mut outgoing: HashMap<EndpointId, Vec<EndpointId>> = HashMap::new();
+                let mut incoming: HashMap<EndpointId, Vec<EndpointId>> = HashMap::new();
+                for edge in &graph.edges()[pipeline_edges_before..] {
+                    if graph
+                        .provenance()
+                        .get(edge.provenance)
+                        .is_some_and(|provenance| provenance.operator == "compound")
+                    {
+                        outgoing.entry(edge.source).or_default().push(edge.target);
+                        incoming.entry(edge.target).or_default().push(edge.source);
+                    }
+                }
+                let mut stdout_starts = Vec::new();
+                let mut stdin_starts = Vec::new();
+                for (id, endpoint) in graph.endpoints()[pipeline_endpoints_before..]
+                    .iter()
+                    .enumerate()
+                {
+                    let id = pipeline_endpoints_before + id;
+                    if endpoint.kind == CanonicalEndpointKind::Stream
+                        && endpoint
+                            .owner
+                            .is_some_and(|owner| exposure_owners.contains(&owner))
+                    {
+                        if endpoint.value == "1" {
+                            stdout_starts.push(id);
+                        } else if endpoint.value == "0" {
+                            stdin_starts.push(id);
+                        }
+                    }
+                }
+                let mut exposed_output = HashSet::new();
+                let mut seen = HashSet::new();
+                let mut stack = stdout_starts;
+                while let Some(endpoint) = stack.pop() {
+                    if !seen.insert(endpoint) {
+                        continue;
+                    }
+                    if let Some(owner) = graph
+                        .endpoints()
+                        .get(endpoint)
+                        .and_then(|endpoint| endpoint.owner)
+                    {
+                        if exposure_owners.contains(&owner) {
+                            exposed_output.insert(owner);
+                        }
+                    }
+                    if let Some(next) = outgoing.get(&endpoint) {
+                        stack.extend(next.iter().copied());
+                    }
+                }
+                let mut exposed_input = HashSet::new();
+                let mut seen = HashSet::new();
+                let mut stack = stdin_starts;
+                while let Some(endpoint) = stack.pop() {
+                    if !seen.insert(endpoint) {
+                        continue;
+                    }
+                    if let Some(owner) = graph
+                        .endpoints()
+                        .get(endpoint)
+                        .and_then(|endpoint| endpoint.owner)
+                    {
+                        if exposure_owners.contains(&owner) {
+                            exposed_input.insert(owner);
+                        }
+                    }
+                    if let Some(previous) = incoming.get(&endpoint) {
+                        stack.extend(previous.iter().copied());
+                    }
+                }
+                (exposed_output, exposed_input)
+            } else {
+                (HashSet::new(), HashSet::new())
+            };
             for edge in &graph.edges()[pipeline_edges_before..] {
                 let Some(provenance) = graph.provenance().get(edge.provenance) else {
                     continue;
@@ -2841,43 +2943,59 @@ impl LowerCtx {
                 if provenance.operator == "compound" {
                     continue;
                 }
-                meaningful = true;
                 let owner = provenance.occurrence;
-                if represented.contains(&owner) {
-                    continue;
-                }
-                if graph.occurrences().get(owner).is_some_and(|occurrence| {
-                    if occurrence.command_index.is_some() {
-                        return false;
+                let is_represented = match graph.occurrences().get(owner) {
+                    Some(occurrence) if occurrence.command_index.is_some() => true,
+                    Some(_) if is_capture(&provenance.operator) => {
+                        let source_owner = graph
+                            .endpoints()
+                            .get(edge.source)
+                            .and_then(|endpoint| endpoint.owner);
+                        let target_owner = graph
+                            .endpoints()
+                            .get(edge.target)
+                            .and_then(|endpoint| endpoint.owner);
+                        (source_owner == Some(owner) && exposed_output.contains(&owner))
+                            || (target_owner == Some(owner) && exposed_input.contains(&owner))
                     }
-                    let mut current = Some(occurrence.id);
-                    let mut depth = 0usize;
-                    while let Some(id) = current {
-                        let Some(node) = graph.occurrences().get(id) else {
-                            break;
-                        };
-                        if node
-                            .command_index
-                            .is_some_and(|index| intent_range.contains(&index))
-                        {
-                            return false;
-                        }
-                        current = node.parent;
-                        depth += 1;
-                        if depth > graph.occurrences().len() {
-                            break;
+                    Some(occurrence) => {
+                        if represented.contains(&owner) {
+                            true
+                        } else {
+                            let mut current = Some(occurrence.id);
+                            let mut depth = 0usize;
+                            let mut found = false;
+                            while let Some(id) = current {
+                                let Some(node) = graph.occurrences().get(id) else {
+                                    break;
+                                };
+                                if node
+                                    .command_index
+                                    .is_some_and(|index| intent_range.contains(&index))
+                                {
+                                    found = true;
+                                    break;
+                                }
+                                current = node.parent;
+                                depth += 1;
+                                if depth > graph.occurrences().len() {
+                                    break;
+                                }
+                            }
+                            found
                         }
                     }
-                    true
-                }) {
-                    orphan = true;
-                    break;
+                    None => true,
+                };
+                if !is_represented && !orphan_anchors.contains(&owner) {
+                    if orphan_anchors.len() >= CANONICAL_CARRIER_ANCHOR_LIMIT {
+                        anchors_truncated = true;
+                        break;
+                    }
+                    orphan_anchors.push(owner);
                 }
             }
-            (orphan, meaningful)
-        } else {
-            (false, false)
-        };
+        }
         if pipeline_overflow && pipeline_intents_end > pipeline_intents_start {
             for index in pipeline_intents_start..pipeline_intents_end {
                 append_canonical_overflow(
@@ -2887,12 +3005,13 @@ impl LowerCtx {
                 );
             }
         }
-        if orphan_edges
-            || (pipeline_intents_end == pipeline_intents_start
-                && (pipeline_overflow || meaningful_edges_added))
+        if !orphan_anchors.is_empty()
+            || anchors_truncated
+            || (pipeline_intents_end == pipeline_intents_start && pipeline_overflow)
         {
             self.push_pipeline_carrier(
-                pipeline_edges_before,
+                &orphan_anchors,
+                anchors_truncated,
                 pipeline_overflow,
                 in_cond,
                 in_sub,

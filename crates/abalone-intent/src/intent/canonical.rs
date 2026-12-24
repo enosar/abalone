@@ -796,17 +796,11 @@ impl<'a> CommandMembership<'a> {
                 .any(|endpoint| endpoint.owner == Some(*target));
             if !has_endpoints {
                 if let Some(parent) = graph
-                    .occurrences
+                    .occurrences()
                     .get(*target)
                     .and_then(|occurrence| occurrence.parent)
                 {
-                    if graph
-                        .occurrences
-                        .get(parent)
-                        .is_some_and(|occurrence| occurrence.kind == CanonicalOccurrenceKind::Trap)
-                    {
-                        exposure_occurrences.push(parent);
-                    }
+                    exposure_occurrences.push(parent);
                 }
             }
         }

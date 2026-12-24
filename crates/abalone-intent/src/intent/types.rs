@@ -485,6 +485,8 @@ impl CommandIntent {
             if let Some(action) = redirect_action {
                 actions.push(action);
             }
+        } else if self.is_synthetic_pipeline_marker() {
+            actions.push("analyze pipeline canonical dataflow (non-executing)".to_string());
         } else if actions.is_empty() {
             actions.push(format!(
                 "run `{}` ({})",
@@ -515,6 +517,17 @@ impl CommandIntent {
                         | IntentKind::ControlFlowCheck
                 )
             })
+    }
+
+    fn is_synthetic_pipeline_marker(&self) -> bool {
+        self.program == ":pipeline"
+            && self.family == CoreutilFamily::ShellBuiltin
+            && self.delegated_program.is_none()
+            && !self.intents.is_empty()
+            && self
+                .intents
+                .iter()
+                .all(|intent| matches!(intent, IntentKind::ControlFlowCheck))
     }
 
     fn describe_synthetic_redirect_action(&self) -> String {

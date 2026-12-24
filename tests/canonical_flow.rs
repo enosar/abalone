@@ -1928,6 +1928,145 @@ fn review_pipeline_connector_overflow_reports_unknown() {
         "group-owned operations represented by child intents must not add duplicate carriers"
     );
 
+    let handler_capture = lower(
+        "for x in $(trap 'echo hi' EXIT); do :; done",
+        ShellDialect::Bash,
+    );
+    let handler_capture_echo = handler_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("trap handler echo");
+    assert!(!handler_capture
+        .canonical
+        .command_view(handler_capture_echo)
+        .operators
+        .contains(&"$(...)".to_string()));
+    let handler_capture_carrier = handler_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == ":pipeline")
+        .expect("orphan capture carrier");
+    assert!(handler_capture
+        .canonical
+        .command_view(handler_capture_carrier)
+        .operators
+        .contains(&"$(...)".to_string()));
+    let capture_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.canonical_operators.contains("$(...)")
+        };
+    "#;
+    assert!(
+        !engine(capture_policy)
+            .check(
+                "for x in $(trap 'echo hi' EXIT); do :; done",
+                ShellDialect::Bash
+            )
+            .expect("handler capture evaluates")
+            .allowed,
+        "orphan deferred-handler capture must reach Cedar"
+    );
+
+    let grouped_capture = lower(
+        "for x in $( { ((1)) 2>&1; } ); do :; done",
+        ShellDialect::Bash,
+    );
+    let grouped_capture_carrier = grouped_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == ":pipeline")
+        .expect("endpointless non-trap capture anchor carrier");
+    let grouped_capture_view = grouped_capture
+        .canonical
+        .command_view(grouped_capture_carrier);
+    assert!(grouped_capture_view
+        .operators
+        .contains(&"$(...)".to_string()));
+    assert!(grouped_capture_view.operators.contains(&"2>&".to_string()));
+
+    let ssh_mixed_pipeline = lower("ssh prod 'echo hi |& cat' | ((1)) 2>&1", ShellDialect::Bash);
+    let ssh_mixed_carriers: Vec<_> = ssh_mixed_pipeline
+        .intents
+        .iter()
+        .enumerate()
+        .filter(|(_, intent)| intent.program == ":pipeline")
+        .map(|(index, _)| index)
+        .collect();
+    assert!(
+        !ssh_mixed_carriers.is_empty(),
+        "local descriptor orphan must create a carrier"
+    );
+    for index in ssh_mixed_carriers {
+        let view = ssh_mixed_pipeline.canonical.command_view(index);
+        assert!(
+            view.operators.contains(&"2>&".to_string()),
+            "local descriptor orphan carrier must expose local op: {view:?}"
+        );
+        assert!(
+            !view.operators.contains(&"|&".to_string()),
+            "local carrier must not inherit remote pipe-both operation: {view:?}"
+        );
+    }
+
+    let loop_evidence_script = "for ((i=0; i<$LIMIT; i++)); do ((1)) 2>&1; echo ok; done";
+    let loop_evidence = lower(loop_evidence_script, ShellDialect::Bash);
+    let loop_echo = loop_evidence
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("loop body echo");
+    assert!(loop_evidence.intents[loop_echo]
+        .variables_used
+        .contains(&"LIMIT".to_string()));
+    if let Some(loop_carrier) = loop_evidence
+        .intents
+        .iter()
+        .position(|intent| intent.program == ":pipeline")
+    {
+        assert!(!loop_evidence.intents[loop_carrier]
+            .variables_used
+            .contains(&"LIMIT".to_string()));
+    }
+    let loop_evidence_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.program == "echo" && context.variables.contains("LIMIT")
+        };
+    "#;
+    assert!(
+        !engine(loop_evidence_policy)
+            .check(loop_evidence_script, ShellDialect::Bash)
+            .expect("loop evidence evaluates")
+            .allowed,
+        "loop header evidence must stay attached to the existing command carrier"
+    );
+
+    let eval_permit = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let descriptor_eval = engine(eval_permit)
+        .evaluate("trap -p | trap -p", ShellDialect::Bash)
+        .expect("descriptor-only pipeline evaluates");
+    let descriptor_actions = descriptor_eval.all_actions.join(" ; ");
+    assert!(descriptor_actions.contains("non-executing"));
+    assert!(!descriptor_actions.contains("run `:pipeline`"));
+    let literal_pipeline_eval = engine(eval_permit)
+        .evaluate(":pipeline", ShellDialect::Bash)
+        .expect("literal external :pipeline evaluates");
+    assert!(literal_pipeline_eval
+        .all_actions
+        .iter()
+        .any(|action| action.contains("unknown/unsupported analysis")));
+    assert!(!literal_pipeline_eval
+        .all_actions
+        .iter()
+        .any(|action| action.contains("non-executing")));
+
     let ssh_overflow_script = format!("ssh user@prod '{prefix_budget_script}'");
     let ssh_overflow_syntax = parse_script(&ssh_overflow_script, ShellDialect::Bash)
         .expect("remote overflow script parses");
