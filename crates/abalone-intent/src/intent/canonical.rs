@@ -1239,6 +1239,41 @@ fn provenance_fact_matches(
         && bytes.ends_with(delegated_bytes)
 }
 
+#[derive(Clone, Copy)]
+struct OccurrenceMetadata {
+    hash: u64,
+    bytes: usize,
+}
+
+fn occurrence_metadata(occurrence: Option<&CanonicalOccurrence>) -> OccurrenceMetadata {
+    const STRING_OVERHEAD: usize = 32;
+    let program = occurrence.map_or("", |occurrence| occurrence.program.as_str());
+    let delegated = occurrence.map_or("", |occurrence| occurrence.delegated_program.as_str());
+    let flags = occurrence.map_or(&[][..], |occurrence| occurrence.flags.as_slice());
+    let args = occurrence.map_or(&[][..], |occurrence| occurrence.args.as_slice());
+    let mut hasher = DefaultHasher::new();
+    program.hash(&mut hasher);
+    delegated.hash(&mut hasher);
+    flags.hash(&mut hasher);
+    args.hash(&mut hasher);
+    let flags_bytes = flags
+        .iter()
+        .map(|flag| flag.len().saturating_add(STRING_OVERHEAD))
+        .sum::<usize>();
+    let args_bytes = args
+        .iter()
+        .map(|arg| arg.len().saturating_add(STRING_OVERHEAD))
+        .sum::<usize>();
+    OccurrenceMetadata {
+        hash: hasher.finish(),
+        bytes: program
+            .len()
+            .saturating_add(delegated.len().saturating_add(2 * STRING_OVERHEAD))
+            .saturating_add(flags_bytes)
+            .saturating_add(args_bytes),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hash_edge_fact_fields(
     hasher: &mut DefaultHasher,
@@ -1246,10 +1281,7 @@ fn hash_edge_fact_fields(
     relation: &str,
     target: &str,
     operator: &str,
-    program: &str,
-    delegated_program: &str,
-    flags: &[String],
-    args: &[String],
+    occurrence_hash: u64,
     raw_target: &str,
     access: &str,
     append: bool,
@@ -1261,10 +1293,7 @@ fn hash_edge_fact_fields(
     relation.hash(hasher);
     target.hash(hasher);
     operator.hash(hasher);
-    program.hash(hasher);
-    delegated_program.hash(hasher);
-    flags.hash(hasher);
-    args.hash(hasher);
+    occurrence_hash.hash(hasher);
     raw_target.hash(hasher);
     access.hash(hasher);
     append.hash(hasher);
@@ -1276,6 +1305,7 @@ fn hash_edge_fact_fields(
 #[allow(clippy::too_many_arguments)]
 fn edge_fact_fields_match(
     fact: &CanonicalEdgeFact,
+    metadata_equal: bool,
     source: &str,
     relation: &str,
     target: &str,
@@ -1295,10 +1325,11 @@ fn edge_fact_fields_match(
         && fact.relation == relation
         && fact.target == target
         && fact.operator == operator
-        && fact.program == program
-        && fact.delegated_program == delegated_program
-        && fact.flags.as_slice() == flags
-        && fact.args.as_slice() == args
+        && (metadata_equal
+            || (fact.program == program
+                && fact.delegated_program == delegated_program
+                && fact.flags.as_slice() == flags
+                && fact.args.as_slice() == args))
         && fact.raw_target == raw_target
         && fact.access == access
         && fact.append == append
@@ -1437,7 +1468,7 @@ impl CanonicalGraph {
         }
     }
 
-    fn estimate_edge_fact_bytes(&self, edge: &CanonicalEdge) -> usize {
+    fn estimate_edge_fact_bytes(&self, edge: &CanonicalEdge, occurrence_bytes: usize) -> usize {
         const STRING_OVERHEAD: usize = 32;
         let endpoint_bytes = |id: EndpointId| {
             self.endpoints
@@ -1445,19 +1476,6 @@ impl CanonicalGraph {
                 .map_or(64, |endpoint| endpoint.value.len().saturating_add(96))
         };
         let provenance = self.provenance.get(edge.provenance);
-        let occurrence = provenance.and_then(|p| self.occurrences.get(p.occurrence));
-        let flags_bytes = occurrence.map_or(0, |o| {
-            o.flags
-                .iter()
-                .map(|flag| flag.len().saturating_add(STRING_OVERHEAD))
-                .sum::<usize>()
-        });
-        let args_bytes = occurrence.map_or(0, |o| {
-            o.args
-                .iter()
-                .map(|arg| arg.len().saturating_add(STRING_OVERHEAD))
-                .sum::<usize>()
-        });
         256usize
             .saturating_add(endpoint_bytes(edge.source))
             .saturating_add(endpoint_bytes(edge.target))
@@ -1467,14 +1485,7 @@ impl CanonicalGraph {
                     .saturating_add(p.raw_target.len())
                     .saturating_add(2 * STRING_OVERHEAD)
             }))
-            .saturating_add(occurrence.map_or(0, |o| {
-                o.program
-                    .len()
-                    .saturating_add(o.delegated_program.len())
-                    .saturating_add(2 * STRING_OVERHEAD)
-            }))
-            .saturating_add(flags_bytes)
-            .saturating_add(args_bytes)
+            .saturating_add(occurrence_bytes)
     }
 
     /// Build the canonical per-command view for the intent at `command_index`.
@@ -1497,6 +1508,10 @@ impl CanonicalGraph {
             }
         }
         let mut seen_fact_hashes: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut fact_metadata_ids: Vec<Option<OccurrenceId>> = Vec::new();
+        let mut occurrence_metadata_cache: HashMap<OccurrenceId, OccurrenceMetadata> =
+            HashMap::new();
+        let empty_metadata = occurrence_metadata(None);
         let mut seen_match_records: HashSet<CanonicalMatchRecord> = HashSet::new();
         let mut seen_target_match_records: HashSet<CanonicalTargetMatchRecord> = HashSet::new();
         let mut seen_operations: HashSet<String> = HashSet::new();
@@ -1748,6 +1763,13 @@ impl CanonicalGraph {
             let args: &[String] = occurrence
                 .map(|occurrence| occurrence.args.as_slice())
                 .unwrap_or(&[]);
+            let occurrence_id = occurrence.map(|occurrence| occurrence.id);
+            let metadata = match occurrence_id {
+                Some(id) => *occurrence_metadata_cache
+                    .entry(id)
+                    .or_insert_with(|| occurrence_metadata(occurrence)),
+                None => empty_metadata,
+            };
             let mut hasher = DefaultHasher::new();
             hash_edge_fact_fields(
                 &mut hasher,
@@ -1755,10 +1777,7 @@ impl CanonicalGraph {
                 relation,
                 &target_label,
                 operator,
-                program,
-                delegated_program,
-                flags,
-                args,
+                metadata.hash,
                 raw_target,
                 access,
                 append,
@@ -1769,8 +1788,11 @@ impl CanonicalGraph {
             let hash = hasher.finish();
             let duplicate = seen_fact_hashes.get(&hash).is_some_and(|indices| {
                 indices.iter().any(|&index| {
+                    let metadata_equal =
+                        fact_metadata_ids.get(index).copied().unwrap_or(None) == occurrence_id;
                     edge_fact_fields_match(
                         &view.edges[index],
+                        metadata_equal,
                         &source_label,
                         relation,
                         &target_label,
@@ -1791,7 +1813,7 @@ impl CanonicalGraph {
             if duplicate {
                 continue;
             }
-            let estimated = self.estimate_edge_fact_bytes(edge);
+            let estimated = self.estimate_edge_fact_bytes(edge, metadata.bytes);
             if materialized_bytes.saturating_add(estimated) > CANONICAL_MAX_VIEW_FACT_BYTES {
                 view.incomplete = true;
                 continue;
@@ -1815,6 +1837,7 @@ impl CanonicalGraph {
             };
             let index = view.edges.len();
             view.edges.push(fact);
+            fact_metadata_ids.push(occurrence_id);
             seen_fact_hashes.entry(hash).or_default().push(index);
         }
         view

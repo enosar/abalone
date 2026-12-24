@@ -109,10 +109,13 @@ model.
   delete intents without usable targets (parsing traversal options and `--`
   separately and stopping roots at expression operators) retain unresolved `<implicit>`
   delete endpoints, target-less write intents retain unresolved `<implicit>`
-  writes while literal marker names stay known, dynamic descriptors are
-  detected from original static-word metadata before truncation and propagate
-  `Unknown` only to relevant pending/handler/synthetic owner carriers,
-  projection edge visits are bounded,
+  writes while literal marker names stay known (and find reads reuse the root
+  parser), dynamic descriptors are detected from original static-word metadata
+  before truncation and propagate `Unknown` only to relevant pending, depth-
+  filtered handler, targeted redirect and owner-scoped synthetic carriers
+  (orphan truncation preserves descriptor ownership), occurrence metadata
+  hash/size estimates are cached with collision-checked equality, SSH dedup
+  flags live outside the remote-intent loop, projection edge visits are bounded,
   synthetic `:pipeline` risk stays builtin-level, SSH folding deduplicates
   dynamic-descriptor as well as overflow `Unknown` markers, and shared-boundary
   ancestor indexing avoids substitution sibling amplification, command-less/orphan non-compound canonical operations get a

@@ -2834,10 +2834,19 @@ impl LowerCtx {
                             &mut self.intents[index].effects,
                         );
                         if compound_unresolved_descriptor {
-                            append_unknown_reason(
-                                &mut self.intents[index].effects,
-                                DYNAMIC_DESCRIPTOR_UNKNOWN_REASON,
-                            );
+                            let is_carrier = match trailing.synthetic_carrier {
+                                Some(carrier) => carrier == index,
+                                None => {
+                                    self.intent_substitution_depths[index]
+                                        == self.substitution_depth
+                                }
+                            };
+                            if is_carrier {
+                                append_unknown_reason(
+                                    &mut self.intents[index].effects,
+                                    DYNAMIC_DESCRIPTOR_UNKNOWN_REASON,
+                                );
+                            }
                         }
                     }
                     self.canonical_parent = previous_parent;
@@ -2881,6 +2890,7 @@ impl LowerCtx {
         let pipeline_intents_end = self.intents.len();
         let mut orphan_anchors = Vec::new();
         let mut anchors_truncated = false;
+        let mut descriptor_orphan_omitted = false;
         if pipeline_edges_after > pipeline_edges_before {
             let graph = self.canonical.graph();
             let pending_commands = &self.pending_command_occurrences;
@@ -3085,9 +3095,12 @@ impl LowerCtx {
                 if !is_represented && !orphan_anchors.contains(&owner) {
                     if orphan_anchors.len() >= CANONICAL_CARRIER_ANCHOR_LIMIT {
                         anchors_truncated = true;
-                        break;
+                        if pipeline_descriptor_owners.contains(&owner) {
+                            descriptor_orphan_omitted = true;
+                        }
+                    } else {
+                        orphan_anchors.push(owner);
                     }
-                    orphan_anchors.push(owner);
                 }
             }
         }
@@ -3109,7 +3122,7 @@ impl LowerCtx {
             && (orphan_anchors
                 .iter()
                 .any(|owner| pipeline_descriptor_owners.contains(owner))
-                || anchors_truncated);
+                || descriptor_orphan_omitted);
         if !orphan_anchors.is_empty()
             || anchors_truncated
             || (pipeline_intents_end == pipeline_intents_start
@@ -4560,22 +4573,22 @@ impl LowerCtx {
         let mut seen_args: HashSet<String> = intent.positional_args.iter().cloned().collect();
         let mut seen_env: HashSet<String> = intent.env_keys.iter().cloned().collect();
         let mut seen_variables: HashSet<String> = intent.variables_used.iter().cloned().collect();
+        let mut has_canonical_overflow = intent.effects.iter().any(|existing| {
+            matches!(
+                existing,
+                Effect::Unknown { reason } if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
+            )
+        });
+        let mut has_descriptor_unknown = intent.effects.iter().any(|existing| {
+            matches!(
+                existing,
+                Effect::Unknown { reason } if reason == DYNAMIC_DESCRIPTOR_UNKNOWN_REASON
+            )
+        });
         for remote_intent in remote_ctx.intents {
             for kind in remote_intent.intents {
                 push_unique_intent(&mut intent.intents, &mut seen_intents, kind);
             }
-            let mut has_canonical_overflow = intent.effects.iter().any(|existing| {
-                matches!(
-                    existing,
-                    Effect::Unknown { reason } if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
-                )
-            });
-            let mut has_descriptor_unknown = intent.effects.iter().any(|existing| {
-                matches!(
-                    existing,
-                    Effect::Unknown { reason } if reason == DYNAMIC_DESCRIPTOR_UNKNOWN_REASON
-                )
-            });
             for effect in remote_intent.effects {
                 if let Effect::Unknown { reason } = &effect {
                     if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON {

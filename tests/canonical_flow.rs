@@ -1715,6 +1715,65 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
         }
     }
 
+    let compound_sub_descriptor = lower("{ echo ok; } >out 2>&\"$(printf 2)\"", ShellDialect::Bash);
+    let compound_printf = compound_sub_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("compound redirect nested printf");
+    assert!(!compound_sub_descriptor.intents[compound_printf]
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+        )));
+    let compound_redirect = compound_sub_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == ":redirect")
+        .expect("compound redirect carrier");
+    assert!(compound_sub_descriptor.intents[compound_redirect]
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+        )));
+
+    let truncated_descriptor_stages = vec!["((1))"; 17].join(" | ");
+    let truncated_descriptor_script =
+        format!("{truncated_descriptor_stages} | {{ echo ok; }} 2>&\"$FD\"");
+    let truncated_descriptor = lower(&truncated_descriptor_script, ShellDialect::Bash);
+    let truncated_echo = truncated_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("represented echo after truncated stages");
+    assert!(truncated_descriptor.intents[truncated_echo]
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+        )));
+    for intent in &truncated_descriptor.intents {
+        if intent.program == ":pipeline" {
+            assert!(
+                !intent.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::Unknown { reason }
+                        if reason.contains("dynamic descriptor redirect target")
+                )),
+                "truncated unrelated carrier must not receive descriptor uncertainty"
+            );
+            assert!(intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("canonical dataflow evidence")
+            )));
+        }
+    }
+
     let descriptor_with_sub = lower("echo \"$(printf a)\" 2>&\"$FD\"", ShellDialect::Bash);
     let descriptor_printf = descriptor_with_sub
         .intents
@@ -2885,6 +2944,15 @@ fn review_nested_boundaries_and_aggregate_budgets() {
             "expression operator must not become a find root ({script}): {expression_view:?}"
         );
     }
+    let find_read = lower("find -- /tmp -type f -delete", ShellDialect::Bash);
+    let find_read_view = find_read.canonical.command_view(0);
+    assert!(find_read_view
+        .edges
+        .iter()
+        .any(|fact| { fact.relation == "read" && fact.raw_target == "/tmp" && !fact.unresolved }));
+    assert!(!find_read_view.edges.iter().any(|fact| {
+        fact.relation == "read" && (fact.raw_target == "f" || fact.raw_target == "-delete")
+    }));
     let mktemp = lower("mktemp", ShellDialect::Bash);
     let mktemp_view = mktemp.canonical.command_view(0);
     assert!(

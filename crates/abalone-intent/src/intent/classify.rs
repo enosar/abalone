@@ -210,13 +210,13 @@ pub(super) fn classify_intents(
         }
         if intents.is_empty() {
             intents.push(IntentKind::ReadFiles {
-                targets: positional.to_vec(),
+                targets: find_search_roots.clone(),
             });
         } else {
             push_unique(
                 &mut intents,
                 IntentKind::ReadFiles {
-                    targets: positional.to_vec(),
+                    targets: find_search_roots.clone(),
                 },
             );
         }
