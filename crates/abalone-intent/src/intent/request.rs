@@ -416,7 +416,11 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                 &mut payloads,
                                 &mut sources,
                                 &mut payload_links,
-                                NetworkPayloadCategory::Body,
+                                if force_get {
+                                    NetworkPayloadCategory::UrlQuery
+                                } else {
+                                    NetworkPayloadCategory::Body
+                                },
                                 "literal".to_string(),
                             );
                             let _ = v;
@@ -1495,7 +1499,14 @@ pub(crate) fn extract_network_requests(
         && !raw_args.iter().any(|arg| {
             matches!(
                 arg.as_str(),
-                "clone" | "fetch" | "pull" | "push" | "ls-remote" | "send-email" | "submodule"
+                "clone"
+                    | "fetch"
+                    | "pull"
+                    | "push"
+                    | "ls-remote"
+                    | "send-email"
+                    | "submodule"
+                    | "remote"
             )
         })
     {

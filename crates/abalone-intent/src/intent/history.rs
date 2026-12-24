@@ -887,7 +887,9 @@ pub fn build_history_analysis(
         let mut executed_paths: Vec<(String, String)> = Vec::new();
         if has_execute_edge {
             for edge in &view.edges {
-                if edge.relation != "execute" || edge.operator != "execute" {
+                if edge.relation != "execute"
+                    || !matches!(edge.operator.as_str(), "execute" | "source")
+                {
                     continue;
                 }
                 if edge.raw_target.is_empty() {

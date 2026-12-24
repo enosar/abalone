@@ -1231,16 +1231,8 @@ pub(super) fn classify_intents(
             && flags.iter().any(|flag| {
                 matches!(
                     flag.as_str(),
-                    "-a" | "--all"
-                        | "-f"
-                        | "--fake"
-                        | "-l"
-                        | "--lazy"
-                        | "--force"
-                        | "--move"
-                        | "--bind"
-                        | "--rbind"
-                )
+                    "-a" | "--all" | "-f" | "--fake" | "--force" | "--move" | "--bind" | "--rbind"
+                ) || (name == "umount" && matches!(flag.as_str(), "-l" | "--lazy"))
             });
         let read_only = !bulk_mutating
             && flags.iter().any(|flag| {

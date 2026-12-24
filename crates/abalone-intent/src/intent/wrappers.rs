@@ -748,12 +748,12 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
                         break;
                     }
                     if arg == "--entrypoint" {
-                        explicit_entrypoint = current.get(i + 1).cloned();
+                        explicit_entrypoint = current.get(i + 1).cloned().filter(|v| !v.is_empty());
                         i += 2;
                         continue;
                     }
                     if let Some(value) = arg.strip_prefix("--entrypoint=") {
-                        explicit_entrypoint = Some(value.to_string());
+                        explicit_entrypoint = (!value.is_empty()).then(|| value.to_string());
                         i += 1;
                         continue;
                     }

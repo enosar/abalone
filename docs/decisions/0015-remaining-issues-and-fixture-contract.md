@@ -135,6 +135,20 @@ traversal are bounded; tests+fictures make the intended contract executable.
   find `.` roots changed deliberate expected facts; contributor/regression
   suites and `tests/policy_fixtures.rs` protect the new behavior.
 
+## Residual limitations from review rounds
+
+Static review hardening converged over three passes (`b182833`, `c98b990`,
+`1a1ba5f` and follow-ups): request/history admission and projection budgets,
+correlated payload links, fail-closed dynamic shell/mount/archive/descriptor
+handling, and wrapper entrypoint/launcher semantics were tightened. Remaining
+approximations are intentionally bounded and fail-conservative rather than
+runtime-complete: remote SSH carrier redirects share the command's redirect
+list, `read -u`/`mapfile -u` descriptor edges are modeled symbolically without
+runtime fd resolution, and duplicate URL-token occurrence ordering relies on
+the network candidate projection. These are model limitations to revisit if
+policy precision requires them; safety behavior remains fail-closed and
+symbolic history is never treated as trusted runtime state.
+
 ## Links and verification
 
 - Lean: `lean/AbaloneProofs/RemainingFeatures.lean`; correspondence in
