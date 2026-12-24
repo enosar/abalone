@@ -84,23 +84,31 @@ model.
   (`"canonical dataflow evidence exceeded the bounded synthesis budget"`).
   Command-view fact materialization has a separate byte cap so shared
   occurrence metadata cannot multiply quadratically; overflow sets
-  `CanonicalCommandView.incomplete`. Canonical redirect target evidence uses a
-  tighter cap than legacy evidence so massive here-string/here-doc payloads
-  become unresolved truncated markers instead of starving structural facts.
-  Dynamic/truncated and invalid network
-  redirect targets are unresolved using shared host validation; they cannot
-  establish a known complete path. Decoding/plumbing alone never emits an
+  `CanonicalCommandView.incomplete`. Deduplication happens before charging the
+  cap, and compact correlated `match_records`/`target_match_records` are built
+  independently so bounded edge facts never hide exact Cedar rules. Canonical
+  redirect target evidence uses a tighter cap than legacy evidence so massive
+  here-string/here-doc payloads become unresolved truncated markers instead of
+  starving structural facts. Dynamic/truncated and invalid network redirect
+  targets are unresolved using shared host validation; they cannot establish a
+  known complete path. Decoding/plumbing alone never emits an
   `execute` edge; execution sinks remain owned by issue #8.
 - **Boundary and uncertainty semantics.** Trap-owned redirects are recorded on
-  a trap boundary occurrence associated with a policy-visible carrier; compound
+  the pipeline stage's trap boundary occurrence associated with a
+  policy-visible carrier, so pipe connectors see the redirect bindings; compound
   trailing redirects bind to the exact synthetic `:redirect` carrier emitted.
-  Unowned compound/pipeline boundary facts are visible to descendant command
-  carriers, unresolved occurrences propagate into views and edge facts, remote
-  SSH occurrence command indices are cleared on merge, and Bash descriptor
-  moves/closures plus chained uncertainty remain conservative. Explicit
-  redirects override both `|&` routes when stdout is redirected. Multiple opens
-  of the same descriptor weaken earlier edges to `possible` rather than
-  creating a complete false route.
+  Unowned compound/pipeline boundary facts are visible through precomputed
+  command ancestry without replicating child-specific connectors across
+  siblings, unresolved occurrences propagate into views/edge facts and even
+  edge-free remote uncertainty reaches the SSH carrier, remote SSH occurrence
+  command indices are cleared on merge, and Bash descriptor moves/closures plus
+  chained uncertainty remain conservative. Explicit redirects override both
+  `|&` routes when stdout is redirected. Only active redirect-open edge IDs per
+  descriptor are weakened when rebound, preserving independent command-origin
+  effects, descriptor snapshots, and boundary connectors; combined-output
+  replacement invalidates active opens for both fds. Substitution capture
+  connects only externally exposed pipeline stages whose streams are not
+  overridden.
 - **Semantic equivalence projection.** `CanonicalGraph::project_equivalence`
   returns `CanonicalProjectionReport { projections, incomplete }` over
   connected directed paths from a File read, through transparent

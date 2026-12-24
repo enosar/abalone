@@ -509,43 +509,46 @@ fn build_command_context(
             .iter()
             .map(|operator| RestrictedExpression::new_string(operator.clone())),
     );
-    let mut canonical_match_records = Vec::with_capacity(canonical_view.edges.len());
-    let mut canonical_target_records = Vec::with_capacity(canonical_view.edges.len());
-    for edge in &canonical_view.edges {
+    let mut canonical_match_records = Vec::with_capacity(canonical_view.match_records.len());
+    let mut canonical_target_records =
+        Vec::with_capacity(canonical_view.target_match_records.len());
+    for record in &canonical_view.match_records {
         canonical_match_records.push(
             RestrictedExpression::new_record([
                 (
                     "operation".to_string(),
-                    RestrictedExpression::new_string(edge.relation.clone()),
+                    RestrictedExpression::new_string(record.operation.clone()),
                 ),
                 (
                     "operator".to_string(),
-                    RestrictedExpression::new_string(edge.operator.clone()),
+                    RestrictedExpression::new_string(record.operator.clone()),
                 ),
                 (
                     "program".to_string(),
-                    RestrictedExpression::new_string(edge.program.clone()),
+                    RestrictedExpression::new_string(record.program.clone()),
                 ),
                 (
                     "delegated_program".to_string(),
-                    RestrictedExpression::new_string(edge.delegated_program.clone()),
+                    RestrictedExpression::new_string(record.delegated_program.clone()),
                 ),
             ])
             .map_err(|e| format!("canonical match record error: {e}"))?,
         );
+    }
+    for record in &canonical_view.target_match_records {
         canonical_target_records.push(
             RestrictedExpression::new_record([
                 (
                     "operation".to_string(),
-                    RestrictedExpression::new_string(edge.relation.clone()),
+                    RestrictedExpression::new_string(record.operation.clone()),
                 ),
                 (
                     "operator".to_string(),
-                    RestrictedExpression::new_string(edge.operator.clone()),
+                    RestrictedExpression::new_string(record.operator.clone()),
                 ),
                 (
                     "target".to_string(),
-                    RestrictedExpression::new_string(edge.raw_target.clone()),
+                    RestrictedExpression::new_string(record.target.clone()),
                 ),
             ])
             .map_err(|e| format!("canonical target record error: {e}"))?,

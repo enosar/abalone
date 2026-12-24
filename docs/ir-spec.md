@@ -373,13 +373,17 @@ chained duplication from absent/closed descriptors stays unresolved), connects
 pipe stages (`|` stdout→stdin; `|&` adds stderr→stdin and treats explicit
 stdout overrides as overriding both routes), creates typed heredoc/here-string/
 command-substitution/process-substitution endpoints (respecting explicit child
-stream overrides), attaches compound/trap redirects to their exact boundary
-occurrence, and merges SSH remote facts under the outer SSH carrier with
-`remote = true` (remote occurrence command indices are cleared). Overwritten
-descriptor open edges are weakened to `possible` so successive opens such as
-`cat <a 0>b` cannot form a complete path; dynamic/truncated and invalid
-`/dev/tcp`/`/dev/udp` targets are `unresolved` using the same host validation
-as legacy network intents. Canonical evidence has independent count/byte
+stream overrides and only externally exposed pipeline stages), reuses the
+pipeline trap boundary for trap redirects so stage bindings reach `|`/`|&`
+routes, attaches compound redirects to their exact boundary occurrence, and
+merges SSH remote facts under the outer SSH carrier with `remote = true`
+(remote occurrence command indices are cleared). Each descriptor tracks only
+its active redirect-open edge IDs; rebinding weakens only those superseded
+routes (so `cat <a 0>b` cannot form a complete path) without rewriting
+command-origin effects, descriptor snapshots, or boundary connectors. Combined
+output replacement invalidates active opens for both fds 1 and 2.
+Dynamic/truncated and invalid `/dev/tcp`/`/dev/udp` targets are `unresolved`
+using the same host validation as legacy network intents. Canonical evidence has independent count/byte
 budgets; overflow retains known facts, sets `CanonicalGraph.incomplete`, and
 emits `Effect::Unknown`. Canonical redirect target copies are bounded more
 tightly than legacy redirect evidence: oversized targets (for example huge
@@ -389,20 +393,28 @@ materialization has its own bounded budget (`incomplete = true` on overflow)
 so shared occurrence flags/args are never multiplied without bound.
 
 `CanonicalGraph::command_view(command_index)` returns a command's
-`CanonicalCommandView` (`edges`, `operations`, `operators`, `provenance`,
-`unresolved`, `incomplete`). Unresolved occurrences set `unresolved` even with
-no edges, unresolved occurrence evidence propagates into edge facts, and
-otherwise-unowned compound/pipeline boundary edges are associated with
-descendant command carriers so execute policies can see them.
+`CanonicalCommandView` (`edges`, `match_records`, `target_match_records`,
+`operations`, `operators`, `provenance`, `unresolved`, `incomplete`). Unresolved
+occurrences set `unresolved` even with no edges (including edge-free remote
+uncertainty through the SSH ancestor chain), unresolved occurrence evidence
+propagates into edge facts and projection completeness, and unowned
+compound/pipeline boundary edges are associated with appropriate descendant
+command carriers while child-specific connectors do not replicate across
+siblings. Membership uses one precomputed command-ancestry set per view.
+Compact correlated `match_records`/`target_match_records` are built
+independently of bounded full edge-fact materialization and deduplicated before
+charging the budget, so exact Cedar matching cannot be lost under duplicate
+pressures.
 `CanonicalGraph::project_equivalence()` returns a
 `CanonicalProjectionReport { projections, incomplete }` for semantic read →
 ordered decode/encode → write projections over connected directed paths only,
 retaining input endpoint identity, transformation order, output access
 semantics, and per-projection completeness while erasing output filename,
 transparent plumbing, and exact operator/program spelling (which remain on the
-original edge/provenance facts). `report.incomplete` is true when the graph is
+original edge/provenance facts). `original edge/provenance facts). `report.incomplete` is true when the graph is
 incomplete or the bounded projection-state search is exhausted; callers must
-not treat a truncated list as exhaustive. This is a relationship projection,
+not treat a truncated list as exhaustive. Occurrence unresolved flags also
+count against projection completeness. This is a relationship projection,
 not byte-for-byte equivalence. See [Permissions & Cedar
 Policy](permissions-spec.md#canonical-dataflow-context) for the Cedar fields.
 

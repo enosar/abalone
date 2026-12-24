@@ -337,11 +337,14 @@ For each `CommandIntent` in `IntentProgram`:
     overflowed or any view route is only `possible`/`unresolved` (for example
     an overridden pipe).
   - `canonical_matches`: Cedar set of correlated records `{operation, operator,
-    program, delegated_program}`, one per canonical edge. Exact rules should
-    match a correlated record rather than independently combining
-    `canonical_operations`/`canonical_operators`.
+    program, delegated_program}` built from the view's deduplicated compact
+    `match_records` independently of bounded full edge-fact materialization.
+    Exact rules should match a correlated record rather than independently
+    combining `canonical_operations`/`canonical_operators`.
   - `canonical_target_matches`: Cedar set of correlated records `{operation,
-    operator, target}` using the bounded raw target evidence on the edge.
+    operator, target}` built from `target_match_records` using bounded raw
+    target evidence and retained even when expensive edge-fact materialization
+    is capped.
 
 Strict custom Cedar schemas must add these fields; schema-less policies are
 unaffected. Execute reason facts expose the same edge/provenance data via
@@ -402,7 +405,9 @@ order, output access semantics, and per-projection completeness.
 `incomplete` reports graph incompleteness or exhaustion of the bounded
 projection-state search. Per-command canonical fact materialization is also
 bounded; overflow sets `canonical_incomplete` rather than materializing
-unbounded cloned flags/args. It is not byte-for-byte equivalence and does not
+unbounded cloned flags/args, while compact correlated match records remain
+available for exact Cedar rules. Unresolved occurrence evidence participates
+in projection completeness. It is not byte-for-byte equivalence and does not
 imply execution; decode/plumbing alone never emits an `execute` operation.
 
 ### Syntax requests

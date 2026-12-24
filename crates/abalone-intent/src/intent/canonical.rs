@@ -287,10 +287,34 @@ pub struct ProvenanceFact {
     pub detail: String,
 }
 
+/// Compact correlated match record for Cedar `canonical_matches`; constructed
+/// before and independently of bounded full edge-fact materialization.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CanonicalMatchRecord {
+    pub operation: String,
+    pub operator: String,
+    pub program: String,
+    pub delegated_program: String,
+}
+
+/// Compact correlated target match record for Cedar
+/// `canonical_target_matches`; independent of full edge-fact materialization.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CanonicalTargetMatchRecord {
+    pub operation: String,
+    pub operator: String,
+    pub target: String,
+}
+
 /// Per-command canonical view used by evaluation and structured reasons.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CanonicalCommandView {
     pub edges: Vec<CanonicalEdgeFact>,
+    /// Deduplicated correlated records for exact Cedar matching; retained even
+    /// when expensive full edges are bounded by the materialization budget.
+    pub match_records: Vec<CanonicalMatchRecord>,
+    /// Deduplicated target correlated records for exact Cedar matching.
+    pub target_match_records: Vec<CanonicalTargetMatchRecord>,
     pub operations: Vec<String>,
     pub operators: Vec<String>,
     pub provenance: Vec<ProvenanceFact>,
@@ -364,6 +388,201 @@ pub struct CanonicalGraph {
     pub incomplete: bool,
 }
 
+struct CommandMembership<'a> {
+    graph: &'a CanonicalGraph,
+    command_index: usize,
+    chain_memo: HashMap<OccurrenceId, (bool, bool)>,
+    target_ancestors: HashSet<OccurrenceId>,
+}
+
+impl<'a> CommandMembership<'a> {
+    fn new(graph: &'a CanonicalGraph, command_index: usize) -> Self {
+        let mut target_ancestors = HashSet::new();
+        for occurrence in &graph.occurrences {
+            if occurrence.command_index == Some(command_index) {
+                let mut current = occurrence.parent;
+                let mut depth = 0usize;
+                while let Some(id) = current {
+                    if !target_ancestors.insert(id) {
+                        break;
+                    }
+                    let Some(parent) = graph.occurrences.get(id) else {
+                        break;
+                    };
+                    current = parent.parent;
+                    depth += 1;
+                    if depth > graph.occurrences.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        Self {
+            graph,
+            command_index,
+            chain_memo: HashMap::new(),
+            target_ancestors,
+        }
+    }
+
+    // Returns `(chain_has_any_command_index, chain_matches_view_command)`.
+    fn chain_info(&mut self, occurrence: OccurrenceId) -> (bool, bool) {
+        if let Some(info) = self.chain_memo.get(&occurrence) {
+            return *info;
+        }
+        let mut path = Vec::new();
+        let mut current = Some(occurrence);
+        let mut base = (false, false);
+        let mut depth = 0usize;
+        while let Some(id) = current {
+            if let Some(info) = self.chain_memo.get(&id) {
+                base = *info;
+                break;
+            }
+            let Some(occurrence) = self.graph.occurrences.get(id) else {
+                break;
+            };
+            path.push(id);
+            current = occurrence.parent;
+            depth += 1;
+            if depth > self.graph.occurrences.len() {
+                break;
+            }
+        }
+        let mut info = base;
+        for id in path.into_iter().rev() {
+            if let Some(occurrence) = self.graph.occurrences.get(id) {
+                if let Some(index) = occurrence.command_index {
+                    info.0 = true;
+                    if index == self.command_index {
+                        info.1 = true;
+                    }
+                }
+            }
+            self.chain_memo.insert(id, info);
+        }
+        info
+    }
+
+    fn occurrence_visible(&mut self, occurrence: OccurrenceId) -> bool {
+        let (has_command_index, matches) = self.chain_info(occurrence);
+        if has_command_index {
+            matches
+        } else {
+            self.target_ancestors.contains(&occurrence)
+        }
+    }
+
+    fn edge_visible(&mut self, edge: &CanonicalEdge) -> bool {
+        let provenance_owner = self
+            .graph
+            .provenance
+            .get(edge.provenance)
+            .map(|provenance| provenance.occurrence);
+        let mut provenance_indexed = false;
+        if let Some(owner) = provenance_owner {
+            let (has_command_index, matches) = self.chain_info(owner);
+            if has_command_index {
+                provenance_indexed = true;
+                if matches {
+                    return true;
+                }
+            } else if self.target_ancestors.contains(&owner) {
+                return true;
+            }
+        }
+        let source_owner = self
+            .graph
+            .endpoints
+            .get(edge.source)
+            .and_then(|endpoint| endpoint.owner);
+        let target_owner = self
+            .graph
+            .endpoints
+            .get(edge.target)
+            .and_then(|endpoint| endpoint.owner);
+        for owner in [source_owner, target_owner].into_iter().flatten() {
+            let (has_command_index, matches) = self.chain_info(owner);
+            if has_command_index {
+                if matches {
+                    return true;
+                }
+            } else if !provenance_indexed && self.target_ancestors.contains(&owner) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_edge_fact_fields(
+    hasher: &mut DefaultHasher,
+    source: &str,
+    relation: &str,
+    target: &str,
+    operator: &str,
+    program: &str,
+    delegated_program: &str,
+    flags: &[String],
+    args: &[String],
+    raw_target: &str,
+    access: &str,
+    append: bool,
+    unresolved: bool,
+    certainty: &str,
+    remote: bool,
+) {
+    source.hash(hasher);
+    relation.hash(hasher);
+    target.hash(hasher);
+    operator.hash(hasher);
+    program.hash(hasher);
+    delegated_program.hash(hasher);
+    flags.hash(hasher);
+    args.hash(hasher);
+    raw_target.hash(hasher);
+    access.hash(hasher);
+    append.hash(hasher);
+    unresolved.hash(hasher);
+    certainty.hash(hasher);
+    remote.hash(hasher);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edge_fact_fields_match(
+    fact: &CanonicalEdgeFact,
+    source: &str,
+    relation: &str,
+    target: &str,
+    operator: &str,
+    program: &str,
+    delegated_program: &str,
+    flags: &[String],
+    args: &[String],
+    raw_target: &str,
+    access: &str,
+    append: bool,
+    unresolved: bool,
+    certainty: &str,
+    remote: bool,
+) -> bool {
+    fact.source == source
+        && fact.relation == relation
+        && fact.target == target
+        && fact.operator == operator
+        && fact.program == program
+        && fact.delegated_program == delegated_program
+        && fact.flags.as_slice() == flags
+        && fact.args.as_slice() == args
+        && fact.raw_target == raw_target
+        && fact.access == access
+        && fact.append == append
+        && fact.unresolved == unresolved
+        && fact.certainty == certainty
+        && fact.remote == remote
+}
+
 impl CanonicalGraph {
     /// Create an empty canonical graph.
     #[must_use]
@@ -400,145 +619,69 @@ impl CanonicalGraph {
         id
     }
 
+    fn endpoint_label_or_unknown(&self, endpoint: EndpointId) -> String {
+        self.endpoints
+            .get(endpoint)
+            .map(CanonicalEndpoint::label)
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    fn edge_owner_unresolved(&self, edge: &CanonicalEdge) -> bool {
+        let provenance_occurrence = self
+            .provenance
+            .get(edge.provenance)
+            .map(|provenance| provenance.occurrence);
+        let source_owner = self.endpoints.get(edge.source).and_then(|e| e.owner);
+        let target_owner = self.endpoints.get(edge.target).and_then(|e| e.owner);
+        [provenance_occurrence, source_owner, target_owner]
+            .into_iter()
+            .flatten()
+            .any(|id| self.occurrences.get(id).is_some_and(|o| o.unresolved))
+    }
+
+    fn edge_fact_unresolved(&self, edge: &CanonicalEdge) -> bool {
+        let source_unresolved = self
+            .endpoints
+            .get(edge.source)
+            .is_none_or(|endpoint| endpoint.unresolved);
+        let target_unresolved = self
+            .endpoints
+            .get(edge.target)
+            .is_none_or(|endpoint| endpoint.unresolved);
+        edge.unresolved
+            || source_unresolved
+            || target_unresolved
+            || self.edge_owner_unresolved(edge)
+    }
+
     /// Convert one graph edge into a policy-visible fact.
     #[must_use]
     pub fn edge_fact(&self, edge: &CanonicalEdge) -> CanonicalEdgeFact {
-        let source = self
-            .endpoints
-            .get(edge.source)
-            .cloned()
-            .unwrap_or(CanonicalEndpoint {
-                kind: CanonicalEndpointKind::Unknown,
-                owner: None,
-                value: String::new(),
-                unresolved: true,
-            });
-        let target = self
-            .endpoints
-            .get(edge.target)
-            .cloned()
-            .unwrap_or(CanonicalEndpoint {
-                kind: CanonicalEndpointKind::Unknown,
-                owner: None,
-                value: String::new(),
-                unresolved: true,
-            });
-        let provenance = self.provenance.get(edge.provenance).cloned();
-        let occurrence = provenance
-            .as_ref()
-            .and_then(|p| self.occurrences.get(p.occurrence).cloned());
-        let operator = provenance
-            .as_ref()
-            .map(|p| p.operator.clone())
-            .unwrap_or_default();
-        let raw_target = provenance
-            .as_ref()
-            .map(|p| p.raw_target.clone())
-            .unwrap_or_default();
+        let provenance = self.provenance.get(edge.provenance);
+        let occurrence = provenance.and_then(|p| self.occurrences.get(p.occurrence));
+        let operator = provenance.map(|p| p.operator.clone()).unwrap_or_default();
+        let raw_target = provenance.map(|p| p.raw_target.clone()).unwrap_or_default();
         let remote = edge.remote
-            || provenance.as_ref().is_some_and(|p| p.remote)
-            || occurrence.as_ref().is_some_and(|o| o.remote);
-        let source_owner = self.endpoints.get(edge.source).and_then(|e| e.owner);
-        let target_owner = self.endpoints.get(edge.target).and_then(|e| e.owner);
-        let owner_unresolved = [
-            provenance.as_ref().map(|p| p.occurrence),
-            source_owner,
-            target_owner,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|id| self.occurrences.get(id).is_some_and(|o| o.unresolved));
+            || provenance.is_some_and(|p| p.remote)
+            || occurrence.is_some_and(|o| o.remote);
         CanonicalEdgeFact {
-            source: source.label(),
+            source: self.endpoint_label_or_unknown(edge.source),
             relation: edge.operation.as_str().to_string(),
-            target: target.label(),
+            target: self.endpoint_label_or_unknown(edge.target),
             operator,
-            program: occurrence
-                .as_ref()
-                .map(|o| o.program.clone())
-                .unwrap_or_default(),
+            program: occurrence.map(|o| o.program.clone()).unwrap_or_default(),
             delegated_program: occurrence
-                .as_ref()
                 .map(|o| o.delegated_program.clone())
                 .unwrap_or_default(),
-            flags: occurrence
-                .as_ref()
-                .map(|o| o.flags.clone())
-                .unwrap_or_default(),
-            args: occurrence
-                .as_ref()
-                .map(|o| o.args.clone())
-                .unwrap_or_default(),
+            flags: occurrence.map(|o| o.flags.clone()).unwrap_or_default(),
+            args: occurrence.map(|o| o.args.clone()).unwrap_or_default(),
             raw_target,
             access: edge.mode.as_str().to_string(),
             append: edge.append || edge.mode == CanonicalAccessMode::Append,
-            unresolved: edge.unresolved
-                || source.unresolved
-                || target.unresolved
-                || owner_unresolved,
+            unresolved: self.edge_fact_unresolved(edge),
             certainty: edge.certainty.as_str().to_string(),
             remote,
         }
-    }
-
-    fn occurrence_matches_command(&self, occurrence: OccurrenceId, command_index: usize) -> bool {
-        let mut current = Some(occurrence);
-        let mut saw_command_index = false;
-        let mut depth = 0usize;
-        while let Some(id) = current {
-            let Some(occurrence) = self.occurrences.get(id) else {
-                break;
-            };
-            if let Some(index) = occurrence.command_index {
-                saw_command_index = true;
-                if index == command_index {
-                    return true;
-                }
-            }
-            current = occurrence.parent;
-            depth += 1;
-            if depth > self.occurrences.len() {
-                break;
-            }
-        }
-        if saw_command_index {
-            return false;
-        }
-        // An unindexed boundary occurrence (compound/subshell/group/trap)
-        // has no synthetic carrier of its own. Associate its boundary edges
-        // with descendant command carriers so execute policies remain able to
-        // see compound-only redirects and pipe operators.
-        self.occurrences.iter().any(|descendant| {
-            if descendant.command_index != Some(command_index) {
-                return false;
-            }
-            let mut current = descendant.parent;
-            let mut depth = 0usize;
-            while let Some(id) = current {
-                if id == occurrence {
-                    return true;
-                }
-                let Some(parent) = self.occurrences.get(id) else {
-                    break;
-                };
-                current = parent.parent;
-                depth += 1;
-                if depth > self.occurrences.len() {
-                    break;
-                }
-            }
-            false
-        })
-    }
-
-    fn edge_is_in_command_view(&self, edge: &CanonicalEdge, command_index: usize) -> bool {
-        let provenance_occ = self.provenance.get(edge.provenance).map(|p| p.occurrence);
-        let source_owner = self.endpoints.get(edge.source).and_then(|e| e.owner);
-        let target_owner = self.endpoints.get(edge.target).and_then(|e| e.owner);
-        [provenance_occ, source_owner, target_owner]
-            .into_iter()
-            .flatten()
-            .any(|occ| self.occurrence_matches_command(occ, command_index))
     }
 
     fn estimate_edge_fact_bytes(&self, edge: &CanonicalEdge) -> usize {
@@ -581,12 +724,6 @@ impl CanonicalGraph {
             .saturating_add(args_bytes)
     }
 
-    fn edge_fact_hash(fact: &CanonicalEdgeFact) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        fact.hash(&mut hasher);
-        hasher.finish()
-    }
-
     /// Build the canonical per-command view for the intent at `command_index`.
     #[must_use]
     pub fn command_view(&self, command_index: usize) -> CanonicalCommandView {
@@ -594,48 +731,55 @@ impl CanonicalGraph {
             incomplete: self.incomplete,
             ..CanonicalCommandView::default()
         };
-        if self.occurrences.iter().any(|occurrence| {
-            occurrence.command_index == Some(command_index) && occurrence.unresolved
-        }) {
-            view.unresolved = true;
+        let mut membership = CommandMembership::new(self, command_index);
+        if self
+            .occurrences
+            .iter()
+            .any(|occurrence| occurrence.unresolved)
+        {
+            for occurrence in &self.occurrences {
+                if occurrence.unresolved && membership.occurrence_visible(occurrence.id) {
+                    view.unresolved = true;
+                    break;
+                }
+            }
         }
         let mut seen_fact_hashes: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut seen_match_records: HashSet<CanonicalMatchRecord> = HashSet::new();
+        let mut seen_target_match_records: HashSet<CanonicalTargetMatchRecord> = HashSet::new();
         let mut seen_operations: HashSet<String> = HashSet::new();
         let mut seen_operators: HashSet<String> = HashSet::new();
         let mut seen_provenance: HashSet<ProvenanceFact> = HashSet::new();
         let mut materialized_bytes = 0usize;
         for edge in &self.edges {
-            if !self.edge_is_in_command_view(edge, command_index) {
+            if !membership.edge_visible(edge) {
                 continue;
             }
             let provenance = self.provenance.get(edge.provenance);
             let operator = provenance
                 .map(|provenance| provenance.operator.as_str())
                 .unwrap_or("");
+            let raw_target = provenance
+                .map(|provenance| provenance.raw_target.as_str())
+                .unwrap_or("");
             let occurrence = provenance.and_then(|p| self.occurrences.get(p.occurrence));
-            let source = self.endpoints.get(edge.source);
-            let target = self.endpoints.get(edge.target);
-            let owner_unresolved = [
-                provenance.map(|p| p.occurrence),
-                source.and_then(|endpoint| endpoint.owner),
-                target.and_then(|endpoint| endpoint.owner),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|id| self.occurrences.get(id).is_some_and(|o| o.unresolved));
-            let unresolved = edge.unresolved
-                || source.is_some_and(|endpoint| endpoint.unresolved)
-                || target.is_some_and(|endpoint| endpoint.unresolved)
-                || owner_unresolved;
+            let relation = edge.operation.as_str();
+            let access = edge.mode.as_str();
+            let certainty = edge.certainty.as_str();
+            let append = edge.append || edge.mode == CanonicalAccessMode::Append;
+            let unresolved = self.edge_fact_unresolved(edge);
+            let remote = edge.remote
+                || provenance.is_some_and(|p| p.remote)
+                || occurrence.is_some_and(|o| o.remote);
             if edge.certainty != CanonicalCertainty::Known {
                 view.incomplete = true;
             }
             if unresolved {
                 view.unresolved = true;
             }
-            let operation = edge.operation.as_str().to_string();
+            let operation = relation.to_string();
             if seen_operations.insert(operation) {
-                view.operations.push(edge.operation.as_str().to_string());
+                view.operations.push(relation.to_string());
             }
             let operator_string = operator.to_string();
             if seen_operators.insert(operator_string.clone()) {
@@ -647,6 +791,23 @@ impl CanonicalGraph {
             let delegated_program = occurrence
                 .map(|occurrence| occurrence.delegated_program.as_str())
                 .unwrap_or("");
+            let match_record = CanonicalMatchRecord {
+                operation: relation.to_string(),
+                operator: operator.to_string(),
+                program: program.to_string(),
+                delegated_program: delegated_program.to_string(),
+            };
+            if seen_match_records.insert(match_record.clone()) {
+                view.match_records.push(match_record);
+            }
+            let target_record = CanonicalTargetMatchRecord {
+                operation: relation.to_string(),
+                operator: operator.to_string(),
+                target: raw_target.to_string(),
+            };
+            if seen_target_match_records.insert(target_record.clone()) {
+                view.target_match_records.push(target_record);
+            }
             let provenance_fact = ProvenanceFact {
                 origin: operator_string,
                 detail: if delegated_program.is_empty() {
@@ -658,26 +819,79 @@ impl CanonicalGraph {
             if seen_provenance.insert(provenance_fact.clone()) {
                 view.provenance.push(provenance_fact);
             }
+            let source_label = self.endpoint_label_or_unknown(edge.source);
+            let target_label = self.endpoint_label_or_unknown(edge.target);
+            let flags: &[String] = occurrence
+                .map(|occurrence| occurrence.flags.as_slice())
+                .unwrap_or(&[]);
+            let args: &[String] = occurrence
+                .map(|occurrence| occurrence.args.as_slice())
+                .unwrap_or(&[]);
+            let mut hasher = DefaultHasher::new();
+            hash_edge_fact_fields(
+                &mut hasher,
+                &source_label,
+                relation,
+                &target_label,
+                operator,
+                program,
+                delegated_program,
+                flags,
+                args,
+                raw_target,
+                access,
+                append,
+                unresolved,
+                certainty,
+                remote,
+            );
+            let hash = hasher.finish();
+            let duplicate = seen_fact_hashes.get(&hash).is_some_and(|indices| {
+                indices.iter().any(|&index| {
+                    edge_fact_fields_match(
+                        &view.edges[index],
+                        &source_label,
+                        relation,
+                        &target_label,
+                        operator,
+                        program,
+                        delegated_program,
+                        flags,
+                        args,
+                        raw_target,
+                        access,
+                        append,
+                        unresolved,
+                        certainty,
+                        remote,
+                    )
+                })
+            });
+            if duplicate {
+                continue;
+            }
             let estimated = self.estimate_edge_fact_bytes(edge);
             if materialized_bytes.saturating_add(estimated) > CANONICAL_MAX_VIEW_FACT_BYTES {
                 view.incomplete = true;
                 continue;
             }
             materialized_bytes = materialized_bytes.saturating_add(estimated);
-            let fact = self.edge_fact(edge);
-            if fact.certainty != CanonicalCertainty::Known.as_str() {
-                view.incomplete = true;
-            }
-            if fact.unresolved {
-                view.unresolved = true;
-            }
-            let hash = Self::edge_fact_hash(&fact);
-            let duplicate = seen_fact_hashes
-                .get(&hash)
-                .is_some_and(|indices| indices.iter().any(|&i| view.edges[i] == fact));
-            if duplicate {
-                continue;
-            }
+            let fact = CanonicalEdgeFact {
+                source: source_label,
+                relation: relation.to_string(),
+                target: target_label,
+                operator: operator.to_string(),
+                program: program.to_string(),
+                delegated_program: delegated_program.to_string(),
+                flags: flags.to_vec(),
+                args: args.to_vec(),
+                raw_target: raw_target.to_string(),
+                access: access.to_string(),
+                append,
+                unresolved,
+                certainty: certainty.to_string(),
+                remote,
+            };
             let index = view.edges.len();
             view.edges.push(fact);
             seen_fact_hashes.entry(hash).or_default().push(index);
@@ -686,7 +900,10 @@ impl CanonicalGraph {
     }
 
     fn edge_is_known(&self, edge: &CanonicalEdge) -> bool {
-        if edge.certainty != CanonicalCertainty::Known || edge.unresolved {
+        if edge.certainty != CanonicalCertainty::Known
+            || edge.unresolved
+            || self.edge_owner_unresolved(edge)
+        {
             return false;
         }
         let source_known = self
@@ -1112,12 +1329,12 @@ impl CanonicalBuilder {
         true
     }
 
-    pub(crate) fn weaken_edges_through_endpoint(&mut self, endpoint: EndpointId) {
-        for edge in &mut self.graph.edges {
-            if (edge.source == endpoint || edge.target == endpoint)
-                && edge.certainty == CanonicalCertainty::Known
-            {
-                edge.certainty = CanonicalCertainty::Possible;
+    pub(crate) fn weaken_edges(&mut self, edge_indices: &[usize]) {
+        for &index in edge_indices {
+            if let Some(edge) = self.graph.edges.get_mut(index) {
+                if edge.certainty == CanonicalCertainty::Known {
+                    edge.certainty = CanonicalCertainty::Possible;
+                }
             }
         }
     }

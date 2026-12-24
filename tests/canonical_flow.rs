@@ -1190,6 +1190,19 @@ fn review_trap_and_compound_boundary_edges_are_policy_visible() {
         .expect("echo intent");
     let echo_view = group_redirect.canonical.command_view(echo_index);
     assert!(echo_view.operators.contains(&"2>&".to_string()));
+
+    let trap_pipe = lower("trap - EXIT >out |& cat", ShellDialect::Bash);
+    let trap_pipe_facts: Vec<_> = all_facts(&trap_pipe)
+        .into_iter()
+        .filter(|fact| fact.operator == "|&")
+        .collect();
+    assert_eq!(trap_pipe_facts.len(), 2);
+    assert!(
+        trap_pipe_facts
+            .iter()
+            .all(|fact| fact.certainty == "possible"),
+        "trap redirect must override both pipeline routes: {trap_pipe_facts:?}"
+    );
 }
 
 #[test]
@@ -1225,12 +1238,33 @@ fn review_dynamic_occurrence_and_substitution_overrides_are_conservative() {
         fact.relation == "write" && fact.operator == ">" && fact.program == "printf"
     }));
 
+    let pipeline_sub = lower("echo \"$(printf hi | cat >out)\"", ShellDialect::Bash);
+    assert!(
+        !all_facts(&pipeline_sub)
+            .iter()
+            .any(|fact| fact.operator == "$(...)"),
+        "internal pipeline stage and redirected final stage must not create capture transfers"
+    );
+
+    let ssh_dynamic = lower("ssh example.com '$CMD'", ShellDialect::Bash);
+    assert!(
+        ssh_dynamic.canonical.command_view(0).unresolved,
+        "edge-free remote unresolved occurrence must reach the SSH carrier view"
+    );
+
     let process_sub = lower("echo hi > >(cat < in)", ShellDialect::Bash);
     assert!(
         !all_facts(&process_sub)
             .iter()
             .any(|fact| fact.operator == ">(...)"),
         "overridden process-substitution stdin must not create a known transfer"
+    );
+    let pipeline_process = lower("echo hi > >(cat < in | printf hi)", ShellDialect::Bash);
+    assert!(
+        !all_facts(&pipeline_process)
+            .iter()
+            .any(|fact| fact.operator == ">(...)"),
+        "neither overridden first stage nor internal later stage may capture process input"
     );
 }
 
@@ -1284,6 +1318,33 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
     assert_eq!(net_fact.target, "network:/dev/tcp//80");
     assert!(invalid_network.canonical.command_view(0).unresolved);
 
+    let snapshot = lower("echo hi 2>&1 1>out", ShellDialect::Bash);
+    let snapshot_facts = all_facts(&snapshot);
+    let snapshot_dup = snapshot_facts
+        .iter()
+        .find(|fact| fact.operator == "2>&")
+        .expect("descriptor snapshot");
+    assert_eq!(snapshot_dup.source, "stdout");
+    assert!(!snapshot_dup.unresolved);
+    assert_eq!(snapshot_dup.certainty, "known");
+    assert!(!snapshot.canonical.command_view(0).incomplete);
+
+    let independent_tee = lower("tee out >log", ShellDialect::Bash);
+    let tee_write = all_facts(&independent_tee)
+        .into_iter()
+        .find(|fact| fact.operator == "command" && fact.target == "file:out")
+        .expect("command-origin tee write");
+    assert_eq!(tee_write.certainty, "known");
+    assert!(!independent_tee.canonical.command_view(0).incomplete);
+
+    let independent_cat = lower("cat input <other", ShellDialect::Bash);
+    let cat_read = all_facts(&independent_cat)
+        .into_iter()
+        .find(|fact| fact.operator == "command" && fact.source == "file:input")
+        .expect("command-origin cat read");
+    assert_eq!(cat_read.certainty, "known");
+    assert!(!independent_cat.canonical.command_view(0).incomplete);
+
     let overwritten = lower("cat <a 0>b", ShellDialect::Bash);
     let report = overwritten.canonical.project_equivalence();
     assert!(report.iter().any(|projection| {
@@ -1292,6 +1353,15 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             && !projection.complete
     }));
     assert!(report.iter().all(|projection| !projection.complete));
+
+    let combined_overwrite = lower("echo 1<>a &>b", ShellDialect::Bash);
+    let combined_report = combined_overwrite.canonical.project_equivalence();
+    assert!(
+        combined_report
+            .iter()
+            .all(|projection| !projection.complete),
+        "combined redirect must invalidate prior individual descriptor opens: {combined_report:?}"
+    );
 }
 
 #[test]
@@ -1466,6 +1536,13 @@ fn review_single_command_lookup_rejects_ambiguous_intents() {
         .evaluate_single_command(&cloned, &program, &risk)
         .expect_err("ambiguous clone must be rejected");
     assert_eq!(ambiguous.rule, "cedar_command_index");
+
+    let mut missing = program.intents[0].clone();
+    missing.program = "not-present".to_string();
+    let unmatched = validator
+        .evaluate_single_command(&missing, &program, &risk)
+        .expect_err("unmatched intent must be rejected");
+    assert_eq!(unmatched.rule, "cedar_command_index");
 }
 
 #[test]
@@ -1483,4 +1560,63 @@ fn review_pipeline_connector_overflow_reports_unknown() {
             )
         })
     }));
+}
+
+#[test]
+fn review_materialization_preserves_correlated_cedar_and_target_boundaries() {
+    let long_arg = "x".repeat(65_536);
+    let mut script = format!("echo {long_arg}");
+    for _ in 0..16 {
+        script.push_str(" 3>&-");
+    }
+    script.push_str(" >blocked.txt");
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.canonical_target_matches.contains({
+                operation: "write",
+                operator: ">",
+                target: "blocked.txt"
+            })
+        };
+    "#;
+    let result = engine(policy)
+        .check(&script, ShellDialect::Bash)
+        .expect("duplicate-heavy command parses");
+    assert!(
+        !result.allowed,
+        "bounded edge-fact materialization must not hide correlated exact Cedar matches"
+    );
+    assert!(result
+        .reasons
+        .iter()
+        .any(|reason| reason.code == abalone::ReasonCode::ExecuteForbid));
+
+    let program = lower(&script, ShellDialect::Bash);
+    let view = program.canonical.command_view(0);
+    assert!(view.target_match_records.iter().any(|record| {
+        record.operation == "write" && record.operator == ">" && record.target == "blocked.txt"
+    }));
+
+    let exact_target = "a".repeat(4096);
+    let exact_script = format!("echo hi >{exact_target}");
+    let exact = lower(&exact_script, ShellDialect::Sh);
+    let exact_fact = all_facts(&exact)
+        .into_iter()
+        .find(|fact| fact.relation == "write" && fact.operator == ">")
+        .expect("exact target write");
+    assert!(!exact_fact.unresolved);
+    assert_eq!(exact_fact.target, format!("file:{exact_target}"));
+
+    let oversized_target = "a".repeat(4097);
+    let oversized_script = format!("echo hi >{oversized_target}");
+    let oversized = lower(&oversized_script, ShellDialect::Sh);
+    let oversized_fact = all_facts(&oversized)
+        .into_iter()
+        .find(|fact| fact.relation == "write" && fact.operator == ">")
+        .expect("oversized target write");
+    assert!(oversized_fact.unresolved);
+    assert_eq!(oversized_fact.certainty, "unresolved");
+    assert_eq!(oversized_fact.target, "file:<truncated redirect target>");
 }

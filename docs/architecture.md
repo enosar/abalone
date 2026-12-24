@@ -95,7 +95,9 @@ file effects, redirects (`>|`, `<>`, descriptor duplication/closure, combined
 output, heredocs/here-strings, network redirects), pipes (`|`, `|&`), command/
 process substitutions, compound/subshell boundaries, and SSH remote scopes.
 Canonical facts carry exact operator/program provenance and expose correlated
-generic/exact facts to Cedar; dynamic/truncated evidence is unresolved and
+generic/exact facts to Cedar through compact deduplicated match records
+independent of bounded edge-fact materialization; dynamic/truncated evidence is
+unresolved and
 `CanonicalGraph::project_equivalence()` returns a `CanonicalProjectionReport`
 (with explicit search-incompleteness) for the abstract read → decode/encode →
 write relation over connected paths. See [IR Specification](ir-spec.md).

@@ -45,10 +45,11 @@ pub use error::{AbaloneError, ParseError, ValidationViolation};
 pub use intent::{
     lower_to_intent, lower_to_intent_with_hints, CanonicalAccessMode, CanonicalCertainty,
     CanonicalCommandView, CanonicalEdge, CanonicalEdgeFact, CanonicalEndpoint,
-    CanonicalEndpointKind, CanonicalGraph, CanonicalOccurrence, CanonicalOccurrenceKind,
-    CanonicalOperation, CanonicalOutputAccess, CanonicalProjection, CanonicalProjectionReport,
-    CanonicalProvenance, CommandIntent, Effect, EndpointId, IntentKind, IntentProgram,
-    OccurrenceId, ProvenanceFact, ProvenanceId, RedirectIntent,
+    CanonicalEndpointKind, CanonicalGraph, CanonicalMatchRecord, CanonicalOccurrence,
+    CanonicalOccurrenceKind, CanonicalOperation, CanonicalOutputAccess, CanonicalProjection,
+    CanonicalProjectionReport, CanonicalProvenance, CanonicalTargetMatchRecord, CommandIntent,
+    Effect, EndpointId, IntentKind, IntentProgram, OccurrenceId, ProvenanceFact, ProvenanceId,
+    RedirectIntent,
 };
 pub use ir::{
     DynamicExpression, DynamicKind, EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction,

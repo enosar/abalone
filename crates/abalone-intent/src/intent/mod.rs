@@ -32,9 +32,9 @@ use wrappers::*;
 pub use canonical::{
     CanonicalAccessMode, CanonicalCertainty, CanonicalCommandView, CanonicalEdge,
     CanonicalEdgeFact, CanonicalEndpoint, CanonicalEndpointKind, CanonicalGraph,
-    CanonicalOccurrence, CanonicalOccurrenceKind, CanonicalOperation, CanonicalOutputAccess,
-    CanonicalProjection, CanonicalProjectionReport, CanonicalProvenance, EndpointId, OccurrenceId,
-    ProvenanceFact, ProvenanceId,
+    CanonicalMatchRecord, CanonicalOccurrence, CanonicalOccurrenceKind, CanonicalOperation,
+    CanonicalOutputAccess, CanonicalProjection, CanonicalProjectionReport, CanonicalProvenance,
+    CanonicalTargetMatchRecord, EndpointId, OccurrenceId, ProvenanceFact, ProvenanceId,
 };
 pub use effects::Effect;
 pub use lower::{lower_to_intent, lower_to_intent_with_hints};
