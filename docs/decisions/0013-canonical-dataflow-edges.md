@@ -106,8 +106,12 @@ model.
   occurrence (shared descriptor metadata visible, capture not inherited), any
   pipeline-entry overflow (including stage allocation before connectors) without
   a command recipient emits a bounded `:pipeline` control-flow carrier,
-  target-less delete intents retain unresolved `<implicit>` delete endpoints,
-  SSH remote effect folding deduplicates canonical-overflow `Unknown` markers, group connectors exclude stderr consumed by
+  delete intents without usable targets (including empty predicate operands)
+  retain unresolved `<implicit>` delete endpoints while literal marker names
+  stay known, command-less/orphan non-compound canonical operations get a
+  bounded anchored `:pipeline` carrier (truncation fails closed), combined
+  redirects connect individual streams to the combined endpoint, SSH remote
+  effect folding deduplicates canonical-overflow `Unknown` markers, group connectors exclude stderr consumed by
   `|&` and instantiate its superseded active-open weakening, and existing
   ordinary self-duplication preserves active opens while move/absent
   self-duplication stays conservative. Canonical redirect target evidence uses a

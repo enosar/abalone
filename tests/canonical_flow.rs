@@ -1535,6 +1535,70 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
         "superseded open must retain an incomplete projection witness: {pipe_both_report:?}"
     );
 
+    let grouped_combined = lower("{ echo hi; } &>out", ShellDialect::Bash);
+    let grouped_graph = &grouped_combined.canonical;
+    let echo_occurrence = grouped_graph
+        .occurrences()
+        .iter()
+        .position(|occurrence| occurrence.program == "echo")
+        .expect("grouped echo occurrence");
+    let group_occurrence = grouped_graph
+        .occurrences()
+        .get(echo_occurrence)
+        .and_then(|occurrence| occurrence.parent)
+        .expect("grouped echo parent boundary");
+    let combined_endpoint = grouped_graph
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::Stream && endpoint.value == "1&2"
+        })
+        .expect("combined output endpoint");
+    for fd in ["1", "2"] {
+        let producer = grouped_graph
+            .endpoints()
+            .iter()
+            .position(|endpoint| {
+                endpoint.kind == CanonicalEndpointKind::Stream
+                    && endpoint.owner == Some(echo_occurrence)
+                    && endpoint.value == fd
+            })
+            .expect("producer stream endpoint");
+        let boundary = grouped_graph
+            .endpoints()
+            .iter()
+            .position(|endpoint| {
+                endpoint.kind == CanonicalEndpointKind::Stream
+                    && endpoint.owner == Some(group_occurrence)
+                    && endpoint.value == fd
+            })
+            .expect("boundary stream endpoint");
+        assert!(grouped_graph.edges().iter().any(|edge| {
+            edge.operation == CanonicalOperation::StreamTransfer
+                && edge.source == producer
+                && edge.target == boundary
+        }));
+        assert!(grouped_graph.edges().iter().any(|edge| {
+            edge.operation == CanonicalOperation::StreamTransfer
+                && edge.source == boundary
+                && edge.target == combined_endpoint
+                && grouped_graph
+                    .provenance()
+                    .get(edge.provenance)
+                    .is_some_and(|provenance| provenance.operator == "&>")
+        }));
+    }
+    assert!(grouped_graph.edges().iter().any(|edge| {
+        edge.operation == CanonicalOperation::Write
+            && edge.source == combined_endpoint
+            && grouped_graph
+                .endpoints()
+                .get(edge.target)
+                .is_some_and(|endpoint| {
+                    endpoint.kind == CanonicalEndpointKind::File && endpoint.value == "out"
+                })
+    }));
+
     let both_pipe = lower("{ echo hi |& cat; } 2>err", ShellDialect::Bash);
     assert!(!all_facts(&both_pipe).iter().any(|fact| {
         fact.operator == "compound" && fact.program == "echo" && fact.source == "stderr"
@@ -1789,6 +1853,79 @@ fn review_pipeline_connector_overflow_reports_unknown() {
                     Effect::Unknown { reason } if reason.contains("canonical dataflow evidence")
                 ))),
         "pipeline stage overflow before connectors needs a policy-visible synthetic carrier"
+    );
+
+    let trap_pipe = lower("trap -p | trap -p", ShellDialect::Bash);
+    let trap_pipe_carrier = trap_pipe
+        .intents
+        .iter()
+        .position(|intent| intent.program == ":pipeline")
+        .expect("non-overflow command-less pipeline carrier");
+    let trap_pipe_view = trap_pipe.canonical.command_view(trap_pipe_carrier);
+    assert!(trap_pipe_view.operators.contains(&"|".to_string()));
+    let pipe_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.canonical_operators.contains("|")
+        };
+    "#;
+    assert!(
+        !engine(pipe_policy)
+            .check("trap -p | trap -p", ShellDialect::Bash)
+            .expect("trap pipeline evaluates")
+            .allowed,
+        "command-less pipeline operations must reach Cedar"
+    );
+
+    let descriptor_only = lower("((1)) 2>&1", ShellDialect::Bash);
+    let descriptor_carrier = descriptor_only
+        .intents
+        .iter()
+        .position(|intent| intent.program == ":pipeline")
+        .expect("descriptor-only compound carrier");
+    let descriptor_view = descriptor_only.canonical.command_view(descriptor_carrier);
+    assert!(descriptor_view.operators.contains(&"2>&".to_string()));
+    let descriptor_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.canonical_operators.contains("2>&")
+        };
+    "#;
+    assert!(
+        !engine(descriptor_policy)
+            .check("((1)) 2>&1", ShellDialect::Bash)
+            .expect("descriptor-only compound evaluates")
+            .allowed,
+        "command-less descriptor modification must reach Cedar"
+    );
+
+    let descriptor_pipe = lower("((1)) 2>&1 | cat", ShellDialect::Bash);
+    let descriptor_pipe_carrier = descriptor_pipe
+        .intents
+        .iter()
+        .position(|intent| intent.program == ":pipeline")
+        .expect("orphan compound descriptor carrier alongside cat");
+    assert!(descriptor_pipe
+        .canonical
+        .command_view(descriptor_pipe_carrier)
+        .operators
+        .contains(&"2>&".to_string()));
+    assert!(
+        !engine(descriptor_policy)
+            .check("((1)) 2>&1 | cat", ShellDialect::Bash)
+            .expect("descriptor compound pipe evaluates")
+            .allowed,
+        "orphan compound operations must reach Cedar alongside command intents"
+    );
+    let represented_group_pipe = lower("{ echo hi; } | cat", ShellDialect::Bash);
+    assert!(
+        !represented_group_pipe
+            .intents
+            .iter()
+            .any(|intent| intent.program == ":pipeline"),
+        "group-owned operations represented by child intents must not add duplicate carriers"
     );
 
     let ssh_overflow_script = format!("ssh user@prod '{prefix_budget_script}'");
@@ -2081,6 +2218,29 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     assert!(
         !delete_result.allowed,
         "generic canonical delete prohibition must match implicit find -delete"
+    );
+    let empty_predicate_delete = lower("find -printf '' -delete", ShellDialect::Bash);
+    let empty_predicate_view = empty_predicate_delete.canonical.command_view(0);
+    assert!(
+        empty_predicate_view
+            .edges
+            .iter()
+            .any(|fact| fact.relation == "delete"
+                && fact.unresolved
+                && fact.certainty == "unresolved"),
+        "empty predicate operand must not hide implicit find -delete: {empty_predicate_view:?}"
+    );
+    let literal_marker_delete = lower("rm '<implicit>'", ShellDialect::Bash);
+    let literal_marker_view = literal_marker_delete.canonical.command_view(0);
+    assert!(
+        literal_marker_view
+            .edges
+            .iter()
+            .any(|fact| fact.relation == "delete"
+                && fact.raw_target == "<implicit>"
+                && !fact.unresolved
+                && fact.certainty == "known"),
+        "literal <implicit> filename must remain a known static path: {literal_marker_view:?}"
     );
 
     // Identical provenance IDs with repeated redirects must not exhaust record

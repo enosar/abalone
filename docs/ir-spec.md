@@ -425,9 +425,16 @@ handler-owned synthetic loops get their own occurrence under the trap boundary
 so shared descriptor metadata remains visible without inheriting capture. Any
 pipeline-entry overflow (including stage allocation before connectors) with no
 emitted command intent adds one bounded `:pipeline` control-flow carrier with
-`Effect::Unknown`. Delete intents with no explicit target (such as
-`find -delete`) retain an unresolved `<implicit>` delete edge, and SSH remote
-effect folding deduplicates the canonical-overflow `Unknown` marker. Connector adjacency is cached per graph
+`Effect::Unknown`. Command-less pipelines with non-compound canonical operations
+(including non-overflow pipe/descriptor edges owned by unrepresented boundaries)
+add one bounded `:pipeline` carrier anchoring up to 16 unindexed owners, with
+truncation or owner-allocation overflow marked incomplete/`Unknown`. Delete
+intents whose usable target list is empty (such as `find -delete`, including
+empty predicate operands) retain an unresolved `<implicit>` delete edge while
+literal filenames like `<implicit>` stay known static targets; SSH remote effect
+folding deduplicates the canonical-overflow `Unknown` marker. Combined `&>`/`&>>`
+redirects connect both producer streams to the combined endpoint before the
+file/network write. Connector adjacency is cached per graph
 rather than rebuilt for each bounded view; graph topology vectors are
 encapsulated behind read-only getters and invalidating mutable accessors so
 external mutation cannot leave stale adjacency. In Bash, `|&`'s implicit stderr

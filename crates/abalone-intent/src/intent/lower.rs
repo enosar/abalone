@@ -49,6 +49,7 @@ const MAX_SSH_REMOTE_COMMAND_DEPTH: usize = 8;
 const CANONICAL_EVIDENCE_OVERFLOW_REASON: &str =
     "canonical dataflow evidence exceeded the bounded synthesis budget";
 const CANONICAL_IMPLICIT_TARGET: &str = "<implicit>";
+const CANONICAL_CARRIER_ANCHOR_LIMIT: usize = 16;
 
 #[derive(Clone)]
 struct CanonicalStreams {
@@ -70,6 +71,7 @@ struct CanonicalStreams {
     pipeline_first: bool,
     pipeline_last: bool,
     stderr_consumed_by_pipe: bool,
+    combined_connected: bool,
 }
 
 fn canonical_file_target_unresolved(target: &str) -> bool {
@@ -182,14 +184,14 @@ fn canonical_program_unresolved(program: &str) -> bool {
         || program.contains(">(")
 }
 
-fn canonical_file_targets(targets: &[String]) -> Vec<&str> {
-    if targets.is_empty() {
-        vec![CANONICAL_IMPLICIT_TARGET]
+fn canonical_delete_targets(targets: &[String]) -> Vec<Option<&str>> {
+    if targets.iter().all(String::is_empty) {
+        vec![None]
     } else {
         targets
             .iter()
             .filter(|target| !target.is_empty())
-            .map(String::as_str)
+            .map(|target| Some(target.as_str()))
             .collect()
     }
 }
@@ -962,6 +964,7 @@ impl LowerCtx {
                 pipeline_first: true,
                 pipeline_last: true,
                 stderr_consumed_by_pipe: false,
+                combined_connected: false,
             },
         );
         Some(occurrence)
@@ -1234,6 +1237,23 @@ impl LowerCtx {
                     else {
                         continue;
                     };
+                    if !streams.combined_connected {
+                        for source in [streams.stdout, streams.stderr] {
+                            let _ = self.canonical_add_edge(
+                                occurrence,
+                                CanonicalOperation::StreamTransfer,
+                                source,
+                                combined,
+                                provenance,
+                                CanonicalAccessMode::Transfer,
+                                false,
+                                CanonicalCertainty::Known,
+                                false,
+                                remote,
+                            );
+                        }
+                        streams.combined_connected = true;
+                    }
                     self.canonical_weaken_active_redirect_edges(&mut streams, &[1, 2]);
                     let Some(target_ep) = self.canonical.add_endpoint(
                         if is_network {
@@ -1717,9 +1737,11 @@ impl LowerCtx {
                     }
                 }
                 IntentKind::DeleteFiles { targets, .. } => {
-                    for target in canonical_file_targets(targets) {
-                        let unresolved = target == CANONICAL_IMPLICIT_TARGET
-                            || canonical_file_target_unresolved(target);
+                    for target in canonical_delete_targets(targets) {
+                        let (target, unresolved) = match target {
+                            Some(target) => (target, canonical_file_target_unresolved(target)),
+                            None => (CANONICAL_IMPLICIT_TARGET, true),
+                        };
                         let Some(file_ep) = self.canonical.add_endpoint(
                             CanonicalEndpointKind::File,
                             Some(occurrence),
@@ -2531,13 +2553,36 @@ impl LowerCtx {
     }
 
     // Lower a pipeline of commands and compound statements.
-    fn push_pipeline_overflow_intent(
+    fn push_pipeline_carrier(
         &mut self,
+        edge_start: usize,
+        overflow: bool,
         in_cond: bool,
         in_sub: bool,
         in_bg: bool,
         in_pipeline: bool,
     ) {
+        let anchors = {
+            let graph = self.canonical.graph();
+            let mut anchors = Vec::new();
+            for edge in &graph.edges()[edge_start..] {
+                let Some(provenance) = graph.provenance().get(edge.provenance) else {
+                    continue;
+                };
+                let owner = provenance.occurrence;
+                if graph
+                    .occurrences()
+                    .get(owner)
+                    .is_some_and(|occurrence| occurrence.command_index.is_none())
+                    && !anchors.contains(&owner)
+                {
+                    anchors.push(owner);
+                }
+            }
+            anchors
+        };
+        let truncated = anchors.len() > CANONICAL_CARRIER_ANCHOR_LIMIT;
+        let anchors = &anchors[..anchors.len().min(CANONICAL_CARRIER_ANCHOR_LIMIT)];
         let intents = vec![IntentKind::ControlFlowCheck];
         let mut effects = effects_from_intents(
             ":pipeline",
@@ -2551,9 +2596,12 @@ impl LowerCtx {
                 unresolved_network_targets: &[],
             },
         );
-        effects.push(Effect::Unknown {
-            reason: CANONICAL_EVIDENCE_OVERFLOW_REASON.to_string(),
-        });
+        if overflow || truncated {
+            effects.push(Effect::Unknown {
+                reason: CANONICAL_EVIDENCE_OVERFLOW_REASON.to_string(),
+            });
+        }
+        let carrier_index = self.intents.len();
         self.push_intent(CommandIntent {
             program: ":pipeline".to_string(),
             family: CoreutilFamily::ShellBuiltin,
@@ -2575,6 +2623,45 @@ impl LowerCtx {
             in_subshell: in_sub,
             in_background: in_bg,
         });
+        if truncated {
+            self.canonical.force_incomplete();
+        }
+        let overflow_before = self.canonical.overflow_count();
+        for &anchor in anchors {
+            let remote = self.ssh_remote_depth > 0;
+            if let Some(occurrence) = self.canonical.add_occurrence(
+                Some(anchor),
+                CanonicalOccurrenceKind::Compound,
+                remote,
+            ) {
+                self.canonical.set_occurrence_metadata(
+                    occurrence,
+                    ":pipeline",
+                    ":pipeline",
+                    "",
+                    &[],
+                    &[],
+                    false,
+                );
+                self.canonical
+                    .set_occurrence_command_index(occurrence, carrier_index);
+                self.canonical_command_indices.insert(carrier_index);
+            }
+        }
+        if self.canonical.overflow_count() > overflow_before {
+            if let Some(intent) = self.intents.get_mut(carrier_index) {
+                if !intent.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Unknown { reason } if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
+                    )
+                }) {
+                    intent.effects.push(Effect::Unknown {
+                        reason: CANONICAL_EVIDENCE_OVERFLOW_REASON.to_string(),
+                    });
+                }
+            }
+        }
     }
 
     fn lower_pipeline(
@@ -2590,6 +2677,7 @@ impl LowerCtx {
             self.has_pipes = true;
         }
         let pipeline_intents_start = self.intents.len();
+        let pipeline_edges_before = self.canonical.graph().edges().len();
         let pipeline_overflow_before = self.canonical.overflow_count();
         let mut element_streams: Vec<Option<(OccurrenceId, CanonicalStreams)>> =
             Vec::with_capacity(pl.elements.len());
@@ -2713,20 +2801,104 @@ impl LowerCtx {
         }
         let remote = self.ssh_remote_depth > 0;
         self.canonical_connect_pipeline(&pl.pipes, &element_streams, remote);
+        let pipeline_edges_after = self.canonical.graph().edges().len();
         let pipeline_overflow_after = self.canonical.overflow_count();
-        if pipeline_overflow_after > pipeline_overflow_before {
-            let pipeline_intents_end = self.intents.len();
-            if pipeline_intents_end == pipeline_intents_start {
-                self.push_pipeline_overflow_intent(in_cond, in_sub, in_bg, is_pipe);
-            } else {
-                for index in pipeline_intents_start..pipeline_intents_end {
-                    append_canonical_overflow(
-                        pipeline_overflow_before,
-                        pipeline_overflow_after,
-                        &mut self.intents[index].effects,
-                    );
+        let pipeline_overflow = pipeline_overflow_after > pipeline_overflow_before;
+        let pipeline_intents_end = self.intents.len();
+        let (orphan_edges, meaningful_edges_added) = if pipeline_edges_after > pipeline_edges_before
+        {
+            let graph = self.canonical.graph();
+            let intent_range = pipeline_intents_start..pipeline_intents_end;
+            let mut represented = HashSet::new();
+            for occurrence in graph.occurrences() {
+                if occurrence
+                    .command_index
+                    .is_some_and(|index| intent_range.contains(&index))
+                {
+                    let mut current = Some(occurrence.id);
+                    let mut depth = 0usize;
+                    while let Some(id) = current {
+                        if !represented.insert(id) {
+                            break;
+                        }
+                        let Some(node) = graph.occurrences().get(id) else {
+                            break;
+                        };
+                        current = node.parent;
+                        depth += 1;
+                        if depth > graph.occurrences().len() {
+                            break;
+                        }
+                    }
                 }
             }
+            let mut orphan = false;
+            let mut meaningful = false;
+            for edge in &graph.edges()[pipeline_edges_before..] {
+                let Some(provenance) = graph.provenance().get(edge.provenance) else {
+                    continue;
+                };
+                if provenance.operator == "compound" {
+                    continue;
+                }
+                meaningful = true;
+                let owner = provenance.occurrence;
+                if represented.contains(&owner) {
+                    continue;
+                }
+                if graph.occurrences().get(owner).is_some_and(|occurrence| {
+                    if occurrence.command_index.is_some() {
+                        return false;
+                    }
+                    let mut current = Some(occurrence.id);
+                    let mut depth = 0usize;
+                    while let Some(id) = current {
+                        let Some(node) = graph.occurrences().get(id) else {
+                            break;
+                        };
+                        if node
+                            .command_index
+                            .is_some_and(|index| intent_range.contains(&index))
+                        {
+                            return false;
+                        }
+                        current = node.parent;
+                        depth += 1;
+                        if depth > graph.occurrences().len() {
+                            break;
+                        }
+                    }
+                    true
+                }) {
+                    orphan = true;
+                    break;
+                }
+            }
+            (orphan, meaningful)
+        } else {
+            (false, false)
+        };
+        if pipeline_overflow && pipeline_intents_end > pipeline_intents_start {
+            for index in pipeline_intents_start..pipeline_intents_end {
+                append_canonical_overflow(
+                    pipeline_overflow_before,
+                    pipeline_overflow_after,
+                    &mut self.intents[index].effects,
+                );
+            }
+        }
+        if orphan_edges
+            || (pipeline_intents_end == pipeline_intents_start
+                && (pipeline_overflow || meaningful_edges_added))
+        {
+            self.push_pipeline_carrier(
+                pipeline_edges_before,
+                pipeline_overflow,
+                in_cond,
+                in_sub,
+                in_bg,
+                is_pipe,
+            );
         }
     }
 
