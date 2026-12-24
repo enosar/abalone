@@ -2621,6 +2621,10 @@ impl CanonicalBuilder {
         self.graph.incomplete = true;
     }
 
+    pub(crate) fn note_overflow(&mut self) {
+        self.mark_overflow();
+    }
+
     pub(crate) fn add_occurrence(
         &mut self,
         parent: Option<OccurrenceId>,

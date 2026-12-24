@@ -995,6 +995,113 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
             .contains(&">(...)".to_string()),
         "nested inherited nonstandard fd must stay visible: {nested_inherited_view:?}"
     );
+    let closed_alias_shadow = lower(
+        "printf x > >( { { read -u 3 v </dev/null; } 3<&-; } 3<&0 )",
+        ShellDialect::Bash,
+    );
+    let closed_alias_read = closed_alias_shadow
+        .intents
+        .iter()
+        .position(|intent| intent.program == "read")
+        .expect("closed alias read");
+    let closed_alias_view = closed_alias_shadow
+        .canonical
+        .command_view(closed_alias_read);
+    assert!(
+        !closed_alias_view.operators.contains(&">(...)".to_string()),
+        "closed local descriptor must shadow inherited process input: {closed_alias_view:?}"
+    );
+    let nested_readwrite_output = lower("{ { printf x; }; } 1<>out", ShellDialect::Bash);
+    let nested_readwrite_printf = nested_readwrite_output
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("nested read-write printf");
+    let nested_readwrite_occurrence = nested_readwrite_output
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(nested_readwrite_printf))
+        .expect("nested read-write printf occurrence")
+        .id;
+    let nested_readwrite_stdout = nested_readwrite_output
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(nested_readwrite_occurrence)
+                && endpoint.value == "1"
+        })
+        .expect("nested read-write stdout");
+    let nested_readwrite_file = nested_readwrite_output
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::File && endpoint.value == "out"
+        })
+        .expect("nested read-write file");
+    let mut nested_readwrite_reachable = vec![nested_readwrite_stdout];
+    let mut nested_readwrite_seen = HashSet::new();
+    let mut nested_readwrite_connected = false;
+    while let Some(endpoint) = nested_readwrite_reachable.pop() {
+        if endpoint == nested_readwrite_file {
+            nested_readwrite_connected = true;
+            break;
+        }
+        if !nested_readwrite_seen.insert(endpoint) {
+            continue;
+        }
+        for edge in nested_readwrite_output.canonical.edges() {
+            if edge.source == endpoint
+                && matches!(
+                    edge.operation,
+                    CanonicalOperation::StreamTransfer | CanonicalOperation::Write
+                )
+            {
+                nested_readwrite_reachable.push(edge.target);
+            }
+        }
+    }
+    assert!(
+        nested_readwrite_connected,
+        "nested compound read-write must preserve stdout-to-file connectivity: {:?}",
+        nested_readwrite_output.canonical.edges()
+    );
+    let rebound_readwrite = lower(
+        "printf x > >( { read -u 1 v </dev/null; } 1<>a 1<&0 )",
+        ShellDialect::Bash,
+    );
+    let rebound_readwrite_read = rebound_readwrite
+        .intents
+        .iter()
+        .position(|intent| intent.program == "read")
+        .expect("rebound read-write read");
+    let rebound_readwrite_view = rebound_readwrite
+        .canonical
+        .command_view(rebound_readwrite_read);
+    assert!(
+        rebound_readwrite_view
+            .operators
+            .contains(&">(...)".to_string()),
+        "rebound input alias must clear stale read-write capability: {rebound_readwrite_view:?}"
+    );
+    let closed_stdout_pipe_both = lower("printf x 1>&- |& cat", ShellDialect::Bash);
+    let closed_stdout_printf = closed_stdout_pipe_both
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("closed stdout printf");
+    let closed_stdout_view = closed_stdout_pipe_both
+        .canonical
+        .command_view(closed_stdout_printf);
+    assert!(
+        closed_stdout_view.edges.iter().any(|fact| {
+            fact.operator == "2>&" && (fact.unresolved || fact.certainty == "unresolved")
+        }),
+        "implicit |& from closed stdout must stay unresolved: {closed_stdout_view:?}"
+    );
     let readwrite_output = lower("{ printf x; } 1<>out", ShellDialect::Bash);
     let readwrite_output_printf = readwrite_output
         .intents

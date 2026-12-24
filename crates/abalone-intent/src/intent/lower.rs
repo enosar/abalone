@@ -23,6 +23,7 @@ const TRAP_EVIDENCE_MAX_BYTES: usize = 1024 * 1024;
 const TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON: &str =
     "trap redirect evidence exceeded the bounded synthesis budget";
 const MAX_INHERITED_DESCRIPTORS: usize = 128;
+const MAX_INHERITED_FD: u32 = 4096;
 // Arithmetic-loop header variable evidence is bounded once per loop and
 // attached to the first body intent at the loop's lowering depth; later body
 // intents receive only the constant-size `has_variable` presence flag.
@@ -1010,6 +1011,7 @@ impl LowerCtx {
         let explicit_bindings = std::mem::take(&mut self.pending_pipeline_fds);
         let mut input_bindings = HashSet::new();
         let mut output_bindings = HashSet::new();
+        let mut readwrite_bindings = HashSet::new();
         for fd in 0..=2 {
             match self.canonical_inherited_standard_direction(parent, fd) {
                 Some(true) => {
@@ -1020,14 +1022,19 @@ impl LowerCtx {
                 }
                 _ => {}
             }
+            if self.canonical_inherited_standard_readwrite(parent, fd) {
+                readwrite_bindings.insert(fd);
+            }
         }
         if explicit_bindings.contains(&0) {
             input_bindings.insert(0);
             output_bindings.remove(&0);
+            readwrite_bindings.remove(&0);
         }
         if explicit_bindings.contains(&1) {
             input_bindings.remove(&1);
             output_bindings.remove(&1);
+            readwrite_bindings.remove(&1);
         }
         self.canonical_streams.insert(
             occurrence,
@@ -1041,7 +1048,7 @@ impl LowerCtx {
                 rebound_slots: HashMap::new(),
                 input_bindings,
                 output_bindings,
-                readwrite_bindings: HashSet::new(),
+                readwrite_bindings,
                 pipeline_stderr_overridden: None,
                 stream_routes: HashMap::new(),
                 deferred_descriptor_sources: HashMap::new(),
@@ -1176,6 +1183,7 @@ impl LowerCtx {
         stored.explicit_bindings.insert(2);
         stored.input_bindings.remove(&2);
         stored.output_bindings.remove(&2);
+        stored.readwrite_bindings.remove(&2);
         stored.rebound_slots.remove(&2);
         stored.deferred_descriptor_sources.remove(&2);
         if let Some(route) = stdout_route {
@@ -1230,23 +1238,21 @@ impl LowerCtx {
                 break;
             }
             if let Some(streams) = self.canonical_streams.get(&id) {
-                let mut fds: Vec<u32> = streams
-                    .explicit_bindings
-                    .iter()
-                    .chain(streams.input_bindings.iter())
-                    .chain(streams.output_bindings.iter())
-                    .copied()
-                    .filter(|fd| *fd > 2)
-                    .collect();
-                fds.sort_unstable();
-                fds.dedup();
-                for fd in fds {
-                    if !seen.insert(fd) {
+                // Walk a fixed descriptor range instead of collecting and
+                // sorting every ancestor descriptor per child group.
+                for fd in 3..=MAX_INHERITED_FD {
+                    if seen.contains(&fd) {
                         continue;
                     }
-                    if streams.input_bindings.contains(&fd) {
-                        if let Some(Some(binding)) = streams.bindings.get(&fd).copied() {
-                            inputs.push((fd, binding));
+                    if streams.explicit_bindings.contains(&fd)
+                        || streams.input_bindings.contains(&fd)
+                        || streams.output_bindings.contains(&fd)
+                    {
+                        seen.insert(fd);
+                        if streams.input_bindings.contains(&fd) {
+                            if let Some(Some(binding)) = streams.bindings.get(&fd).copied() {
+                                inputs.push((fd, binding));
+                            }
                         }
                     }
                 }
@@ -1258,6 +1264,37 @@ impl LowerCtx {
             }
         }
         inputs
+    }
+
+    fn canonical_inherited_standard_readwrite(
+        &self,
+        occurrence: Option<OccurrenceId>,
+        fd: u32,
+    ) -> bool {
+        let mut current = occurrence;
+        let mut depth = 0usize;
+        while let Some(id) = current {
+            let Some(scope) = self.canonical.graph().occurrences().get(id) else {
+                break;
+            };
+            if Self::canonical_scope_blocks_inheritance(scope.kind) {
+                break;
+            }
+            if let Some(streams) = self.canonical_streams.get(&id) {
+                if streams.input_bindings.contains(&fd)
+                    || streams.output_bindings.contains(&fd)
+                    || streams.explicit_bindings.contains(&fd)
+                {
+                    return streams.readwrite_bindings.contains(&fd);
+                }
+            }
+            current = scope.parent;
+            depth += 1;
+            if depth > self.canonical.graph().occurrences().len() {
+                break;
+            }
+        }
+        false
     }
 
     fn canonical_inherited_standard_direction(
@@ -2104,6 +2141,7 @@ impl LowerCtx {
                             streams.deferred_descriptor_sources.remove(&target_fd);
                             streams.rebound_slots.remove(&target_fd);
                             streams.input_bindings.remove(&target_fd);
+                            streams.readwrite_bindings.remove(&target_fd);
                             streams.explicit_bindings.insert(target_fd);
                             streams.bindings.insert(target_fd, None);
                         }
@@ -2241,6 +2279,7 @@ impl LowerCtx {
                                 streams.rebound_slots.remove(&target_fd);
                             }
                             streams.input_bindings.remove(&target_fd);
+                            streams.readwrite_bindings.remove(&target_fd);
                             streams.explicit_bindings.insert(target_fd);
                             if let Some(slot) = rebound_slot {
                                 streams.rebound_slots.insert(target_fd, slot);
@@ -2619,17 +2658,34 @@ impl LowerCtx {
         } else {
             CanonicalCertainty::Known
         };
+        if group_streams
+            .bindings
+            .keys()
+            .any(|fd| *fd > MAX_INHERITED_FD)
+            || group_streams
+                .explicit_bindings
+                .iter()
+                .any(|fd| *fd > MAX_INHERITED_FD)
+        {
+            self.canonical.note_overflow();
+        }
         let mut inherited_inputs = Vec::new();
         let mut inherited_seen = HashSet::new();
         let mut group_fds: Vec<u32> = group_streams
-            .bindings
-            .keys()
+            .explicit_bindings
+            .iter()
+            .chain(group_streams.bindings.keys())
+            .chain(group_streams.output_bindings.iter())
             .copied()
-            .filter(|fd| *fd > 2 && group_streams.input_bindings.contains(fd))
+            .filter(|fd| *fd > 2)
             .collect();
         group_fds.sort_unstable();
+        group_fds.dedup();
         for fd in group_fds {
-            if inherited_seen.insert(fd) {
+            if inherited_seen.insert(fd)
+                && group_streams.input_bindings.contains(&fd)
+                && !group_streams.readwrite_bindings.contains(&fd)
+            {
                 if let Some(Some(binding)) = group_streams.bindings.get(&fd).copied() {
                     inherited_inputs.push((fd, binding));
                 }
@@ -2642,8 +2698,9 @@ impl LowerCtx {
         }
         if inherited_inputs.len() > MAX_INHERITED_DESCRIPTORS {
             inherited_inputs.truncate(MAX_INHERITED_DESCRIPTORS);
-            self.canonical.force_incomplete();
+            self.canonical.note_overflow();
         }
+        let single_child = children.len() == 1;
         for child in children {
             let Some(child_streams) = self.canonical_streams.get(&child).cloned() else {
                 continue;
@@ -2670,9 +2727,9 @@ impl LowerCtx {
             let stdin_input = Self::canonical_stream_fd_input(&group_streams, 0);
             let stdout_input = Self::canonical_stream_fd_input(&group_streams, 1);
             let stderr_input = Self::canonical_stream_fd_input(&group_streams, 2);
-            let stdin_readwrite = group_streams.readwrite_bindings.contains(&0);
-            let stdout_readwrite = group_streams.readwrite_bindings.contains(&1);
-            let stderr_readwrite = group_streams.readwrite_bindings.contains(&2);
+            let stdin_readwrite = single_child && group_streams.readwrite_bindings.contains(&0);
+            let stdout_readwrite = single_child && group_streams.readwrite_bindings.contains(&1);
+            let stderr_readwrite = single_child && group_streams.readwrite_bindings.contains(&2);
             if child_streams.pipeline_first && stdin_unoverridden {
                 if let Some(target) = group_stdin_target {
                     if stdin_readwrite {
@@ -4096,6 +4153,36 @@ impl LowerCtx {
                                 edge_remote,
                             );
                         }
+                    }
+                } else if let Some(unknown) = self.canonical.add_endpoint(
+                    CanonicalEndpointKind::Unknown,
+                    Some(occurrence),
+                    "1",
+                    true,
+                ) {
+                    let edge_remote = remote
+                        || self
+                            .canonical
+                            .graph()
+                            .occurrences()
+                            .get(occurrence)
+                            .is_some_and(|occurrence| occurrence.remote);
+                    if let Some(provenance) =
+                        self.canonical
+                            .add_provenance(occurrence, "2>&", "1", edge_remote)
+                    {
+                        let _ = self.canonical_add_edge(
+                            occurrence,
+                            CanonicalOperation::Modify,
+                            streams.stderr,
+                            unknown,
+                            provenance,
+                            CanonicalAccessMode::Duplicate,
+                            false,
+                            CanonicalCertainty::Unresolved,
+                            true,
+                            edge_remote,
+                        );
                     }
                 }
                 streams.bindings.insert(2, stdout_binding);
