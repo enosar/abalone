@@ -33,7 +33,9 @@ or reject anything the analyzer cannot confidently classify.
    GNU coreutils, BSD coreutils, BusyBox applets, shell builtins, and a curated
    set of common developer/network/cloud tools. Each command gets standardized
    intents, tags, file/network/port evidence, and an `Unknown` marker when
-   analysis is uncertain.
+   analysis is uncertain. Lowering also builds a canonical read/write/stream
+   dataflow graph with exact operator/program provenance for generic and
+   correlated exact Cedar rules.
 3. **Scores** the result from `0` to `99` using deterministic risk factors.
 4. **Checks** the syntax and lowered intents against Cedar policies, optionally
    with a maximum risk score. Policy results include matched policy IDs,

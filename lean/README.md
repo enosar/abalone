@@ -21,7 +21,12 @@ Rust.  Each definition maps to the retained source paths documented below.
   (issue #10): generated reason codes/categories, structured facts, matched
   policy IDs, author Cedar annotations, deterministic collection, and
   per-command/overall aggregation.
-- `AbaloneProofs.lean`: library root importing all four modules.
+- `AbaloneProofs/CanonicalFlow.lean`: canonical Layer 2 dataflow/effect graph
+  (issue #7): redirect operands/access semantics, `|`/`|&` stream routing,
+  descriptor binding snapshots, generic/exact provenance matching,
+  substitutions/compound boundaries, and the semantic read → transform → write
+  equivalence projection.
+- `AbaloneProofs.lean`: library root importing all five modules.
 
 ## Model (`AbaloneProofs/Invariants.lean`)
 
@@ -244,6 +249,80 @@ build.  The development uses no `sorry`, `admit`, custom axioms, or disabled
 warnings; executable witnesses depend on no axioms, and other theorems depend
 only on Lean's standard `propext`/`Quot.sound`.
 
+## Model (`AbaloneProofs/CanonicalFlow.lean`, issue #7)
+
+This abstract model corresponds to the Rust `CanonicalGraph` and
+`CanonicalGraph::project_equivalence` surfaces in
+`crates/abalone-intent/src/intent/canonical.rs` and the lowering/projection
+fields documented in [`docs/ir-spec.md`](../docs/ir-spec.md).
+
+- `Operation`: `read`, `write`, `modify`, `delete`, `streamTransfer`, `decode`,
+  `encode`, and `execute`; `Operation.name` maps to the Cedar operation strings.
+  `execute` is reserved for explicit future execution-sink edges and is not
+  inferred from decoding/plumbing.
+- `EndpointKind`/`Endpoint`: stream/fd, file, network, here-document/here-string,
+  command substitution, process-substitution input/output, subshell/brace/
+  compound boundaries, closed, and unknown; `unresolved` marks dynamic,
+  unresolved, or truncated evidence.
+- `AccessMode`: `read`, `write`, `append`, `clobber`, `readWrite`, `duplicate`,
+  `close`, `transfer`; `Certainty`: `known`, `possible`, `unresolved`.
+- `Provenance`: occurrence identity, exact operator (`>`, `>|`, `>>`, `<`, `<>`,
+  `&>`, `&>>`, `2>&`, `2>&-`, `|`, `|&`, `<<`, `<<-`, `<<<`, `$(...)`,
+  `<(...)`, `>(...)`, `command`), program, optional delegated program,
+  flags/args, raw target, and remote scope. Occurrence identity is retained on
+  graph edges but omitted from `CanonicalEdgeFact` equality so repeated
+  identical commands still deduplicate reasons.
+- `Edge`/`Graph`: operation, endpoints, access mode, append, certainty,
+  unresolved flag, provenance, and graph-level `incomplete` flag.
+- `ProjectionResult`/`OutputAccess`: semantic equivalence over a connected
+  directed path from a file read through transparent `streamTransfer` and
+  ordered `decode`/`encode` edges to a file write, retaining input identity,
+  transform order, output access semantics (`truncate`/`append`/`readWrite`),
+  append, and completeness while erasing output filename, transparent plumbing,
+  and exact operator/program spelling.
+- Redirect mapping: `<` read, `>`/`>|` clobber write, `>>` append, `<>` read+
+  write, `&>`/`&>>` combined output write, `>&file` combined write preserving
+  operator provenance, descriptor duplication/closure modeled as `modify` with
+  current-binding snapshots, heredocs/here-strings as typed transfers, and
+  `/dev/tcp`/`/dev/udp` as network endpoints.
+
+### Theorems/witnesses (`AbaloneProofs/CanonicalFlow.lean`)
+
+- `redirect_projection_sound`: every redirect operator's operation/access
+  semantics; `<>` yields both read and write, and closure is not a file write.
+- `pipe_both_preserves_stderr`: `|` connects stdout→stdin only; `|&` adds
+  stderr→stdin. `overridden_pipe_not_fully_known` models possible overridden
+  routes.
+- `dup_uses_current_binding` and `dup_snapshot_immutable`: descriptor
+  duplication snapshots the current binding and later rebinding does not alter
+  the earlier edge.
+- `generic_write_covers_redirect` and `matchesExact_sound` /
+  `exact_match_preserves_origin`: generic write matches any redirect write;
+  correlated exact matches require operation/operator/program/delegated program
+  on the same edge and cannot satisfy crossed independent sets.
+- `projection_requires_connected_path`, `projectPath_some_spec`,
+  `projection_ignores_output_name`, `projection_ignores_transparent_plumbing`,
+  `projection_preserves_transform_order`, and
+  `equivalence_preserves_provenance_witnesses`: connected-path boundary,
+  output-name/plumbing erasure, transform-order distinction, and retained
+  distinct provenance witnesses.
+- `unresolved_marks_unknown`/`projectPath_complete_iff`: unresolved or
+  non-known endpoints/edges and graph overflow yield incomplete/no fully known
+  projections.
+- `decode_without_sink_no_execute` and `graphHasExecute_sound`: decode/plumbing
+  graphs have no execute operation; an abstract execute sink is separately
+  constructible and distinguishable.
+- `substitution_endpoints_witness`, `compound_boundary_witness`, and
+  `canonical_flow_consistency_witness`: substitution/compound boundary facts
+  and a combined executable consistency witness. `#print axioms` is emitted for
+  these and all key theorems; no `sorry`, `admit`, or custom axioms are used.
+
+The model is specification-level and does not mechanically prove Rust parsing,
+descriptor lowering, graph bounds, Cedar adapter evaluation, or runtime data
+flow. Compound branches are not chained; trap/function bodies are not treated
+as immediate group output; and no arbitrary stdin→stdout transfer is assumed.
+See the Rust correspondence and limitations below.
+
 ## Model (`AbaloneProofs/SshRemote.lean`)
 
 This abstract model covers SSH inline remote commands such as
@@ -349,10 +428,14 @@ separate from remote-command network domains.
   preserving the Rust rule mapping.
 - `DecisionFacts`: structured facts for a failing check: optional `program` and
   `delegatedProgram`, standardized `intents`, command `tags`, string `effects`,
-  `targets`, optional future canonical-edge facts (`canonicalEdges`) and
-  provenance facts (`provenance`), supporting `unknownEvidence`, optional risk
-  score/threshold facts, and an optional evaluation diagnostic.  `forCommand`
-  derives command facts from `CommandIntent`.
+  `targets`, optional canonical-edge facts (`canonicalEdges`, including
+  operator/program/delegated/flags/args/raw target/access/append/unresolved/
+  certainty/remote) and provenance facts (`provenance`), supporting
+  `unknownEvidence`, optional risk score/threshold facts, and an optional
+  evaluation diagnostic.  `forCommand` derives command facts from
+  `CommandIntent`; the Rust adapter populates canonical fields for execute
+  reasons from `IntentProgram.canonical` while occurrence/command indices are
+  excluded from fact equality for repeated-command deduplication.
 - `AuthorAnnotations`: Cedar author explanation annotations (`@reason`,
   `@explanation`, `@advice`) with ordered `.texts`; `AuthorAnnotations` are
   stored separately from generated fields and deterministically determined
@@ -438,6 +521,7 @@ seed, case index, and generated input on failure; they run as part of
 | `property_validator_convenience_methods_agree_with_facade` | `DecisionReasons.evaluateCommand_invariant`, `evaluateSyntax_invariant`, `evaluateScript_overall_invariant` (adapter consistency) |
 | `property_schema_and_entity_builder_surfaces_stay_cedar_spec_errors_or_decisions` | `DecisionReasons.decisionOutcome_error_is_error`, `error_outcome_has_no_reasons` (pre-decision errors stay errors) |
 | `property_dns_target_facts_preserve_dns_specific_classification` | `Invariants.dns_resolve_target_kind_sound`, `dns_resolve_only_domain_or_ip_targets`, `dns_resolve_targets_valid_ignores_raw_network_targets` |
+| `property_canonical_graph_invariants_match_lean_canonical_flow` | `CanonicalFlow.redirect_projection_sound`, `pipe_both_preserves_stderr`, `generic_write_covers_redirect`, `matchesExact_sound`, `projection_requires_connected_path`, `unresolved_marks_unknown` (via graph/view/fact determinism and policy-context agreement) |
 
 These are sampled empirical checks, not a refinement proof: passing them shows
 the tested Rust paths agree with the stated invariants for the generated cases,
@@ -480,13 +564,15 @@ and structured syntax facts) remain as noted below.
 - The decision-reason model abstracts Cedar rules as deterministic
   match predicates over `DecisionFacts`; it does not formalize Cedar expression
   evaluation, schema/entity loading, policy compilation, or the Rust adapters
-  that will populate structured facts, canonical edges, or provenance.  The
+  that populate structured facts, canonical edges, or provenance.  The
   existing `Invariants.lean` static `Policy`/`commandAllowed`/`checkScript`
   model remains the source of command allow rules; `DecisionReasons.lean`
   models the reason-generation contract and its matching/annotation boundary.
   Structured facts are extensible (`canonicalEdges`, `provenance` are optional
-  and default absent), and summaries are derived from code plus facts rather
-  than author text.  The Rust adapter additionally populates structured syntax
+  and default absent in syntax/risk/graph-free fact construction; the Rust
+  adapter populates them for execute reasons), and summaries are derived from
+  code plus facts rather than author text.  The Rust adapter additionally
+  populates structured syntax
   facts (`DecisionFacts.syntax`, covering dialect/statement count/feature
   flags) for syntax-policy reasons, sanitizes/redacts executable or program
   labels, and omits raw Cedar diagnostic text from generated summaries while
@@ -495,6 +581,16 @@ and structured syntax facts) remain as noted below.
   not enforced by this abstract model, whose `buildSummary` appends a
   diagnostic verbatim; credential redaction of fact/summary rendering remains
   outside the formal model.
+
+- `CanonicalFlow.lean` is an abstract operator/dataflow model; Rust lowering
+  and policy context mapping are by definition, not mechanically extracted or
+  refinement-verified. It does not model shell grammar/quoting, runtime values,
+  filesystem/cwd resolution, byte-for-byte equivalence, compound branch control
+  flow, trap/function immediacy, or command-specific transformations/execution
+  sinks (#8/#9). Rust graph budgets, overflow `Unknown` emission, SSH scope
+  merging, and Cedar record projection are adapter requirements checked by
+  deterministic tests in `tests/canonical_flow.rs` and the
+  `property_canonical_graph_invariants_match_lean_canonical_flow` property.
 - Mapping paths for decision reasons are the retained Rust surfaces:
   `src/lib.rs` (`CheckResult`, `CommandEvaluation`, `ScriptEvaluation`,
   `evaluate_with_hints`, risk-threshold `ValidationViolation`),
@@ -506,7 +602,7 @@ and structured syntax facts) remain as noted below.
 - Mapping paths in the retained source are:
   `src/lib.rs`,
   `crates/abalone-intent/src/intent/` (standardized intents, verbs, network
-  semantics, hints, and `IntentProgram`),
+  semantics, hints, `IntentProgram`, and `canonical.rs` canonical graph),
   `crates/abalone-intent/src/network/` (network target and port analysis),
   `crates/abalone-intent/src/catalog/{mod.rs,specs/,sources/}` (catalog
   candidate entries, sources, and flavor lookup),
@@ -554,5 +650,5 @@ All affected proof modules can be checked together with:
 ```sh
 forge-check lean -- lean/AbaloneProofs/Invariants.lean \
   lean/AbaloneProofs/ShellSyntax.lean lean/AbaloneProofs/SshRemote.lean \
-  lean/AbaloneProofs/DecisionReasons.lean
+  lean/AbaloneProofs/DecisionReasons.lean lean/AbaloneProofs/CanonicalFlow.lean
 ```

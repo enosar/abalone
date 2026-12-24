@@ -392,7 +392,7 @@ EOF
 
 #[test]
 fn dialects_and_canonical_ir_round_trip() {
-    assert_eq!(IR_VERSION, 2);
+    assert_eq!(IR_VERSION, 3);
 
     // Strict POSIX dialects reject bash extensions
     for d in [ShellDialect::Sh, ShellDialect::Dash, ShellDialect::Ash] {

@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
+use super::canonical::CanonicalBuilder;
 use super::effects::{TRAP_EVIDENCE_OVERFLOW_REASON, TRUNCATED_REDIRECT_TARGET};
 use super::*;
 use crate::catalog::CommandTagSet;
 use crate::vocab::CommandTag;
+use abalone_syntax::ir::IrPipelineOp;
 
 // Leading trap prefix assignments are copied into policy-visible intent
 // evidence once. Bound both entry count and expanded bytes (charged against
@@ -36,6 +38,137 @@ const REDIRECT_TARGET_CLASSIFY_PREFIX_BYTES: usize = 16;
 // keeps the retained fallback set explicitly bounded.
 const REDIRECT_OVERFLOW_REPRESENTATIVE_MAX_ENTRIES: usize = 128;
 const MAX_SSH_REMOTE_COMMAND_DEPTH: usize = 8;
+const CANONICAL_EVIDENCE_OVERFLOW_REASON: &str =
+    "canonical dataflow evidence exceeded the bounded synthesis budget";
+
+#[derive(Clone)]
+struct CanonicalStreams {
+    stdin: EndpointId,
+    stdout: EndpointId,
+    stderr: EndpointId,
+    combined: Option<EndpointId>,
+    fds: HashMap<u32, EndpointId>,
+    bindings: HashMap<u32, Option<EndpointId>>,
+}
+
+fn canonical_file_target_unresolved(target: &str) -> bool {
+    target == "."
+        || target == "./"
+        || target.ends_with("/.")
+        || target.ends_with("/./")
+        || target == TRUNCATED_REDIRECT_TARGET
+        || target.contains('$')
+        || target.contains('`')
+        || target.contains("{{")
+        || target.contains("}}")
+        || target.contains("<(")
+        || target.contains(">(")
+}
+
+fn canonical_network_target_unresolved(target: &str) -> bool {
+    target == TRUNCATED_REDIRECT_TARGET
+        || target.contains("unknown.invalid")
+        || target.contains("unresolved")
+        || canonical_file_target_unresolved(target)
+}
+
+fn canonical_redirect_operator(redirect: &IrRedirect, raw_target: &str) -> String {
+    let fd = redirect.fd.map(|fd| fd.to_string()).unwrap_or_default();
+    match redirect.kind {
+        RedirectKind::Stdin => format!("{fd}<"),
+        RedirectKind::StdoutTruncate => format!("{fd}>"),
+        RedirectKind::StdoutAppend => format!("{fd}>>"),
+        RedirectKind::StdoutClobber => format!("{fd}>|"),
+        RedirectKind::ReadWrite => format!("{fd}<>"),
+        RedirectKind::DupIn => {
+            if raw_target == "-" {
+                format!("{fd}<&-")
+            } else {
+                format!("{fd}<&")
+            }
+        }
+        RedirectKind::DupOut => {
+            if raw_target == "-" {
+                format!("{fd}>&-")
+            } else {
+                format!("{fd}>&")
+            }
+        }
+        RedirectKind::StdoutStderrTruncate => {
+            if redirect.fd.is_some() {
+                format!("{fd}>&")
+            } else {
+                "&>".to_string()
+            }
+        }
+        RedirectKind::StdoutStderrAppend => {
+            if redirect.fd.is_some() {
+                format!("{fd}>&")
+            } else {
+                "&>>".to_string()
+            }
+        }
+        RedirectKind::HereString => format!("{fd}<<<"),
+        RedirectKind::HereDoc => format!("{fd}<<"),
+        RedirectKind::HereDocStrip => format!("{fd}<<-"),
+    }
+}
+
+/// Parse a descriptor-duplication operand. `Some(None)` is `-` close,
+/// `Some(Some(fd))` duplicates that descriptor, and `None` is an unresolved
+/// or unsupported target.
+fn canonical_descriptor_operand(raw: &str, dialect: ShellDialect) -> Option<Option<u32>> {
+    if raw == "-" {
+        return Some(None);
+    }
+    let digits = if dialect == ShellDialect::Bash {
+        raw.strip_suffix('-').unwrap_or(raw)
+    } else {
+        raw
+    };
+    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok().map(Some)
+}
+
+fn canonical_program_unresolved(program: &str) -> bool {
+    program.contains('$')
+        || program.contains('`')
+        || program.contains("{{")
+        || program.contains("}}")
+        || program.contains("<(")
+        || program.contains(">(")
+}
+
+fn append_canonical_overflow(overflow_before: u64, overflow_after: u64, effects: &mut Vec<Effect>) {
+    if overflow_after > overflow_before
+        && !effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Unknown { reason } if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
+            )
+        })
+    {
+        effects.push(Effect::Unknown {
+            reason: CANONICAL_EVIDENCE_OVERFLOW_REASON.to_string(),
+        });
+    }
+}
+
+fn canonical_occurrence_kind_for_statement(stmt: &IrStatement) -> CanonicalOccurrenceKind {
+    match stmt {
+        IrStatement::Subshell(_) => CanonicalOccurrenceKind::Subshell,
+        IrStatement::BraceGroup(_) => CanonicalOccurrenceKind::BraceGroup,
+        IrStatement::Trap(_) => CanonicalOccurrenceKind::Trap,
+        IrStatement::Function(_) => CanonicalOccurrenceKind::Function,
+        _ => CanonicalOccurrenceKind::Compound,
+    }
+}
+
+fn canonical_group_connects_body(stmt: &IrStatement) -> bool {
+    !matches!(stmt, IrStatement::Trap(_) | IrStatement::Function(_))
+}
 
 struct TrapEnvEvidence {
     env_keys: Vec<String>,
@@ -659,6 +792,7 @@ pub fn lower_to_intent_with_hints(
     let _synthesis_budget = crate::budget::synthesis_budget_guard();
     let mut ctx = LowerCtx::new(dialect, hints);
     ctx.lower_program(program, false, false, false, false);
+    let canonical = ctx.canonical.into_graph();
     IntentProgram {
         dialect: ctx.dialect,
         hints: ctx.hints,
@@ -667,6 +801,7 @@ pub fn lower_to_intent_with_hints(
         has_conditionals: ctx.has_conditionals,
         has_subshells: ctx.has_subshells,
         has_background: ctx.has_background,
+        canonical,
     }
 }
 
@@ -688,6 +823,9 @@ pub(super) struct LowerCtx {
     has_subshells: bool,
     has_background: bool,
     ssh_remote_depth: usize,
+    canonical: CanonicalBuilder,
+    canonical_parent: Option<OccurrenceId>,
+    canonical_streams: HashMap<OccurrenceId, CanonicalStreams>,
 }
 
 impl LowerCtx {
@@ -705,6 +843,9 @@ impl LowerCtx {
             has_subshells: false,
             has_background: false,
             ssh_remote_depth: 0,
+            canonical: CanonicalBuilder::new(),
+            canonical_parent: None,
+            canonical_streams: HashMap::new(),
         }
     }
 
@@ -712,6 +853,883 @@ impl LowerCtx {
         self.intent_substitution_depths
             .push(self.substitution_depth);
         self.intents.push(intent);
+    }
+
+    fn canonical_begin_occurrence(
+        &mut self,
+        kind: CanonicalOccurrenceKind,
+    ) -> Option<OccurrenceId> {
+        let remote = self.ssh_remote_depth > 0;
+        let parent = self.canonical_parent;
+        let occurrence = self.canonical.add_occurrence(parent, kind, remote)?;
+        let stdin = self.canonical.add_endpoint(
+            CanonicalEndpointKind::Stream,
+            Some(occurrence),
+            "0",
+            false,
+        )?;
+        let stdout = self.canonical.add_endpoint(
+            CanonicalEndpointKind::Stream,
+            Some(occurrence),
+            "1",
+            false,
+        )?;
+        let stderr = self.canonical.add_endpoint(
+            CanonicalEndpointKind::Stream,
+            Some(occurrence),
+            "2",
+            false,
+        )?;
+        let mut fds = HashMap::new();
+        fds.insert(0, stdin);
+        fds.insert(1, stdout);
+        fds.insert(2, stderr);
+        let mut bindings = HashMap::new();
+        bindings.insert(0, Some(stdin));
+        bindings.insert(1, Some(stdout));
+        bindings.insert(2, Some(stderr));
+        self.canonical_streams.insert(
+            occurrence,
+            CanonicalStreams {
+                stdin,
+                stdout,
+                stderr,
+                combined: None,
+                fds,
+                bindings,
+            },
+        );
+        Some(occurrence)
+    }
+
+    fn canonical_ensure_fd_endpoint(
+        &mut self,
+        occurrence: OccurrenceId,
+        streams: &mut CanonicalStreams,
+        fd: u32,
+    ) -> Option<EndpointId> {
+        if let Some(&endpoint) = streams.fds.get(&fd) {
+            return Some(endpoint);
+        }
+        let value = fd.to_string();
+        let endpoint = self.canonical.add_endpoint(
+            CanonicalEndpointKind::Stream,
+            Some(occurrence),
+            &value,
+            false,
+        )?;
+        streams.fds.insert(fd, endpoint);
+        streams.bindings.entry(fd).or_insert(Some(endpoint));
+        Some(endpoint)
+    }
+
+    fn canonical_ensure_combined_endpoint(
+        &mut self,
+        occurrence: OccurrenceId,
+        streams: &mut CanonicalStreams,
+    ) -> Option<EndpointId> {
+        if let Some(endpoint) = streams.combined {
+            return Some(endpoint);
+        }
+        let endpoint = self.canonical.add_endpoint(
+            CanonicalEndpointKind::Stream,
+            Some(occurrence),
+            "1&2",
+            false,
+        )?;
+        streams.combined = Some(endpoint);
+        Some(endpoint)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_add_edge(
+        &mut self,
+        _occurrence: OccurrenceId,
+        operation: CanonicalOperation,
+        source: EndpointId,
+        target: EndpointId,
+        provenance: ProvenanceId,
+        mode: CanonicalAccessMode,
+        append: bool,
+        certainty: CanonicalCertainty,
+        unresolved: bool,
+        remote: bool,
+    ) -> bool {
+        self.canonical
+            .add_edge(
+                operation, source, target, provenance, mode, append, certainty, unresolved, remote,
+            )
+            .is_some()
+    }
+
+    fn canonical_record_redirects(
+        &mut self,
+        occurrence: OccurrenceId,
+        redirects: &[IrRedirect],
+        dialect: ShellDialect,
+        remote: bool,
+    ) {
+        let Some(mut streams) = self.canonical_streams.get(&occurrence).cloned() else {
+            return;
+        };
+        for redirect in redirects {
+            let (bounded_target, target_truncated) = bounded_redirect_target(&redirect.target);
+            let effective = lower_redirect_with_target(redirect, dialect, bounded_target.clone());
+            let raw_target = if target_truncated {
+                TRUNCATED_REDIRECT_TARGET.to_string()
+            } else {
+                bounded_target
+            };
+            let is_network = !effective.network_operations.is_empty();
+            let file_target_unresolved = canonical_file_target_unresolved(&raw_target);
+            let network_target_unresolved = canonical_network_target_unresolved(&raw_target);
+            let operator = canonical_redirect_operator(redirect, &raw_target);
+            let Some(provenance) =
+                self.canonical
+                    .add_provenance(occurrence, &operator, &raw_target, remote)
+            else {
+                continue;
+            };
+            let target_unresolved = if is_network {
+                target_truncated || network_target_unresolved
+            } else {
+                target_truncated || file_target_unresolved
+            };
+            let target_certainty = if target_unresolved {
+                CanonicalCertainty::Unresolved
+            } else {
+                CanonicalCertainty::Known
+            };
+            match effective.kind {
+                RedirectKind::Stdin => {
+                    let target_fd = redirect.fd.unwrap_or(0);
+                    let Some(stream_ep) =
+                        self.canonical_ensure_fd_endpoint(occurrence, &mut streams, target_fd)
+                    else {
+                        continue;
+                    };
+                    let Some(source_ep) = self.canonical.add_endpoint(
+                        if is_network {
+                            CanonicalEndpointKind::Network
+                        } else {
+                            CanonicalEndpointKind::File
+                        },
+                        Some(occurrence),
+                        &raw_target,
+                        target_unresolved,
+                    ) else {
+                        continue;
+                    };
+                    let (operation, mode) = if is_network {
+                        (
+                            CanonicalOperation::StreamTransfer,
+                            CanonicalAccessMode::Transfer,
+                        )
+                    } else {
+                        (CanonicalOperation::Read, CanonicalAccessMode::Read)
+                    };
+                    let _ = self.canonical_add_edge(
+                        occurrence,
+                        operation,
+                        source_ep,
+                        stream_ep,
+                        provenance,
+                        mode,
+                        false,
+                        target_certainty,
+                        target_unresolved,
+                        remote,
+                    );
+                    streams.bindings.insert(target_fd, Some(source_ep));
+                }
+                RedirectKind::StdoutTruncate
+                | RedirectKind::StdoutAppend
+                | RedirectKind::StdoutClobber => {
+                    let target_fd = redirect.fd.unwrap_or(1);
+                    let append = effective.kind == RedirectKind::StdoutAppend;
+                    let mode = match effective.kind {
+                        RedirectKind::StdoutAppend => CanonicalAccessMode::Append,
+                        RedirectKind::StdoutClobber => CanonicalAccessMode::Clobber,
+                        _ => CanonicalAccessMode::Write,
+                    };
+                    let Some(stream_ep) =
+                        self.canonical_ensure_fd_endpoint(occurrence, &mut streams, target_fd)
+                    else {
+                        continue;
+                    };
+                    let Some(target_ep) = self.canonical.add_endpoint(
+                        if is_network {
+                            CanonicalEndpointKind::Network
+                        } else {
+                            CanonicalEndpointKind::File
+                        },
+                        Some(occurrence),
+                        &raw_target,
+                        target_unresolved,
+                    ) else {
+                        continue;
+                    };
+                    let (operation, edge_mode) = if is_network {
+                        (
+                            CanonicalOperation::StreamTransfer,
+                            CanonicalAccessMode::Transfer,
+                        )
+                    } else {
+                        (CanonicalOperation::Write, mode)
+                    };
+                    let _ = self.canonical_add_edge(
+                        occurrence,
+                        operation,
+                        stream_ep,
+                        target_ep,
+                        provenance,
+                        edge_mode,
+                        if is_network { false } else { append },
+                        target_certainty,
+                        target_unresolved,
+                        remote,
+                    );
+                    streams.bindings.insert(target_fd, Some(target_ep));
+                }
+                RedirectKind::StdoutStderrTruncate | RedirectKind::StdoutStderrAppend => {
+                    let append = effective.kind == RedirectKind::StdoutStderrAppend;
+                    let mode = if append {
+                        CanonicalAccessMode::Append
+                    } else {
+                        CanonicalAccessMode::Clobber
+                    };
+                    let Some(combined) =
+                        self.canonical_ensure_combined_endpoint(occurrence, &mut streams)
+                    else {
+                        continue;
+                    };
+                    let Some(target_ep) = self.canonical.add_endpoint(
+                        if is_network {
+                            CanonicalEndpointKind::Network
+                        } else {
+                            CanonicalEndpointKind::File
+                        },
+                        Some(occurrence),
+                        &raw_target,
+                        target_unresolved,
+                    ) else {
+                        continue;
+                    };
+                    let (operation, edge_mode) = if is_network {
+                        (
+                            CanonicalOperation::StreamTransfer,
+                            CanonicalAccessMode::Transfer,
+                        )
+                    } else {
+                        (CanonicalOperation::Write, mode)
+                    };
+                    let _ = self.canonical_add_edge(
+                        occurrence,
+                        operation,
+                        combined,
+                        target_ep,
+                        provenance,
+                        edge_mode,
+                        if is_network { false } else { append },
+                        target_certainty,
+                        target_unresolved,
+                        remote,
+                    );
+                    streams.bindings.insert(1, Some(target_ep));
+                    streams.bindings.insert(2, Some(target_ep));
+                }
+                RedirectKind::ReadWrite => {
+                    let target_fd = redirect.fd.unwrap_or(0);
+                    let Some(stream_ep) =
+                        self.canonical_ensure_fd_endpoint(occurrence, &mut streams, target_fd)
+                    else {
+                        continue;
+                    };
+                    let Some(target_ep) = self.canonical.add_endpoint(
+                        if is_network {
+                            CanonicalEndpointKind::Network
+                        } else {
+                            CanonicalEndpointKind::File
+                        },
+                        Some(occurrence),
+                        &raw_target,
+                        target_unresolved,
+                    ) else {
+                        continue;
+                    };
+                    if is_network {
+                        let _ = self.canonical_add_edge(
+                            occurrence,
+                            CanonicalOperation::StreamTransfer,
+                            target_ep,
+                            stream_ep,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            target_certainty,
+                            target_unresolved,
+                            remote,
+                        );
+                        let _ = self.canonical_add_edge(
+                            occurrence,
+                            CanonicalOperation::StreamTransfer,
+                            stream_ep,
+                            target_ep,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            target_certainty,
+                            target_unresolved,
+                            remote,
+                        );
+                    } else {
+                        let _ = self.canonical_add_edge(
+                            occurrence,
+                            CanonicalOperation::Read,
+                            target_ep,
+                            stream_ep,
+                            provenance,
+                            CanonicalAccessMode::ReadWrite,
+                            false,
+                            target_certainty,
+                            target_unresolved,
+                            remote,
+                        );
+                        let _ = self.canonical_add_edge(
+                            occurrence,
+                            CanonicalOperation::Write,
+                            stream_ep,
+                            target_ep,
+                            provenance,
+                            CanonicalAccessMode::ReadWrite,
+                            false,
+                            target_certainty,
+                            target_unresolved,
+                            remote,
+                        );
+                    }
+                    streams.bindings.insert(target_fd, Some(target_ep));
+                }
+                RedirectKind::HereString | RedirectKind::HereDoc | RedirectKind::HereDocStrip => {
+                    let target_fd = redirect.fd.unwrap_or(0);
+                    let Some(stream_ep) =
+                        self.canonical_ensure_fd_endpoint(occurrence, &mut streams, target_fd)
+                    else {
+                        continue;
+                    };
+                    let kind = match effective.kind {
+                        RedirectKind::HereString => CanonicalEndpointKind::HereString,
+                        _ => CanonicalEndpointKind::HereDocument,
+                    };
+                    let body_dynamic = redirect
+                        .here_doc_body
+                        .as_deref()
+                        .is_some_and(|body| body.contains('$') || body.contains('`'));
+                    let unresolved = target_unresolved || body_dynamic;
+                    let certainty = if unresolved {
+                        CanonicalCertainty::Unresolved
+                    } else {
+                        CanonicalCertainty::Known
+                    };
+                    let Some(source_ep) = self.canonical.add_endpoint(
+                        kind,
+                        Some(occurrence),
+                        &raw_target,
+                        unresolved,
+                    ) else {
+                        continue;
+                    };
+                    let _ = self.canonical_add_edge(
+                        occurrence,
+                        CanonicalOperation::StreamTransfer,
+                        source_ep,
+                        stream_ep,
+                        provenance,
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        certainty,
+                        unresolved,
+                        remote,
+                    );
+                    streams.bindings.insert(target_fd, Some(source_ep));
+                }
+                RedirectKind::DupIn | RedirectKind::DupOut => {
+                    let target_fd =
+                        redirect
+                            .fd
+                            .unwrap_or(if effective.kind == RedirectKind::DupIn {
+                                0
+                            } else {
+                                1
+                            });
+                    let Some(target_stream) =
+                        self.canonical_ensure_fd_endpoint(occurrence, &mut streams, target_fd)
+                    else {
+                        continue;
+                    };
+                    match canonical_descriptor_operand(&raw_target, dialect) {
+                        Some(None) => {
+                            let Some(closed) = self.canonical.add_endpoint(
+                                CanonicalEndpointKind::Closed,
+                                Some(occurrence),
+                                "",
+                                false,
+                            ) else {
+                                continue;
+                            };
+                            let _ = self.canonical_add_edge(
+                                occurrence,
+                                CanonicalOperation::Modify,
+                                target_stream,
+                                closed,
+                                provenance,
+                                CanonicalAccessMode::Close,
+                                false,
+                                target_certainty,
+                                target_unresolved,
+                                remote,
+                            );
+                            streams.bindings.insert(target_fd, None);
+                        }
+                        Some(Some(source_fd)) => {
+                            let binding = streams.bindings.get(&source_fd).copied();
+                            let (source_ep, unresolved, certainty) = match binding {
+                                Some(Some(source_ep)) => {
+                                    (source_ep, target_unresolved, target_certainty)
+                                }
+                                Some(None) => {
+                                    let Some(closed) = self.canonical.add_endpoint(
+                                        CanonicalEndpointKind::Closed,
+                                        Some(occurrence),
+                                        "",
+                                        false,
+                                    ) else {
+                                        continue;
+                                    };
+                                    (closed, true, CanonicalCertainty::Unresolved)
+                                }
+                                None => {
+                                    let Some(source_ep) = self.canonical_ensure_fd_endpoint(
+                                        occurrence,
+                                        &mut streams,
+                                        source_fd,
+                                    ) else {
+                                        continue;
+                                    };
+                                    (source_ep, true, CanonicalCertainty::Unresolved)
+                                }
+                            };
+                            let _ = self.canonical_add_edge(
+                                occurrence,
+                                CanonicalOperation::Modify,
+                                source_ep,
+                                target_stream,
+                                provenance,
+                                CanonicalAccessMode::Duplicate,
+                                false,
+                                certainty,
+                                unresolved,
+                                remote,
+                            );
+                            streams.bindings.insert(
+                                target_fd,
+                                streams.bindings.get(&source_fd).copied().flatten(),
+                            );
+                        }
+                        None => {
+                            let Some(unknown) = self.canonical.add_endpoint(
+                                CanonicalEndpointKind::Unknown,
+                                Some(occurrence),
+                                &raw_target,
+                                true,
+                            ) else {
+                                continue;
+                            };
+                            let _ = self.canonical_add_edge(
+                                occurrence,
+                                CanonicalOperation::Modify,
+                                target_stream,
+                                unknown,
+                                provenance,
+                                CanonicalAccessMode::Duplicate,
+                                false,
+                                CanonicalCertainty::Unresolved,
+                                true,
+                                remote,
+                            );
+                            streams.bindings.insert(target_fd, None);
+                        }
+                    }
+                }
+            }
+        }
+        self.canonical_streams.insert(occurrence, streams);
+    }
+
+    fn canonical_record_command_edges(
+        &mut self,
+        occurrence: OccurrenceId,
+        command_intents: &[IntentKind],
+        remote: bool,
+    ) {
+        let Some(streams) = self.canonical_streams.get(&occurrence).cloned() else {
+            return;
+        };
+        for intent in command_intents {
+            match intent {
+                IntentKind::ReadFiles { targets } => {
+                    for target in targets {
+                        if target.is_empty() {
+                            continue;
+                        }
+                        let unresolved = canonical_file_target_unresolved(target);
+                        let Some(file_ep) = self.canonical.add_endpoint(
+                            CanonicalEndpointKind::File,
+                            Some(occurrence),
+                            target,
+                            unresolved,
+                        ) else {
+                            continue;
+                        };
+                        let Some(provenance) = self
+                            .canonical
+                            .add_provenance(occurrence, "command", target, remote)
+                        else {
+                            continue;
+                        };
+                        let certainty = if unresolved {
+                            CanonicalCertainty::Unresolved
+                        } else {
+                            CanonicalCertainty::Known
+                        };
+                        let _ = self.canonical_add_edge(
+                            occurrence,
+                            CanonicalOperation::Read,
+                            file_ep,
+                            streams.stdin,
+                            provenance,
+                            CanonicalAccessMode::Read,
+                            false,
+                            certainty,
+                            unresolved,
+                            remote,
+                        );
+                    }
+                }
+                IntentKind::WriteFiles { targets, append } => {
+                    for target in targets {
+                        if target.is_empty() {
+                            continue;
+                        }
+                        let unresolved = canonical_file_target_unresolved(target);
+                        let Some(file_ep) = self.canonical.add_endpoint(
+                            CanonicalEndpointKind::File,
+                            Some(occurrence),
+                            target,
+                            unresolved,
+                        ) else {
+                            continue;
+                        };
+                        let Some(provenance) = self
+                            .canonical
+                            .add_provenance(occurrence, "command", target, remote)
+                        else {
+                            continue;
+                        };
+                        let certainty = if unresolved {
+                            CanonicalCertainty::Unresolved
+                        } else {
+                            CanonicalCertainty::Known
+                        };
+                        let mode = if *append {
+                            CanonicalAccessMode::Append
+                        } else {
+                            CanonicalAccessMode::Write
+                        };
+                        let _ = self.canonical_add_edge(
+                            occurrence,
+                            CanonicalOperation::Write,
+                            streams.stdout,
+                            file_ep,
+                            provenance,
+                            mode,
+                            *append,
+                            certainty,
+                            unresolved,
+                            remote,
+                        );
+                    }
+                }
+                IntentKind::ModifyFiles { targets, .. } => {
+                    for target in targets {
+                        if target.is_empty() {
+                            continue;
+                        }
+                        let unresolved = canonical_file_target_unresolved(target);
+                        let Some(file_ep) = self.canonical.add_endpoint(
+                            CanonicalEndpointKind::File,
+                            Some(occurrence),
+                            target,
+                            unresolved,
+                        ) else {
+                            continue;
+                        };
+                        let Some(provenance) = self
+                            .canonical
+                            .add_provenance(occurrence, "command", target, remote)
+                        else {
+                            continue;
+                        };
+                        let certainty = if unresolved {
+                            CanonicalCertainty::Unresolved
+                        } else {
+                            CanonicalCertainty::Known
+                        };
+                        let _ = self.canonical_add_edge(
+                            occurrence,
+                            CanonicalOperation::Modify,
+                            file_ep,
+                            file_ep,
+                            provenance,
+                            CanonicalAccessMode::Write,
+                            false,
+                            certainty,
+                            unresolved,
+                            remote,
+                        );
+                    }
+                }
+                IntentKind::DeleteFiles { targets, .. } => {
+                    for target in targets {
+                        if target.is_empty() {
+                            continue;
+                        }
+                        let unresolved = canonical_file_target_unresolved(target);
+                        let Some(file_ep) = self.canonical.add_endpoint(
+                            CanonicalEndpointKind::File,
+                            Some(occurrence),
+                            target,
+                            unresolved,
+                        ) else {
+                            continue;
+                        };
+                        let Some(closed) = self.canonical.add_endpoint(
+                            CanonicalEndpointKind::Closed,
+                            Some(occurrence),
+                            "",
+                            false,
+                        ) else {
+                            continue;
+                        };
+                        let Some(provenance) = self
+                            .canonical
+                            .add_provenance(occurrence, "command", target, remote)
+                        else {
+                            continue;
+                        };
+                        let certainty = if unresolved {
+                            CanonicalCertainty::Unresolved
+                        } else {
+                            CanonicalCertainty::Known
+                        };
+                        let _ = self.canonical_add_edge(
+                            occurrence,
+                            CanonicalOperation::Delete,
+                            file_ep,
+                            closed,
+                            provenance,
+                            CanonicalAccessMode::Close,
+                            false,
+                            certainty,
+                            unresolved,
+                            remote,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn canonical_connect_group_body(&mut self, group: OccurrenceId, conservative: bool) {
+        let children: Vec<OccurrenceId> = self
+            .canonical
+            .graph()
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.parent == Some(group)
+                    && matches!(
+                        occurrence.kind,
+                        CanonicalOccurrenceKind::Command
+                            | CanonicalOccurrenceKind::Compound
+                            | CanonicalOccurrenceKind::Subshell
+                            | CanonicalOccurrenceKind::BraceGroup
+                    )
+            })
+            .map(|occurrence| occurrence.id)
+            .collect();
+        let Some(group_streams) = self.canonical_streams.get(&group).cloned() else {
+            return;
+        };
+        let certainty = if conservative || children.len() > 1 {
+            CanonicalCertainty::Possible
+        } else {
+            CanonicalCertainty::Known
+        };
+        for child in children {
+            let Some(child_streams) = self.canonical_streams.get(&child).cloned() else {
+                continue;
+            };
+            let remote = self
+                .canonical
+                .graph()
+                .occurrences
+                .get(child)
+                .is_some_and(|occurrence| occurrence.remote);
+            let Some(provenance) = self.canonical.add_provenance(child, "compound", "", remote)
+            else {
+                continue;
+            };
+            let stdin_unoverridden =
+                child_streams.bindings.get(&0).copied().flatten() == Some(child_streams.stdin);
+            let stdout_unoverridden =
+                child_streams.bindings.get(&1).copied().flatten() == Some(child_streams.stdout);
+            let stderr_unoverridden =
+                child_streams.bindings.get(&2).copied().flatten() == Some(child_streams.stderr);
+            if stdin_unoverridden {
+                let _ = self.canonical_add_edge(
+                    group,
+                    CanonicalOperation::StreamTransfer,
+                    group_streams.stdin,
+                    child_streams.stdin,
+                    provenance,
+                    CanonicalAccessMode::Transfer,
+                    false,
+                    certainty,
+                    false,
+                    remote,
+                );
+            }
+            if stdout_unoverridden {
+                let _ = self.canonical_add_edge(
+                    group,
+                    CanonicalOperation::StreamTransfer,
+                    child_streams.stdout,
+                    group_streams.stdout,
+                    provenance,
+                    CanonicalAccessMode::Transfer,
+                    false,
+                    certainty,
+                    false,
+                    remote,
+                );
+            }
+            if stderr_unoverridden {
+                let _ = self.canonical_add_edge(
+                    group,
+                    CanonicalOperation::StreamTransfer,
+                    child_streams.stderr,
+                    group_streams.stderr,
+                    provenance,
+                    CanonicalAccessMode::Transfer,
+                    false,
+                    certainty,
+                    false,
+                    remote,
+                );
+            }
+        }
+    }
+
+    fn canonical_connect_pipeline(
+        &mut self,
+        pipes: &[IrPipelineOp],
+        element_streams: &[Option<(OccurrenceId, CanonicalStreams)>],
+        remote: bool,
+    ) {
+        let expected = element_streams.len().saturating_sub(1);
+        if pipes.len() != expected {
+            self.canonical.force_incomplete();
+        }
+        for index in 0..expected {
+            let Some((left_occ, left_streams)) =
+                element_streams.get(index).and_then(Option::as_ref)
+            else {
+                continue;
+            };
+            let Some((right_occ, right_streams)) =
+                element_streams.get(index + 1).and_then(Option::as_ref)
+            else {
+                continue;
+            };
+            let pipe = pipes.get(index).copied().unwrap_or(IrPipelineOp::Pipe);
+            let operator = match pipe {
+                IrPipelineOp::Pipe => "|",
+                IrPipelineOp::PipeBoth => "|&",
+            };
+            let edge_remote = remote
+                || self
+                    .canonical
+                    .graph()
+                    .occurrences
+                    .get(*left_occ)
+                    .is_some_and(|occurrence| occurrence.remote)
+                || self
+                    .canonical
+                    .graph()
+                    .occurrences
+                    .get(*right_occ)
+                    .is_some_and(|occurrence| occurrence.remote);
+            let Some(provenance) =
+                self.canonical
+                    .add_provenance(*left_occ, operator, "", edge_remote)
+            else {
+                continue;
+            };
+            let consumer_overridden =
+                right_streams.bindings.get(&0).copied().flatten() != Some(right_streams.stdin);
+            let producer_overridden =
+                left_streams.bindings.get(&1).copied().flatten() != Some(left_streams.stdout);
+            let stderr_overridden =
+                left_streams.bindings.get(&2).copied().flatten() != Some(left_streams.stderr);
+            let stdout_certainty = if consumer_overridden || producer_overridden {
+                CanonicalCertainty::Possible
+            } else {
+                CanonicalCertainty::Known
+            };
+            let _ = self.canonical_add_edge(
+                *left_occ,
+                CanonicalOperation::StreamTransfer,
+                left_streams.stdout,
+                right_streams.stdin,
+                provenance,
+                CanonicalAccessMode::Transfer,
+                false,
+                stdout_certainty,
+                false,
+                edge_remote,
+            );
+            if pipe == IrPipelineOp::PipeBoth {
+                let stderr_certainty = if consumer_overridden || stderr_overridden {
+                    CanonicalCertainty::Possible
+                } else {
+                    CanonicalCertainty::Known
+                };
+                let _ = self.canonical_add_edge(
+                    *left_occ,
+                    CanonicalOperation::StreamTransfer,
+                    left_streams.stderr,
+                    right_streams.stdin,
+                    provenance,
+                    CanonicalAccessMode::Transfer,
+                    false,
+                    stderr_certainty,
+                    false,
+                    edge_remote,
+                );
+            }
+        }
     }
 
     fn first_intent_at_depth(&self, start: usize, end: usize, depth: usize) -> Option<usize> {
@@ -1167,15 +2185,43 @@ impl LowerCtx {
         if is_pipe {
             self.has_pipes = true;
         }
+        let mut element_streams: Vec<Option<(OccurrenceId, CanonicalStreams)>> =
+            Vec::with_capacity(pl.elements.len());
         for elem in &pl.elements {
             match elem {
                 IrPipelineElement::Command(cmd) => {
-                    let intent = self.lower_command(cmd, is_pipe, in_cond, in_sub, in_bg);
+                    let (intent, occurrence) =
+                        self.lower_command(cmd, is_pipe, in_cond, in_sub, in_bg);
+                    let command_index = self.intents.len();
                     self.push_intent(intent);
+                    if let Some(occurrence) = occurrence {
+                        self.canonical
+                            .set_occurrence_command_index(occurrence, command_index);
+                    }
+                    let streams = occurrence
+                        .and_then(|occurrence| self.canonical_streams.get(&occurrence).cloned());
+                    element_streams.push(occurrence.zip(streams));
                 }
                 IrPipelineElement::Compound { stmt, redirects } => {
                     let reserved_redirects = self.reserve_redirect_evidence(redirects, false);
+                    let group_occurrence = self
+                        .canonical_begin_occurrence(canonical_occurrence_kind_for_statement(stmt));
+                    let previous_parent = self.canonical_parent;
+                    if let Some(occurrence) = group_occurrence {
+                        self.canonical_parent = Some(occurrence);
+                    }
+                    let overflow_before = self.canonical.overflow_count();
+                    let intents_before = self.intents.len();
                     self.lower_statement(stmt, in_cond, in_sub, in_bg, is_pipe);
+                    if let Some(occurrence) = group_occurrence {
+                        if canonical_group_connects_body(stmt) {
+                            let conservative = !matches!(
+                                stmt.as_ref(),
+                                IrStatement::Subshell(_) | IrStatement::BraceGroup(_)
+                            );
+                            self.canonical_connect_group_body(occurrence, conservative);
+                        }
+                    }
                     let _ = self.lower_trailing_redirect_intents(
                         redirects,
                         is_pipe,
@@ -1184,9 +2230,57 @@ impl LowerCtx {
                         in_bg,
                         reserved_redirects,
                     );
+                    let intents_after = self.intents.len();
+                    if let Some(occurrence) = group_occurrence {
+                        self.canonical_record_redirects(
+                            occurrence,
+                            redirects,
+                            self.dialect,
+                            self.ssh_remote_depth > 0,
+                        );
+                        let synthetic_index = (intents_before..intents_after)
+                            .find(|&index| self.intents[index].program == ":redirect");
+                        if let Some(index) = synthetic_index {
+                            self.canonical
+                                .set_occurrence_command_index(occurrence, index);
+                            self.canonical.set_occurrence_metadata(
+                                occurrence,
+                                ":redirect",
+                                ":redirect",
+                                "",
+                                &[],
+                                &[],
+                                false,
+                            );
+                        } else {
+                            self.canonical.set_occurrence_metadata(
+                                occurrence,
+                                "",
+                                "",
+                                "",
+                                &[],
+                                &[],
+                                false,
+                            );
+                        }
+                    }
+                    let overflow_after = self.canonical.overflow_count();
+                    for index in intents_before..intents_after {
+                        append_canonical_overflow(
+                            overflow_before,
+                            overflow_after,
+                            &mut self.intents[index].effects,
+                        );
+                    }
+                    self.canonical_parent = previous_parent;
+                    let streams = group_occurrence
+                        .and_then(|occurrence| self.canonical_streams.get(&occurrence).cloned());
+                    element_streams.push(group_occurrence.zip(streams));
                 }
             }
         }
+        let remote = self.ssh_remote_depth > 0;
+        self.canonical_connect_pipeline(&pl.pipes, &element_streams, remote);
     }
 
     // First redirect-evidence phase: reserve effectful targets in source order
@@ -2088,7 +3182,14 @@ impl LowerCtx {
         in_conditional: bool,
         in_subshell: bool,
         in_background: bool,
-    ) -> CommandIntent {
+    ) -> (CommandIntent, Option<OccurrenceId>) {
+        let canonical_overflow_before = self.canonical.overflow_count();
+        let canonical_occurrence =
+            self.canonical_begin_occurrence(CanonicalOccurrenceKind::Command);
+        let previous_canonical_parent = self.canonical_parent;
+        if let Some(occurrence) = canonical_occurrence {
+            self.canonical_parent = Some(occurrence);
+        }
         let redirect_only =
             cmd.program.is_none() && cmd.env_assignments.is_empty() && !cmd.redirects.is_empty();
         let program = cmd
@@ -2270,7 +3371,7 @@ impl LowerCtx {
         }
 
         let mut unresolved_network_targets = Vec::new();
-        let (mut intents, family, flavor) = if redirect_only {
+        let (mut intents, mut command_intents, family, flavor) = if redirect_only {
             let mut intents = redirect_intents_only(&redirects);
             if intents.is_empty() {
                 // Descriptor-only, here-string, or here-document redirects have
@@ -2279,12 +3380,14 @@ impl LowerCtx {
             }
             (
                 intents,
+                Vec::new(),
                 CoreutilFamily::ShellBuiltin,
                 EnvironmentFlavor::Auto,
             )
         } else if cmd.program.is_none() {
             (
                 apply_redirect_intents(vec![IntentKind::VariableAssignment], &redirects),
+                vec![IntentKind::VariableAssignment],
                 CoreutilFamily::ShellBuiltin,
                 EnvironmentFlavor::Auto,
             )
@@ -2300,6 +3403,7 @@ impl LowerCtx {
                 .unwrap_or(EnvironmentFlavor::Auto);
             (
                 apply_redirect_intents(vec![IntentKind::ExternalCommand], &redirects),
+                vec![IntentKind::ExternalCommand],
                 family,
                 flavor,
             )
@@ -2344,13 +3448,15 @@ impl LowerCtx {
             } else {
                 entry.as_ref()
             };
-            let intents = if let Some(targets) = wrapper_installer_targets.take() {
-                apply_redirect_intents(
-                    vec![IntentKind::WriteFiles {
-                        targets,
-                        append: false,
-                    }],
-                    &redirects,
+            let (intents, command_intents) = if let Some(targets) = wrapper_installer_targets.take()
+            {
+                let command_intents = vec![IntentKind::WriteFiles {
+                    targets,
+                    append: false,
+                }];
+                (
+                    apply_redirect_intents(command_intents.clone(), &redirects),
+                    command_intents,
                 )
             } else {
                 let install_parse = if class_name == "install" {
@@ -2376,7 +3482,7 @@ impl LowerCtx {
                         positional_args = projected;
                     }
                 }
-                classify_intents(
+                let classified = classify_intents(
                     class_name,
                     &flags,
                     &positional_args,
@@ -2389,11 +3495,15 @@ impl LowerCtx {
                         unresolved_network_targets: &mut unresolved_network_targets,
                         dialect: self.dialect,
                     },
-                )
+                );
+                (classified.intents, classified.command_intents)
             };
-            (intents, family, flavor)
+            (intents, command_intents, family, flavor)
         };
         if let Some(runner) = wrapper_unresolved_runner {
+            command_intents = vec![IntentKind::ArbitraryExec {
+                runner: runner.clone(),
+            }];
             intents =
                 apply_redirect_intents(vec![IntentKind::ArbitraryExec { runner }], &redirects);
             unresolved_network_targets.clear();
@@ -2405,6 +3515,12 @@ impl LowerCtx {
                 .any(|intent| matches!(intent, IntentKind::VariableAssignment))
         {
             intents.push(IntentKind::VariableAssignment);
+            if !command_intents
+                .iter()
+                .any(|intent| matches!(intent, IntentKind::VariableAssignment))
+            {
+                command_intents.push(IntentKind::VariableAssignment);
+            }
         }
         let mut effects = effects_from_intents(
             &program,
@@ -2476,13 +3592,49 @@ impl LowerCtx {
             in_subshell,
             in_background,
         };
-        if ssh_remote {
-            self.attach_ssh_remote_command(&mut intent, &raw_args);
+        if let Some(occurrence) = canonical_occurrence {
+            let effective = intent.effective_program().to_string();
+            let unresolved_program = canonical_program_unresolved(&intent.program)
+                || intent
+                    .delegated_program
+                    .as_deref()
+                    .is_some_and(canonical_program_unresolved);
+            let program_label = intent.program.clone();
+            let delegated_label = intent.delegated_program.clone().unwrap_or_default();
+            let flags_label = intent.flags.clone();
+            let args_label = intent.positional_args.clone();
+            self.canonical.set_occurrence_metadata(
+                occurrence,
+                &program_label,
+                &effective,
+                &delegated_label,
+                &flags_label,
+                &args_label,
+                unresolved_program,
+            );
+            let remote = self.ssh_remote_depth > 0;
+            self.canonical_record_command_edges(occurrence, &command_intents, remote);
+            self.canonical_record_redirects(occurrence, &cmd.redirects, self.dialect, remote);
         }
-        intent
+        if ssh_remote {
+            self.attach_ssh_remote_command(&mut intent, &raw_args, canonical_occurrence);
+        }
+        let overflow_after = self.canonical.overflow_count();
+        append_canonical_overflow(
+            canonical_overflow_before,
+            overflow_after,
+            &mut intent.effects,
+        );
+        self.canonical_parent = previous_canonical_parent;
+        (intent, canonical_occurrence)
     }
 
-    fn attach_ssh_remote_command(&mut self, intent: &mut CommandIntent, raw_args: &[String]) {
+    fn attach_ssh_remote_command(
+        &mut self,
+        intent: &mut CommandIntent,
+        raw_args: &[String],
+        outer_occurrence: Option<OccurrenceId>,
+    ) {
         let Some(remote) = crate::network::ssh_remote_invocation(raw_args) else {
             return;
         };
@@ -2492,11 +3644,13 @@ impl LowerCtx {
                 reason: "SSH remote command transport host could not be resolved statically"
                     .to_string(),
             });
+            self.canonical.force_incomplete();
         }
         if self.ssh_remote_depth >= MAX_SSH_REMOTE_COMMAND_DEPTH {
             intent.effects.push(Effect::Unknown {
                 reason: "SSH remote command nesting limit exceeded".to_string(),
             });
+            self.canonical.force_incomplete();
             return;
         }
         let program = match abalone_syntax::parse_script(&remote.command, self.dialect) {
@@ -2505,6 +3659,7 @@ impl LowerCtx {
                 intent.effects.push(Effect::Unknown {
                     reason: "SSH remote command could not be parsed".to_string(),
                 });
+                self.canonical.force_incomplete();
                 return;
             }
         };
@@ -2516,6 +3671,17 @@ impl LowerCtx {
         }) {
             intent.effects.push(Effect::Unknown {
                 reason: "SSH remote command program is dynamic".to_string(),
+            });
+            self.canonical.force_incomplete();
+        }
+        let remote_canonical = std::mem::take(&mut remote_ctx.canonical).into_graph();
+        if !self
+            .canonical
+            .merge_remote_graph(remote_canonical, outer_occurrence)
+        {
+            self.canonical.force_incomplete();
+            intent.effects.push(Effect::Unknown {
+                reason: CANONICAL_EVIDENCE_OVERFLOW_REASON.to_string(),
             });
         }
         let mut seen_intents: HashSet<IntentKind> = intent.intents.iter().cloned().collect();
@@ -2558,10 +3724,15 @@ impl LowerCtx {
     fn lower_word_part_subs(&mut self, part: &IrWordPart, in_cond: bool, in_bg: bool) {
         use abalone_syntax::ir::VarModifier;
         match part {
-            IrWordPart::CommandSub(prog) | IrWordPart::ProcessSub { program: prog, .. } => {
-                self.substitution_depth += 1;
-                self.lower_program(prog, in_cond, true, in_bg, false);
-                self.substitution_depth -= 1;
+            IrWordPart::CommandSub(prog) => {
+                self.lower_substitution_program(prog, None, "$(...)", in_cond, in_bg);
+            }
+            IrWordPart::ProcessSub {
+                is_output,
+                program: prog,
+            } => {
+                let operator = if *is_output { ">(...)" } else { "<(...)" };
+                self.lower_substitution_program(prog, Some(*is_output), operator, in_cond, in_bg);
             }
             IrWordPart::DoubleQuoted(inner) => {
                 for p in inner {
@@ -2582,6 +3753,124 @@ impl LowerCtx {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn lower_substitution_program(
+        &mut self,
+        prog: &IrProgram,
+        process_output: Option<bool>,
+        label: &str,
+        in_cond: bool,
+        in_bg: bool,
+    ) {
+        let substitution = self.canonical_begin_occurrence(CanonicalOccurrenceKind::Substitution);
+        let previous_parent = self.canonical_parent;
+        if let Some(occurrence) = substitution {
+            self.canonical_parent = Some(occurrence);
+        }
+        self.substitution_depth += 1;
+        self.lower_program(prog, in_cond, true, in_bg, false);
+        self.substitution_depth -= 1;
+        self.canonical_parent = previous_parent;
+        if let Some(occurrence) = substitution {
+            self.canonical
+                .set_occurrence_metadata(occurrence, label, label, "", &[], &[], false);
+            self.canonical_connect_substitution(occurrence, process_output, label);
+        }
+    }
+
+    fn canonical_connect_substitution(
+        &mut self,
+        substitution: OccurrenceId,
+        process_output: Option<bool>,
+        label: &str,
+    ) {
+        let children: Vec<OccurrenceId> = self
+            .canonical
+            .graph()
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.parent == Some(substitution)
+                    && matches!(
+                        occurrence.kind,
+                        CanonicalOccurrenceKind::Command
+                            | CanonicalOccurrenceKind::Compound
+                            | CanonicalOccurrenceKind::Subshell
+                            | CanonicalOccurrenceKind::BraceGroup
+                    )
+            })
+            .map(|occurrence| occurrence.id)
+            .collect();
+        let remote = self.ssh_remote_depth > 0;
+        let certainty = if children.len() == 1 {
+            CanonicalCertainty::Known
+        } else {
+            CanonicalCertainty::Possible
+        };
+        let endpoint_kind = match process_output {
+            None => CanonicalEndpointKind::CommandSubstitution,
+            Some(false) => CanonicalEndpointKind::ProcessSubstitutionInput,
+            Some(true) => CanonicalEndpointKind::ProcessSubstitutionOutput,
+        };
+        let Some(capture) =
+            self.canonical
+                .add_endpoint(endpoint_kind, Some(substitution), label, false)
+        else {
+            return;
+        };
+        let operator = match process_output {
+            None => "$(...)",
+            Some(false) => "<(...)",
+            Some(true) => ">(...)",
+        };
+        for child in children {
+            let Some(child_streams) = self.canonical_streams.get(&child).cloned() else {
+                continue;
+            };
+            let child_remote = self
+                .canonical
+                .graph()
+                .occurrences
+                .get(child)
+                .is_some_and(|occurrence| occurrence.remote);
+            let Some(provenance) =
+                self.canonical
+                    .add_provenance(child, operator, "", child_remote || remote)
+            else {
+                continue;
+            };
+            match process_output {
+                None | Some(false) => {
+                    let _ = self.canonical_add_edge(
+                        child,
+                        CanonicalOperation::StreamTransfer,
+                        child_streams.stdout,
+                        capture,
+                        provenance,
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        certainty,
+                        false,
+                        child_remote || remote,
+                    );
+                }
+                Some(true) => {
+                    let _ = self.canonical_add_edge(
+                        child,
+                        CanonicalOperation::StreamTransfer,
+                        capture,
+                        child_streams.stdin,
+                        provenance,
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        certainty,
+                        false,
+                        child_remote || remote,
+                    );
+                }
+            }
         }
     }
 }

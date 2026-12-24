@@ -64,6 +64,25 @@ pub(super) struct ClassifyOptions<'a> {
     pub(super) dialect: ShellDialect,
 }
 
+pub(super) struct ClassifiedIntents {
+    /// Final intents including redirect-derived intents.
+    pub(super) intents: Vec<IntentKind>,
+    /// Command-origin intents captured before redirects are merged, used for
+    /// canonical dataflow provenance.
+    pub(super) command_intents: Vec<IntentKind>,
+}
+
+fn finish_classification(
+    command_intents: Vec<IntentKind>,
+    redirects: &[RedirectIntent],
+) -> ClassifiedIntents {
+    let final_intents = apply_redirect_intents(command_intents.clone(), redirects);
+    ClassifiedIntents {
+        intents: final_intents,
+        command_intents,
+    }
+}
+
 pub(super) fn classify_intents(
     name: &str,
     flags: &[String],
@@ -72,7 +91,7 @@ pub(super) fn classify_intents(
     redirects: &[RedirectIntent],
     entry: Option<&CatalogEntry>,
     options: ClassifyOptions<'_>,
-) -> Vec<IntentKind> {
+) -> ClassifiedIntents {
     let encoded_network_args = options.provenanced_network_args.unwrap_or(raw_args);
     let catalog_intents = entry.map(|e| e.intents).unwrap_or(&[]);
     let default_port = entry.and_then(|e| e.default_port);
@@ -82,7 +101,7 @@ pub(super) fn classify_intents(
     if name == "env" {
         let parsed = parse_env_raw(raw_args);
         if parsed.has_split {
-            return apply_redirect_intents(
+            return finish_classification(
                 vec![IntentKind::ArbitraryExec {
                     runner: "env -S".to_string(),
                 }],
@@ -90,7 +109,7 @@ pub(super) fn classify_intents(
             );
         }
         if parsed.ambiguous {
-            return apply_redirect_intents(
+            return finish_classification(
                 vec![IntentKind::ArbitraryExec {
                     runner: "env".to_string(),
                 }],
@@ -98,7 +117,7 @@ pub(super) fn classify_intents(
             );
         }
         if parsed.command.is_none() && !parsed.keys.is_empty() {
-            return apply_redirect_intents(
+            return finish_classification(
                 vec![IntentKind::SystemInspect, IntentKind::VariableAssignment],
                 redirects,
             );
@@ -162,11 +181,11 @@ pub(super) fn classify_intents(
                 },
             );
         }
-        return apply_redirect_intents(intents, redirects);
+        return finish_classification(intents, redirects);
     }
 
     if matches!(name, "rm" | "unlink" | "rmdir" | "shred") {
-        return apply_redirect_intents(
+        return finish_classification(
             vec![IntentKind::DeleteFiles {
                 targets: positional.to_vec(),
                 recursive: recursive_flag(flags),
@@ -180,7 +199,7 @@ pub(super) fn classify_intents(
         name,
         "chmod" | "chown" | "chgrp" | "chflags" | "chcon" | "setfacl" | "chattr"
     ) {
-        return apply_redirect_intents(
+        return finish_classification(
             vec![IntentKind::ModifyFiles {
                 targets: positional.to_vec(),
                 recursive: recursive_flag(flags),
@@ -215,11 +234,11 @@ pub(super) fn classify_intents(
                 targets: positional.to_vec(),
             },
         );
-        return apply_redirect_intents(intents, redirects);
+        return finish_classification(intents, redirects);
     }
 
     if matches!(name, "kill" | "pkill" | "killall") {
-        return apply_redirect_intents(
+        return finish_classification(
             vec![IntentKind::ProcessControl {
                 targets: positional.to_vec(),
                 signal: flags.first().cloned(),
@@ -461,10 +480,21 @@ pub(super) fn classify_intents(
                 });
             }
         }
-        let mut result = apply_redirect_intents(intents, redirects);
+        let mut result = finish_classification(intents, redirects);
         if git_execution_override(raw_args) {
-            result.retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
-            result.insert(
+            result
+                .intents
+                .retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+            result.intents.insert(
+                0,
+                IntentKind::ArbitraryExec {
+                    runner: "git execution override".to_string(),
+                },
+            );
+            result
+                .command_intents
+                .retain(|intent| !matches!(intent, IntentKind::ArbitraryExec { .. }));
+            result.command_intents.insert(
                 0,
                 IntentKind::ArbitraryExec {
                     runner: "git execution override".to_string(),
@@ -853,6 +883,7 @@ pub(super) fn classify_intents(
         "pylint" if pylint_init_hook(raw_args) => Some("pylint --init-hook".to_string()),
         _ => None,
     };
+    let command_intents = intents.clone();
     let mut intents = apply_redirect_intents(intents, redirects);
     if let Some(parsed) = options.install {
         if parsed.stripping && !parsed.strip_programs.is_empty() {
@@ -891,7 +922,10 @@ pub(super) fn classify_intents(
         }
         intents.insert(0, IntentKind::ArbitraryExec { runner });
     }
-    intents
+    ClassifiedIntents {
+        intents,
+        command_intents,
+    }
 }
 
 struct GitConfigParse {
@@ -1046,7 +1080,7 @@ fn trap_inspection_option(arg: &str) -> bool {
     !short.is_empty() && short.chars().all(|ch| matches!(ch, 'p' | 'P' | 'l' | 'L'))
 }
 
-fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> Vec<IntentKind> {
+fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> ClassifiedIntents {
     let mut index = 0;
     let mut inspection = false;
     let mut end_options = false;
@@ -1067,11 +1101,11 @@ fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> V
         break;
     }
     if inspection {
-        return apply_redirect_intents(vec![IntentKind::SystemInspect], redirects);
+        return finish_classification(vec![IntentKind::SystemInspect], redirects);
     }
     let args = &raw_args[index..];
     if args.is_empty() {
-        return apply_redirect_intents(vec![IntentKind::SystemInspect], redirects);
+        return finish_classification(vec![IntentKind::SystemInspect], redirects);
     }
     let action = args[0].as_str();
     // POSIX/Bash treat an unsigned decimal first operand as a list of signal
@@ -1081,7 +1115,7 @@ fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> V
     // shell semantics; command-bearing handlers contain non-digit text such as
     // `'echo 2'` and remain executable actions.
     if !action.is_empty() && action.bytes().all(|byte| byte.is_ascii_digit()) {
-        return apply_redirect_intents(
+        return finish_classification(
             vec![IntentKind::ProcessControl {
                 targets: args.to_vec(),
                 signal: None,
@@ -1090,7 +1124,7 @@ fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> V
         );
     }
     if action == "-" || action.is_empty() {
-        return apply_redirect_intents(
+        return finish_classification(
             vec![IntentKind::ProcessControl {
                 targets: args[1..].to_vec(),
                 signal: None,
@@ -1100,7 +1134,7 @@ fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> V
     }
     if args.len() == 1 {
         // A lone operand without an action is a signal reset, not a handler.
-        return apply_redirect_intents(
+        return finish_classification(
             vec![IntentKind::ProcessControl {
                 targets: args.to_vec(),
                 signal: None,
@@ -1118,7 +1152,7 @@ fn classify_trap_intents(raw_args: &[String], redirects: &[RedirectIntent]) -> V
             signal: None,
         });
     }
-    apply_redirect_intents(intents, redirects)
+    finish_classification(intents, redirects)
 }
 
 // BusyBox `openvt` validates its leading options and then always launches a

@@ -248,6 +248,27 @@ impl CedarValidator {
         intent_prog: &IntentProgram,
         risk: &RiskScore,
     ) -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
+        let command_index = intent_prog
+            .intents
+            .iter()
+            .position(|candidate| std::ptr::eq(candidate, intent))
+            .or_else(|| {
+                intent_prog
+                    .intents
+                    .iter()
+                    .position(|candidate| candidate == intent)
+            })
+            .unwrap_or(0);
+        self.evaluate_single_command_feedback_at(command_index, intent, intent_prog, risk)
+    }
+
+    fn evaluate_single_command_feedback_at(
+        &self,
+        command_index: usize,
+        intent: &CommandIntent,
+        intent_prog: &IntentProgram,
+        risk: &RiskScore,
+    ) -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
         let action_execute =
             EntityUid::from_str(r#"Abalone::Action::"execute""#).expect("valid static action uid");
 
@@ -260,7 +281,7 @@ impl CedarValidator {
             )
         })?;
 
-        let context = build_command_context(intent, intent_prog, risk)
+        let context = build_command_context(intent, intent_prog, risk, command_index)
             .map_err(|e| ValidationViolation::new("cedar_context", e))?;
 
         let request = Request::new(
@@ -288,7 +309,8 @@ impl CedarValidator {
             .collect();
         if !errors.is_empty() {
             let diagnostic = errors.join("; ");
-            let mut facts = DecisionFacts::for_command(intent);
+            let mut facts =
+                DecisionFacts::for_command_in_program(intent, intent_prog, command_index);
             facts.evaluation_diagnostic = Some(diagnostic.clone());
             let reason = DecisionReason::new(
                 ReasonCode::ExecuteEvaluationDiagnostic,
@@ -312,7 +334,7 @@ impl CedarValidator {
         let explanations = feedback.explanations();
 
         if response.decision() != Decision::Allow {
-            let facts = DecisionFacts::for_command(intent);
+            let facts = DecisionFacts::for_command_in_program(intent, intent_prog, command_index);
             let reason = if !policy_ids.is_empty() {
                 DecisionReason::new(
                     ReasonCode::ExecuteForbid,
@@ -411,8 +433,9 @@ impl CedarValidator {
         merge_unique(&mut policy_ids, syntax_ids);
         merge_unique(&mut explanations, syntax_explanations);
 
-        for intent in &intent_prog.intents {
-            match self.evaluate_single_command_feedback(intent, intent_prog, risk) {
+        for (command_index, intent) in intent_prog.intents.iter().enumerate() {
+            match self.evaluate_single_command_feedback_at(command_index, intent, intent_prog, risk)
+            {
                 Ok((ids, exps)) => {
                     merge_unique(&mut policy_ids, ids);
                     merge_unique(&mut explanations, exps);
@@ -442,7 +465,65 @@ fn build_command_context(
     intent: &CommandIntent,
     prog: &IntentProgram,
     risk: &RiskScore,
+    command_index: usize,
 ) -> Result<Context, String> {
+    let canonical_view = prog.canonical.command_view(command_index);
+    let canonical_operations_expr = RestrictedExpression::new_set(
+        canonical_view
+            .operations
+            .iter()
+            .map(|operation| RestrictedExpression::new_string(operation.clone())),
+    );
+    let canonical_operators_expr = RestrictedExpression::new_set(
+        canonical_view
+            .operators
+            .iter()
+            .map(|operator| RestrictedExpression::new_string(operator.clone())),
+    );
+    let mut canonical_match_records = Vec::with_capacity(canonical_view.edges.len());
+    let mut canonical_target_records = Vec::with_capacity(canonical_view.edges.len());
+    for edge in &canonical_view.edges {
+        canonical_match_records.push(
+            RestrictedExpression::new_record([
+                (
+                    "operation".to_string(),
+                    RestrictedExpression::new_string(edge.relation.clone()),
+                ),
+                (
+                    "operator".to_string(),
+                    RestrictedExpression::new_string(edge.operator.clone()),
+                ),
+                (
+                    "program".to_string(),
+                    RestrictedExpression::new_string(edge.program.clone()),
+                ),
+                (
+                    "delegated_program".to_string(),
+                    RestrictedExpression::new_string(edge.delegated_program.clone()),
+                ),
+            ])
+            .map_err(|e| format!("canonical match record error: {e}"))?,
+        );
+        canonical_target_records.push(
+            RestrictedExpression::new_record([
+                (
+                    "operation".to_string(),
+                    RestrictedExpression::new_string(edge.relation.clone()),
+                ),
+                (
+                    "operator".to_string(),
+                    RestrictedExpression::new_string(edge.operator.clone()),
+                ),
+                (
+                    "target".to_string(),
+                    RestrictedExpression::new_string(edge.raw_target.clone()),
+                ),
+            ])
+            .map_err(|e| format!("canonical target record error: {e}"))?,
+        );
+    }
+    let canonical_matches_expr = RestrictedExpression::new_set(canonical_match_records);
+    let canonical_target_matches_expr = RestrictedExpression::new_set(canonical_target_records);
     let remote_hosts_expr = RestrictedExpression::new_set(
         intent
             .remote_hosts
@@ -685,6 +766,24 @@ fn build_command_context(
         (
             "risk_score".to_string(),
             RestrictedExpression::new_long(i64::from(risk.score())),
+        ),
+        (
+            "canonical_operations".to_string(),
+            canonical_operations_expr,
+        ),
+        ("canonical_operators".to_string(), canonical_operators_expr),
+        (
+            "canonical_unresolved".to_string(),
+            RestrictedExpression::new_bool(canonical_view.unresolved),
+        ),
+        (
+            "canonical_incomplete".to_string(),
+            RestrictedExpression::new_bool(canonical_view.incomplete),
+        ),
+        ("canonical_matches".to_string(), canonical_matches_expr),
+        (
+            "canonical_target_matches".to_string(),
+            canonical_target_matches_expr,
         ),
     ];
 

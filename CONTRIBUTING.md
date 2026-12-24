@@ -35,8 +35,8 @@ focused pull requests with tests and a clear explanation of intent.
   existing behavior, update the affected tests/docs/decision records and
   explain the behavior change and why it is correct in the PR.
 - Property tests in `tests/property_policy.rs` check Lean-backed reason,
-  syntax, risk, diagnostics, and SSH policy invariants over deterministic
-  generated commands and policies. Extend their generators instead of adding
+  syntax, risk, diagnostics, SSH, and canonical-dataflow invariants over
+  deterministic generated commands and policies. Extend their generators instead of adding
   timing-dependent or ad-hoc random tests, and keep the Lean mapping table in
   `lean/README.md` current.
 - If a regression, unresolved conflict, or known limitation cannot be avoided,

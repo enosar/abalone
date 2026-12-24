@@ -3,8 +3,8 @@ use std::cell::Cell;
 use crate::error::ParseError;
 use crate::ir::{
     EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction, IrIf, IrList, IrListOp, IrLoop,
-    IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrRepeat, IrStatement, IrWord,
-    IrWordPart, RedirectKind, ShellDialect, VarExpansion, VarModifier,
+    IrPipeline, IrPipelineElement, IrPipelineOp, IrProgram, IrRedirect, IrRepeat, IrStatement,
+    IrWord, IrWordPart, RedirectKind, ShellDialect, VarExpansion, VarModifier,
 };
 
 pub(crate) const MAX_PARSE_DEPTH: usize = 64;
@@ -787,6 +787,7 @@ impl<'a> Parser<'a> {
             first: IrPipeline {
                 negated,
                 elements: vec![element],
+                pipes: Vec::new(),
             },
             rest: Vec::new(),
         }))
@@ -1293,6 +1294,7 @@ impl<'a> Parser<'a> {
             first: IrPipeline {
                 negated,
                 elements: vec![elem],
+                pipes: Vec::new(),
             },
             rest: Vec::new(),
         }));
@@ -1375,6 +1377,7 @@ impl<'a> Parser<'a> {
                             IrPipeline {
                                 negated: false,
                                 elements: Vec::new(),
+                                pipes: Vec::new(),
                             },
                         ));
                         break;
@@ -1408,23 +1411,30 @@ impl<'a> Parser<'a> {
         }
 
         let mut elements = Vec::new();
+        let mut pipes = Vec::new();
         loop {
             elements.push(self.parse_pipeline_element()?);
 
-            if matches!(self.peek(), Some(Token::Pipe | Token::PipeBoth)) {
-                self.pos += 1;
-                if self.strict_semicolons {
-                    self.skip_newline_semis();
-                    self.reject_explicit_semi_where_command_required()?;
-                } else {
-                    self.skip_semis();
-                }
+            let pipe = match self.peek() {
+                Some(Token::Pipe) => IrPipelineOp::Pipe,
+                Some(Token::PipeBoth) => IrPipelineOp::PipeBoth,
+                _ => break,
+            };
+            self.pos += 1;
+            pipes.push(pipe);
+            if self.strict_semicolons {
+                self.skip_newline_semis();
+                self.reject_explicit_semi_where_command_required()?;
             } else {
-                break;
+                self.skip_semis();
             }
         }
 
-        Ok(IrPipeline { negated, elements })
+        Ok(IrPipeline {
+            negated,
+            elements,
+            pipes,
+        })
     }
 
     // Parse a single pipeline stage (command or compound statement), including
@@ -2086,9 +2096,18 @@ fn tokenize(
                 if bytes.get(i + 1) == Some(&b'|') {
                     tokens.push(Token::OrIf);
                     i += 2;
-                } else if bytes.get(i + 1) == Some(&b'&') && dialect.supports_bash_extensions() {
-                    tokens.push(Token::PipeBoth);
-                    i += 2;
+                } else if bytes.get(i + 1) == Some(&b'&') {
+                    if matches!(dialect, ShellDialect::Bash | ShellDialect::Zsh) {
+                        tokens.push(Token::PipeBoth);
+                        i += 2;
+                    } else {
+                        return Err(ParseError::new(
+                            format!(
+                                "`|&` combined-output pipelines are not supported in {dialect}"
+                            ),
+                            Some(i),
+                        ));
+                    }
                 } else {
                     tokens.push(Token::Pipe);
                     i += 1;
@@ -3370,8 +3389,10 @@ fn parse_fd_redirect(input: &str, i: usize) -> Result<Option<(u32, usize)>, Pars
     Ok(Some((fd, j)))
 }
 
-// Read a redirection operator (`<`, `>`, `>>`, `<<`, `<<-`, `<<<`, `<&`, `>&`)
-// with backslash-newline continuations removed between operator characters.
+// Read a redirection operator (`<`, `>`, `>>`, `>|`, `<>`, `<<`, `<<-`, `<<<`,
+// `<&`, `>&`) with backslash-newline continuations removed between operator
+// characters. `>|` and `<>` are POSIX core syntax (rejected for the limited
+// Fish frontend, which tokenizes through the POSIX tokenizer and validates).
 fn read_redirect_op(
     input: &str,
     i: usize,
@@ -3396,6 +3417,14 @@ fn read_redirect_op(
                 } else {
                     Ok((RedirectKind::HereDoc, after_lt + 1))
                 }
+            } else if bytes.get(after_lt) == Some(&b'>') {
+                if !dialect.is_posix_compatible() {
+                    return Err(ParseError::new(
+                        format!("`<>` read-write redirections are not supported in {dialect}"),
+                        Some(i),
+                    ));
+                }
+                Ok((RedirectKind::ReadWrite, after_lt + 1))
             } else if bytes.get(after_lt) == Some(&b'&') {
                 Ok((RedirectKind::DupIn, after_lt + 1))
             } else {
@@ -3406,6 +3435,14 @@ fn read_redirect_op(
             let after_gt = skip_line_continuations(input, i + 1)?;
             if bytes.get(after_gt) == Some(&b'>') {
                 Ok((RedirectKind::StdoutAppend, after_gt + 1))
+            } else if bytes.get(after_gt) == Some(&b'|') {
+                if !dialect.is_posix_compatible() {
+                    return Err(ParseError::new(
+                        format!("`>|` clobber redirections are not supported in {dialect}"),
+                        Some(i),
+                    ));
+                }
+                Ok((RedirectKind::StdoutClobber, after_gt + 1))
             } else if bytes.get(after_gt) == Some(&b'&') {
                 Ok((RedirectKind::DupOut, after_gt + 1))
             } else {
@@ -4733,6 +4770,20 @@ fn parse_fish_script(input: &str) -> Result<IrProgram, ParseError> {
 
     // Reuse the POSIX tokenizer in strict mode for basic words, pipes, `;`, and `<`/`>`/`>>`.
     let tokens = tokenize(input, ShellDialect::Sh, false)?;
+    if tokens.iter().any(|token| {
+        matches!(
+            token,
+            Token::Redirect {
+                kind: RedirectKind::StdoutClobber | RedirectKind::ReadWrite,
+                ..
+            }
+        )
+    }) {
+        return Err(ParseError::new(
+            "`>|` and `<>` redirections are not supported in fish",
+            None,
+        ));
+    }
     if tokens.is_empty() {
         return Err(ParseError::with_span(
             "empty fish script",

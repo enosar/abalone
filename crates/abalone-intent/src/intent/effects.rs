@@ -2073,16 +2073,18 @@ pub(super) fn sanitize_file_target(raw: &str) -> String {
     }
 }
 
-fn dev_network_operation(
+fn dev_network_operations(
     target: &str,
     kind: RedirectKind,
     dialect: ShellDialect,
-) -> Option<NetworkOperation> {
+) -> Vec<NetworkOperation> {
     let file_open = matches!(
         kind,
         RedirectKind::Stdin
             | RedirectKind::StdoutTruncate
             | RedirectKind::StdoutAppend
+            | RedirectKind::StdoutClobber
+            | RedirectKind::ReadWrite
             | RedirectKind::StdoutStderrTruncate
             | RedirectKind::StdoutStderrAppend
     );
@@ -2093,13 +2095,15 @@ fn dev_network_operation(
         || !supports_dev_network
         || !(target.starts_with("/dev/tcp/") || target.starts_with("/dev/udp/"))
     {
-        return None;
+        return Vec::new();
     }
-    Some(if kind == RedirectKind::Stdin {
-        NetworkOperation::Receive
-    } else {
-        NetworkOperation::Send
-    })
+    match kind {
+        RedirectKind::Stdin => vec![NetworkOperation::Receive],
+        RedirectKind::ReadWrite => {
+            vec![NetworkOperation::Receive, NetworkOperation::Send]
+        }
+        _ => vec![NetworkOperation::Send],
+    }
 }
 
 fn unresolved_dev_network_intent(operation: NetworkOperation) -> IntentKind {
@@ -2377,16 +2381,20 @@ pub(super) fn lower_redirect_with_target(
         kind,
         RedirectKind::StdoutTruncate
             | RedirectKind::StdoutAppend
+            | RedirectKind::StdoutClobber
+            | RedirectKind::ReadWrite
             | RedirectKind::StdoutStderrTruncate
             | RedirectKind::StdoutStderrAppend
     );
-    let network_operation = dev_network_operation(&target, kind, dialect);
+    let network_operations = dev_network_operations(&target, kind, dialect);
+    let network_operation = network_operations.first().copied();
     RedirectIntent {
         fd: r.fd,
         kind,
         target,
         is_write,
         network_operation,
+        network_operations,
     }
 }
 
@@ -2399,6 +2407,16 @@ pub(super) fn redirect_intents_only(redirects: &[RedirectIntent]) -> Vec<IntentK
 fn push_redirect_intents(intents: &mut Vec<IntentKind>, redirects: &[RedirectIntent]) {
     let mut seen: HashSet<IntentKind> = intents.iter().cloned().collect();
     for redirect in redirects {
+        if !redirect.network_operations.is_empty() {
+            for operation in &redirect.network_operations {
+                push_unique_intent(
+                    intents,
+                    &mut seen,
+                    dev_network_intent(&redirect.target, *operation),
+                );
+            }
+            continue;
+        }
         if let Some(operation) = redirect.network_operation {
             push_unique_intent(
                 intents,
@@ -2417,7 +2435,9 @@ fn push_redirect_intents(intents: &mut Vec<IntentKind>, redirects: &[RedirectInt
                     },
                 );
             }
-            RedirectKind::StdoutTruncate | RedirectKind::StdoutStderrTruncate => {
+            RedirectKind::StdoutTruncate
+            | RedirectKind::StdoutClobber
+            | RedirectKind::StdoutStderrTruncate => {
                 let write = IntentKind::WriteFiles {
                     targets: vec![redirect.target.clone()],
                     append: false,
@@ -2441,6 +2461,33 @@ fn push_redirect_intents(intents: &mut Vec<IntentKind>, redirects: &[RedirectInt
                 let write = IntentKind::WriteFiles {
                     targets: vec![redirect.target.clone()],
                     append: true,
+                };
+                let write_primary = intents.first().is_none_or(|kind| {
+                    matches!(
+                        kind,
+                        IntentKind::ReadFiles { .. }
+                            | IntentKind::TextOutput
+                            | IntentKind::SystemInspect
+                    )
+                });
+                if write_primary {
+                    seen.insert(write.clone());
+                    intents.insert(0, write);
+                } else {
+                    push_unique_intent(intents, &mut seen, write);
+                }
+            }
+            RedirectKind::ReadWrite => {
+                push_unique_intent(
+                    intents,
+                    &mut seen,
+                    IntentKind::ReadFiles {
+                        targets: vec![redirect.target.clone()],
+                    },
+                );
+                let write = IntentKind::WriteFiles {
+                    targets: vec![redirect.target.clone()],
+                    append: false,
                 };
                 let write_primary = intents.first().is_none_or(|kind| {
                     matches!(

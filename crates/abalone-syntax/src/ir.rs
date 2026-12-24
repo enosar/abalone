@@ -4,7 +4,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 /// Current version of the Abalone Intermediate Representation schema.
-pub const IR_VERSION: u32 = 2;
+pub const IR_VERSION: u32 = 3;
 
 /// Source location span (byte offsets and 1-based line/column) in the original shell input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -305,6 +305,7 @@ impl IrProgram {
         deserializer.end().map_err(|e| {
             crate::error::ParseError::new(format!("invalid canonical IR JSON: {e}"), None)
         })?;
+        validate_pipeline_connectors(&program)?;
         Ok(program)
     }
 
@@ -563,6 +564,8 @@ pub(crate) fn canonical_json_program_depth(program: &IrProgram) -> usize {
                 max_depth = max_depth.max(object);
                 let elements = object + 1;
                 max_depth = max_depth.max(elements);
+                let pipes = object + 1;
+                max_depth = max_depth.max(pipes);
                 for element in &pipeline.elements {
                     stack.push(JsonDepthTask::PipelineElement(element, elements));
                 }
@@ -681,6 +684,164 @@ pub(crate) fn canonical_json_program_depth(program: &IrProgram) -> usize {
         }
     }
     max_depth
+}
+
+// Validate structural pipeline connector invariants for decoded canonical IR.
+// Legacy JSON with a missing `pipes` field defaults to an empty vector; that
+// remains valid only for zero/one-element pipelines, while a multi-stage
+// pipeline that lost operator identity is rejected instead of assuming `|`.
+fn validate_pipeline_connectors(program: &IrProgram) -> Result<(), crate::error::ParseError> {
+    validate_program_connectors(program)
+}
+
+fn validate_pipeline_shape(pipeline: &IrPipeline) -> Result<(), crate::error::ParseError> {
+    let expected = pipeline.elements.len().saturating_sub(1);
+    if pipeline.pipes.len() != expected {
+        return Err(crate::error::ParseError::new(
+            format!(
+                "invalid canonical IR JSON: pipeline has {} element(s) and {} connector operator(s); expected {}",
+                pipeline.elements.len(),
+                pipeline.pipes.len(),
+                expected
+            ),
+            None,
+        ));
+    }
+    for element in &pipeline.elements {
+        match element {
+            IrPipelineElement::Command(command) => {
+                for assignment in &command.env_assignments {
+                    validate_word_connectors(&assignment.value)?;
+                }
+                if let Some(program) = &command.program {
+                    validate_word_connectors(program)?;
+                }
+                for arg in &command.args {
+                    validate_word_connectors(arg)?;
+                }
+                for redirect in &command.redirects {
+                    validate_word_connectors(&redirect.target)?;
+                }
+            }
+            IrPipelineElement::Compound { stmt, redirects } => {
+                validate_statement_connectors(stmt)?;
+                for redirect in redirects {
+                    validate_word_connectors(&redirect.target)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_program_connectors(program: &IrProgram) -> Result<(), crate::error::ParseError> {
+    for statement in &program.statements {
+        validate_statement_connectors(statement)?;
+    }
+    Ok(())
+}
+
+fn validate_statement_connectors(statement: &IrStatement) -> Result<(), crate::error::ParseError> {
+    match statement {
+        IrStatement::List(list) => {
+            validate_pipeline_shape(&list.first)?;
+            for (_, pipeline) in &list.rest {
+                validate_pipeline_shape(pipeline)?;
+            }
+        }
+        IrStatement::If(ir_if) => {
+            for (condition, body) in &ir_if.branches {
+                validate_program_connectors(condition)?;
+                validate_program_connectors(body)?;
+            }
+            if let Some(else_branch) = &ir_if.else_branch {
+                validate_program_connectors(else_branch)?;
+            }
+        }
+        IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
+            if let Some(items) = &ir_for.items {
+                for item in items {
+                    validate_word_connectors(item)?;
+                }
+            }
+            validate_program_connectors(&ir_for.body)?;
+        }
+        IrStatement::ArithmeticFor { body, .. } => validate_program_connectors(body)?,
+        IrStatement::While(lp) | IrStatement::Until(lp) => {
+            validate_program_connectors(&lp.condition)?;
+            validate_program_connectors(&lp.body)?;
+        }
+        IrStatement::Repeat(repeat) => {
+            validate_word_connectors(&repeat.count)?;
+            validate_program_connectors(&repeat.body)?;
+        }
+        IrStatement::Case(ir_case) => {
+            validate_word_connectors(&ir_case.word)?;
+            for arm in &ir_case.arms {
+                for pattern in &arm.patterns {
+                    validate_word_connectors(pattern)?;
+                }
+                validate_program_connectors(&arm.body)?;
+            }
+        }
+        IrStatement::Function(func) => validate_statement_connectors(&func.body)?,
+        IrStatement::Coproc { body, .. } => validate_statement_connectors(body)?,
+        IrStatement::Trap(trap) => {
+            for assignment in &trap.env_assignments {
+                validate_word_connectors(&assignment.value)?;
+            }
+            match &trap.action {
+                TrapAction::Handler(program) => validate_program_connectors(program)?,
+                TrapAction::Dynamic(word) => validate_word_connectors(word)?,
+                TrapAction::Reset | TrapAction::Ignore | TrapAction::List => {}
+            }
+            for redirect in &trap.redirects {
+                validate_word_connectors(&redirect.target)?;
+            }
+        }
+        IrStatement::Arithmetic(_) => {}
+        IrStatement::ExtendedTest(words) => {
+            for word in words {
+                validate_word_connectors(word)?;
+            }
+        }
+        IrStatement::Subshell(program) | IrStatement::BraceGroup(program) => {
+            validate_program_connectors(program)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_word_connectors(word: &IrWord) -> Result<(), crate::error::ParseError> {
+    for part in &word.parts {
+        validate_word_part_connectors(part)?;
+    }
+    Ok(())
+}
+
+fn validate_word_part_connectors(part: &IrWordPart) -> Result<(), crate::error::ParseError> {
+    match part {
+        IrWordPart::Literal(_)
+        | IrWordPart::SingleQuoted(_)
+        | IrWordPart::AnsiCQuoted(_)
+        | IrWordPart::Arithmetic(_) => {}
+        IrWordPart::DoubleQuoted(parts) => {
+            for inner in parts {
+                validate_word_part_connectors(inner)?;
+            }
+        }
+        IrWordPart::Variable(variable) => {
+            if let Some(modifier) = &variable.modifier {
+                for inner in modifier.parts() {
+                    validate_word_part_connectors(inner)?;
+                }
+            }
+        }
+        IrWordPart::CommandSub(program) | IrWordPart::ProcessSub { program, .. } => {
+            validate_program_connectors(program)?;
+        }
+    }
+    Ok(())
 }
 
 /// A statement in the shell IR.
@@ -820,11 +981,30 @@ pub struct IrIf {
     pub else_branch: Option<IrProgram>,
 }
 
+/// Pipeline connector operator identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrPipelineOp {
+    /// Standard stdout-to-stdin pipeline (`|`).
+    Pipe,
+    /// Bash/Zsh combined stdout+stderr-to-stdin pipeline (`|&`).
+    PipeBoth,
+}
+
 /// A pipeline of commands (`[!] cmd1 | cmd2 | ...`).
+///
+/// `pipes` has exactly one connector operator between each adjacent pair of
+/// `elements` (`pipes.len() == elements.len().saturating_sub(1)`). The empty
+/// pipeline sentinel used for trailing background operators has no connectors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrPipeline {
     pub negated: bool,
     pub elements: Vec<IrPipelineElement>,
+    /// Connector operators in source order between adjacent elements.
+    /// Older canonical JSON without this field deserializes to an empty vector;
+    /// deserialization rejects any multi-element pipeline that lost connector
+    /// identity rather than assuming `|`.
+    #[serde(default)]
+    pub pipes: Vec<IrPipelineOp>,
 }
 
 /// An element within a pipeline: either a simple command or a compound statement.
@@ -1258,6 +1438,10 @@ pub enum RedirectKind {
     Stdin,
     StdoutTruncate,
     StdoutAppend,
+    /// Explicit clobber override (`>|`, POSIX `sh`/Bash/Zsh/Ksh/Mksh).
+    StdoutClobber,
+    /// Open for read and write (`<>`, POSIX `sh`/Bash/Zsh/Ksh/Mksh).
+    ReadWrite,
     DupIn,
     DupOut,
     StdoutStderrTruncate,

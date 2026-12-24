@@ -14,7 +14,7 @@ This is a static-checker-only project (see `docs/decisions/0001-safety-checker-o
 - `src/bin/abalone-hook.rs`: hook CLI, stdin JSON protocols, exit-code semantics (`0` allow, `2` Claude/Codex/Gemini block, `1` raw block, Cursor JSON response).
 - `crates/abalone-syntax/src/{parser.rs,ir.rs,error.rs}`: Layer 1 parser, `ShellDialect` feature capabilities, syntax IR.
 - `crates/abalone-intent/src/`:
-  - `intent/{lower,classify,effects,wrappers,git,options,types,support}.rs`: lowering, command classification, effects/descriptions, `env`/`busybox` wrappers, Git subcommands, option arity, Intent IR public types.
+  - `intent/{canonical,lower,classify,effects,wrappers,git,options,types,support}.rs`: canonical dataflow/equivalence graph, lowering, command classification, effects/descriptions, `env`/`busybox` wrappers, Git subcommands, option arity, Intent IR public types.
   - `network/{mod,options,ports,targets}.rs`: network goals/targets, ports/forwarding, URL/credential handling.
   - `catalog/{mod,specs/{core,network,system,tools},sources/*,tags}.rs`: command inventories, per-command intents/flags, source membership, command tags. Add or refine commands here.
   - `vocab.rs`, `coreutils.rs`, `dynamic.rs`, `budget.rs`: standardized intents/verbs/hints/tags, coreutil families, dynamic-marker handling, synthesis budgets.
@@ -24,7 +24,7 @@ This is a static-checker-only project (see `docs/decisions/0001-safety-checker-o
 - `examples/policies/`: runnable Cedar examples (table in `examples/policies/README.md`).
 - `tests/fixtures/policies/`: generated/checked policy fixtures; `policy_corpus.rs` asserts exact counts (250 total, 40 per environment, 50 hostile) — update tests/docs deliberately if inventories change.
 - `docs/`: `architecture.md`, `ir-spec.md`, `permissions-spec.md`, `security-model.md`, `tcb.md`, `known-gaps.md`, `top-250-commands.md`, `command-tags.md`; durable decisions in `docs/decisions/README.md` and numbered entries.
-- `lean/`: active Lean 4 formal models (`AbaloneProofs.lean`, `AbaloneProofs/*.lean`, `lean/README.md` for model-to-Rust mapping and limitations; toolchain pinned in `lean/lean-toolchain`).
+- `lean/`: active Lean 4 formal models (`AbaloneProofs.lean`, `AbaloneProofs/*.lean`, including `CanonicalFlow.lean`; `lean/README.md` for model-to-Rust mapping and limitations; toolchain pinned in `lean/lean-toolchain`).
 
 ## Formal specifications (Lean / Quint)
 

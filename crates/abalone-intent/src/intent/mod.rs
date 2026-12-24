@@ -9,6 +9,7 @@ use abalone_syntax::ir::{
     IrCommand, IrList, IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrStatement, IrWord,
     IrWordPart, RedirectKind, ShellDialect,
 };
+mod canonical;
 mod classify;
 mod effects;
 mod git;
@@ -28,6 +29,13 @@ use options::*;
 use support::*;
 use wrappers::*;
 
+pub use canonical::{
+    CanonicalAccessMode, CanonicalCertainty, CanonicalCommandView, CanonicalEdge,
+    CanonicalEdgeFact, CanonicalEndpoint, CanonicalEndpointKind, CanonicalGraph,
+    CanonicalOccurrence, CanonicalOccurrenceKind, CanonicalOperation, CanonicalOutputAccess,
+    CanonicalProjection, CanonicalProvenance, EndpointId, OccurrenceId, ProvenanceFact,
+    ProvenanceId,
+};
 pub use effects::Effect;
 pub use lower::{lower_to_intent, lower_to_intent_with_hints};
 pub use types::{CommandIntent, IntentKind, IntentProgram, RedirectIntent};

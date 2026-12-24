@@ -303,7 +303,8 @@ policies or the configured threshold. Use `Abalone::check` or
 ### Decision reasons and author annotations are reporting metadata
 
 Structured `DecisionReason` codes, categories, facts (including `SyntaxFacts`
-for syntax checks), and generated summaries describe failed checks for callers
+for syntax checks and canonical edge/provenance facts for execute checks), and
+generated summaries describe failed checks for callers
 and LLMs; they do not change Cedar matching semantics or add enforcement.
 Author `@id`/`@reason`/`@explanation`/`@advice` annotations are separate from
 generated codes/facts/summaries and matched policy IDs and must not be trusted
@@ -317,6 +318,25 @@ unless a policy denies it; parser/Cedar specification/pre-decision errors stay
 `AbaloneError` variants. See
 [Structured decision reasons](permissions-spec.md#structured-decision-reasons).
 
+### Canonical dataflow is static analysis evidence
+
+`IntentProgram.canonical` models accepted shell operator/stream/file structure
+and command-origin file effects as a directed graph of occurrences, endpoints,
+provenance, and edges. It is static analysis evidence only: it never resolves
+runtime paths, `cwd`, variables, or filesystem state; dynamic/truncated targets
+are unresolved and cannot establish a known complete route; explicit redirects
+can make a pipe route only `possible`; and bounded evidence overflow marks the
+graph incomplete and emits policy-visible `Unknown`. `canonical_operations`,
+`canonical_matches`, and `canonical_target_matches` expose generic and
+correlated exact facts to Cedar, while `CanonicalGraph::project_equivalence()`
+is a relationship abstraction over connected read → decode/encode → write paths,
+not byte-for-byte or runtime equivalence. Decoding/plumbing alone does not infer
+execution; execution sinks and command-specific stream transformations belong
+to later adapters. Ksh/Mksh `|&` and Fish `>|`/`<>` fail parsing explicitly
+rather than being silently reinterpreted. Raw canonical facts and provenance
+may contain sensitive target/path/argument text and must be treated like other
+raw IR evidence.
+
 ### No OS sandboxing
 
 `abalone` only validates command strings; it does not isolate processes,
@@ -325,12 +345,15 @@ filesystems, or network access.
 ### Lean proofs are model-level
 
 Formal specifications in `lean/` cover abstract safety-check rules, standardized
-intent/network semantics, environment flavor selection, and the shell flavor
-feature matrix. They are not mechanically verified against the Rust
-implementation and do not formalize the full shell grammar, catalog table, or
+intent/network semantics, environment flavor selection, the shell flavor
+feature matrix, and the canonical dataflow/equivalence model (`CanonicalFlow.lean`).
+They are not mechanically verified against the Rust implementation and do not
+formalize the full shell grammar, catalog table, runtime behavior, or
 arbitrary Cedar policy expressions. See
-[Invariants.lean](../lean/AbaloneProofs/Invariants.lean) and
-[ShellSyntax.lean](../lean/AbaloneProofs/ShellSyntax.lean).
+[Invariants.lean](../lean/AbaloneProofs/Invariants.lean),
+[ShellSyntax.lean](../lean/AbaloneProofs/ShellSyntax.lean),
+[CanonicalFlow.lean](../lean/AbaloneProofs/CanonicalFlow.lean), and
+[DecisionReasons.lean](../lean/AbaloneProofs/DecisionReasons.lean).
 
 ### Alpha status
 

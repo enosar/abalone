@@ -61,6 +61,12 @@ according to a `ShellDialect` hint into `IrProgram`.
   conditionals, loops, pipelines, lists, subshells, brace groups, redirections,
   command substitutions, and `trap` statements whose static handlers are
   recursively parsed.
+- `IrPipeline.pipes` retains connector identity (`|` vs `|&`); `RedirectKind`
+  distinguishes `>|` clobber and `<>` read-write opens, and canonical JSON
+  validates connector counts. `|&` combined-output pipelines are accepted for
+  Bash/Zsh and rejected fail-closed for other dialects (Ksh/Mksh use `|&` for
+  coprocess semantics); `>|`/`<>` are accepted for POSIX-compatible dialects
+  and rejected by the limited Fish frontend.
 - Bash/zsh/ksh/mksh extensions (`function`, `[[ ... ]]`, `(( ... ))`, arithmetic
   `for (( ... ))`, process substitutions, here-strings, `select`, and `coproc`)
   are gated by `ShellDialect` capability methods. `repeat` is Zsh-only.
@@ -82,6 +88,16 @@ Lowering resolves each command through source-inventory catalogs and attaches:
 - primary-purpose command tags (`CatalogEntry.tags`, `CommandIntent::tags()`);
 - structured `Effect` values; and
 - normalized network targets (domains, IP addresses, ports, and operations).
+
+Lowering also builds `IntentProgram.canonical`, a bounded directed dataflow
+graph of occurrences, typed endpoints, provenance, and edges for command-origin
+file effects, redirects (`>|`, `<>`, descriptor duplication/closure, combined
+output, heredocs/here-strings, network redirects), pipes (`|`, `|&`), command/
+process substitutions, compound/subshell boundaries, and SSH remote scopes.
+Canonical facts carry exact operator/program provenance and expose correlated
+generic/exact facts to Cedar; dynamic/truncated evidence is unresolved and
+`CanonicalGraph::project_equivalence()` defines the abstract read → decode/encode
+→ write relation over connected paths. See [IR Specification](ir-spec.md).
 
 Catalog inventories and specifications are split into bounded source/category
 modules; intent lowering, classification, effects, wrappers, Git, and download
@@ -184,8 +200,11 @@ threshold. The engine exposes `Abalone::check`, `Abalone::evaluate`, and their
   (`delegated_program`), primary intent, all intents/verbs, command `tags`
   (union of wrapper and delegated tool tags), resolved `flavor`,
   `environment_flavor`, network operations, domains, IP addresses, ports,
-  `network_raw_operands`, and `has_unknown` (with effects category `"unknown"`
-  for `Effect::Unknown`).
+  `network_raw_operands`, `has_unknown`, and correlated canonical dataflow
+  facts (`canonical_operations`, `canonical_operators`, `canonical_matches`,
+  `canonical_target_matches`, `canonical_unresolved`, `canonical_incomplete`).
+  `evaluate()` additionally exposes `CommandEvaluation.canonical` and the full
+  graph on `ScriptEvaluation.intent_ir.canonical`.
 - Syntax checks evaluate `Action::"syntax"` with syntax features discovered
   recursively across substitutions and modifier words.
 - Cedar evaluation diagnostics errors fail closed

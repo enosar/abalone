@@ -14,8 +14,12 @@ pub mod vocab;
 
 pub use coreutils::{classify_command, CommandProfile, CoreutilFamily};
 pub use intent::{
-    lower_to_intent, lower_to_intent_with_hints, CommandIntent, Effect, IntentKind, IntentProgram,
-    RedirectIntent,
+    lower_to_intent, lower_to_intent_with_hints, CanonicalAccessMode, CanonicalCertainty,
+    CanonicalCommandView, CanonicalEdge, CanonicalEdgeFact, CanonicalEndpoint,
+    CanonicalEndpointKind, CanonicalGraph, CanonicalOccurrence, CanonicalOccurrenceKind,
+    CanonicalOperation, CanonicalOutputAccess, CanonicalProjection, CanonicalProvenance,
+    CommandIntent, Effect, EndpointId, IntentKind, IntentProgram, OccurrenceId, ProvenanceFact,
+    ProvenanceId, RedirectIntent,
 };
 pub use network::classify_network_target;
 pub use vocab::{

@@ -10,10 +10,11 @@
 Both IRs are comparable and deterministic. `IrProgram` round-trips through
 canonical JSON via `canonical_serialize` and `from_canonical_json`.
 
-The formal models in [Invariants.lean](../lean/AbaloneProofs/Invariants.lean)
-and [ShellSyntax.lean](../lean/AbaloneProofs/ShellSyntax.lean) define the
-standardized intent, network, environment flavor, shell flavor feature, and
-safety-check rules at an abstract level.
+The formal models in [Invariants.lean](../lean/AbaloneProofs/Invariants.lean),
+[CanonicalFlow.lean](../lean/AbaloneProofs/CanonicalFlow.lean), and
+[ShellSyntax.lean](../lean/AbaloneProofs/ShellSyntax.lean) define the
+standardized intent, canonical dataflow/equivalence, network, environment
+flavor, shell flavor feature, and safety-check rules at an abstract level.
 
 ## Layer 1 — Syntax IR
 
@@ -106,13 +107,32 @@ feature rationale and `tests/pr3_syntax.rs` for coverage.
   - `from_canonical_json(json: &str) -> Result<Self, ParseError>`
   - `collect_dynamic_expressions() -> Vec<DynamicExpression>`
 
-- `IR_VERSION: u32 = 2` identifies the IR schema.
+- `IR_VERSION: u32 = 3` identifies the IR schema. Version 3 adds explicit
+  pipeline connector identity to `IrPipeline` and the `>|`/`<>` redirect kinds.
 - `SourceSpan { start, end, line, column }` records byte offsets and 1-based
   line/column positions.
 - `DynamicExpression { kind, role, quoted }` and `DynamicKind`:
   `VariableExpansion { name, has_modifier }`,
   `ArithmeticExpansion { expr }`, `CommandSubstitution`,
   `ProcessSubstitution { is_output }`.
+
+### Operator dialect rules
+
+The parser retains exact operator identity while preserving dialect gates:
+
+| Operator | Sh / Dash / Ash / Ksh / Mksh | Bash / Zsh | Fish |
+| --- | --- | --- | --- |
+| `\|` | accepted (`IrPipelineOp::Pipe`) | accepted (`Pipe`) | accepted |
+| `\|&` | rejected fail-closed (Ksh/Mksh coprocess semantics are not equated with Bash combined output) | accepted (`PipeBoth`, stdout+stderr→stdin) | rejected |
+| `>\|` | accepted (`RedirectKind::StdoutClobber`) | accepted | rejected |
+| `<>` | accepted (`RedirectKind::ReadWrite`) | accepted | rejected |
+| `<<<`, process substitution | existing dialect restrictions | existing support | rejected |
+
+`parse_fish_script` validates the POSIX tokenizer result so `>|` and `<>` do
+not silently widen the limited Fish frontend. Quoted/escaped operator-looking
+text remains literal words. Multi-stage canonical JSON without `pipes` is
+rejected during decode; single-stage legacy JSON without `pipes` remains
+valid because it lost no connector identity.
 
 #### Statements (`IrStatement`)
 
@@ -144,7 +164,12 @@ feature rationale and `tests/pr3_syntax.rs` for coverage.
 - `IrCase { word: IrWord, arms: Vec<IrCaseArm> }`;
   `IrCaseArm { patterns: Vec<IrWord>, body: IrProgram }`.
 - `IrFunction { name: String, body: Box<IrStatement> }`.
-- `IrPipeline { negated: bool, elements: Vec<IrPipelineElement> }`.
+- `IrPipeline { negated: bool, elements: Vec<IrPipelineElement>, pipes: Vec<IrPipelineOp> }`.
+  - `IrPipelineOp`: `Pipe` (`|`) or `PipeBoth` (`|&`, Bash/Zsh only).
+  - `pipes` has exactly one connector between adjacent elements
+    (`pipes.len() == elements.len().saturating_sub(1)`); the empty background
+    sentinel has no connectors. Canonical deserialization validates this shape
+    and rejects multi-stage legacy JSON missing connector identity.
 - `IrPipelineElement`:
   - `Command(IrCommand)`
   - `Compound { stmt: Box<IrStatement>, redirects: Vec<IrRedirect> }`
@@ -175,9 +200,9 @@ feature rationale and `tests/pr3_syntax.rs` for coverage.
     `/pattern/replacement`, `#prefix`, `%`, `^`, `,`, `@`, or `[` so embedded
     `/` bytes stay inside the enclosing `${...}` boundary.
 - `IrRedirect { fd: Option<u32>, kind: RedirectKind, target: IrWord, here_doc_body: Option<String> }`.
-- `RedirectKind`: `Stdin`, `StdoutTruncate`, `StdoutAppend`, `DupIn`,
-  `DupOut`, `StdoutStderrTruncate`, `StdoutStderrAppend`, `HereString`,
-  `HereDoc`, `HereDocStrip`.
+- `RedirectKind`: `Stdin`, `StdoutTruncate`, `StdoutAppend`, `StdoutClobber`
+  (`>|`), `ReadWrite` (`<>`), `DupIn`, `DupOut`, `StdoutStderrTruncate`,
+  `StdoutStderrAppend`, `HereString`, `HereDoc`, `HereDocStrip`.
 - `TrapAction`: `Handler(IrProgram)`, `Dynamic(IrWord)`, `Reset`, `Ignore`,
   `List`.
 - `IrTrap { action: TrapAction, signals: Vec<String>, redirects: Vec<IrRedirect>, env_assignments: Vec<EnvAssignment> }`
@@ -194,8 +219,9 @@ feature rationale and `tests/pr3_syntax.rs` for coverage.
 
 ### Hints and vocabulary
 
-- `IntentProgram { dialect: ShellDialect, hints: IntentHints, intents: Vec<CommandIntent>, has_pipes: bool, has_conditionals: bool, has_subshells: bool, has_background: bool }`.
-  `hints` records the lowering hints.
+- `IntentProgram { dialect: ShellDialect, hints: IntentHints, intents: Vec<CommandIntent>, has_pipes: bool, has_conditionals: bool, has_subshells: bool, has_background: bool, canonical: CanonicalGraph }`.
+  `hints` records the lowering hints; `canonical` is the canonical dataflow and
+  effect-edge graph described below.
 - `IntentHints { flavor: EnvironmentFlavor }` defaults to
   `EnvironmentFlavor::Auto`. `IntentHints::new().with_flavor(...)` sets `Auto`,
   `Gnu`, `Bsd`, or `BusyBox`. Canonical flavor names are `auto`, `gnu`, `bsd`,
@@ -241,9 +267,12 @@ feature rationale and `tests/pr3_syntax.rs` for coverage.
     presence is retained even when bounded name storage omits an oversized name.
   - `has_command_sub`, `in_pipeline`, `in_conditional`, `in_subshell`,
     `in_background`.
-- `RedirectIntent { fd: Option<u32>, kind: RedirectKind, target: String, is_write: bool, network_operation: Option<NetworkOperation> }`.
-  `network_operation` is `Some(Receive)` for stdin-side and `Some(Send)` for
-  stdout-side Bash/Zsh `/dev/tcp` or `/dev/udp` targets, and `None` otherwise.
+- `RedirectIntent { fd: Option<u32>, kind: RedirectKind, target: String, is_write: bool, network_operation: Option<NetworkOperation>, network_operations: Vec<NetworkOperation> }`.
+  `network_operations` lists all operations for Bash/Zsh `/dev/tcp` or
+  `/dev/udp` targets (`Receive` for stdin-side, `Send` for output-side, and
+  both `Receive` and `Send` for `<>`); `network_operation` remains the first
+  operation for compatibility. Both are empty/`None` for file redirects and
+  other dialects.
 - Helper methods on `CommandIntent`: `effective_program`, `primary_intent`,
   `primary_intent_name`, `intent_names`, `verbs`, `tags`, `tag_names`,
   `network_operations`,
@@ -311,6 +340,54 @@ Bash `/dev/tcp` redirect target).
 `network`, `port_bind`, `process_signal`, `process_exec`, `privilege_change`,
 `env_mutation`, `system_read`, and `unknown`.
 
+### Canonical dataflow graph
+
+`IntentProgram.canonical: CanonicalGraph` is the shared semantic read/write/
+stream layer used to correlate operations with exact provenance:
+
+- `CanonicalOperation`: `read`, `write`, `modify`, `delete`,
+  `stream_transfer`, `decode`, `encode`, `execute`. `execute` is reserved for
+  future execution-sink adapters (issue #8); #7 does not infer execution from
+  decoding or plumbing.
+- `CanonicalEndpoint` (`EndpointKind`: `stream`, `file`, `network`,
+  `here_document`, `here_string`, `command_substitution`,
+  `process_substitution_input`, `process_substitution_output`, `subshell`,
+  `brace_group`, `compound`, `closed`, `unknown`) records an owner occurrence,
+  value/path/target/delimiter, and unresolved flag.
+- `CanonicalOccurrence` records stable scope identity, parent occurrence,
+  optional `IntentProgram` command index, remote flag, kind, program,
+  effective/delegated program, flags, args, and unresolved program evidence.
+- `CanonicalProvenance` references the occurrence and records the exact
+  operator (`>`, `>|`, `<`, `<>`, `2>&-`, `<<<`, `|`, `|&`, `$(...)`,
+  `<(...)`, `>(...)`, `command`, `compound`, etc.), bounded raw target, and
+  remote flag.
+- `CanonicalEdge` connects endpoints with operation, provenance, access mode
+  (`read`, `write`, `append`, `clobber`, `read_write`, `duplicate`, `close`,
+  `transfer`), append flag, certainty (`known`, `possible`, `unresolved`),
+  unresolved flag, and remote scope.
+
+Lowering records command-origin intents before redirect merging, processes
+redirects left-to-right with a descriptor binding map (so `2>&1` snapshots the
+current destination of fd 1), connects pipe stages (`|` stdout→stdin; `|&`
+adds stderr→stdin), creates typed heredoc/here-string/command-substitution/
+process-substitution endpoints, attaches compound redirects to group boundary
+endpoints distinct from inner commands, and merges SSH remote facts under the
+outer SSH carrier with `remote = true`. Explicit redirects make the
+corresponding pipe route `possible`; dynamic/truncated targets are `unresolved`.
+Canonical evidence has independent count/byte budgets; overflow retains known
+facts, sets `CanonicalGraph.incomplete`, and emits `Effect::Unknown`.
+
+`CanonicalGraph::command_view(command_index)` returns a command's
+`CanonicalCommandView` (`edges`, `operations`, `operators`, `provenance`,
+`unresolved`, `incomplete`). `CanonicalGraph::project_equivalence()` computes
+the semantic read → ordered decode/encode → write projection over connected
+directed paths only, retaining input endpoint identity, transformation order,
+output access semantics, and completeness while erasing output filename,
+transparent plumbing, and exact operator/program spelling (which remain on the
+original edge/provenance facts). This is a relationship projection, not
+byte-for-byte equivalence. See [Permissions & Cedar
+Policy](permissions-spec.md#canonical-dataflow-context) for the Cedar fields.
+
 #### Unknown and conservative fallbacks
 
 `Effect::Unknown { reason }` records that analysis could not determine an exact
@@ -337,6 +414,17 @@ is never a real path or hostname. See
 [Known Gaps](known-gaps.md) and [Security Model](security-model.md).
 
 ### Lowering notes
+
+The canonical graph records each command occurrence, command-origin file
+read/write/modify/delete facts (operator `"command"`), and redirect facts with
+the original operator spelling before legacy intent/effect merging. Redirect-only
+commands have no program and use the synthetic `:redirect` carrier; compound
+groups own boundary stream endpoints and use a synthetic `:redirect` carrier for
+effectful redirects. `IntentProgram.canonical` is deterministic and exposed by
+`check()`/`evaluate()`; `CommandEvaluation.canonical` is the per-command view.
+Dynamic/unresolved targets mark endpoints/edges unresolved and, for existing
+file/network redirects, retain `Effect::Unknown`; graph budget overflow adds a
+policy-visible `Unknown` reason as well as `canonical_incomplete`.
 
 The following current behavior matters most when reading tests or writing
 policies. The exhaustive round-by-round hardening history lives in source tests
@@ -486,7 +574,9 @@ sensitive credentials out of file effects, action descriptions, and paths.
 
 In Bash/Zsh dialects, file-opening redirect targets under `/dev/tcp/` or
 `/dev/udp/` lower to `NetworkSend`/`NetworkReceive` intents and network effects
-instead of file intents, recorded by `RedirectIntent.network_operation`.
+instead of file intents, recorded by `RedirectIntent.network_operations` (and
+the legacy first-operation `network_operation` field); `<>` records both
+`Receive` and `Send`.
 Here-string and here-document redirects are not network redirects even when
 their target or delimiter text resembles `/dev/tcp/...`.
 

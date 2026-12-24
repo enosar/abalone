@@ -43,21 +43,25 @@ pub use abalone_intent::{
 pub use coreutils::{classify_command, CommandProfile, CoreutilFamily};
 pub use error::{AbaloneError, ParseError, ValidationViolation};
 pub use intent::{
-    lower_to_intent, lower_to_intent_with_hints, CommandIntent, Effect, IntentKind, IntentProgram,
-    RedirectIntent,
+    lower_to_intent, lower_to_intent_with_hints, CanonicalAccessMode, CanonicalCertainty,
+    CanonicalCommandView, CanonicalEdge, CanonicalEdgeFact, CanonicalEndpoint,
+    CanonicalEndpointKind, CanonicalGraph, CanonicalOccurrence, CanonicalOccurrenceKind,
+    CanonicalOperation, CanonicalOutputAccess, CanonicalProjection, CanonicalProvenance,
+    CommandIntent, Effect, EndpointId, IntentKind, IntentProgram, OccurrenceId, ProvenanceFact,
+    ProvenanceId, RedirectIntent,
 };
 pub use ir::{
     DynamicExpression, DynamicKind, EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction,
-    IrIf, IrList, IrListOp, IrLoop, IrPipeline, IrPipelineElement, IrProgram, IrRedirect, IrRepeat,
-    IrStatement, IrTrap, IrWord, IrWordPart, RedirectKind, ShellDialect, SourceSpan, TrapAction,
-    VarExpansion, VarModifier, IR_VERSION,
+    IrIf, IrList, IrListOp, IrLoop, IrPipeline, IrPipelineElement, IrPipelineOp, IrProgram,
+    IrRedirect, IrRepeat, IrStatement, IrTrap, IrWord, IrWordPart, RedirectKind, ShellDialect,
+    SourceSpan, TrapAction, VarExpansion, VarModifier, IR_VERSION,
 };
 pub use parser::parse_script;
 pub use scorer::{score_intent_program, RiskFactor, RiskLevel, RiskScore};
 
 pub use cedar_engine::{
-    normalize_reasons, AuthorAnnotations, CanonicalEdgeFact, DecisionFacts, DecisionReason,
-    NetworkTarget, ProvenanceFact, ReasonCategory, ReasonCode, SyntaxFacts, ValidationSpec,
+    normalize_reasons, AuthorAnnotations, DecisionFacts, DecisionReason, NetworkTarget,
+    ReasonCategory, ReasonCode, SyntaxFacts, ValidationSpec,
 };
 
 /// Result of checking a shell command against an [`Abalone`] instance.
@@ -92,6 +96,8 @@ pub struct CommandEvaluation {
     pub affected_paths: Vec<String>,
     pub affected_ports: Vec<u16>,
     pub network_targets: Vec<String>,
+    /// Canonical read/write/stream facts and provenance for this command.
+    pub canonical: CanonicalCommandView,
     pub allowed: bool,
     pub violation: Option<ValidationViolation>,
     /// Structured generated reasons for this command's failed check. Empty
@@ -248,7 +254,7 @@ impl Abalone {
             .filter_map(|violation| violation.reason.as_deref().cloned())
             .collect();
 
-        for intent in &intent_ir.intents {
+        for (command_index, intent) in intent_ir.intents.iter().enumerate() {
             let actions = intent.describe_actions();
             let program_label = abalone_intent::display_program_label(&intent.program);
             for a in &actions {
@@ -287,6 +293,7 @@ impl Abalone {
                 affected_paths: intent.affected_paths(),
                 affected_ports: intent.affected_ports(),
                 network_targets: intent.network_targets(),
+                canonical: intent_ir.canonical.command_view(command_index),
                 allowed: cmd_allowed,
                 violation,
                 reasons: cmd_reasons,

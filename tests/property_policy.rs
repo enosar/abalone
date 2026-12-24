@@ -21,9 +21,9 @@ use std::fmt;
 
 use abalone::{
     lower_to_intent_with_hints, normalize_reasons, parse_script, score_intent_program, Abalone,
-    AbaloneError, AuthorAnnotations, CommandIntent, DecisionFacts, DecisionReason,
-    EnvironmentFlavor, IntentHints, IntentKind, IntentProgram, NetworkTargetKind, ReasonCategory,
-    ReasonCode, RiskScore, ShellDialect, ValidationSpec, ValidationViolation,
+    AbaloneError, AuthorAnnotations, CanonicalOperation, CommandIntent, DecisionFacts,
+    DecisionReason, EnvironmentFlavor, IntentHints, IntentKind, IntentProgram, NetworkTargetKind,
+    ReasonCategory, ReasonCode, RiskScore, ShellDialect, ValidationSpec, ValidationViolation,
 };
 
 fn cedar_str(value: &str) -> String {
@@ -707,10 +707,11 @@ fn assert_decision_invariants(
         "overall allowed must aggregate syntax, commands, and risk: {evaluation:?}"
     );
 
-    for (command, intent) in evaluation
+    for (command_index, (command, intent)) in evaluation
         .commands
         .iter()
         .zip(&evaluation.intent_ir.intents)
+        .enumerate()
     {
         assert_eq!(command.program, intent.program);
         assert_eq!(command.intents, intent.intents);
@@ -736,7 +737,8 @@ fn assert_decision_invariants(
             );
             assert_eq!(reason.facts.intents, intent.intents);
             assert!(evaluation.reasons.contains(reason));
-            let base = DecisionFacts::for_command(intent);
+            let base =
+                DecisionFacts::for_command_in_program(intent, &evaluation.intent_ir, command_index);
             if reason.code == ReasonCode::ExecuteEvaluationDiagnostic {
                 assert!(reason.facts.evaluation_diagnostic.is_some());
                 let mut expected = base;
@@ -2340,7 +2342,9 @@ fn property_execute_context_fields_match_lowered_command_facts() {
                 .expect("generated script should parse");
             assert_eq!(evaluation.commands.len(), program.intents.len());
             let mut any_denied = false;
-            for (command, intent) in evaluation.commands.iter().zip(&program.intents) {
+            for (command_index, (command, intent)) in
+                evaluation.commands.iter().zip(&program.intents).enumerate()
+            {
                 let expected_denied = predicate.eval(intent, &program, &risk);
                 assert_eq!(
                     command.allowed,
@@ -2356,7 +2360,14 @@ fn property_execute_context_fields_match_lowered_command_facts() {
                         .first()
                         .unwrap_or_else(|| panic!("missing deny reason for {command:?}"));
                     assert_eq!(reason.code, ReasonCode::ExecuteForbid);
-                    assert_eq!(reason.facts, DecisionFacts::for_command(intent));
+                    assert_eq!(
+                        reason.facts,
+                        DecisionFacts::for_command_in_program(
+                            intent,
+                            &evaluation.intent_ir,
+                            command_index,
+                        )
+                    );
                     assert_eq!(
                         reason.matched_policy_ids,
                         vec!["deny-predicate".to_string()]
@@ -3701,7 +3712,22 @@ namespace Abalone {
       has_command_sub: Bool,
       in_subshell: Bool,
       in_background: Bool,
-      risk_score: Long
+      risk_score: Long,
+      canonical_operations: Set<String>,
+      canonical_operators: Set<String>,
+      canonical_unresolved: Bool,
+      canonical_incomplete: Bool,
+      canonical_matches: Set<{
+        operation: String,
+        operator: String,
+        program: String,
+        delegated_program: String
+      }>,
+      canonical_target_matches: Set<{
+        operation: String,
+        operator: String,
+        target: String
+      }>
     }
   };
   action "syntax" appliesTo {
@@ -3877,6 +3903,130 @@ fn property_dns_target_facts_preserve_dns_specific_classification() {
                 reason.facts.targets
             );
             assert_decision_invariants(&spec, script, ShellDialect::Bash, IntentHints::default());
+        },
+    );
+}
+
+#[test]
+fn property_canonical_graph_invariants_match_lean_canonical_flow() {
+    const COMMANDS: &[&str] = &[
+        "echo hi",
+        "cat file.txt",
+        "tee out.txt",
+        "rm -f tmp.txt",
+        "printf x",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "",
+        " | cat",
+        " |& cat",
+        " > out.txt",
+        " >> out.txt",
+        " >| out.txt",
+        " <> io.txt",
+        " 2>&1",
+        " 2>&-",
+        " <<< hi",
+    ];
+    let policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let spec = ValidationSpec::from_policy(policy);
+    let engine = spec_engine(&spec);
+    run_property(
+        "property_canonical_graph_invariants_match_lean_canonical_flow",
+        0xab_a1_0e_0c,
+        120,
+        |rng| {
+            let first = format!("{}{}", rng.pick(COMMANDS), rng.pick(SUFFIXES));
+            if rng.chance(1, 2) {
+                format!("{first}; {}{}", rng.pick(COMMANDS), rng.pick(SUFFIXES))
+            } else {
+                first
+            }
+        },
+        |script| {
+            let syntax = parse_script(script, ShellDialect::Bash)
+                .unwrap_or_else(|error| panic!("{script:?}: {error}"));
+            let program =
+                lower_to_intent_with_hints(&syntax, ShellDialect::Bash, IntentHints::default());
+            let repeated =
+                lower_to_intent_with_hints(&syntax, ShellDialect::Bash, IntentHints::default());
+            assert_eq!(
+                program.canonical, repeated.canonical,
+                "determinism: {script:?}"
+            );
+
+            for (index, occurrence) in program.canonical.occurrences.iter().enumerate() {
+                assert_eq!(occurrence.id, index, "{script:?}");
+                if let Some(parent) = occurrence.parent {
+                    assert!(parent < program.canonical.occurrences.len(), "{script:?}");
+                }
+            }
+            for edge in &program.canonical.edges {
+                assert!(
+                    edge.source < program.canonical.endpoints.len(),
+                    "{script:?}"
+                );
+                assert!(
+                    edge.target < program.canonical.endpoints.len(),
+                    "{script:?}"
+                );
+                assert!(
+                    edge.provenance < program.canonical.provenance.len(),
+                    "{script:?}"
+                );
+                let fact = program.canonical.edge_fact(edge);
+                assert_eq!(fact.relation, edge.operation.as_str(), "{script:?}");
+                assert!(!fact.relation.is_empty(), "{script:?}");
+                if edge.operation == CanonicalOperation::Write {
+                    assert!(
+                        fact.access == "write"
+                            || fact.access == "append"
+                            || fact.access == "clobber"
+                            || fact.access == "read_write",
+                        "{script:?}: unexpected write access {fact:?}"
+                    );
+                }
+            }
+
+            let evaluation = engine.evaluate(script, ShellDialect::Bash).unwrap();
+            assert_eq!(
+                evaluation.commands.len(),
+                program.intents.len(),
+                "{script:?}"
+            );
+            for (command_index, (command, intent)) in
+                evaluation.commands.iter().zip(&program.intents).enumerate()
+            {
+                assert_eq!(command.program, intent.program, "{script:?}");
+                let view = program.canonical.command_view(command_index);
+                assert_eq!(command.canonical, view, "{script:?}");
+                let facts = DecisionFacts::for_command_in_program(intent, &program, command_index);
+                assert_eq!(facts.canonical_edges, Some(view.edges), "{script:?}");
+                assert_eq!(facts.provenance, Some(view.provenance), "{script:?}");
+                if command.canonical.operations.iter().any(|op| op == "write") {
+                    assert!(
+                        command
+                            .canonical
+                            .edges
+                            .iter()
+                            .any(|edge| edge.relation == "write"),
+                        "{script:?}"
+                    );
+                }
+            }
+
+            // Incomplete/possible routes always surface through the same
+            // policy-visible flag as `context.canonical_incomplete`.
+            if program.canonical.incomplete {
+                assert!(program
+                    .intents
+                    .iter()
+                    .enumerate()
+                    .all(|(index, _)| program.canonical.command_view(index).incomplete));
+            }
         },
     );
 }

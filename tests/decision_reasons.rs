@@ -1,6 +1,7 @@
 use abalone::{
-    normalize_reasons, Abalone, AbaloneError, AuthorAnnotations, CommandTag, DecisionFacts,
-    DecisionReason, IntentKind, ReasonCategory, ReasonCode, ShellDialect, ValidationSpec,
+    normalize_reasons, Abalone, AbaloneError, AuthorAnnotations, CanonicalEdgeFact, CommandTag,
+    DecisionFacts, DecisionReason, IntentKind, ProvenanceFact, ReasonCategory, ReasonCode,
+    ShellDialect, ValidationSpec,
 };
 
 fn engine(policy: &str) -> Abalone {
@@ -57,8 +58,32 @@ fn execute_forbid_with_annotations_preserves_generated_reason_core() {
     assert!(reason.facts.affected_ports.is_empty());
     assert!(reason.facts.domains.is_empty());
     assert!(reason.facts.unknown_evidence.is_empty());
-    assert_eq!(reason.facts.canonical_edges, None);
-    assert_eq!(reason.facts.provenance, None);
+    assert_eq!(
+        reason.facts.canonical_edges,
+        Some(vec![CanonicalEdgeFact {
+            source: "file:/tmp/x".to_string(),
+            relation: "delete".to_string(),
+            target: "closed".to_string(),
+            operator: "command".to_string(),
+            program: "rm".to_string(),
+            delegated_program: String::new(),
+            flags: vec!["-rf".to_string(), "-r".to_string(), "-f".to_string()],
+            args: vec!["/tmp/x".to_string()],
+            raw_target: "/tmp/x".to_string(),
+            access: "close".to_string(),
+            append: false,
+            unresolved: false,
+            certainty: "known".to_string(),
+            remote: false,
+        }])
+    );
+    assert_eq!(
+        reason.facts.provenance,
+        Some(vec![ProvenanceFact {
+            origin: "command".to_string(),
+            detail: "rm".to_string(),
+        }])
+    );
     assert_eq!(reason.matched_policy_ids, vec!["deny-rm".to_string()]);
     assert_eq!(
         reason.annotations,

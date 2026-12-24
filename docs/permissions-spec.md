@@ -210,8 +210,14 @@ reason codes distinguish the actual failing check. Each reason carries:
   `risk_threshold`, optional `evaluation_diagnostic`, and optional `syntax`
   (`SyntaxFacts`: dialect, statement count, and `has_*` syntax feature flags,
   populated for syntax-policy and syntax-evaluation reasons). `canonical_edges`
-  and `provenance` are reserved `Option` extension fields for issue #7 and are
-  currently absent (`None`).
+  and `provenance` carry the command's canonical dataflow edge facts and
+  matching provenance for execute reasons (`None` for syntax/risk reasons or
+  graph-free fact construction). Each `CanonicalEdgeFact` includes endpoint
+  labels (`source`, `target`), `relation` operation, `operator`, `program`,
+  `delegated_program`, `flags`, `args`, `raw_target`, `access`, `append`,
+  `unresolved`, `certainty`, and `remote`; occurrence/command indices are
+  intentionally excluded so repeated identical commands retain equal reasons.
+  Raw canonical target/operator/argument evidence may contain sensitive text.
 - A `summary` derived only from the generated code and facts.
   Executable/program labels are sanitized for URL and credential display and
   bounded; raw target, path, port, domain, unknown-evidence, and Cedar
@@ -317,6 +323,82 @@ For each `CommandIntent` in `IntentProgram`:
   - `has_pipe`, `has_conditional`, `has_redirect`, `has_write_redirect`,
     `has_variable`, `has_command_sub`, `in_subshell`, `in_background`: Cedar
     booleans.
+  - `canonical_operations`: Cedar string set of canonical operation names
+    (`"read"`, `"write"`, `"modify"`, `"delete"`, `"stream_transfer"`,
+    `"decode"`, `"encode"`, `"execute"`) on edges involving this command
+    (including nested substitution/remote operations attributed to its carrier).
+  - `canonical_operators`: Cedar string set of exact provenance operators for
+    those edges (`"command"`, `">"`, `">|"`, `">>"`, `"<"`, `"<>"`,
+    `"2>&"`, `"2>&-"`, `"|"`, `"|&"`, `"<<<"`, `"$(...)"`, `"<(...)"`,
+    `">(...)"`, `"compound"`, etc.).
+  - `canonical_unresolved`: Cedar boolean, true when any view edge/endpoint is
+    unresolved (dynamic/truncated target or unknown program).
+  - `canonical_incomplete`: Cedar boolean, true when canonical evidence
+    overflowed or any view route is only `possible`/`unresolved` (for example
+    an overridden pipe).
+  - `canonical_matches`: Cedar set of correlated records `{operation, operator,
+    program, delegated_program}`, one per canonical edge. Exact rules should
+    match a correlated record rather than independently combining
+    `canonical_operations`/`canonical_operators`.
+  - `canonical_target_matches`: Cedar set of correlated records `{operation,
+    operator, target}` using the bounded raw target evidence on the edge.
+
+Strict custom Cedar schemas must add these fields; schema-less policies are
+unaffected. Execute reason facts expose the same edge/provenance data via
+`DecisionFacts.canonical_edges` and `DecisionFacts.provenance`; `evaluate()` also
+returns the full graph on `ScriptEvaluation.intent_ir.canonical` and the
+per-command `CanonicalCommandView` on `CommandEvaluation.canonical`.
+
+### Canonical dataflow context
+
+`IntentProgram.canonical` is a static directed graph of shell command/group/
+substitution occurrences, endpoints, provenance, and edges. It is a conservative
+analysis layer, not runtime state: `>`/`>|`/`>>` produce write edges (truncate/
+clobber/append), `<` produces read, `<>` produces both read and write, `&>`/`&>>`
+bind combined output, descriptor duplication (`2>&1`) snapshots the current
+binding, `n>&-` closes without a file write, `|` connects producer stdout to
+consumer stdin, and `|&` additionally connects stderr. Explicit redirects make
+the corresponding pipe route only `possible` (`canonical_incomplete`). Typed
+endpoints cover heredocs/here-strings, command/process substitutions, compound
+boundaries, subshells/brace groups, closed descriptors, unknown targets, and
+network `/dev/tcp`/`/dev/udp` redirects; SSH remote commands are represented
+with `remote = true` under the outer SSH carrier.
+
+Generic canonical policies use the operation set:
+
+```cedar
+permit(principal, action == Abalone::Action::"execute", resource);
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context.canonical_operations.contains("write")
+};
+```
+
+Exact rules correlate provenance on the same edge:
+
+```cedar
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context.canonical_matches.contains({
+        operation: "write",
+        operator: ">",
+        program: "echo",
+        delegated_program: ""
+    })
+};
+```
+
+`canonical_operations.contains("write")` catches redirects and command-origin
+writes such as `tee`; exact matching can distinguish the operator (`>` vs `>|`
+vs `|`), program/wrapper delegation, and bounded raw target through
+`canonical_target_matches`. It cannot turn two unrelated edges into a match.
+Policies should deny `context.canonical_incomplete`/`context.canonical_unresolved`
+when they require deterministic known connectivity.
+
+`CanonicalGraph::project_equivalence()` (Rust API) defines semantic
+equivalence over a connected directed read → decode/encode → write path,
+abstracting output filename, transparent plumbing, and exact operator/program
+spelling while preserving input identity, transformation order, output access
+semantics, and completeness. It is not byte-for-byte equivalence and does not
+imply execution; decode/plumbing alone never emits an `execute` operation.
 
 ### Syntax requests
 

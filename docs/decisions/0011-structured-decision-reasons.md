@@ -4,6 +4,7 @@
 - **Status:** Accepted
 - **Decision source:** Issue #10 (`feat: structured decision reasons and author-defined Cedar explanations`) and its Lean model in commit `a182dfeb` (`lean/AbaloneProofs/DecisionReasons.lean`).
 - **Builds on:** [0004](0004-supported-scope-and-unknown.md), [0006](0006-command-tags.md), [0007](0007-policy-annotations-and-hook-binary.md).
+- **Extended by:** [0013](0013-canonical-dataflow-edges.md) (populates the originally reserved `canonical_edges`/`provenance` fields from the canonical graph).
 
 ## Context
 
@@ -56,8 +57,9 @@ contract.
 - **Facts:** `DecisionFacts` captures `program`, `delegated_program`, `intents`,
   `tags`, effect categories `effects`, `affected_paths`, classified `targets`
   (kind/value), `affected_ports`, `domains`, `unknown_evidence`,
-  `evaluation_diagnostic`, risk score/threshold, reserved `Option` fields
-  `canonical_edges` and `provenance` for issue #7, and optional `syntax`
+  `evaluation_diagnostic`, risk score/threshold, `canonical_edges` and
+  `provenance` (originally reserved for issue #7 and populated by it per
+  [0013](0013-canonical-dataflow-edges.md)), and optional `syntax`
   (`SyntaxFacts`: dialect, statement count, and `has_*` syntax feature flags).
   Syntax-policy and syntax-evaluation reasons populate structured syntax facts
   so policies blocking a syntax feature expose the triggering evidence; risk
@@ -127,7 +129,8 @@ contract reviewable together.
   an adapter requirement in `lean/README.md` rather than silently weakening
   the model. Lean `DecisionResult`/`DecisionOutcome` map to the existing
   `CheckResult`/`ScriptEvaluation`/`CommandEvaluation` surfaces and
-  `AbaloneError`; canonical edges/provenance remain reserved for issue #7.
+  `AbaloneError`; canonical edges/provenance were reserved here and are
+  populated for execute reasons by issue #7 ([0013](0013-canonical-dataflow-edges.md)).
 
 ## Links and verification
 

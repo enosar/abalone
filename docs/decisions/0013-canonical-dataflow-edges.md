@@ -1,0 +1,142 @@
+# 0013 — Canonical dataflow graph and semantic equivalence projection
+
+- **Date:** 2026-12-23
+- **Status:** Accepted
+- **Decision source:** Erik's issue #7 assignment (`feat: canonical dataflow and effect edges for shell operators and syntax`) and resume request; foundation for issues #8, #9, #10, #11, #12, #13, and #14.
+- **Builds on:** [0003](0003-standard-intents-catalog-flavors.md), [0004](0004-supported-scope-and-unknown.md), [0008](0008-pr3-syntax-features.md), [0010](0010-ssh-remote-command-policy.md), [0011](0011-structured-decision-reasons.md), [0012](0012-property-tests-for-lean-invariants.md).
+
+## Context
+
+Shell syntax previously retained limited operator identity: `|` and `|&`
+collapsed into the same `IrPipeline` shape, `>|` and `<>` were not recognized,
+and lowering produced per-command `Effect` categories without a shared graph
+correlating a write with its producer, operator, input, and transformation
+history. Generic effects covered several forms, but exact Cedar rules could not
+distinguish redirect writes from command writes or preserve the originating
+operator/program provenance. Future builtin adapters, stream commands, network
+payloads, and prior-command state all need one canonical read/write/stream
+model.
+
+## Alternatives considered
+
+1. **Add operator strings to existing effects only.** Rejected: effects remain
+   command-local bags and cannot represent connected producer → consumer paths,
+   overridden pipes, descriptor snapshots, compound boundaries, or substitution
+   endpoints.
+2. **Reconstruct a graph in a post-pass over the syntax tree.** Rejected:
+   lowering merges and truncates redirects, emits synthetic carriers, lowers
+   nested substitutions, and merges SSH remote programs; a later pass loses
+   pre-merge command origin and carrier ownership.
+3. **Replace all existing intents/effects with graph projections immediately.**
+   Rejected for #7: too disruptive to catalog classification, scoring, legacy
+   effects, and Cedar compatibility. Keep existing effects as projections while
+   adding the typed graph alongside them.
+4. **Expose generic and exact canonical policy facts as independent Cedar sets.**
+   Rejected: `operations.contains("write") && operators.contains(">") &&
+   programs.contains("tee")` can match three unrelated edges. Use correlated
+   record sets for exact rules.
+
+## Choice
+
+- **Syntax IR v3.** `IrPipeline.op` identity is retained in `pipes:
+  Vec<IrPipelineOp>` (`Pipe`, `PipeBoth`). The shape invariant is
+  `pipes.len() == elements.len().saturating_sub(1)`; canonical JSON validation
+  rejects multi-stage pipelines that lost connector identity instead of
+  assuming every missing connector was `|`. `RedirectKind` gains
+  `StdoutClobber` (`>|`) and `ReadWrite` (`<>`). `|&` is accepted only for
+  Bash/Zsh combined-output pipelines; Ksh/Mksh use `|&` for coprocess syntax and
+  are rejected fail-closed rather than mis-modeled as Bash semantics. `>|` and
+  `<>` are accepted for POSIX-compatible dialects (including Ksh/Mksh), and
+  rejected by the limited Fish frontend. Legacy single-stage canonical JSON
+  without `pipes` still decodes; multi-stage legacy JSON is rejected and must be
+  reparsed from source.
+- **Canonical Layer 2 graph.** `abalone-intent` defines `CanonicalGraph` with
+  occurrences, typed endpoints, provenance records, and directed edges over the
+  operation vocabulary `read`, `write`, `modify`, `delete`, `stream_transfer`,
+  `decode`, `encode`, and `execute`. Edges carry access mode, append, certainty
+  (`known`/`possible`/`unresolved`), unresolved status, and remote scope.
+  Command-origin intents are captured before redirect merging. Redirects are
+  processed left-to-right with a descriptor binding map, so `2>&1` snapshots
+  the current destination of fd 1 and later rebinding does not rewrite it.
+  Pipes connect producer stdout→consumer stdin (`|`) and additionally
+  producer stderr→consumer stdin (`|&`); explicit redirects reduce pipe
+  certainty to `possible`. Here-docs/here-strings are typed transfers, command
+  and process substitutions have capture/process endpoints, compound groups
+  have boundary endpoints distinct from the first inner command, and SSH
+  remote lowering is merged under the outer SSH carrier with `remote = true`.
+  `/dev/tcp` and `/dev/udp` redirects use network endpoints and carry both
+  directions for `<>`.
+- **Conditional policy context.** Execute checks expose
+  `canonical_operations`, `canonical_operators`, `canonical_unresolved`,
+  `canonical_incomplete`, `canonical_matches` (records `{operation, operator,
+  program, delegated_program}`), and `canonical_target_matches` (records
+  `{operation, operator, target}`). Generic rules use the operation set;
+  exact rules use a correlated record from one edge. `evaluate()` exposes the
+  complete graph on `IntentProgram.canonical`, a per-command view on
+  `CommandEvaluation.canonical`, and execute reasons carry canonical edge and
+  provenance facts. Occurrence/command indices are retained in the graph but
+  omitted from policy-visible reason facts so repeated identical commands still
+  deduplicate deterministically.
+- **Bounded evidence and conservatism.** The canonical builder has independent
+  count/byte limits. Overflow retains already-known evidence, sets
+  `CanonicalGraph.incomplete`, and adds policy-visible `Effect::Unknown`
+  (`"canonical dataflow evidence exceeded the bounded synthesis budget"`).
+  Dynamic/truncated targets are unresolved endpoints; they cannot establish a
+  known complete path. Decoding/plumbing alone never emits an `execute` edge;
+  execution sinks remain owned by issue #8.
+- **Semantic equivalence projection.** `CanonicalGraph::project_equivalence`
+  only accepts connected directed paths from a File read, through transparent
+  `stream_transfer` edges and ordered `decode`/`encode` transformations, to a
+  File write. It retains input identity, ordered transformations, output access
+  semantics (truncate/append/read+write), and completeness; it erases output
+  filename, intermediate plumbing, and exact operator/program spelling, which
+  remain available on original edges/provenance. It is a semantic relationship
+  projection, not a byte-for-byte equivalence claim; #8/#9 own concrete
+  builtin/stream transformations and #11/#12/#14 build on these facts.
+
+## Rationale
+
+Pre-merge capture and ordered descriptor state preserve the provenance needed
+for exact rules without changing legacy lowering, scoring, or effect surfaces.
+Correlated record sets prevent false exact matches across unrelated edges.
+Separating structural certainty from unresolved targets lets policies reject
+unknown/possibly overridden routes while still seeing known operations. Keeping
+the graph static and bounded preserves the checker-only safety boundary.
+
+## Consequences
+
+- `IR_VERSION` is 3; `IrPipeline` JSON includes `pipes`, and new redirect kinds
+  appear in parser/lowering/tests. Multi-stage old JSON is intentionally not
+  silently upgraded.
+- Cedar schemas that enumerate execute context fields must add the canonical
+  fields; policies without a schema continue to work. `context.canonical_*`
+  is additive for schema-less policies but schema-breaking for strict custom
+  schemas until updated.
+- `DecisionFacts.canonical_edges`/`provenance` are populated for execute
+  reasons; `DecisionFacts::for_command` remains graph-free, and
+  `DecisionFacts::for_command_in_program` supplies graph facts.
+- `RedirectIntent.network_operations` records all directions; the legacy
+  `network_operation` field remains the first/primary direction for
+  compatibility.
+- Existing `Effect`/intent semantics remain authoritative; graph facts are
+  static analysis evidence, not runtime verification. Command-specific
+  stream transformations and execution sinks intentionally remain absent until
+  #8/#9, so a graph may have read and write edges without a connected path.
+- Ksh/Mksh `|&` and Fish `>|`/`<>` fail parsing explicitly; supported forms and
+  rationales are documented in [IR Specification](../ir-spec.md).
+
+## Links and verification
+
+- Lean model: `lean/AbaloneProofs/CanonicalFlow.lean` (non-vacuous witnesses and
+  `#print axioms`); `lean/AbaloneProofs/DecisionReasons.lean` canonical fact
+  shapes. Proof mapping and limitations: [`lean/README.md`](../../lean/README.md).
+- Rust implementation: `crates/abalone-syntax/src/{ir.rs,parser.rs}`,
+  `crates/abalone-intent/src/intent/{canonical.rs,lower.rs,effects.rs,types.rs}`,
+  `crates/abalone-policy/src/{reason.rs,cedar_engine.rs}`, `src/lib.rs`.
+- Tests: `tests/canonical_flow.rs`, `tests/property_policy.rs` (canonical graph
+  property), `tests/decision_reasons.rs`, `tests/pipeline.rs`.
+- Documentation: [`irs-spec`](../ir-spec.md), [Permissions & Cedar
+  Policy](../permissions-spec.md), [Known Gaps](../known-gaps.md), [Security
+  Model](../security-model.md), [Architecture](../architecture.md).
+- Verification gates are run on the integrated commit; results are recorded in
+  the project's `forge-check status`/review evidence.

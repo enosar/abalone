@@ -2,3 +2,4 @@ import AbaloneProofs.DecisionReasons
 import AbaloneProofs.Invariants
 import AbaloneProofs.SshRemote
 import AbaloneProofs.ShellSyntax
+import AbaloneProofs.CanonicalFlow

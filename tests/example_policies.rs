@@ -214,6 +214,19 @@ fn example_08_blocks_env_hijacking_and_untrusted_tool_paths() {
 }
 
 #[test]
+fn example_10_uses_canonical_generic_and_exact_rules() {
+    let policy = include_str!("../examples/policies/10-canonical-dataflow-policy.cedar");
+    assert!(check(policy, "ls -la"));
+    assert!(check(policy, "tee out.txt"));
+    assert!(check(policy, "printf hi > out.txt"));
+    assert!(check(policy, "echo hi >| out.txt"));
+    assert!(!check(policy, "echo hi > out.txt"));
+    assert!(!check(policy, "tee /etc/config"));
+    assert!(!check(policy, "echo hi > \"$OUT\""));
+    assert!(!check(policy, "echo hi | cat < in"));
+}
+
+#[test]
 fn example_annotations_expose_human_reasons_for_allow_and_deny() {
     let policy = include_str!("../examples/policies/01-deny-dangerous-and-unknown.cedar");
     let engine = Abalone::from_cedar_policy(policy).expect("example policy should compile");

@@ -73,8 +73,10 @@ public Rust API.
 
 ## Links and verification
 
-- Property tests: `tests/property_policy.rs` (12 tests; includes deterministic
-  generators for scripts, syntax fragments, policies, and SSH commands).
+- Property tests: `tests/property_policy.rs` (13 tests, including the
+  canonical-dataflow property added by [0013](0013-canonical-dataflow-edges.md);
+  deterministic generators for scripts, syntax fragments, policies, and SSH
+  commands).
 - Lean models: `lean/AbaloneProofs/Invariants.lean`,
   `lean/AbaloneProofs/ShellSyntax.lean`,
   `lean/AbaloneProofs/SshRemote.lean`,

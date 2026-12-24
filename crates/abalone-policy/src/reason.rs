@@ -10,7 +10,10 @@ use std::collections::HashSet;
 use std::fmt;
 use std::hash::Hash;
 
-use abalone_intent::intent::{CommandIntent, Effect, IntentKind};
+use abalone_intent::intent::{
+    CanonicalCommandView, CommandIntent, Effect, IntentKind, IntentProgram,
+};
+pub use abalone_intent::intent::{CanonicalEdgeFact, ProvenanceFact};
 use abalone_intent::{
     classify_network_target, sanitize_program_label, CommandTag, NetworkTargetKind,
 };
@@ -156,21 +159,6 @@ impl fmt::Display for ReasonCategory {
     }
 }
 
-/// Future canonical dataflow edge fact (issue #7 extension point).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CanonicalEdgeFact {
-    pub source: String,
-    pub relation: String,
-    pub target: String,
-}
-
-/// Provenance fact (issue #7 extension point).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ProvenanceFact {
-    pub origin: String,
-    pub detail: String,
-}
-
 /// A classified network target fact retained for structured reasons.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NetworkTarget {
@@ -241,9 +229,10 @@ impl SyntaxFacts {
 /// Raw fields intentionally retain the same values exposed by the existing IR
 /// and Cedar context contracts, including raw network targets and raw Cedar
 /// evaluation diagnostics; generated summaries avoid embedding raw details.
-/// `syntax` carries structured Layer 1 syntax facts for syntax reasons, and
-/// `canonical_edges`/`provenance` are reserved extension points for issue #7
-/// and are currently absent (`None`).
+/// `syntax` carries structured Layer 1 syntax facts for syntax reasons.
+/// `canonical_edges` and `provenance` carry the command's canonical dataflow
+/// facts for execute reasons and are `None` for syntax/risk reasons or when
+/// facts are built without an [`IntentProgram`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct DecisionFacts {
     pub program: Option<String>,
@@ -265,9 +254,29 @@ pub struct DecisionFacts {
 }
 
 impl DecisionFacts {
-    /// Derive structured command facts from a lowered [`CommandIntent`].
+    /// Derive structured command facts from a lowered [`CommandIntent`]
+    /// without per-command canonical graph facts.
     #[must_use]
     pub fn for_command(intent: &CommandIntent) -> Self {
+        Self::for_command_with_canonical(intent, None)
+    }
+
+    /// Derive structured command facts including the command's canonical
+    /// read/write/stream edge facts and provenance from `program`.
+    #[must_use]
+    pub fn for_command_in_program(
+        intent: &CommandIntent,
+        program: &IntentProgram,
+        command_index: usize,
+    ) -> Self {
+        let view = program.canonical.command_view(command_index);
+        Self::for_command_with_canonical(intent, Some(&view))
+    }
+
+    fn for_command_with_canonical(
+        intent: &CommandIntent,
+        canonical: Option<&CanonicalCommandView>,
+    ) -> Self {
         let effects = intent
             .effect_categories()
             .into_iter()
@@ -333,8 +342,8 @@ impl DecisionFacts {
             affected_ports,
             domains,
             unknown_evidence,
-            canonical_edges: None,
-            provenance: None,
+            canonical_edges: canonical.map(|view| view.edges.clone()),
+            provenance: canonical.map(|view| view.provenance.clone()),
             risk_score: None,
             risk_threshold: None,
             evaluation_diagnostic: None,

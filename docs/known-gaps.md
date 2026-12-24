@@ -84,14 +84,32 @@ target, it emits policy-visible `Effect::Unknown { reason }` (category
   `affected_ports`, `domains`, and `unknown_evidence` can be incomplete or
   conservatively over-approximated. Syntax reasons carry `DecisionFacts.syntax`
   feature facts rather than per-command program/effect facts, and risk reasons
-  carry score/threshold facts. `canonical_edges` and `provenance` are reserved
-  extension fields for issue #7 and are currently `None`. Raw structured facts
+  carry score/threshold facts. `canonical_edges` and `provenance` are populated
+  for execute reasons from the canonical graph (and are `None` for syntax/risk
+  reasons or graph-free fact construction); canonical edge facts omit
+  occurrence/command indices so repeated identical commands deduplicate while
+  retaining operator/program/flags/args/raw-target evidence. Raw structured facts
   may retain sensitive target/path details and raw Cedar diagnostic text where
   existing IR/Cedar contracts allow, including raw network userinfo/query data;
   generated summaries sanitize executable/program labels and omit raw
   target/path/port/domain/unknown/diagnostic details. Reasons are emitted only
   for actual failed checks; `Unknown` evidence is supporting context unless a
   policy separately denies it.
+
+- **Canonical dataflow graph is static and intentionally incomplete:** The
+  canonical graph records accepted shell operator/stream/file structure and
+  command-origin file effects, but it does not model runtime path resolution,
+  `cwd`, `$HOME`, variable values, filesystem state, or command output. Dynamic
+  or truncated targets are unresolved; overridden/possible pipe routes set
+  `canonical_incomplete`; budget overflow retains known facts, marks the graph
+  incomplete, and emits `Unknown`. Decoding/plumbing alone does not infer an
+  `execute` edge; command-specific stream transformations and execution sinks
+  remain future adapter work (#8/#9), so a script may have disconnected read and
+  write edges without a semantic equivalence projection. The projection is a
+  relationship abstraction, not a byte-for-byte or runtime proof. Ksh/Mksh `|&`
+  and Fish `>|`/`<>` are rejected fail-closed rather than silently modeled with
+  different semantics. SSH remote occurrences are kept under the outer carrier
+  with `remote = true`; exact local/remote runtime equivalence is not claimed.
 
 - **Performance budgets:** Parser and analysis work budgets fail closed
   conservatively when exceeded; extremely large or deeply nested inputs may be

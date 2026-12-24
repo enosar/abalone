@@ -13,6 +13,9 @@ pub struct IntentProgram {
     pub has_conditionals: bool,
     pub has_subshells: bool,
     pub has_background: bool,
+    /// Canonical read/write/stream dataflow graph lowered from the syntax and
+    /// command intents. Structural provenance only; never runtime state.
+    pub canonical: CanonicalGraph,
 }
 
 /// Standardized semantic intent kind for a lowered command.
@@ -135,8 +138,12 @@ pub struct RedirectIntent {
     pub kind: RedirectKind,
     pub target: String,
     pub is_write: bool,
-    /// Network operation carried by special `/dev/tcp` or `/dev/udp` targets.
+    /// Primary network operation carried by special `/dev/tcp` or `/dev/udp`
+    /// targets (first entry of `network_operations`).
     pub network_operation: Option<NetworkOperation>,
+    /// All network operations carried by special `/dev/tcp` or `/dev/udp`
+    /// targets. `<>` opens a bidirectional endpoint (`receive` + `send`).
+    pub network_operations: Vec<NetworkOperation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -575,6 +582,8 @@ fn describe_redirect_list(redirects: &[&RedirectIntent]) -> String {
                 RedirectKind::Stdin => ("<", true),
                 RedirectKind::StdoutTruncate => (">", true),
                 RedirectKind::StdoutAppend => (">>", true),
+                RedirectKind::StdoutClobber => (">|", true),
+                RedirectKind::ReadWrite => ("<>", true),
                 RedirectKind::DupIn => ("<&", false),
                 RedirectKind::DupOut => (">&", false),
                 RedirectKind::StdoutStderrTruncate => {

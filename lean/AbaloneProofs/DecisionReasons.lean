@@ -11,8 +11,8 @@ onto these definitions later.
 The model separates:
 
 - generated reason codes and categories (`ReasonCode`, `ReasonCategory`);
-- structured facts (`DecisionFacts`), including optional future canonical
-  edge and provenance facts;
+- structured facts (`DecisionFacts`), including optional canonical edge and
+  provenance facts;
 - deterministically determined matched policy IDs (`matchedPolicyIds`);
 - author-supplied Cedar annotations (`AuthorAnnotations`), which enrich a
   decision but never erase or replace generated codes, facts, summaries, or
@@ -93,22 +93,49 @@ def allReasonCodes : List ReasonCode :=
 
 /-! ## Structured facts and author annotations -/
 
-/-- Future canonical dataflow edge fact (issue #7 extension point). -/
+/-- Canonical dataflow edge fact (issue #7).  Fields mirror the Rust
+`CanonicalEdgeFact` surface.  Occurrence/command indices are deliberately
+excluded from reason-fact equality so repeated identical commands deduplicate
+their reasons, while operator, program, delegated program, flags, args, raw
+target, access mode, append, unresolved, certainty, and remote evidence remain
+policy- and reason-visible. -/
 structure CanonicalEdgeFact where
   source : String
   relation : String
   target : String
+  operator : String := ""
+  program : String := ""
+  delegatedProgram : Option String := none
+  flags : List String := []
+  args : List String := []
+  rawTarget : String := ""
+  access : String := ""
+  append : Bool := false
+  unresolved : Bool := false
+  certainty : String := ""
+  remote : Bool := false
   deriving Repr, DecidableEq
 
-/-- Provenance fact (issue #7 extension point). -/
+/-- Provenance witness fact (issue #7), retaining the producing construct
+(`origin`) and exact provenance detail. -/
 structure ProvenanceFact where
   origin : String
   detail : String
   deriving Repr, DecidableEq
 
+/-! ## Canonical fact limits
+
+Occurrence and command indices are excluded from `CanonicalEdgeFact` equality
+to preserve repeated-command reason deduplication; exact ordering occurrence
+identity lives on the canonical flow edge `Provenance` model
+(`AbaloneProofs.CanonicalFlow`), not on the deduplicated reason fact.  The Rust
+adapter populates `canonicalEdges` and `provenance` for execute reasons from
+canonical graph edges without changing generated reason construction. -/
+
 /-- Structured facts relevant to a failing check.  Fields are extensible and
-default to absent/empty so populating future canonical edges or provenance does
-not alter generated reason construction. -/
+default to absent/empty; the Rust adapter populates canonical edge and
+provenance facts for execute reasons without altering generated reason
+construction. -/
 structure DecisionFacts where
   program : Option String := none
   delegatedProgram : Option String := none
@@ -124,7 +151,8 @@ structure DecisionFacts where
   evaluationDiagnostic : Option String := none
   deriving Repr, DecidableEq
 
-/-- Facts for a concrete command intent. -/
+/-- Facts for a concrete command intent.  Canonical edge and provenance facts
+default to absent here; the Rust adapter populates them for execute reasons. -/
 def DecisionFacts.forCommand (c : CommandIntent) : DecisionFacts :=
   { program := some c.program,
     intents := c.intents,
