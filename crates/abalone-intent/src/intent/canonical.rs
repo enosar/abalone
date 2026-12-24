@@ -511,7 +511,6 @@ impl StreamAdjacency {
 struct OccurrenceIndex {
     by_command: HashMap<usize, Vec<OccurrenceId>>,
     children: HashMap<OccurrenceId, Vec<OccurrenceId>>,
-    unresolved: Vec<OccurrenceId>,
 }
 
 impl OccurrenceIndex {
@@ -531,9 +530,6 @@ impl OccurrenceIndex {
                     .entry(parent)
                     .or_default()
                     .push(occurrence.id);
-            }
-            if occurrence.unresolved {
-                index.unresolved.push(occurrence.id);
             }
         }
         index
@@ -875,6 +871,23 @@ impl<'a> CommandMembership<'a> {
             target_occurrences,
             exposure: None,
         }
+    }
+
+    fn relevant_occurrences(&self) -> HashSet<OccurrenceId> {
+        let occurrence_index = self.graph.occurrence_index();
+        let mut relevant = self.target_ancestors.clone();
+        let mut stack = self.target_occurrences.clone();
+        let mut seen_descendants = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen_descendants.insert(id) {
+                continue;
+            }
+            relevant.insert(id);
+            if let Some(children) = occurrence_index.children.get(&id) {
+                stack.extend(children.iter().copied());
+            }
+        }
+        relevant
     }
 
     fn candidate_edges(&mut self) -> Vec<usize> {
@@ -1472,8 +1485,13 @@ impl CanonicalGraph {
             ..CanonicalCommandView::default()
         };
         let mut membership = CommandMembership::new(self, command_index);
-        for &occurrence_id in &self.occurrence_index().unresolved {
-            if membership.occurrence_visible(occurrence_id) {
+        for occurrence_id in membership.relevant_occurrences() {
+            if self
+                .occurrences
+                .get(occurrence_id)
+                .is_some_and(|occurrence| occurrence.unresolved)
+                && membership.occurrence_visible(occurrence_id)
+            {
                 view.unresolved = true;
                 break;
             }

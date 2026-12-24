@@ -103,6 +103,9 @@ fn find_search_roots(raw_args: &[String]) -> Vec<String> {
         }
         break;
     }
+    if raw_args.get(index).is_some_and(|arg| arg == "--") {
+        index += 1;
+    }
     let mut roots = Vec::new();
     while index < raw_args.len() {
         let arg = raw_args[index].as_str();

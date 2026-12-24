@@ -903,6 +903,7 @@ pub(super) struct LowerCtx {
     canonical_streams: HashMap<OccurrenceId, CanonicalStreams>,
     canonical_command_indices: HashSet<usize>,
     pending_command_occurrences: Vec<OccurrenceId>,
+    pending_descriptor_unknown: HashSet<OccurrenceId>,
 }
 
 impl LowerCtx {
@@ -925,6 +926,7 @@ impl LowerCtx {
             canonical_streams: HashMap::new(),
             canonical_command_indices: HashSet::new(),
             pending_command_occurrences: Vec::new(),
+            pending_descriptor_unknown: HashSet::new(),
         }
     }
 
@@ -2435,6 +2437,7 @@ impl LowerCtx {
                 };
                 let redirect_snapshot_start = redirect_carrier_snapshot.start;
                 let redirect_snapshot_end = redirect_carrier_snapshot.end;
+                let redirect_snapshot_depth = redirect_carrier_snapshot.depth;
                 match trailing.evidence {
                     Some(evidence) if handler_without_carrier => {
                         self.push_trap_synthetic_evidence_intent(
@@ -2506,12 +2509,18 @@ impl LowerCtx {
                             );
                         }
                     }
-                    let redirect_end = redirect_snapshot_end.min(self.intents.len());
-                    for index in redirect_snapshot_start..redirect_end {
-                        append_unknown_reason(
-                            &mut self.intents[index].effects,
-                            DYNAMIC_DESCRIPTOR_UNKNOWN_REASON,
-                        );
+                    if let Some(depth) = redirect_snapshot_depth {
+                        let redirect_end = redirect_snapshot_end.min(self.intents.len());
+                        if let Some(carrier) =
+                            self.first_intent_at_depth(redirect_snapshot_start, redirect_end, depth)
+                        {
+                            if let Some(intent) = self.intents.get_mut(carrier) {
+                                append_unknown_reason(
+                                    &mut intent.effects,
+                                    DYNAMIC_DESCRIPTOR_UNKNOWN_REASON,
+                                );
+                            }
+                        }
                     }
                 }
                 let carrier_anchor = trap_occurrence.or(existing_trap_boundary);
@@ -2719,7 +2728,7 @@ impl LowerCtx {
             self.has_pipes = true;
         }
         let pipeline_intents_start = self.intents.len();
-        let mut pipeline_unresolved_descriptor = false;
+        let mut pipeline_descriptor_owners: HashSet<OccurrenceId> = HashSet::new();
         let pipeline_occurrences_before = self.canonical.graph().occurrences().len();
         let pipeline_endpoints_before = self.canonical.graph().endpoints().len();
         let pipeline_edges_before = self.canonical.graph().edges().len();
@@ -2729,8 +2738,16 @@ impl LowerCtx {
         for elem in &pl.elements {
             match elem {
                 IrPipelineElement::Command(cmd) => {
-                    let (intent, occurrence) =
+                    let (mut intent, occurrence) =
                         self.lower_command(cmd, is_pipe, in_cond, in_sub, in_bg);
+                    if let Some(occurrence) = occurrence {
+                        if self.pending_descriptor_unknown.remove(&occurrence) {
+                            append_unknown_reason(
+                                &mut intent.effects,
+                                DYNAMIC_DESCRIPTOR_UNKNOWN_REASON,
+                            );
+                        }
+                    }
                     let command_index = self.intents.len();
                     self.push_intent(intent);
                     if let Some(occurrence) = occurrence {
@@ -2779,7 +2796,11 @@ impl LowerCtx {
                             self.dialect,
                             self.ssh_remote_depth > 0,
                         );
-                        pipeline_unresolved_descriptor |= compound_unresolved_descriptor;
+                        if compound_unresolved_descriptor {
+                            if let Some(occurrence) = group_occurrence {
+                                pipeline_descriptor_owners.insert(occurrence);
+                            }
+                        }
                         if let Some(index) = trailing.synthetic_carrier {
                             self.canonical
                                 .set_occurrence_command_index(occurrence, index);
@@ -3079,16 +3100,26 @@ impl LowerCtx {
                 );
             }
         }
+        if !pipeline_descriptor_owners.is_empty() {
+            for &pending in &self.pending_command_occurrences {
+                self.pending_descriptor_unknown.insert(pending);
+            }
+        }
+        let descriptor_unknown_anchor = !pipeline_descriptor_owners.is_empty()
+            && (orphan_anchors
+                .iter()
+                .any(|owner| pipeline_descriptor_owners.contains(owner))
+                || anchors_truncated);
         if !orphan_anchors.is_empty()
             || anchors_truncated
             || (pipeline_intents_end == pipeline_intents_start
-                && (pipeline_overflow || pipeline_unresolved_descriptor))
+                && (pipeline_overflow || descriptor_unknown_anchor))
         {
             self.push_pipeline_carrier(
                 &orphan_anchors,
                 anchors_truncated,
                 pipeline_overflow,
-                pipeline_unresolved_descriptor,
+                descriptor_unknown_anchor,
                 in_cond,
                 in_sub,
                 in_bg,
@@ -4533,26 +4564,31 @@ impl LowerCtx {
             for kind in remote_intent.intents {
                 push_unique_intent(&mut intent.intents, &mut seen_intents, kind);
             }
+            let mut has_canonical_overflow = intent.effects.iter().any(|existing| {
+                matches!(
+                    existing,
+                    Effect::Unknown { reason } if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
+                )
+            });
+            let mut has_descriptor_unknown = intent.effects.iter().any(|existing| {
+                matches!(
+                    existing,
+                    Effect::Unknown { reason } if reason == DYNAMIC_DESCRIPTOR_UNKNOWN_REASON
+                )
+            });
             for effect in remote_intent.effects {
-                let dedup_reason = match &effect {
-                    Effect::Unknown { reason }
-                        if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
-                            || reason == DYNAMIC_DESCRIPTOR_UNKNOWN_REASON =>
-                    {
-                        Some(reason.as_str())
+                if let Effect::Unknown { reason } = &effect {
+                    if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON {
+                        if has_canonical_overflow {
+                            continue;
+                        }
+                        has_canonical_overflow = true;
+                    } else if reason == DYNAMIC_DESCRIPTOR_UNKNOWN_REASON {
+                        if has_descriptor_unknown {
+                            continue;
+                        }
+                        has_descriptor_unknown = true;
                     }
-                    _ => None,
-                };
-                if dedup_reason.is_some_and(|reason| {
-                    intent.effects.iter().any(|existing| {
-                        matches!(
-                            existing,
-                            Effect::Unknown { reason: existing_reason }
-                                if existing_reason == reason
-                        )
-                    })
-                }) {
-                    continue;
                 }
                 intent.effects.push(effect);
             }

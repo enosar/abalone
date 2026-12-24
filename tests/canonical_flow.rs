@@ -1638,6 +1638,83 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
         )));
     let static_quoted_descriptor = lower("echo hi 2>&'$FD'", ShellDialect::Bash);
     assert!(!static_quoted_descriptor.intents[0].has_unknown());
+    let pending_descriptor = lower("echo \"$(printf a | ((1)) 2>&$FD)\"", ShellDialect::Bash);
+    let pending_descriptor_echo = pending_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("pending echo");
+    let pending_descriptor_printf = pending_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("pending printf");
+    assert!(pending_descriptor.intents[pending_descriptor_echo]
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+        )));
+    assert!(!pending_descriptor.intents[pending_descriptor_printf]
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+        )));
+
+    let trap_nested_descriptor = lower(
+        "trap 'echo \"$(printf a)\"' EXIT 2>&\"$FD\"",
+        ShellDialect::Bash,
+    );
+    let trap_echo = trap_nested_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("trap handler echo");
+    let trap_printf = trap_nested_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("nested trap printf");
+    assert!(trap_nested_descriptor.intents[trap_echo]
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+        )));
+    assert!(!trap_nested_descriptor.intents[trap_printf]
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+        )));
+
+    let scoped_descriptor = lower("((1)) | { echo ok; } 2>&\"$FD\"", ShellDialect::Bash);
+    let scoped_echo = scoped_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("scoped right echo");
+    assert!(scoped_descriptor.intents[scoped_echo]
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+        )));
+    for intent in &scoped_descriptor.intents {
+        if intent.program == ":pipeline" {
+            assert!(!intent.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+            )));
+        }
+    }
+
     let descriptor_with_sub = lower("echo \"$(printf a)\" 2>&\"$FD\"", ShellDialect::Bash);
     let descriptor_printf = descriptor_with_sub
         .intents
@@ -2777,7 +2854,12 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         }),
         "explicit find search root must stay known: {explicit_find_view:?}"
     );
-    for script in ["find -L /tmp -type f -delete", "find -P /tmp -delete"] {
+    for script in [
+        "find -L /tmp -type f -delete",
+        "find -P /tmp -delete",
+        "find -- /tmp -delete",
+        "find -L -- /tmp -delete",
+    ] {
         let optioned = lower(script, ShellDialect::Bash);
         let optioned_view = optioned.canonical.command_view(0);
         assert!(

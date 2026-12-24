@@ -447,15 +447,18 @@ new `:pipeline` carriers, and synthetic pipeline carriers are described as
 non-executing analysis actions while literal external `:pipeline` reporting is
 unchanged. Delete
 intents whose usable target list is empty (such as `find -delete`, including
-empty predicate operands; traversal options are parsed separately and
+empty predicate operands; traversal options and `--` are parsed separately and
 expression operators stop roots) retain an unresolved `<implicit>` delete edge;
 implicit write targets such as `mktemp` retain unresolved `<implicit>` write
 edges while literal filenames like `<implicit>` stay known static targets.
 Descriptor dynamism is determined from the original static word before target
 truncation; dynamic descriptor operands propagate `Effect::Unknown` only to
-owning/policy carriers (static arbitrary descriptor text and combined file
-writes remain unchanged), and synthetic pipeline carriers report descriptor
-uncertainty separately from canonical overflow. Projection traversal caps total
+owning/policy carriers (including pending enclosing commands, depth-filtered
+trap handler carriers, and owner-scoped synthetic pipeline carriers; static
+arbitrary descriptor text and combined file writes remain unchanged), and
+synthetic pipeline carriers report descriptor uncertainty separately from
+canonical overflow. Unresolved-occurrence checks scan only membership-relevant
+occurrences, and SSH folding tracks deduplicated reasons with presence flags. Projection traversal caps total
 edge visits with incomplete reporting, shared-boundary ancestor candidates
 exclude capture/substitution sibling amplification, synthetic `:pipeline`
 carriers use builtin marker risk, and SSH remote effect folding deduplicates
