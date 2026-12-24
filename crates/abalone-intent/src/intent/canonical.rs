@@ -496,6 +496,7 @@ pub(crate) struct ExplicitDirections {
 pub(crate) fn explicit_directions_for(
     edges: &[CanonicalEdge],
     provenance: &[CanonicalProvenance],
+    overrides: &HashMap<EndpointId, bool>,
 ) -> ExplicitDirections {
     let mut directions: HashMap<EndpointId, bool> = HashMap::new();
     for edge in edges {
@@ -509,6 +510,9 @@ pub(crate) fn explicit_directions_for(
                 directions.remove(&edge.target);
             }
         }
+    }
+    for (&endpoint, &input) in overrides {
+        directions.insert(endpoint, input);
     }
     let mut directions_out = ExplicitDirections::default();
     for (endpoint, input) in directions {
@@ -901,6 +905,7 @@ pub struct CanonicalGraph {
     pub incomplete: bool,
     stream_adjacency: OnceLock<StreamAdjacency>,
     direction_cache: OnceLock<ExplicitDirections>,
+    direction_overrides: HashMap<EndpointId, bool>,
     occurrence_index: OnceLock<OccurrenceIndex>,
     endpoint_index: OnceLock<EndpointIndex>,
     edge_index: OnceLock<EdgeIndex>,
@@ -929,6 +934,7 @@ impl Clone for CanonicalGraph {
             incomplete: self.incomplete,
             stream_adjacency: OnceLock::new(),
             direction_cache: OnceLock::new(),
+            direction_overrides: self.direction_overrides.clone(),
             occurrence_index: OnceLock::new(),
             endpoint_index: OnceLock::new(),
             edge_index: OnceLock::new(),
@@ -943,6 +949,7 @@ impl PartialEq for CanonicalGraph {
             && self.provenance == other.provenance
             && self.edges == other.edges
             && self.incomplete == other.incomplete
+            && self.direction_overrides == other.direction_overrides
     }
 }
 
@@ -958,6 +965,7 @@ impl Default for CanonicalGraph {
             incomplete: false,
             stream_adjacency: OnceLock::new(),
             direction_cache: OnceLock::new(),
+            direction_overrides: HashMap::new(),
             occurrence_index: OnceLock::new(),
             endpoint_index: OnceLock::new(),
             edge_index: OnceLock::new(),
@@ -1695,9 +1703,19 @@ impl CanonicalGraph {
             .get_or_init(|| StreamAdjacency::from_graph(self))
     }
 
+    pub(crate) fn direction_overrides(&self) -> &HashMap<EndpointId, bool> {
+        &self.direction_overrides
+    }
+
+    pub(crate) fn mark_endpoint_direction(&mut self, endpoint: EndpointId, input: bool) {
+        self.direction_overrides.insert(endpoint, input);
+        self.direction_cache = OnceLock::new();
+    }
+
     pub(crate) fn explicit_directions(&self) -> &ExplicitDirections {
-        self.direction_cache
-            .get_or_init(|| explicit_directions_for(&self.edges, &self.provenance))
+        self.direction_cache.get_or_init(|| {
+            explicit_directions_for(&self.edges, &self.provenance, &self.direction_overrides)
+        })
     }
 
     fn occurrence_index(&self) -> &OccurrenceIndex {
@@ -2558,6 +2576,10 @@ impl CanonicalBuilder {
         self.graph.endpoint_mut(id)
     }
 
+    pub(crate) fn mark_endpoint_direction(&mut self, id: EndpointId, input: bool) {
+        self.graph.mark_endpoint_direction(id, input);
+    }
+
     pub(crate) fn overflow_count(&self) -> u64 {
         self.overflow_count
     }
@@ -2775,6 +2797,7 @@ impl CanonicalBuilder {
                     .map(|p| 24 + p.operator.len() + p.raw_target.len())
                     .sum::<usize>(),
             )
+            .saturating_add(remote.direction_overrides.len().saturating_mul(32))
             .saturating_add(remote.edges.len().saturating_mul(64));
         if !self.charge(bytes) {
             return false;
@@ -2812,6 +2835,11 @@ impl CanonicalBuilder {
         self.graph.endpoints.append(&mut remote.endpoints);
         self.graph.provenance.append(&mut remote.provenance);
         self.graph.edges.append(&mut remote.edges);
+        for (endpoint, input) in remote.direction_overrides {
+            self.graph
+                .direction_overrides
+                .insert(endpoint.saturating_add(endpoint_offset), input);
+        }
         self.graph.incomplete |= remote.incomplete;
         self.graph.stream_adjacency = OnceLock::new();
         self.graph.direction_cache = OnceLock::new();

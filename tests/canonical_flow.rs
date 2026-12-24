@@ -706,6 +706,123 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
             nested_target_contexts.canonical.edges()
         );
     }
+    let inherited_fd0_output = lower(
+        "echo \"$( { tee /dev/fd/0 >/dev/null 2>&-; } 0>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let inherited_fd0_tee = inherited_fd0_output
+        .intents
+        .iter()
+        .position(|intent| intent.program == "tee")
+        .expect("inherited fd0 tee");
+    let inherited_fd0_view = inherited_fd0_output
+        .canonical
+        .command_view(inherited_fd0_tee);
+    assert!(
+        inherited_fd0_view.operators.contains(&"$(...)".to_string()),
+        "inherited fd0 output alias must expose capture: {inherited_fd0_view:?}"
+    );
+    let inherited_fd2_input = lower(
+        "printf x > >( { read -u 2 v </dev/null; } 2<&0 )",
+        ShellDialect::Bash,
+    );
+    let inherited_fd2_read = inherited_fd2_input
+        .intents
+        .iter()
+        .position(|intent| intent.program == "read")
+        .expect("inherited fd2 read");
+    let inherited_fd2_view = inherited_fd2_input
+        .canonical
+        .command_view(inherited_fd2_read);
+    assert!(
+        inherited_fd2_view.operators.contains(&">(...)".to_string()),
+        "inherited fd2 input alias must expose process input: {inherited_fd2_view:?}"
+    );
+    let unresolved_group = lower(
+        "echo \"$( { printf hi 3>&-; } 3>&1 1>&9 )\"",
+        ShellDialect::Bash,
+    );
+    let unresolved_group_printf = unresolved_group
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("unresolved group printf");
+    let unresolved_group_view = unresolved_group
+        .canonical
+        .command_view(unresolved_group_printf);
+    assert!(
+        !unresolved_group_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "unresolved group route must not reconnect to captured stdout: {unresolved_group_view:?}"
+    );
+    let readwrite_process = lower("cat <> <(printf hi)", ShellDialect::Bash);
+    let readwrite_process_endpoint = readwrite_process
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionInput)
+        .expect("read-write process endpoint");
+    assert!(
+        readwrite_process
+            .canonical
+            .edges()
+            .iter()
+            .any(|edge| edge.source == readwrite_process_endpoint
+                || edge.target == readwrite_process_endpoint),
+        "read-write process redirect must stay connected: {:?}",
+        readwrite_process.canonical.edges()
+    );
+    assert!(
+        !readwrite_process
+            .canonical
+            .endpoints()
+            .iter()
+            .any(|endpoint| endpoint.kind == CanonicalEndpointKind::File),
+        "read-write process redirect must not invent a file target: {:?}",
+        readwrite_process.canonical.endpoints()
+    );
+    let implicit_stderr_destination = lower("printf hi > >(cat) |& wc", ShellDialect::Bash);
+    let implicit_stderr_process = implicit_stderr_destination
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionOutput)
+        .expect("implicit stderr process endpoint");
+    let implicit_stderr_printf = implicit_stderr_destination
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("implicit stderr printf");
+    let implicit_stderr_printf_occurrence = implicit_stderr_destination
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(implicit_stderr_printf))
+        .expect("implicit stderr printf occurrence")
+        .id;
+    let implicit_stderr_fds: Vec<usize> = implicit_stderr_destination
+        .canonical
+        .endpoints()
+        .iter()
+        .enumerate()
+        .filter(|(_, endpoint)| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(implicit_stderr_printf_occurrence)
+                && endpoint.value == "2"
+        })
+        .map(|(id, _)| id)
+        .collect();
+    assert!(
+        implicit_stderr_destination
+            .canonical
+            .edges()
+            .iter()
+            .any(|edge| implicit_stderr_fds.contains(&edge.source)
+                && edge.target == implicit_stderr_process),
+        "implicit |& must connect stderr to the redirected process destination: {:?}",
+        implicit_stderr_destination.canonical.edges()
+    );
     let trap_process = lower("trap - EXIT > >(cat)", ShellDialect::Bash);
     let trap_process_endpoint = trap_process
         .canonical
