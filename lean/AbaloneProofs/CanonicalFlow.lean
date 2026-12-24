@@ -571,7 +571,7 @@ structure DupWorld where
 def DupWorld.dupOut (w : DupWorld) (p : Provenance) (targetFd sourceFd : Nat)
     (operator : String := "2>&") : DupWorld :=
   let edge := dupSnapshotEdge p operator targetFd sourceFd w.bindings
-  { bindings := w.bindings, edges := w.edges ++ [edge] }
+  { bindings := bindFd w.bindings targetFd edge.source, edges := w.edges ++ [edge] }
 
 def DupWorld.rebind (w : DupWorld) (fd : Nat) (ep : Endpoint) : DupWorld :=
   { w with bindings := bindFd w.bindings fd ep }
@@ -607,6 +607,15 @@ theorem dup_uses_current_binding :
     -- a duplicate executed after rebinding snapshots the new binding
     ((lastEdge? dupWitnessWorld3.edges).map (fun e => e.source) =
       some dupReboundBinding) := by
+  decide
+
+def dupChainedWorld : DupWorld :=
+  dupWitnessWorld0.dupOut dupWitnessProvenance 2 1 "2>&"
+    |>.dupOut dupWitnessProvenance 3 2 "2>&"
+
+theorem dup_chained_binding :
+    (lastEdge? dupChainedWorld.edges).map (fun e => e.source) =
+      some dupInitialBinding := by
   decide
 
 /-- General snapshot property: rebinding never rewrites earlier snapshot

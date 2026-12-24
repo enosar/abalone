@@ -1199,16 +1199,22 @@ impl<'a> CommandMembership<'a> {
     }
 }
 
-fn hash_provenance_fields(origin: &str, program: &str, delegated_program: &str) -> u64 {
+fn occurrence_provenance_detail_hash(occurrence: Option<&CanonicalOccurrence>) -> u64 {
     let mut hasher = DefaultHasher::new();
-    hasher.write(origin.as_bytes());
-    hasher.write_u8(0xff);
-    hasher.write(program.as_bytes());
-    if !delegated_program.is_empty() {
-        hasher.write(b" -> ");
-        hasher.write(delegated_program.as_bytes());
+    if let Some(occurrence) = occurrence {
+        hasher.write(occurrence.program.as_bytes());
+        if !occurrence.delegated_program.is_empty() {
+            hasher.write(b" -> ");
+            hasher.write(occurrence.delegated_program.as_bytes());
+        }
     }
-    hasher.write_u8(0xff);
+    hasher.finish()
+}
+
+fn hash_provenance_from_detail(operator: &str, detail_hash: u64) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    operator.hash(&mut hasher);
+    detail_hash.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1511,7 +1517,14 @@ impl CanonicalGraph {
         let mut fact_metadata_ids: Vec<Option<OccurrenceId>> = Vec::new();
         let mut occurrence_metadata_cache: HashMap<OccurrenceId, OccurrenceMetadata> =
             HashMap::new();
+        let mut occurrence_detail_hashes: HashMap<OccurrenceId, u64> = HashMap::new();
+        let mut occurrence_program_cache: HashMap<Option<OccurrenceId>, (Arc<str>, Arc<str>)> =
+            HashMap::new();
+        let mut seen_provenance_identities: HashSet<(Option<OccurrenceId>, &str)> = HashSet::new();
+        let mut seen_record_identities: HashSet<(Option<OccurrenceId>, &'static str, &str, &str)> =
+            HashSet::new();
         let empty_metadata = occurrence_metadata(None);
+        let empty_detail_hash = occurrence_provenance_detail_hash(None);
         let mut seen_match_records: HashSet<CanonicalMatchRecord> = HashSet::new();
         let mut seen_target_match_records: HashSet<CanonicalTargetMatchRecord> = HashSet::new();
         let mut seen_operations: HashSet<String> = HashSet::new();
@@ -1542,6 +1555,7 @@ impl CanonicalGraph {
                 .map(|provenance| provenance.raw_target.as_str())
                 .unwrap_or("");
             let occurrence = provenance.and_then(|p| self.occurrences.get(p.occurrence));
+            let occurrence_id = occurrence.map(|occurrence| occurrence.id);
             let relation = edge.operation.as_str();
             let access = edge.mode.as_str();
             let certainty = edge.certainty.as_str();
@@ -1570,7 +1584,10 @@ impl CanonicalGraph {
             let delegated_program = occurrence
                 .map(|occurrence| occurrence.delegated_program.as_str())
                 .unwrap_or("");
-            if !records_exhausted {
+            let record_identity = (occurrence_id, relation, operator, raw_target);
+            let record_identity_cached =
+                !records_exhausted && seen_record_identities.contains(&record_identity);
+            if !records_exhausted && !record_identity_cached {
                 let operation_shared = if let Some(operation) =
                     operation_cache.get(relation).cloned()
                 {
@@ -1618,37 +1635,57 @@ impl CanonicalGraph {
                     view.incomplete = true;
                     None
                 };
-                let program_shared = if records_exhausted {
-                    None
-                } else if let Some(program_arc) = program_cache.get(program).cloned() {
-                    Some(program_arc)
-                } else if charge_view_budget(&mut record_budget, program.len().saturating_add(96)) {
-                    let program_arc: Arc<str> = Arc::from(program);
-                    program_cache.insert(program, Arc::clone(&program_arc));
-                    Some(program_arc)
-                } else {
-                    records_exhausted = true;
-                    view.match_records_incomplete = true;
-                    view.incomplete = true;
-                    None
-                };
-                let delegated_shared = if records_exhausted {
-                    None
-                } else if let Some(delegated_arc) = delegated_cache.get(delegated_program).cloned()
+                let (program_shared, delegated_shared) = if records_exhausted {
+                    (None, None)
+                } else if let Some((program_arc, delegated_arc)) =
+                    occurrence_program_cache.get(&occurrence_id).cloned()
                 {
-                    Some(delegated_arc)
-                } else if charge_view_budget(
-                    &mut record_budget,
-                    delegated_program.len().saturating_add(96),
-                ) {
-                    let delegated_arc: Arc<str> = Arc::from(delegated_program);
-                    delegated_cache.insert(delegated_program, Arc::clone(&delegated_arc));
-                    Some(delegated_arc)
+                    (Some(program_arc), Some(delegated_arc))
                 } else {
-                    records_exhausted = true;
-                    view.match_records_incomplete = true;
-                    view.incomplete = true;
-                    None
+                    let program_shared =
+                        if let Some(program_arc) = program_cache.get(program).cloned() {
+                            Some(program_arc)
+                        } else if charge_view_budget(
+                            &mut record_budget,
+                            program.len().saturating_add(96),
+                        ) {
+                            let program_arc: Arc<str> = Arc::from(program);
+                            program_cache.insert(program, Arc::clone(&program_arc));
+                            Some(program_arc)
+                        } else {
+                            records_exhausted = true;
+                            view.match_records_incomplete = true;
+                            view.incomplete = true;
+                            None
+                        };
+                    let delegated_shared = if records_exhausted {
+                        None
+                    } else if let Some(delegated_arc) =
+                        delegated_cache.get(delegated_program).cloned()
+                    {
+                        Some(delegated_arc)
+                    } else if charge_view_budget(
+                        &mut record_budget,
+                        delegated_program.len().saturating_add(96),
+                    ) {
+                        let delegated_arc: Arc<str> = Arc::from(delegated_program);
+                        delegated_cache.insert(delegated_program, Arc::clone(&delegated_arc));
+                        Some(delegated_arc)
+                    } else {
+                        records_exhausted = true;
+                        view.match_records_incomplete = true;
+                        view.incomplete = true;
+                        None
+                    };
+                    if let (Some(program_arc), Some(delegated_arc)) =
+                        (&program_shared, &delegated_shared)
+                    {
+                        occurrence_program_cache.insert(
+                            occurrence_id,
+                            (Arc::clone(program_arc), Arc::clone(delegated_arc)),
+                        );
+                    }
+                    (program_shared, delegated_shared)
                 };
                 if let (
                     Some(operation),
@@ -1708,22 +1745,32 @@ impl CanonicalGraph {
                         }
                     }
                 }
+                if !records_exhausted {
+                    seen_record_identities.insert(record_identity);
+                }
             }
-            let provenance_detail_len = if delegated_program.is_empty() {
-                program.len()
-            } else {
-                program
+            let provenance_identity = (occurrence_id, operator);
+            if !seen_provenance_identities.contains(&provenance_identity) {
+                let provenance_detail_len = if delegated_program.is_empty() {
+                    program.len()
+                } else {
+                    program
+                        .len()
+                        .saturating_add(4)
+                        .saturating_add(delegated_program.len())
+                };
+                let provenance_fact_bytes = operator
                     .len()
-                    .saturating_add(4)
-                    .saturating_add(delegated_program.len())
-            };
-            let provenance_fact_bytes = operator
-                .len()
-                .saturating_add(provenance_detail_len)
-                .saturating_add(128);
-            let provenance_hash = hash_provenance_fields(operator, program, delegated_program);
-            let provenance_duplicate =
-                seen_provenance_hashes
+                    .saturating_add(provenance_detail_len)
+                    .saturating_add(128);
+                let detail_hash = match occurrence_id {
+                    Some(id) => *occurrence_detail_hashes
+                        .entry(id)
+                        .or_insert_with(|| occurrence_provenance_detail_hash(occurrence)),
+                    None => empty_detail_hash,
+                };
+                let provenance_hash = hash_provenance_from_detail(operator, detail_hash);
+                let provenance_duplicate = seen_provenance_hashes
                     .get(&provenance_hash)
                     .is_some_and(|indices| {
                         indices.iter().any(|&index| {
@@ -1732,28 +1779,30 @@ impl CanonicalGraph {
                             })
                         })
                     });
-            if provenance_duplicate {
-                // No new retained evidence.
-            } else if provenance_bytes.saturating_add(provenance_fact_bytes)
-                <= CANONICAL_MAX_VIEW_PROVENANCE_BYTES
-            {
-                let provenance_fact = ProvenanceFact {
-                    origin: operator.to_string(),
-                    detail: if delegated_program.is_empty() {
-                        program.to_string()
-                    } else {
-                        format!("{program} -> {delegated_program}")
-                    },
-                };
-                let index = view.provenance.len();
-                provenance_bytes = provenance_bytes.saturating_add(provenance_fact_bytes);
-                view.provenance.push(provenance_fact);
-                seen_provenance_hashes
-                    .entry(provenance_hash)
-                    .or_default()
-                    .push(index);
-            } else {
-                view.incomplete = true;
+                if provenance_duplicate {
+                    // No new retained evidence.
+                } else if provenance_bytes.saturating_add(provenance_fact_bytes)
+                    <= CANONICAL_MAX_VIEW_PROVENANCE_BYTES
+                {
+                    let provenance_fact = ProvenanceFact {
+                        origin: operator.to_string(),
+                        detail: if delegated_program.is_empty() {
+                            program.to_string()
+                        } else {
+                            format!("{program} -> {delegated_program}")
+                        },
+                    };
+                    let index = view.provenance.len();
+                    provenance_bytes = provenance_bytes.saturating_add(provenance_fact_bytes);
+                    view.provenance.push(provenance_fact);
+                    seen_provenance_hashes
+                        .entry(provenance_hash)
+                        .or_default()
+                        .push(index);
+                } else {
+                    view.incomplete = true;
+                }
+                seen_provenance_identities.insert(provenance_identity);
             }
             let source_label = self.endpoint_label_or_unknown(edge.source);
             let target_label = self.endpoint_label_or_unknown(edge.target);
@@ -1763,7 +1812,6 @@ impl CanonicalGraph {
             let args: &[String] = occurrence
                 .map(|occurrence| occurrence.args.as_slice())
                 .unwrap_or(&[]);
-            let occurrence_id = occurrence.map(|occurrence| occurrence.id);
             let metadata = match occurrence_id {
                 Some(id) => *occurrence_metadata_cache
                     .entry(id)

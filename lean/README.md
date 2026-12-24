@@ -299,7 +299,7 @@ fields documented in [`docs/ir-spec.md`](../docs/ir-spec.md).
 - `pipe_both_preserves_stderr`: `|` connects stdout→stdin only; `|&` adds
   stderr→stdin. `overridden_pipe_not_fully_known` models possible overridden
   routes.
-- `dup_uses_current_binding` and `dup_snapshot_immutable`: descriptor
+- `dup_uses_current_binding`, `dup_chained_binding` and `dup_snapshot_immutable`: descriptor
   duplication snapshots the current binding and later rebinding does not alter
   the earlier edge.
 - `generic_write_covers_redirect` and `matchesExact_sound` /

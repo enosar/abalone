@@ -1811,6 +1811,44 @@ impl LowerCtx {
         self.canonical_streams.insert(occurrence, streams);
     }
 
+    fn canonical_record_implicit_read(&mut self, occurrence: OccurrenceId) {
+        let Some(mut streams) = self.canonical_streams.get(&occurrence).cloned() else {
+            return;
+        };
+        if let Some(command_stdin) =
+            self.canonical_ensure_command_endpoint(occurrence, &mut streams, 0)
+        {
+            let remote = self.ssh_remote_depth > 0;
+            if let Some(file_ep) = self.canonical.add_endpoint(
+                CanonicalEndpointKind::File,
+                Some(occurrence),
+                CANONICAL_IMPLICIT_TARGET,
+                true,
+            ) {
+                if let Some(provenance) = self.canonical.add_provenance(
+                    occurrence,
+                    "command",
+                    CANONICAL_IMPLICIT_TARGET,
+                    remote,
+                ) {
+                    let _ = self.canonical_add_edge(
+                        occurrence,
+                        CanonicalOperation::Read,
+                        file_ep,
+                        command_stdin,
+                        provenance,
+                        CanonicalAccessMode::Read,
+                        false,
+                        CanonicalCertainty::Unresolved,
+                        true,
+                        remote,
+                    );
+                }
+            }
+        }
+        self.canonical_streams.insert(occurrence, streams);
+    }
+
     fn canonical_connect_group_body(&mut self, group: OccurrenceId, conservative: bool) {
         let children: Vec<OccurrenceId> = self
             .canonical
@@ -2729,6 +2767,7 @@ impl LowerCtx {
         }
         let pipeline_intents_start = self.intents.len();
         let mut pipeline_descriptor_owners: HashSet<OccurrenceId> = HashSet::new();
+        let mut pipeline_descriptor_unrepresented: HashSet<OccurrenceId> = HashSet::new();
         let pipeline_occurrences_before = self.canonical.graph().occurrences().len();
         let pipeline_endpoints_before = self.canonical.graph().endpoints().len();
         let pipeline_edges_before = self.canonical.graph().edges().len();
@@ -2799,6 +2838,14 @@ impl LowerCtx {
                         if compound_unresolved_descriptor {
                             if let Some(occurrence) = group_occurrence {
                                 pipeline_descriptor_owners.insert(occurrence);
+                                let has_immediate_recipient = trailing.synthetic_carrier.is_some()
+                                    || (intents_before..intents_after).any(|index| {
+                                        self.intent_substitution_depths[index]
+                                            == self.substitution_depth
+                                    });
+                                if !has_immediate_recipient {
+                                    pipeline_descriptor_unrepresented.insert(occurrence);
+                                }
                             }
                         }
                         if let Some(index) = trailing.synthetic_carrier {
@@ -3114,8 +3161,23 @@ impl LowerCtx {
             }
         }
         if !pipeline_descriptor_owners.is_empty() {
-            for &pending in &self.pending_command_occurrences {
-                self.pending_descriptor_unknown.insert(pending);
+            if !self.pending_command_occurrences.is_empty() {
+                for &pending in &self.pending_command_occurrences {
+                    self.pending_descriptor_unknown.insert(pending);
+                }
+            } else {
+                for &owner in &pipeline_descriptor_unrepresented {
+                    if !orphan_anchors.contains(&owner) {
+                        if orphan_anchors.len() >= CANONICAL_CARRIER_ANCHOR_LIMIT {
+                            anchors_truncated = true;
+                            if pipeline_descriptor_owners.contains(&owner) {
+                                descriptor_orphan_omitted = true;
+                            }
+                        } else {
+                            orphan_anchors.push(owner);
+                        }
+                    }
+                }
             }
         }
         let descriptor_unknown_anchor = !pipeline_descriptor_owners.is_empty()
@@ -4450,6 +4512,11 @@ impl LowerCtx {
             .rsplit('/')
             .next()
             == Some("ssh");
+        let find_program = program
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name == "find")
+            || delegated_program.as_deref() == Some("find");
         let mut intent = CommandIntent {
             program,
             family,
@@ -4493,6 +4560,9 @@ impl LowerCtx {
             );
             let remote = self.ssh_remote_depth > 0;
             self.canonical_record_command_edges(occurrence, &command_intents, remote);
+            if find_program && super::classify::find_search_roots(&raw_args).is_empty() {
+                self.canonical_record_implicit_read(occurrence);
+            }
             if self.canonical_record_redirects(occurrence, &cmd.redirects, self.dialect, remote) {
                 append_unknown_reason(&mut intent.effects, DYNAMIC_DESCRIPTOR_UNKNOWN_REASON);
             }

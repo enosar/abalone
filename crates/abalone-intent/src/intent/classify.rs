@@ -83,7 +83,7 @@ fn finish_classification(
     }
 }
 
-fn find_search_roots(raw_args: &[String]) -> Vec<String> {
+pub(super) fn find_search_roots(raw_args: &[String]) -> Vec<String> {
     let mut index = 0usize;
     while index < raw_args.len() {
         let arg = raw_args[index].as_str();
@@ -119,6 +119,29 @@ fn find_search_roots(raw_args: &[String]) -> Vec<String> {
         index += 1;
     }
     roots
+}
+
+fn find_expression_read_files(raw_args: &[String]) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        let is_newer_xy = arg.starts_with("-newer") && arg.len() == 8;
+        let takes_file = matches!(arg, "-newer" | "-anewer" | "-cnewer" | "-samefile")
+            || (is_newer_xy && !arg.ends_with('t'))
+            || arg == "-files0-from";
+        if takes_file {
+            if let Some(next) = raw_args.get(index + 1) {
+                if !(arg == "-files0-from" && next == "-") {
+                    files.push(next.clone());
+                }
+            }
+            index = index.saturating_add(2);
+        } else {
+            index += 1;
+        }
+    }
+    files
 }
 
 pub(super) fn classify_intents(
@@ -186,9 +209,18 @@ pub(super) fn classify_intents(
             });
         }
         let find_search_roots = find_search_roots(raw_args);
+        let find_read_targets: Vec<String> = {
+            let mut targets = find_search_roots.clone();
+            for file in find_expression_read_files(raw_args) {
+                if !targets.contains(&file) {
+                    targets.push(file);
+                }
+            }
+            targets
+        };
         if has_predicate(&["-delete"]) {
             intents.push(IntentKind::DeleteFiles {
-                targets: find_search_roots.clone(),
+                targets: find_read_targets.clone(),
                 recursive: true,
                 force: false,
             });
@@ -210,13 +242,13 @@ pub(super) fn classify_intents(
         }
         if intents.is_empty() {
             intents.push(IntentKind::ReadFiles {
-                targets: find_search_roots.clone(),
+                targets: find_read_targets.clone(),
             });
         } else {
             push_unique(
                 &mut intents,
                 IntentKind::ReadFiles {
-                    targets: find_search_roots.clone(),
+                    targets: find_read_targets.clone(),
                 },
             );
         }

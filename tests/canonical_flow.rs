@@ -1774,6 +1774,34 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
         }
     }
 
+    let substitution_only_descriptor = lower("((1)) 2>&\"$(printf 2)\"", ShellDialect::Bash);
+    let substitution_only_printf = substitution_only_descriptor
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("nested descriptor printf");
+    assert!(
+        !substitution_only_descriptor.intents[substitution_only_printf]
+            .effects
+            .iter()
+            .any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+            ))
+    );
+    let substitution_only_carrier = substitution_only_descriptor
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":pipeline")
+        .expect("recipient-free dynamic descriptor carrier");
+    assert!(substitution_only_carrier
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+        )));
+
     let descriptor_with_sub = lower("echo \"$(printf a)\" 2>&\"$FD\"", ShellDialect::Bash);
     let descriptor_printf = descriptor_with_sub
         .intents
@@ -2952,6 +2980,38 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         .any(|fact| { fact.relation == "read" && fact.raw_target == "/tmp" && !fact.unresolved }));
     assert!(!find_read_view.edges.iter().any(|fact| {
         fact.relation == "read" && (fact.raw_target == "f" || fact.raw_target == "-delete")
+    }));
+    let implicit_find = lower("find -type f", ShellDialect::Bash);
+    let implicit_find_view = implicit_find.canonical.command_view(0);
+    assert!(implicit_find_view.edges.iter().any(|fact| {
+        fact.relation == "read"
+            && fact.raw_target == "<implicit>"
+            && fact.unresolved
+            && fact.certainty == "unresolved"
+    }));
+    let read_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.canonical_operations.contains("read")
+        };
+    "#;
+    assert!(
+        !engine(read_policy)
+            .check("find -type f", ShellDialect::Bash)
+            .expect("implicit find read evaluates")
+            .allowed,
+        "generic canonical read prohibition must match implicit find traversal"
+    );
+    let reference_find = lower("find /tmp -newer \"$REFERENCE\"", ShellDialect::Bash);
+    let reference_view = reference_find.canonical.command_view(0);
+    assert!(reference_view.edges.iter().any(|fact| {
+        fact.relation == "read" && fact.raw_target == "$REFERENCE" && fact.unresolved
+    }));
+    let files0_find = lower("find -files0-from /tmp/roots", ShellDialect::Bash);
+    let files0_view = files0_find.canonical.command_view(0);
+    assert!(files0_view.edges.iter().any(|fact| {
+        fact.relation == "read" && fact.raw_target == "/tmp/roots" && !fact.unresolved
     }));
     let mktemp = lower("mktemp", ShellDialect::Bash);
     let mktemp_view = mktemp.canonical.command_view(0);
