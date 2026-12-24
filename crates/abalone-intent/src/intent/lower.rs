@@ -1457,7 +1457,7 @@ impl LowerCtx {
                                         let source_unresolved = self
                                             .canonical
                                             .graph()
-                                            .endpoints
+                                            .endpoints()
                                             .get(source_ep)
                                             .is_some_and(|endpoint| endpoint.unresolved);
                                         let unresolved = target_unresolved || source_unresolved;
@@ -1758,7 +1758,7 @@ impl LowerCtx {
         let children: Vec<OccurrenceId> = self
             .canonical
             .graph()
-            .occurrences
+            .occurrences()
             .iter()
             .filter(|occurrence| {
                 occurrence.parent == Some(group)
@@ -1788,7 +1788,7 @@ impl LowerCtx {
             let remote = self
                 .canonical
                 .graph()
-                .occurrences
+                .occurrences()
                 .get(child)
                 .is_some_and(|occurrence| occurrence.remote);
             let Some(provenance) = self.canonical.add_provenance(child, "compound", "", remote)
@@ -1876,13 +1876,13 @@ impl LowerCtx {
                 || self
                     .canonical
                     .graph()
-                    .occurrences
+                    .occurrences()
                     .get(*left_occ)
                     .is_some_and(|occurrence| occurrence.remote)
                 || self
                     .canonical
                     .graph()
-                    .occurrences
+                    .occurrences()
                     .get(*right_occ)
                     .is_some_and(|occurrence| occurrence.remote);
             let Some(provenance) =
@@ -2171,7 +2171,7 @@ impl LowerCtx {
                 let existing_trap_boundary = self.canonical_parent.filter(|&id| {
                     self.canonical
                         .graph()
-                        .occurrences
+                        .occurrences()
                         .get(id)
                         .is_some_and(|occurrence| occurrence.kind == CanonicalOccurrenceKind::Trap)
                 });
@@ -2379,60 +2379,56 @@ impl LowerCtx {
                     }
                     None => {}
                 }
-                if trap_has_redirects {
-                    let intents_after_trap_redirects = self.intents.len();
-                    let trap_carrier =
-                        trailing.synthetic_carrier.or(action_carrier).or_else(|| {
-                            (intents_before_trap_redirects..intents_after_trap_redirects)
-                                .rev()
-                                .find(|&index| {
-                                    self.intent_substitution_depths[index]
-                                        == self.substitution_depth
-                                })
-                        });
-                    if let Some(occurrence) = trap_occurrence {
-                        self.canonical_record_redirects(
-                            occurrence,
-                            &trap.redirects,
-                            self.dialect,
-                            self.ssh_remote_depth > 0,
-                        );
-                        if let Some(carrier) = trap_carrier {
-                            // The trap boundary stays unindexed so handler
-                            // commands under it do not inherit a sibling's
-                            // command index. Add a leaf carrier occurrence for
-                            // synthetic trap carriers (no existing handler
-                            // occurrence) so shared boundary facts reach that
-                            // policy-visible intent without contaminating
-                            // handler command views.
-                            let has_carrier_occurrence = self
-                                .canonical
-                                .graph()
-                                .occurrences
-                                .iter()
-                                .any(|candidate| candidate.command_index == Some(carrier));
-                            if !has_carrier_occurrence {
-                                let remote = self.ssh_remote_depth > 0;
-                                if let Some(carrier_occurrence) = self.canonical.add_occurrence(
-                                    Some(occurrence),
-                                    CanonicalOccurrenceKind::Compound,
-                                    remote,
-                                ) {
-                                    self.canonical
-                                        .set_occurrence_command_index(carrier_occurrence, carrier);
-                                }
+                if let Some(occurrence) = trap_occurrence {
+                    self.canonical_record_redirects(
+                        occurrence,
+                        &trap.redirects,
+                        self.dialect,
+                        self.ssh_remote_depth > 0,
+                    );
+                }
+                let intents_after_trap_redirects = self.intents.len();
+                let trap_carrier = trailing.synthetic_carrier.or(action_carrier).or_else(|| {
+                    (intents_before_trap_redirects..intents_after_trap_redirects)
+                        .rev()
+                        .find(|&index| {
+                            self.intent_substitution_depths[index] == self.substitution_depth
+                        })
+                });
+                let carrier_anchor = trap_occurrence.or(existing_trap_boundary);
+                if let Some(carrier) = trap_carrier {
+                    if let Some(occurrence) = carrier_anchor {
+                        // The trap boundary stays unindexed so handler commands
+                        // under it do not inherit a sibling's command index. Add
+                        // a leaf carrier occurrence for synthetic trap carriers
+                        // (no existing handler occurrence) so shared boundary
+                        // facts reach that policy-visible intent without
+                        // contaminating handler command views.
+                        let has_carrier_occurrence = self
+                            .canonical
+                            .graph()
+                            .occurrences()
+                            .iter()
+                            .any(|candidate| candidate.command_index == Some(carrier));
+                        if !has_carrier_occurrence {
+                            let remote = self.ssh_remote_depth > 0;
+                            if let Some(carrier_occurrence) = self.canonical.add_occurrence(
+                                Some(occurrence),
+                                CanonicalOccurrenceKind::Compound,
+                                remote,
+                            ) {
+                                self.canonical
+                                    .set_occurrence_command_index(carrier_occurrence, carrier);
                             }
                         }
                     }
                     let trap_overflow_after = self.canonical.overflow_count();
-                    if let Some(carrier) = trap_carrier {
-                        if let Some(intent) = self.intents.get_mut(carrier) {
-                            append_canonical_overflow(
-                                trap_overflow_before,
-                                trap_overflow_after,
-                                &mut intent.effects,
-                            );
-                        }
+                    if let Some(intent) = self.intents.get_mut(carrier) {
+                        append_canonical_overflow(
+                            trap_overflow_before,
+                            trap_overflow_after,
+                            &mut intent.effects,
+                        );
                     }
                 }
             }
@@ -2600,13 +2596,26 @@ impl LowerCtx {
                 }
             }
         }
-        for (index, entry) in element_streams.iter().enumerate() {
-            if let Some((occurrence, _)) = entry {
+        let element_count = element_streams.len();
+        for (index, entry) in element_streams.iter_mut().enumerate() {
+            if let Some((occurrence, streams)) = entry.as_mut() {
                 let first = index == 0;
-                let last = index + 1 == element_streams.len();
+                let last = index + 1 == element_count;
                 let stderr_consumed_by_pipe = pl.pipes.get(index) == Some(&IrPipelineOp::PipeBoth);
+                if stderr_consumed_by_pipe {
+                    // `|&` implies `2>&1` after explicit redirects, so its
+                    // active stderr open is superseded just like an explicit
+                    // descriptor duplication.
+                    self.canonical_weaken_active_redirect_edges(streams, &[2]);
+                    streams.active_redirect_edges.remove(&2);
+                    let occurrence = *occurrence;
+                    if let Some(stored) = self.canonical_streams.get_mut(&occurrence) {
+                        stored.active_redirect_edges.remove(&2);
+                    }
+                }
+                let occurrence = *occurrence;
                 self.canonical_set_pipeline_exposure(
-                    *occurrence,
+                    occurrence,
                     first,
                     last,
                     stderr_consumed_by_pipe,
@@ -4155,7 +4164,7 @@ impl LowerCtx {
         let children: Vec<(OccurrenceId, CanonicalStreams)> = self
             .canonical
             .graph()
-            .occurrences
+            .occurrences()
             .iter()
             .filter(|occurrence| {
                 occurrence.parent == Some(substitution)
@@ -4211,7 +4220,7 @@ impl LowerCtx {
             let child_remote = self
                 .canonical
                 .graph()
-                .occurrences
+                .occurrences()
                 .get(child)
                 .is_some_and(|occurrence| occurrence.remote);
             let Some(provenance) =

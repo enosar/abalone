@@ -15,7 +15,7 @@ fn lower(script: &str, dialect: ShellDialect) -> abalone::IntentProgram {
 fn all_facts(program: &abalone::IntentProgram) -> Vec<CanonicalEdgeFact> {
     program
         .canonical
-        .edges
+        .edges()
         .iter()
         .map(|edge| program.canonical.edge_fact(edge))
         .collect()
@@ -476,12 +476,12 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
         .any(|fact| fact.relation == "write" && fact.operator == ">"));
     let compound_edges: Vec<_> = conditional
         .canonical
-        .edges
+        .edges()
         .iter()
         .filter(|edge| {
             conditional
                 .canonical
-                .provenance
+                .provenance()
                 .get(edge.provenance)
                 .is_some_and(|prov| prov.operator == "compound")
         })
@@ -817,18 +817,19 @@ fn canonical_equivalence_projection_is_path_based_and_provenance_preserving() {
 
     // Different input is not equivalent.
     let mut different_input = direct.clone();
-    different_input.endpoints[in_file].value = "other.txt".to_string();
+    different_input.endpoint_mut(in_file).unwrap().value = "other.txt".to_string();
     assert_ne!(different_input.project_equivalence(), direct_projection);
 
     // Different output access semantics (append) is not equivalent.
     let mut appended = direct.clone();
     let write_edge = appended
-        .edges
+        .edges()
         .iter()
         .position(|edge| edge.operation == CanonicalOperation::Write)
         .unwrap();
-    appended.edges[write_edge].mode = CanonicalAccessMode::Append;
-    appended.edges[write_edge].append = true;
+    let write_slot = appended.edge_mut(write_edge).unwrap();
+    write_slot.mode = CanonicalAccessMode::Append;
+    write_slot.append = true;
     assert_ne!(appended.project_equivalence(), direct_projection);
 
     // Disconnected read/decode/write edges have no projection.
@@ -871,7 +872,7 @@ fn canonical_equivalence_projection_is_path_based_and_provenance_preserving() {
     // Unresolved/incomplete paths are not complete projections; decode alone
     // never constructs an execute operation.
     let mut unresolved = direct.clone();
-    unresolved.endpoints[out1].unresolved = true;
+    unresolved.endpoint_mut(out1).unwrap().unresolved = true;
     let projection = &unresolved.project_equivalence()[0];
     assert!(!projection.complete);
     let mut incomplete = direct.clone();
@@ -884,7 +885,7 @@ fn canonical_equivalence_projection_is_path_based_and_provenance_preserving() {
 
 fn all_facts_graph(graph: &CanonicalGraph) -> Vec<CanonicalEdgeFact> {
     graph
-        .edges
+        .edges()
         .iter()
         .map(|edge| graph.edge_fact(edge))
         .collect()
@@ -1002,7 +1003,7 @@ fn evaluate_exposes_canonical_views_and_ssh_remote_scope() {
         .edges
         .iter()
         .any(|fact| fact.operator == ">" && fact.target == "file:out"));
-    assert!(!checked.intent_ir.canonical.edges.is_empty());
+    assert!(!checked.intent_ir.canonical.edges().is_empty());
 
     let ssh = lower(
         "echo ok; ssh user@prod 'cat /etc/passwd | wc -l' > local.log",
@@ -1029,7 +1030,7 @@ fn evaluate_exposes_canonical_views_and_ssh_remote_scope() {
         .any(|fact| { fact.program == "cat" && fact.operator == "|" && fact.remote }));
     assert!(ssh
         .canonical
-        .occurrences
+        .occurrences()
         .iter()
         .any(|occurrence| occurrence.remote && occurrence.program == "cat"));
 
@@ -1086,7 +1087,7 @@ fn raw_canonical_graph_constructs_execute_only_as_explicit_abstract_sink() {
         remote: false,
     });
     assert!(graph
-        .edges
+        .edges()
         .iter()
         .any(|edge| edge.operation == CanonicalOperation::Execute));
     assert!(graph.project_equivalence().is_empty());
@@ -1097,18 +1098,18 @@ fn review_trap_and_compound_boundary_edges_are_policy_visible() {
     let trap = lower("trap - EXIT >out", ShellDialect::Sh);
     let trap_occ = trap
         .canonical
-        .occurrences
+        .occurrences()
         .iter()
         .find(|occurrence| {
             occurrence.kind == CanonicalOccurrenceKind::Trap && occurrence.program == "trap"
         })
         .expect("trap redirect boundary occurrence");
     assert!(trap_occ.command_index.is_none());
-    assert!(trap.canonical.edges.iter().any(|edge| {
+    assert!(trap.canonical.edges().iter().any(|edge| {
         edge.operation == CanonicalOperation::Write
             && trap
                 .canonical
-                .provenance
+                .provenance()
                 .get(edge.provenance)
                 .is_some_and(|provenance| {
                     provenance.occurrence == trap_occ.id
@@ -1123,11 +1124,11 @@ fn review_trap_and_compound_boundary_edges_are_policy_visible() {
         .contains(&"write".to_string())));
 
     let trap_effect_free = lower("trap - EXIT 2>&1", ShellDialect::Sh);
-    assert!(trap_effect_free.canonical.edges.iter().any(|edge| {
+    assert!(trap_effect_free.canonical.edges().iter().any(|edge| {
         edge.operation == CanonicalOperation::Modify
             && trap_effect_free
                 .canonical
-                .provenance
+                .provenance()
                 .get(edge.provenance)
                 .is_some_and(|provenance| provenance.operator == "2>&")
     }));
@@ -1142,19 +1143,19 @@ fn review_trap_and_compound_boundary_edges_are_policy_visible() {
     let compound = lower("{ >inner; } >outer", ShellDialect::Bash);
     let outer_edge = compound
         .canonical
-        .edges
+        .edges()
         .iter()
         .find(|edge| {
             edge.operation == CanonicalOperation::Write
                 && compound
                     .canonical
-                    .provenance
+                    .provenance()
                     .get(edge.provenance)
                     .is_some_and(|provenance| provenance.raw_target == "outer")
         })
         .expect("outer compound write");
-    let outer_occurrence_id = compound.canonical.provenance[outer_edge.provenance].occurrence;
-    let outer_occurrence = &compound.canonical.occurrences[outer_occurrence_id];
+    let outer_occurrence_id = compound.canonical.provenance()[outer_edge.provenance].occurrence;
+    let outer_occurrence = &compound.canonical.occurrences()[outer_occurrence_id];
     assert_eq!(outer_occurrence.kind, CanonicalOccurrenceKind::BraceGroup);
     let carrier = outer_occurrence
         .command_index
@@ -1512,6 +1513,13 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
         "ordinary self-duplication must preserve active opens: {existing_report:?}"
     );
 
+    let pipe_both_open = lower("echo hi 2<>io |& cat", ShellDialect::Bash);
+    let pipe_both_report = pipe_both_open.canonical.project_equivalence();
+    assert!(
+        pipe_both_report.iter().all(|projection| !projection.complete),
+        "implicit pipe-both stderr duplication must weaken superseded active opens: {pipe_both_report:?}"
+    );
+
     let both_pipe = lower("{ echo hi |& cat; } 2>err", ShellDialect::Bash);
     assert!(!all_facts(&both_pipe).iter().any(|fact| {
         fact.operator == "compound" && fact.program == "echo" && fact.source == "stderr"
@@ -1708,7 +1716,7 @@ fn review_pipeline_connector_overflow_reports_unknown() {
     let script = vec![":"; 21_200].join(" | ");
     let syntax = parse_script(&script, ShellDialect::Sh).expect("long pipeline parses");
     let program = lower_to_intent(&syntax, ShellDialect::Sh);
-    assert_eq!(program.canonical.occurrences.len(), 21_200);
+    assert_eq!(program.canonical.occurrences().len(), 21_200);
     assert!(program.canonical.incomplete);
     assert!(program.intents.iter().any(|intent| {
         intent.effects.iter().any(|effect| {
@@ -1838,6 +1846,21 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         "synthetic trap carrier must retain exposed trap capture provenance: {trap_carrier_view:?}"
     );
 
+    let prefix_trap = lower("for x in $(X=one trap -p); do :; done", ShellDialect::Bash);
+    let prefix_trap_index = prefix_trap
+        .intents
+        .iter()
+        .position(|intent| intent.program == "trap")
+        .expect("prefix trap synthetic intent");
+    let prefix_trap_view = prefix_trap.canonical.command_view(prefix_trap_index);
+    assert!(
+        prefix_trap_view
+            .match_records
+            .iter()
+            .any(|record| record.operator.as_ref() == "$(...)" && record.program.as_ref() == "trap"),
+        "synthetic trap intent without redirects must retain exposed capture provenance: {prefix_trap_view:?}"
+    );
+
     // Identical provenance IDs with repeated redirects must not exhaust record
     // caches before content deduplication.
     let repeated = format!("echo hi{}", " 2>&1".repeat(33_000));
@@ -1851,7 +1874,22 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         "echo \"$(env rm file >a; 'env -> rm' >b)\"",
         ShellDialect::Bash,
     );
-    let equivalent_view = equivalent_provenance.canonical.command_view(0);
+    let outer_echo = equivalent_provenance
+        .intents
+        .iter()
+        .position(|intent| intent.program == "echo")
+        .expect("outer echo intent");
+    let equivalent_view = equivalent_provenance.canonical.command_view(outer_echo);
+    let write_targets: Vec<_> = equivalent_view
+        .edges
+        .iter()
+        .filter(|fact| fact.operator == ">")
+        .map(|fact| fact.raw_target.as_str())
+        .collect();
+    assert!(
+        write_targets.contains(&"a") && write_targets.contains(&"b"),
+        "outer view must include both redirect witnesses: {equivalent_view:?}"
+    );
     assert_eq!(
         equivalent_view
             .provenance

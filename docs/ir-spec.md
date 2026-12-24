@@ -419,8 +419,12 @@ exposed compound stream path reaches that production boundary (so redirected
 children do not inherit capture facts), while endpoint fallback uses only
 indexed ancestor chains (not unindexed capture endpoints), preventing nested
 sibling leaks. Synthetic trap carriers inherit exposed trap capture ownership
-without making trap handlers inherit their sibling capture edges. Connector
-adjacency is cached per graph rather than rebuilt for each bounded view. Membership uses one precomputed
+without making trap handlers inherit their sibling capture edges, including
+trap prefixes without redirects. Connector adjacency is cached per graph
+rather than rebuilt for each bounded view; graph topology vectors are
+encapsulated behind read-only getters and invalidating mutable accessors so
+external mutation cannot leave stale adjacency. In Bash, `|&`'s implicit stderr
+duplication weakens superseded active stderr opens just like explicit `2>&1`. Membership uses one precomputed
 command-ancestry set per view. Trap handler commands stay
 under an unindexed boundary so a synthetic trap carrier does not import sibling
 handler effects; non-redirect trap boundaries still carry `"trap"` metadata for

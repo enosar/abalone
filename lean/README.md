@@ -598,8 +598,9 @@ and structured syntax facts) remain as noted below.
   per-view fact/provenance/record and aggregate 64 MiB view materialization
   budgets (including independently retained reason copies) with content-interned
   compact correlated records, semantic hash-indexed dedup-before-budget
-  provenance, cached stream adjacency, and exposed-path capture ownership
-  (including synthetic trap carriers) under compound boundaries, canonical
+  provenance, cached stream adjacency behind encapsulated topology accessors,
+  and exposed-path capture ownership (including synthetic trap carriers and
+  `|&` superseded active opens) under compound boundaries, canonical
   target-cap truncation, compound overflow before allocation, pipeline
   connector overflow `Unknown` emission, trap stage-boundary reuse without
   carrier-index ancestry import or listing-provenance loss, active redirect-open

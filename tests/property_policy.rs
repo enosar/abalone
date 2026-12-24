@@ -3972,23 +3972,23 @@ fn property_canonical_graph_invariants_match_lean_canonical_flow() {
                 "determinism: {script:?}"
             );
 
-            for (index, occurrence) in program.canonical.occurrences.iter().enumerate() {
+            for (index, occurrence) in program.canonical.occurrences().iter().enumerate() {
                 assert_eq!(occurrence.id, index, "{script:?}");
                 if let Some(parent) = occurrence.parent {
-                    assert!(parent < program.canonical.occurrences.len(), "{script:?}");
+                    assert!(parent < program.canonical.occurrences().len(), "{script:?}");
                 }
             }
-            for edge in &program.canonical.edges {
+            for edge in program.canonical.edges() {
                 assert!(
-                    edge.source < program.canonical.endpoints.len(),
+                    edge.source < program.canonical.endpoints().len(),
                     "{script:?}"
                 );
                 assert!(
-                    edge.target < program.canonical.endpoints.len(),
+                    edge.target < program.canonical.endpoints().len(),
                     "{script:?}"
                 );
                 assert!(
-                    edge.provenance < program.canonical.provenance.len(),
+                    edge.provenance < program.canonical.provenance().len(),
                     "{script:?}"
                 );
                 let fact = program.canonical.edge_fact(edge);
@@ -4068,7 +4068,7 @@ fn property_canonical_budget_overflow_is_policy_visible_unknown() {
             let syntax = parse_script(script, ShellDialect::Sh).expect("pipeline parses");
             let program =
                 lower_to_intent_with_hints(&syntax, ShellDialect::Sh, IntentHints::default());
-            assert_eq!(program.canonical.occurrences.len(), 21_200);
+            assert_eq!(program.canonical.occurrences().len(), 21_200);
             assert!(program.canonical.incomplete);
             assert!(program.intents.iter().any(|intent| {
                 intent.effects.iter().any(|effect| {

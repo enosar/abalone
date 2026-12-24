@@ -509,10 +509,10 @@ impl StreamAdjacency {
 
 /// Complete canonical dataflow graph attached to an [`IntentProgram`].
 pub struct CanonicalGraph {
-    pub occurrences: Vec<CanonicalOccurrence>,
-    pub endpoints: Vec<CanonicalEndpoint>,
-    pub provenance: Vec<CanonicalProvenance>,
-    pub edges: Vec<CanonicalEdge>,
+    occurrences: Vec<CanonicalOccurrence>,
+    endpoints: Vec<CanonicalEndpoint>,
+    provenance: Vec<CanonicalProvenance>,
+    edges: Vec<CanonicalEdge>,
     /// Bounded canonical evidence overflowed or a remote/group analysis gap
     /// prevented complete graph construction.
     pub incomplete: bool,
@@ -567,6 +567,46 @@ impl Default for CanonicalGraph {
             incomplete: false,
             stream_adjacency: OnceLock::new(),
         }
+    }
+}
+
+impl CanonicalGraph {
+    /// Bounded graph occurrences.
+    pub fn occurrences(&self) -> &[CanonicalOccurrence] {
+        &self.occurrences
+    }
+
+    /// Bounded stream/file/network endpoints.
+    pub fn endpoints(&self) -> &[CanonicalEndpoint] {
+        &self.endpoints
+    }
+
+    /// Bounded provenance records.
+    pub fn provenance(&self) -> &[CanonicalProvenance] {
+        &self.provenance
+    }
+
+    /// Bounded directed dataflow/effect edges.
+    pub fn edges(&self) -> &[CanonicalEdge] {
+        &self.edges
+    }
+
+    /// Mutable endpoint access that invalidates derived stream adjacency.
+    pub fn endpoint_mut(&mut self, id: EndpointId) -> Option<&mut CanonicalEndpoint> {
+        self.stream_adjacency = OnceLock::new();
+        self.endpoints.get_mut(id)
+    }
+
+    /// Mutable edge access that invalidates derived stream adjacency.
+    pub fn edge_mut(&mut self, id: usize) -> Option<&mut CanonicalEdge> {
+        self.stream_adjacency = OnceLock::new();
+        self.edges.get_mut(id)
+    }
+
+    /// Mutable provenance access that invalidates derived stream adjacency.
+    pub fn provenance_mut(&mut self, id: ProvenanceId) -> Option<&mut CanonicalProvenance> {
+        self.stream_adjacency = OnceLock::new();
+        self.provenance.get_mut(id)
     }
 }
 
