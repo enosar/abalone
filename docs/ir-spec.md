@@ -199,7 +199,7 @@ valid because it lost no connector identity.
   - `suffix` preserves raw braced pattern/transform suffixes such as
     `/pattern/replacement`, `#prefix`, `%`, `^`, `,`, `@`, or `[` so embedded
     `/` bytes stay inside the enclosing `${...}` boundary.
-- `IrRedirect { fd: Option<u32>, kind: RedirectKind, target: IrWord, here_doc_body: Option<String> }`.
+- `IrRedirect { fd: Option<u32>, kind: RedirectKind, target: IrWord, here_doc_body: Option<String>, here_doc_expanding: bool }` (`here_doc_expanding` defaults false for legacy JSON; true only for unquoted expanding here-document delimiters so quoted bodies stay literal in lowering).
 - `RedirectKind`: `Stdin`, `StdoutTruncate`, `StdoutAppend`, `StdoutClobber`
   (`>|`), `ReadWrite` (`<>`), `DupIn`, `DupOut`, `StdoutStderrTruncate`,
   `StdoutStderrAppend`, `HereString`, `HereDoc`, `HereDocStrip`.
@@ -346,14 +346,16 @@ Bash `/dev/tcp` redirect target).
 stream layer used to correlate operations with exact provenance:
 
 - `CanonicalOperation`: `read`, `write`, `modify`, `delete`,
-  `stream_transfer`, `decode`, `encode`, `execute`. `execute` is reserved for
-  future execution-sink adapters (issue #8); #7 does not infer execution from
-  decoding or plumbing.
+  `stream_transfer`, `decode`, `encode`, `execute`. `execute` is emitted only by
+  modeled execution sinks (`exec`, `eval`, `source`/`.`, shell interpreters
+  with command/script/stdin input, and explicitly modeled wrappers); decoding
+  and transparent plumbing never infer execution.
 - `CanonicalEndpoint` (`EndpointKind`: `stream`, `file`, `network`,
   `here_document`, `here_string`, `command_substitution`,
   `process_substitution_input`, `process_substitution_output`, `subshell`,
-  `brace_group`, `compound`, `closed`, `unknown`) records an owner occurrence,
-  value/path/target/delimiter, and unresolved flag.
+  `brace_group`, `compound`, `closed`, `literal`, `variable`, `execution`,
+  `unknown`) records an owner occurrence, value/path/target/delimiter/variable
+  or sink label, and unresolved flag.
 - `CanonicalOccurrence` records stable scope identity, parent occurrence,
   optional `IntentProgram` command index, remote flag, kind, program,
   effective/delegated program, flags, args, and unresolved program evidence.
@@ -591,6 +593,50 @@ the same rendered actions. `CommandIntent::has_unknown()` reports its presence.
 Conservative structured evidence is preserved alongside the marker; the marker
 is never a real path or hostname. See
 [Known Gaps](known-gaps.md) and [Security Model](security-model.md).
+
+### Network request occurrences
+
+`IntentProgram.network_requests: Vec<NetworkRequestOccurrence>` retains ordered
+request-level facts before target deduplication (issue #11). Each occurrence
+carries command/occurrence indices, outer `program` and wrapper-resolved
+`delegated_program` (with parallel `IntentProgram.delegated_paths` retaining
+the literal pre-normalization wrapper target for history matching), normalized
+destination `host`, normalized `method`,
+`NetworkRequestDirection` (`send`, `receive`, `bidirectional`, `listen`,
+`resolve`), outward `payloads` (`url_query`, `header`, `cookie`, `auth`, `body`,
+`form`, `file`, `stdin`, `config`) with `payload_sources` (`url`, `literal`,
+`stdin`, `file:<path>`) and correlated `payload_links` pairs (Cedar projects
+only these actual category/source associations, not a Cartesian product),
+credential-redacted `raw_url`, literal UTF-8
+`url_bytes: Option<usize>` (`None` for dynamic/unresolved targets),
+`unresolved`, request option `flags`, and explicit `ports`. Proxy/resolver
+endpoints are not emitted as application request occurrences. `curl` segments
+separated by `--next`/`-:` and duplicate/multiple URLs retain request order;
+wrappers normalize to the underlying canonical program for history signatures.
+`network_request_model_inventory()` maps every cataloged network-capable command
+to an extractor family (`http`, `transfer`, `dns`, `remote`) or explicit
+`conservative_fallback` so coverage gaps fail a checked inventory.
+
+### Prior-command history analysis
+
+`IntentProgram.history: Option<HistoryAnalysis>` is populated only when callers
+use the history APIs (`check_with_history`, `check_with_hints_and_history`,
+`evaluate_with_history`, `evaluate_with_hints_and_history`). An omitted history
+leaves the field and all Cedar history context fields absent; an explicitly
+empty history slice counts the current command's occurrences and still marks
+history present. `HistoryAnalysis` contains bounded symbolic literal-path
+`PriorPathState` records (normalized path, raw path, provenance labels such as
+`downloaded`, `decoded`, `encoded`, `from_file`, `generated_by_command`,
+`from_stdin`, `from_network`, `written_by_prior_command`, `unknown`, producer
+program/delegated program, source URL, executable/uncertain/untrusted flags),
+per-command cross-boundary `HistoryEdgeFact`s (`execution_of_prior_file`,
+`download_to_execution`, `decoded_to_execution`,
+`read_of_prior_downloaded_file`, `read_of_prior_file`), and per-current-command
+`HistoryNetworkRequestMatch` repetition records. Paths normalize `.` and
+duplicate `/` without resolving `..`, cwd, home, or symlinks. Prior commands
+are always `untrusted_prior = true`; malformed/denied/unknown prior commands set
+visible flags and uncertainty rather than becoming trusted state. This is
+symbolic static history, not runtime filesystem state.
 
 ### Lowering notes
 

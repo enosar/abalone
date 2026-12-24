@@ -945,10 +945,10 @@ fn command_tags_reach_intents_evaluation_and_cedar_denylist() {
     assert!(!openssl.intents[0].tags().contains(CommandTag::Network));
 
     let shell = lower("bash -c true", ShellDialect::Sh);
-    assert_eq!(
-        shell.intents[0].tag_names(),
-        vec!["programming_language_shells"]
-    );
+    assert!(shell.intents[0]
+        .tag_names()
+        .contains(&"programming_language_shells"));
+    assert!(shell.intents[0].tag_names().contains(&"shell_builtins"));
     let ash = lower("ash -c true", ShellDialect::Sh);
     assert!(ash.intents[0]
         .tags()

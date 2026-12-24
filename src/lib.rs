@@ -43,13 +43,15 @@ pub use abalone_intent::{
 pub use coreutils::{classify_command, CommandProfile, CoreutilFamily};
 pub use error::{AbaloneError, ParseError, ValidationViolation};
 pub use intent::{
-    lower_to_intent, lower_to_intent_with_hints, CanonicalAccessMode, CanonicalCertainty,
-    CanonicalCommandView, CanonicalEdge, CanonicalEdgeFact, CanonicalEndpoint,
-    CanonicalEndpointKind, CanonicalGraph, CanonicalMatchRecord, CanonicalOccurrence,
-    CanonicalOccurrenceKind, CanonicalOperation, CanonicalOutputAccess, CanonicalProjection,
-    CanonicalProjectionReport, CanonicalProvenance, CanonicalTargetMatchRecord,
-    CanonicalViewBudget, CommandIntent, Effect, EndpointId, IntentKind, IntentProgram,
-    OccurrenceId, ProvenanceFact, ProvenanceId, RedirectIntent,
+    build_history_analysis, lower_to_intent, lower_to_intent_with_hints,
+    network_request_model_inventory, CanonicalAccessMode, CanonicalCertainty, CanonicalCommandView,
+    CanonicalEdge, CanonicalEdgeFact, CanonicalEndpoint, CanonicalEndpointKind, CanonicalGraph,
+    CanonicalMatchRecord, CanonicalOccurrence, CanonicalOccurrenceKind, CanonicalOperation,
+    CanonicalOutputAccess, CanonicalProjection, CanonicalProjectionReport, CanonicalProvenance,
+    CanonicalTargetMatchRecord, CanonicalViewBudget, CommandHistoryFacts, CommandIntent, Effect,
+    EndpointId, HistoryAnalysis, HistoryEdgeFact, HistoryNetworkRequestMatch, IntentKind,
+    IntentProgram, NetworkPayloadCategory, NetworkRequestDirection, NetworkRequestOccurrence,
+    OccurrenceId, PriorCommandInput, PriorPathState, ProvenanceFact, ProvenanceId, RedirectIntent,
 };
 pub use ir::{
     DynamicExpression, DynamicKind, EnvAssignment, IrCase, IrCaseArm, IrCommand, IrFor, IrFunction,
@@ -81,6 +83,8 @@ pub struct CheckResult {
     /// Author-supplied `@reason`/`@explanation`/`@advice` annotations from
     /// matched Cedar policies.
     pub explanations: Vec<String>,
+    /// Optional symbolic history analysis when caller supplied prior commands.
+    pub history: Option<HistoryAnalysis>,
 }
 
 /// Per-command evaluation showing what actions/effects a command will take and
@@ -97,8 +101,12 @@ pub struct CommandEvaluation {
     pub affected_paths: Vec<String>,
     pub affected_ports: Vec<u16>,
     pub network_targets: Vec<String>,
+    /// Ordered network request occurrences for this command.
+    pub network_requests: Vec<NetworkRequestOccurrence>,
     /// Canonical read/write/stream facts and provenance for this command.
     pub canonical: CanonicalCommandView,
+    /// Optional symbolic history facts for this command.
+    pub history: Option<CommandHistoryFacts>,
     pub allowed: bool,
     pub violation: Option<ValidationViolation>,
     /// Structured generated reasons for this command's failed check. Empty
@@ -130,6 +138,8 @@ pub struct ScriptEvaluation {
     pub policy_ids: Vec<String>,
     /// Author-supplied explanations aggregated across syntax and command decisions.
     pub explanations: Vec<String>,
+    /// Optional symbolic history analysis when caller supplied prior commands.
+    pub history: Option<HistoryAnalysis>,
 }
 
 /// A configurable, multi-instance Cedar-backed shell safety-check engine.
@@ -173,8 +183,52 @@ impl Abalone {
         dialect: ShellDialect,
         hints: IntentHints,
     ) -> Result<CheckResult, AbaloneError> {
+        self.check_with_hints_and_history_option(script, dialect, hints, None)
+    }
+
+    /// Check `script` with an explicit prior-command history. Passing an empty
+    /// slice is an explicitly empty history; [`Self::check`] omits history
+    /// entirely and leaves all history context fields absent.
+    pub fn check_with_history(
+        &self,
+        script: &str,
+        dialect: ShellDialect,
+        history: &[String],
+    ) -> Result<CheckResult, AbaloneError> {
+        self.check_with_hints_and_history_option(
+            script,
+            dialect,
+            IntentHints::default(),
+            Some(history),
+        )
+    }
+
+    /// Check `script` with explicit hints and prior-command history.
+    pub fn check_with_hints_and_history(
+        &self,
+        script: &str,
+        dialect: ShellDialect,
+        hints: IntentHints,
+        history: &[String],
+    ) -> Result<CheckResult, AbaloneError> {
+        self.check_with_hints_and_history_option(script, dialect, hints, Some(history))
+    }
+
+    fn check_with_hints_and_history_option(
+        &self,
+        script: &str,
+        dialect: ShellDialect,
+        hints: IntentHints,
+        history: Option<&[String]>,
+    ) -> Result<CheckResult, AbaloneError> {
         let syntax_ir = parse_script(script, dialect)?;
-        let intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
+        let mut intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
+        if let Some(history) = history {
+            let prior = self.prior_history_inputs(history, dialect, hints);
+            let mut analysis = build_history_analysis(&prior, &intent_ir);
+            analysis.prior_command_count = history.len();
+            intent_ir.history = Some(analysis);
+        }
         let risk = score_intent_program(&intent_ir);
 
         let mut view_budget = CanonicalViewBudget::evaluation();
@@ -205,6 +259,7 @@ impl Abalone {
                 .collect(),
         );
 
+        let history_snapshot = intent_ir.history.clone();
         Ok(CheckResult {
             allowed: violations.is_empty(),
             risk,
@@ -213,6 +268,7 @@ impl Abalone {
             reasons,
             policy_ids,
             explanations,
+            history: history_snapshot,
         })
     }
 
@@ -251,8 +307,50 @@ impl Abalone {
         dialect: ShellDialect,
         hints: IntentHints,
     ) -> Result<ScriptEvaluation, AbaloneError> {
+        self.evaluate_with_hints_and_history_option(script, dialect, hints, None)
+    }
+
+    /// Evaluate `script` with an explicit prior-command history.
+    pub fn evaluate_with_history(
+        &self,
+        script: &str,
+        dialect: ShellDialect,
+        history: &[String],
+    ) -> Result<ScriptEvaluation, AbaloneError> {
+        self.evaluate_with_hints_and_history_option(
+            script,
+            dialect,
+            IntentHints::default(),
+            Some(history),
+        )
+    }
+
+    /// Evaluate `script` with explicit hints and prior-command history.
+    pub fn evaluate_with_hints_and_history(
+        &self,
+        script: &str,
+        dialect: ShellDialect,
+        hints: IntentHints,
+        history: &[String],
+    ) -> Result<ScriptEvaluation, AbaloneError> {
+        self.evaluate_with_hints_and_history_option(script, dialect, hints, Some(history))
+    }
+
+    fn evaluate_with_hints_and_history_option(
+        &self,
+        script: &str,
+        dialect: ShellDialect,
+        hints: IntentHints,
+        history: Option<&[String]>,
+    ) -> Result<ScriptEvaluation, AbaloneError> {
         let syntax_ir = parse_script(script, dialect)?;
-        let intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
+        let mut intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
+        if let Some(history) = history {
+            let prior = self.prior_history_inputs(history, dialect, hints);
+            let mut analysis = build_history_analysis(&prior, &intent_ir);
+            analysis.prior_command_count = history.len();
+            intent_ir.history = Some(analysis);
+        }
         let risk = score_intent_program(&intent_ir);
 
         let (syntax_violations, mut policy_ids, mut explanations) =
@@ -363,7 +461,17 @@ impl Abalone {
                 affected_paths: intent.affected_paths(),
                 affected_ports: intent.affected_ports(),
                 network_targets: intent.network_targets(),
+                network_requests: intent_ir
+                    .network_requests
+                    .iter()
+                    .filter(|request| request.command_index == command_index)
+                    .cloned()
+                    .collect(),
                 canonical,
+                history: intent_ir
+                    .history
+                    .as_ref()
+                    .and_then(|analysis| analysis.current_commands.get(command_index).cloned()),
                 allowed: cmd_allowed,
                 violation,
                 reasons: cmd_reasons,
@@ -386,6 +494,7 @@ impl Abalone {
         }
         let reasons = normalize_reasons(reasons);
 
+        let history_snapshot = intent_ir.history.clone();
         Ok(ScriptEvaluation {
             allowed: syntax_violations.is_empty() && !any_cmd_denied && risk_ok,
             dialect,
@@ -398,7 +507,63 @@ impl Abalone {
             intent_ir,
             policy_ids,
             explanations,
+            history: history_snapshot,
         })
+    }
+
+    fn prior_history_inputs(
+        &self,
+        history: &[String],
+        dialect: ShellDialect,
+        hints: IntentHints,
+    ) -> Vec<PriorCommandInput> {
+        const MAX_HISTORY_INPUTS: usize = 4_096;
+        const MAX_HISTORY_INPUT_BYTES: usize = 4 * 1024 * 1024;
+        let mut inputs = Vec::with_capacity(history.len().min(MAX_HISTORY_INPUTS));
+        let mut admitted_bytes = 0usize;
+        let mut truncated = false;
+        for (index, raw) in history.iter().enumerate() {
+            if index >= MAX_HISTORY_INPUTS
+                || admitted_bytes.saturating_add(raw.len()) > MAX_HISTORY_INPUT_BYTES
+            {
+                truncated = true;
+                break;
+            }
+            admitted_bytes = admitted_bytes.saturating_add(raw.len());
+            match parse_script(raw, dialect) {
+                Ok(syntax_ir) => {
+                    let intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
+                    let risk = score_intent_program(&intent_ir);
+                    let mut view_budget = CanonicalViewBudget::evaluation();
+                    let (violations, _, _) = self.validator.evaluate_with_feedback_budgeted(
+                        &syntax_ir,
+                        &intent_ir,
+                        &risk,
+                        &mut view_budget,
+                    );
+                    let risk_denied = self
+                        .validator
+                        .max_risk_score()
+                        .is_some_and(|max| risk.score() > max);
+                    inputs.push(PriorCommandInput {
+                        program: Some(intent_ir),
+                        denied: !violations.is_empty() || risk_denied,
+                        malformed: false,
+                        incomplete: false,
+                    });
+                }
+                Err(_) => inputs.push(PriorCommandInput::malformed_input()),
+            }
+        }
+        if truncated {
+            inputs.push(PriorCommandInput {
+                program: None,
+                denied: false,
+                malformed: false,
+                incomplete: true,
+            });
+        }
+        inputs
     }
 }
 

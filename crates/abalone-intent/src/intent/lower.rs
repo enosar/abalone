@@ -270,6 +270,219 @@ fn lower_part_has_dynamic_parameter_suffix(part: &IrWordPart) -> bool {
     }
 }
 
+const SHELL_INTERPRETERS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish", "hush",
+];
+
+fn is_shell_interpreter(program: &str) -> bool {
+    SHELL_INTERPRETERS.contains(&program)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellInvocation {
+    Command(String),
+    Script(String),
+    Stdin,
+}
+
+fn shell_invocation(raw_args: &[String]) -> ShellInvocation {
+    const SHELL_OPTION_CHARS: &str = "abefhiklmnoprstuvxBCDEHPT";
+    let mut i = 0usize;
+    let mut command_mode = false;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg == "-c" || arg == "--command" {
+            command_mode = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-s" {
+            return ShellInvocation::Stdin;
+        }
+        if arg.starts_with("--") {
+            if matches!(arg.as_str(), "--rcfile" | "--init-file") {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let short = &arg[1..];
+            let chars: Vec<char> = short.chars().collect();
+            let mut offset = 0usize;
+            while offset < chars.len() {
+                let ch = chars[offset];
+                match ch {
+                    'c' => {
+                        command_mode = true;
+                        if offset + 1 < chars.len() {
+                            let rest: String = chars[offset + 1..].iter().collect();
+                            if rest.chars().any(|c| !SHELL_OPTION_CHARS.contains(c)) {
+                                return ShellInvocation::Command(rest);
+                            }
+                        }
+                    }
+                    's' => return ShellInvocation::Stdin,
+                    'o' => {
+                        if offset + 1 >= chars.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+                offset += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if command_mode {
+            return ShellInvocation::Command(arg.clone());
+        }
+        if arg == "-" {
+            return ShellInvocation::Stdin;
+        }
+        return ShellInvocation::Script(arg.clone());
+    }
+    if command_mode {
+        if let Some(command) = raw_args.get(i) {
+            return ShellInvocation::Command(command.clone());
+        }
+        return ShellInvocation::Stdin;
+    }
+    if let Some(arg) = raw_args.get(i) {
+        return ShellInvocation::Script(arg.clone());
+    }
+    ShellInvocation::Stdin
+}
+
+fn literal_shell_stdin_script(redirects: &[abalone_syntax::ir::IrRedirect]) -> Option<String> {
+    for redirect in redirects.iter().rev() {
+        if matches!(
+            redirect.kind,
+            abalone_syntax::ir::RedirectKind::HereDoc
+                | abalone_syntax::ir::RedirectKind::HereDocStrip
+        ) {
+            if let Some(body) = &redirect.here_doc_body {
+                if !body.trim().is_empty() {
+                    return Some(body.clone());
+                }
+            }
+        }
+        if redirect.kind == abalone_syntax::ir::RedirectKind::HereString {
+            let text = redirect.target.display_text();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn truncated_label(value: &str) -> String {
+    value.chars().take(128).collect()
+}
+
+fn su_command_string(raw_args: &[String]) -> Option<String> {
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "-c" || arg == "--command" {
+            return raw_args.get(i + 1).cloned();
+        }
+        if let Some(value) = arg.strip_prefix("--command=") {
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+        if arg.starts_with("-c") && arg.len() > 2 {
+            return Some(arg[2..].to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn shell_quote_token(token: &str) -> String {
+    if !token.is_empty()
+        && token.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, '_' | '.' | '/' | ':' | '@' | '%' | '+' | '=' | '-')
+        })
+    {
+        return token.to_string();
+    }
+    format!("'{}'", token.replace('\'', "'\\''"))
+}
+
+fn find_exec_commands(raw_args: &[String]) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        if matches!(
+            raw_args[i].as_str(),
+            "-exec" | "-execdir" | "-ok" | "-okdir"
+        ) {
+            i += 1;
+            let mut tokens = Vec::new();
+            while i < raw_args.len() && raw_args[i] != ";" && raw_args[i] != "+" {
+                tokens.push(raw_args[i].clone());
+                i += 1;
+            }
+            if i < raw_args.len() {
+                i += 1;
+            }
+            if !tokens.is_empty() {
+                let script = tokens
+                    .iter()
+                    .map(|token| shell_quote_token(token))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                commands.push(script);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    commands
+}
+
+fn shell_pipe_literal_input(left: &IrCommand, right: &IrCommand) -> Option<String> {
+    let left_program = left.program.as_ref()?.display_text();
+    let left_base = left_program.rsplit('/').next().unwrap_or(&left_program);
+    if left_base != "echo" {
+        return None;
+    }
+    if !left.args.iter().all(IrWord::is_fully_static) {
+        return None;
+    }
+    let right_program = right.program.as_ref()?.display_text();
+    let right_base = right_program.rsplit('/').next().unwrap_or(&right_program);
+    if !is_shell_interpreter(right_base) {
+        return None;
+    }
+    let right_raw: Vec<String> = right.args.iter().map(IrWord::display_text).collect();
+    if !matches!(shell_invocation(&right_raw), ShellInvocation::Stdin) {
+        return None;
+    }
+    let text = left
+        .args
+        .iter()
+        .map(IrWord::display_text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+fn dynamic_heredoc_body(body: &str) -> bool {
+    body.contains("$(") || body.contains('`') || body.contains("${")
+}
+
 fn append_unknown_reason(effects: &mut Vec<Effect>, reason: &str) {
     if !effects.iter().any(|effect| {
         matches!(
@@ -944,11 +1157,14 @@ pub fn lower_to_intent_with_hints(
         dialect: ctx.dialect,
         hints: ctx.hints,
         intents: ctx.intents,
+        delegated_paths: ctx.delegated_paths,
         has_pipes: ctx.has_pipes,
         has_conditionals: ctx.has_conditionals,
         has_subshells: ctx.has_subshells,
         has_background: ctx.has_background,
         canonical,
+        network_requests: ctx.network_requests,
+        history: None,
     }
 }
 
@@ -960,6 +1176,7 @@ pub(super) struct LowerCtx {
     // each intent was produced. Handler-program commands are lowered at the
     // trap's depth while substitution commands are lowered one level deeper.
     intent_substitution_depths: Vec<usize>,
+    delegated_paths: Vec<Option<String>>,
     substitution_depth: usize,
     // Pre-reserved effectful redirect targets (keyed by IR address) collected
     // across sibling nested substitutions of an enclosing redirect target.
@@ -970,6 +1187,7 @@ pub(super) struct LowerCtx {
     has_subshells: bool,
     has_background: bool,
     ssh_remote_depth: usize,
+    shell_exec_depth: usize,
     canonical: CanonicalBuilder,
     canonical_parent: Option<OccurrenceId>,
     canonical_streams: HashMap<OccurrenceId, CanonicalStreams>,
@@ -978,6 +1196,7 @@ pub(super) struct LowerCtx {
     pending_descriptor_unknown: HashSet<OccurrenceId>,
     pending_pipeline_fds: HashSet<u32>,
     pre_recorded_trap_redirects: HashMap<OccurrenceId, bool>,
+    network_requests: Vec<NetworkRequestOccurrence>,
     redirect_process_endpoints: HashMap<usize, (EndpointId, bool)>,
     redirect_target_process_redirect: Option<usize>,
     redirect_target_substitution_depth: usize,
@@ -991,6 +1210,7 @@ impl LowerCtx {
             hints,
             intents: Vec::new(),
             intent_substitution_depths: Vec::new(),
+            delegated_paths: Vec::new(),
             substitution_depth: 0,
             reserved_effectful_targets: HashMap::new(),
             redirect_target_prescan_active: false,
@@ -999,6 +1219,7 @@ impl LowerCtx {
             has_subshells: false,
             has_background: false,
             ssh_remote_depth: 0,
+            shell_exec_depth: 0,
             canonical: CanonicalBuilder::new(),
             canonical_parent: None,
             canonical_streams: HashMap::new(),
@@ -1007,6 +1228,7 @@ impl LowerCtx {
             pending_descriptor_unknown: HashSet::new(),
             pending_pipeline_fds: HashSet::new(),
             pre_recorded_trap_redirects: HashMap::new(),
+            network_requests: Vec::new(),
             redirect_process_endpoints: HashMap::new(),
             redirect_target_process_redirect: None,
             redirect_target_substitution_depth: 0,
@@ -1015,8 +1237,13 @@ impl LowerCtx {
     }
 
     fn push_intent(&mut self, intent: CommandIntent) {
+        self.push_intent_with_path(intent, None);
+    }
+
+    fn push_intent_with_path(&mut self, intent: CommandIntent, delegated_path: Option<String>) {
         self.intent_substitution_depths
             .push(self.substitution_depth);
+        self.delegated_paths.push(delegated_path);
         self.intents.push(intent);
     }
 
@@ -1265,7 +1492,7 @@ impl LowerCtx {
     fn canonical_ancestor_nonstandard_inputs(
         &self,
         occurrence: OccurrenceId,
-    ) -> Vec<(u32, EndpointId)> {
+    ) -> Vec<(u32, EndpointId, bool)> {
         let mut current = self
             .canonical
             .graph()
@@ -1296,7 +1523,11 @@ impl LowerCtx {
                         seen.insert(fd);
                         if streams.input_bindings.contains(&fd) {
                             if let Some(Some(binding)) = streams.bindings.get(&fd).copied() {
-                                inputs.push((fd, binding));
+                                inputs.push((
+                                    fd,
+                                    binding,
+                                    streams.readwrite_bindings.contains(&fd),
+                                ));
                             }
                         }
                     }
@@ -1328,6 +1559,34 @@ impl LowerCtx {
             if let Some(streams) = self.canonical_streams.get(&id) {
                 if streams.input_bindings.contains(&fd)
                     || streams.output_bindings.contains(&fd)
+                    || streams.explicit_bindings.contains(&fd)
+                {
+                    return streams.readwrite_bindings.contains(&fd);
+                }
+            }
+            current = scope.parent;
+            depth += 1;
+            if depth > self.canonical.graph().occurrences().len() {
+                break;
+            }
+        }
+        false
+    }
+
+    fn canonical_inherited_fd_readwrite(&self, occurrence: Option<OccurrenceId>, fd: u32) -> bool {
+        let mut current = occurrence;
+        let mut depth = 0usize;
+        while let Some(id) = current {
+            let Some(scope) = self.canonical.graph().occurrences().get(id) else {
+                break;
+            };
+            if Self::canonical_scope_blocks_inheritance(scope.kind) {
+                break;
+            }
+            if let Some(streams) = self.canonical_streams.get(&id) {
+                if streams.input_bindings.contains(&fd)
+                    || streams.output_bindings.contains(&fd)
+                    || streams.readwrite_bindings.contains(&fd)
                     || streams.explicit_bindings.contains(&fd)
                 {
                     return streams.readwrite_bindings.contains(&fd);
@@ -2080,10 +2339,11 @@ impl LowerCtx {
                         RedirectKind::HereString => CanonicalEndpointKind::HereString,
                         _ => CanonicalEndpointKind::HereDocument,
                     };
-                    let body_dynamic = redirect
-                        .here_doc_body
-                        .as_deref()
-                        .is_some_and(|body| body.contains('$') || body.contains('`'));
+                    let body_dynamic = redirect.here_doc_expanding
+                        && redirect
+                            .here_doc_body
+                            .as_deref()
+                            .is_some_and(|body| body.contains('$') || body.contains('`'));
                     let unresolved = target_unresolved || body_dynamic;
                     let certainty = if unresolved {
                         CanonicalCertainty::Unresolved
@@ -2136,6 +2396,10 @@ impl LowerCtx {
                         | Some(CanonicalDescriptorOperand::Move(fd)) => Some(fd),
                         _ => None,
                     };
+                    let source_readwrite = source_fd_for_binding.is_some_and(|fd| {
+                        streams.readwrite_bindings.contains(&fd)
+                            || self.canonical_inherited_fd_readwrite(Some(occurrence), fd)
+                    });
                     // Read the source binding before creating the target stream
                     // endpoint, which inserts a default binding for an absent
                     // target fd (notably self-duplication `3>&3`).
@@ -2328,18 +2592,27 @@ impl LowerCtx {
                             if !self_duplicate_existing {
                                 streams.rebound_slots.remove(&target_fd);
                             }
-                            streams.input_bindings.remove(&target_fd);
-                            if !self_duplicate_existing {
-                                streams.readwrite_bindings.remove(&target_fd);
+                            if source_readwrite {
+                                // Duplicating a read-write descriptor keeps both
+                                // capabilities on the destination, independent of
+                                // whether the operator is `>&` or `<&` and of
+                                // self-duplication.
+                                streams.input_bindings.insert(target_fd);
+                                streams.readwrite_bindings.insert(target_fd);
+                            } else {
+                                streams.input_bindings.remove(&target_fd);
+                                if !self_duplicate_existing {
+                                    streams.readwrite_bindings.remove(&target_fd);
+                                }
+                                if effective.kind == RedirectKind::DupIn {
+                                    streams.input_bindings.insert(target_fd);
+                                }
                             }
                             streams.explicit_bindings.insert(target_fd);
                             if let Some(slot) = rebound_slot {
                                 streams.rebound_slots.insert(target_fd, slot);
                             }
                             streams.bindings.insert(target_fd, target_binding);
-                            if effective.kind == RedirectKind::DupIn {
-                                streams.input_bindings.insert(target_fd);
-                            }
                             if is_move {
                                 self.canonical_weaken_active_redirect_edges(
                                     &mut streams,
@@ -2395,10 +2668,17 @@ impl LowerCtx {
         unresolved_descriptor
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn canonical_record_command_edges(
         &mut self,
         occurrence: OccurrenceId,
         command_intents: &[IntentKind],
+        raw_args: &[String],
+        flags: &[String],
+        positional: &[String],
+        program: &str,
+        effective_program: &str,
+        delegated_program: &str,
         remote: bool,
     ) {
         let Some(mut streams) = self.canonical_streams.get(&occurrence).cloned() else {
@@ -2591,7 +2871,570 @@ impl LowerCtx {
                 _ => {}
             }
         }
+        self.canonical_record_semantic_edges(
+            occurrence,
+            program,
+            effective_program,
+            delegated_program,
+            flags,
+            positional,
+            raw_args,
+            &mut streams,
+            remote,
+        );
         self.canonical_streams.insert(occurrence, streams);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_add_fact_edge(
+        &mut self,
+        occurrence: OccurrenceId,
+        operation: CanonicalOperation,
+        source: EndpointId,
+        target: EndpointId,
+        operator: &str,
+        raw_target: &str,
+        mode: CanonicalAccessMode,
+        unresolved: bool,
+        remote: bool,
+    ) -> Option<usize> {
+        let provenance = self
+            .canonical
+            .add_provenance(occurrence, operator, raw_target, remote)?;
+        let certainty = if unresolved {
+            CanonicalCertainty::Unresolved
+        } else {
+            CanonicalCertainty::Known
+        };
+        self.canonical_add_edge(
+            occurrence, operation, source, target, provenance, mode, false, certainty, unresolved,
+            remote,
+        )
+    }
+
+    fn canonical_shared_file_endpoint(
+        &mut self,
+        occurrence: OccurrenceId,
+        path: &str,
+        unresolved: bool,
+        remote: bool,
+    ) -> Option<EndpointId> {
+        let graph = self.canonical.graph();
+        if let Some((id, _)) = graph
+            .endpoints()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, endpoint)| {
+                endpoint.kind == CanonicalEndpointKind::File
+                    && endpoint.value == path
+                    && endpoint.unresolved == unresolved
+                    && endpoint.owner.is_none_or(|owner| {
+                        graph
+                            .occurrences()
+                            .get(owner)
+                            .is_some_and(|candidate| candidate.remote == remote)
+                    })
+            })
+        {
+            return Some(id);
+        }
+        self.canonical.add_endpoint(
+            CanonicalEndpointKind::File,
+            Some(occurrence),
+            path,
+            unresolved,
+        )
+    }
+
+    fn canonical_substitution_capture_endpoints(
+        &self,
+        occurrence: OccurrenceId,
+    ) -> Vec<EndpointId> {
+        let graph = self.canonical.graph();
+        let subst: HashSet<OccurrenceId> = graph
+            .occurrences()
+            .iter()
+            .filter(|candidate| {
+                candidate.parent == Some(occurrence)
+                    && candidate.kind == CanonicalOccurrenceKind::Substitution
+            })
+            .map(|candidate| candidate.id)
+            .collect();
+        graph
+            .endpoints()
+            .iter()
+            .enumerate()
+            .filter(|(_, endpoint)| {
+                endpoint.owner.is_some_and(|owner| subst.contains(&owner))
+                    && matches!(
+                        endpoint.kind,
+                        CanonicalEndpointKind::CommandSubstitution
+                            | CanonicalEndpointKind::ProcessSubstitutionInput
+                    )
+            })
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_record_semantic_edges(
+        &mut self,
+        occurrence: OccurrenceId,
+        program: &str,
+        effective_program: &str,
+        delegated_program: &str,
+        flags: &[String],
+        positional: &[String],
+        raw_args: &[String],
+        streams: &mut CanonicalStreams,
+        remote: bool,
+    ) {
+        let args_dynamic = positional
+            .iter()
+            .chain(raw_args.iter())
+            .any(|arg| arg.contains('$') || arg.contains('`'));
+        let command_stdin = self.canonical_ensure_command_endpoint(occurrence, streams, 0);
+        let command_stdout = self.canonical_ensure_command_endpoint(occurrence, streams, 1);
+        let stream_stdin = streams.stdin;
+        let stream_stdout = streams.stdout;
+        let effective = effective_program;
+        // Output-producing builtins: literal or captured substitution data
+        // flows to stdout (used by redirects and pipelines).
+        if matches!(effective, "echo" | "printf") {
+            let captures = self.canonical_substitution_capture_endpoints(occurrence);
+            if captures.is_empty() {
+                if let Some(literal) = self.canonical.add_endpoint(
+                    CanonicalEndpointKind::Literal,
+                    Some(occurrence),
+                    &truncated_label(positional.first().map(String::as_str).unwrap_or("")),
+                    args_dynamic,
+                ) {
+                    let _ = self.canonical_add_fact_edge(
+                        occurrence,
+                        CanonicalOperation::StreamTransfer,
+                        literal,
+                        stream_stdout,
+                        "builtin",
+                        "",
+                        CanonicalAccessMode::Transfer,
+                        args_dynamic,
+                        remote,
+                    );
+                }
+            } else {
+                for capture in captures {
+                    let _ = self.canonical_add_fact_edge(
+                        occurrence,
+                        CanonicalOperation::StreamTransfer,
+                        capture,
+                        stream_stdout,
+                        "builtin",
+                        "",
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        remote,
+                    );
+                }
+            }
+        }
+        // Input-binding builtins.
+        if matches!(effective, "read" | "mapfile" | "readarray") {
+            let variable = positional
+                .last()
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if effective == "read" {
+                        "REPLY".to_string()
+                    } else {
+                        "MAPFILE".to_string()
+                    }
+                });
+            let unresolved = variable.contains('$') || variable.contains('`');
+            if let Some(variable_ep) = self.canonical.add_endpoint(
+                CanonicalEndpointKind::Variable,
+                Some(occurrence),
+                &variable,
+                unresolved,
+            ) {
+                let mut read_fd = 0u32;
+                let mut arg_index = 0usize;
+                while arg_index < raw_args.len() {
+                    let arg = &raw_args[arg_index];
+                    if arg == "-u" || arg == "--fd" {
+                        if let Some(value) = raw_args.get(arg_index + 1) {
+                            if let Ok(fd) = value.parse::<u32>() {
+                                read_fd = fd;
+                            }
+                        }
+                        arg_index += 2;
+                        continue;
+                    }
+                    if let Some(value) = arg.strip_prefix("--fd=") {
+                        if let Ok(fd) = value.parse::<u32>() {
+                            read_fd = fd;
+                        }
+                    } else if let Some(value) = arg.strip_prefix("-u") {
+                        if let Ok(fd) = value.parse::<u32>() {
+                            read_fd = fd;
+                        }
+                    }
+                    arg_index += 1;
+                }
+                let read_source = if read_fd == 0 {
+                    stream_stdin
+                } else {
+                    self.canonical_ensure_command_endpoint(occurrence, streams, read_fd)
+                        .unwrap_or(stream_stdin)
+                };
+                let _ = self.canonical_add_fact_edge(
+                    occurrence,
+                    CanonicalOperation::Read,
+                    read_source,
+                    variable_ep,
+                    "builtin",
+                    &variable,
+                    CanonicalAccessMode::Read,
+                    unresolved,
+                    remote,
+                );
+            }
+        }
+        // Stream/file commands and their dataflow projections.
+        let stream_programs = ["cat", "tee", "cp", "install", "mv", "dd"];
+        if stream_programs.contains(&effective) {
+            if let Some(stdin_ep) = command_stdin {
+                if let Some(stdout_ep) = command_stdout {
+                    let _ = self.canonical_add_fact_edge(
+                        occurrence,
+                        CanonicalOperation::StreamTransfer,
+                        stdin_ep,
+                        stdout_ep,
+                        "command",
+                        "",
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        remote,
+                    );
+                }
+            }
+        }
+        if effective == "dd" {
+            let has_if = raw_args.iter().any(|arg| arg.starts_with("if="));
+            let has_of = raw_args.iter().any(|arg| arg.starts_with("of="));
+            if !has_if {
+                if let Some(command_input) = command_stdin {
+                    let _ = self.canonical_add_fact_edge(
+                        occurrence,
+                        CanonicalOperation::StreamTransfer,
+                        stream_stdin,
+                        command_input,
+                        "command",
+                        "",
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        remote,
+                    );
+                }
+            }
+            if !has_of {
+                if let Some(command_output) = command_stdout {
+                    let _ = self.canonical_add_fact_edge(
+                        occurrence,
+                        CanonicalOperation::StreamTransfer,
+                        command_output,
+                        stream_stdout,
+                        "command",
+                        "",
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        remote,
+                    );
+                }
+            }
+        }
+        if effective == "cat" {
+            if let Some(stdin_ep) = command_stdin {
+                let _ = self.canonical_add_fact_edge(
+                    occurrence,
+                    CanonicalOperation::StreamTransfer,
+                    stdin_ep,
+                    stream_stdout,
+                    "command",
+                    "",
+                    CanonicalAccessMode::Transfer,
+                    false,
+                    remote,
+                );
+            }
+            let _ = self.canonical_add_fact_edge(
+                occurrence,
+                CanonicalOperation::StreamTransfer,
+                stream_stdin,
+                stream_stdout,
+                "command",
+                "",
+                CanonicalAccessMode::Transfer,
+                false,
+                remote,
+            );
+        }
+        if effective == "tee" {
+            if let Some(stdout_ep) = command_stdout {
+                let _ = self.canonical_add_fact_edge(
+                    occurrence,
+                    CanonicalOperation::StreamTransfer,
+                    stream_stdin,
+                    stdout_ep,
+                    "command",
+                    "",
+                    CanonicalAccessMode::Transfer,
+                    false,
+                    remote,
+                );
+            }
+            let _ = self.canonical_add_fact_edge(
+                occurrence,
+                CanonicalOperation::StreamTransfer,
+                stream_stdin,
+                stream_stdout,
+                "command",
+                "",
+                CanonicalAccessMode::Transfer,
+                false,
+                remote,
+            );
+        }
+        if matches!(effective, "base64" | "base32" | "basenc") {
+            let decode = raw_args.iter().any(|arg| {
+                matches!(arg.as_str(), "-d" | "--decode" | "-D")
+                    || (arg.starts_with('-') && arg.len() > 1 && arg[1..].contains('d'))
+            }) || flags
+                .iter()
+                .any(|flag| matches!(flag.as_str(), "-d" | "--decode" | "-D"));
+            let (operation, operator) = if decode {
+                (CanonicalOperation::Decode, "decode")
+            } else {
+                (CanonicalOperation::Encode, "encode")
+            };
+            for source in [command_stdin, Some(stream_stdin)].into_iter().flatten() {
+                let _ = self.canonical_add_fact_edge(
+                    occurrence,
+                    operation,
+                    source,
+                    stream_stdout,
+                    operator,
+                    "",
+                    CanonicalAccessMode::Transfer,
+                    args_dynamic,
+                    remote,
+                );
+            }
+        }
+        // Execution sinks owned by builtins and shell interpreters.
+        let shell_text = if effective == "eval" {
+            Some(ShellInvocation::Command(raw_args.join(" ")))
+        } else if is_shell_interpreter(effective) {
+            Some(shell_invocation(raw_args))
+        } else {
+            None
+        };
+        if effective == "eval" || is_shell_interpreter(effective) {
+            let exec_target = |ctx: &mut Self, label: &str| {
+                ctx.canonical.add_endpoint(
+                    CanonicalEndpointKind::Execution,
+                    Some(occurrence),
+                    label,
+                    false,
+                )
+            };
+            let captures = self.canonical_substitution_capture_endpoints(occurrence);
+            match shell_text {
+                Some(ShellInvocation::Command(text)) => {
+                    let unresolved = text.contains('$') || text.contains('`');
+                    if let Some(target) = exec_target(self, effective) {
+                        if captures.is_empty() {
+                            if let Some(literal) = self.canonical.add_endpoint(
+                                CanonicalEndpointKind::Literal,
+                                Some(occurrence),
+                                &truncated_label(&text),
+                                unresolved,
+                            ) {
+                                let _ = self.canonical_add_fact_edge(
+                                    occurrence,
+                                    CanonicalOperation::Execute,
+                                    literal,
+                                    target,
+                                    if effective == "eval" {
+                                        "eval"
+                                    } else {
+                                        "shell -c"
+                                    },
+                                    &truncated_label(&text),
+                                    CanonicalAccessMode::Transfer,
+                                    unresolved,
+                                    remote,
+                                );
+                            }
+                        } else {
+                            for capture in captures {
+                                let _ = self.canonical_add_fact_edge(
+                                    occurrence,
+                                    CanonicalOperation::Execute,
+                                    capture,
+                                    target,
+                                    if effective == "eval" {
+                                        "eval"
+                                    } else {
+                                        "shell -c"
+                                    },
+                                    "",
+                                    CanonicalAccessMode::Transfer,
+                                    false,
+                                    remote,
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(ShellInvocation::Script(path)) => {
+                    let unresolved = path.contains('$') || path.contains('`');
+                    let path_value = if path.is_empty() {
+                        UNRESOLVED_FILE_TARGET
+                    } else {
+                        path.as_str()
+                    };
+                    if let Some(file_ep) = self
+                        .canonical_shared_file_endpoint(occurrence, path_value, unresolved, remote)
+                    {
+                        if let Some(target) = exec_target(self, effective) {
+                            let _ = self.canonical_add_fact_edge(
+                                occurrence,
+                                CanonicalOperation::Read,
+                                file_ep,
+                                stream_stdin,
+                                "shell-script",
+                                path_value,
+                                CanonicalAccessMode::Read,
+                                unresolved,
+                                remote,
+                            );
+                            let _ = self.canonical_add_fact_edge(
+                                occurrence,
+                                CanonicalOperation::Execute,
+                                stream_stdin,
+                                target,
+                                "execute",
+                                path_value,
+                                CanonicalAccessMode::Transfer,
+                                unresolved,
+                                remote,
+                            );
+                        }
+                    }
+                }
+                Some(ShellInvocation::Stdin) => {
+                    if let Some(target) = exec_target(self, effective) {
+                        let _ = self.canonical_add_fact_edge(
+                            occurrence,
+                            CanonicalOperation::Execute,
+                            stream_stdin,
+                            target,
+                            "execute",
+                            "",
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            remote,
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        if effective == "source" || effective == "." {
+            let path = raw_args
+                .first()
+                .cloned()
+                .unwrap_or_else(|| UNRESOLVED_FILE_TARGET.to_string());
+            let unresolved = path.is_empty()
+                || path == UNRESOLVED_FILE_TARGET
+                || path.contains('$')
+                || path.contains('`');
+            let path_value = if path.is_empty() {
+                UNRESOLVED_FILE_TARGET
+            } else {
+                path.as_str()
+            };
+            if let Some(file_ep) = self.canonical_shared_file_endpoint(
+                occurrence,
+                path_value,
+                unresolved,
+                self.ssh_remote_depth > 0,
+            ) {
+                if let Some(target) = self.canonical.add_endpoint(
+                    CanonicalEndpointKind::Execution,
+                    Some(occurrence),
+                    effective,
+                    false,
+                ) {
+                    let _ = self.canonical_add_fact_edge(
+                        occurrence,
+                        CanonicalOperation::Read,
+                        file_ep,
+                        stream_stdin,
+                        "source",
+                        path_value,
+                        CanonicalAccessMode::Read,
+                        unresolved,
+                        remote,
+                    );
+                    let _ = self.canonical_add_fact_edge(
+                        occurrence,
+                        CanonicalOperation::Execute,
+                        stream_stdin,
+                        target,
+                        "source",
+                        path_value,
+                        CanonicalAccessMode::Transfer,
+                        unresolved,
+                        remote,
+                    );
+                }
+            }
+        }
+        if program == "exec"
+            && (!positional.is_empty() || !raw_args.is_empty() || !delegated_program.is_empty())
+        {
+            let text = raw_args.join(" ");
+            let unresolved = text.contains('$') || text.contains('`');
+            if let Some(target) = self.canonical.add_endpoint(
+                CanonicalEndpointKind::Execution,
+                Some(occurrence),
+                "exec",
+                false,
+            ) {
+                if let Some(literal) = self.canonical.add_endpoint(
+                    CanonicalEndpointKind::Literal,
+                    Some(occurrence),
+                    &truncated_label(&text),
+                    unresolved,
+                ) {
+                    let _ = self.canonical_add_fact_edge(
+                        occurrence,
+                        CanonicalOperation::Execute,
+                        literal,
+                        target,
+                        "exec",
+                        &truncated_label(&text),
+                        CanonicalAccessMode::Transfer,
+                        unresolved,
+                        remote,
+                    );
+                }
+            }
+        }
+        let _ = delegated_program;
     }
 
     fn canonical_record_implicit_read(&mut self, occurrence: OccurrenceId) {
@@ -2726,7 +3569,7 @@ impl LowerCtx {
         {
             self.canonical.note_overflow();
         }
-        let mut inherited_inputs = Vec::new();
+        let mut inherited_inputs: Vec<(u32, EndpointId, bool)> = Vec::new();
         let mut inherited_seen = HashSet::new();
         let mut group_fds: Vec<u32> = group_streams
             .explicit_bindings
@@ -2741,13 +3584,17 @@ impl LowerCtx {
         for fd in group_fds {
             if inherited_seen.insert(fd) && group_streams.input_bindings.contains(&fd) {
                 if let Some(Some(binding)) = group_streams.bindings.get(&fd).copied() {
-                    inherited_inputs.push((fd, binding));
+                    inherited_inputs.push((
+                        fd,
+                        binding,
+                        group_streams.readwrite_bindings.contains(&fd),
+                    ));
                 }
             }
         }
-        for (fd, binding) in self.canonical_ancestor_nonstandard_inputs(group) {
+        for (fd, binding, readwrite) in self.canonical_ancestor_nonstandard_inputs(group) {
             if inherited_seen.insert(fd) {
-                inherited_inputs.push((fd, binding));
+                inherited_inputs.push((fd, binding, readwrite));
             }
         }
         if inherited_inputs.len() > MAX_INHERITED_DESCRIPTORS {
@@ -3061,6 +3908,36 @@ impl LowerCtx {
                 } else {
                     input_direction
                 };
+                let connector_readwrite = child_streams.readwrite_bindings.contains(&target_fd)
+                    || (inherited_group_binding
+                        && group_streams.readwrite_bindings.contains(&target_fd));
+                if connector_readwrite {
+                    let _ = self.canonical_add_edge(
+                        group,
+                        CanonicalOperation::StreamTransfer,
+                        binding,
+                        child_endpoint,
+                        provenance,
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        certainty,
+                        false,
+                        remote,
+                    );
+                    let _ = self.canonical_add_edge(
+                        group,
+                        CanonicalOperation::StreamTransfer,
+                        child_endpoint,
+                        binding,
+                        provenance,
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        certainty,
+                        false,
+                        remote,
+                    );
+                    continue;
+                }
                 if target_fd <= 2 {
                     self.canonical
                         .mark_endpoint_direction(child_endpoint, connector_input);
@@ -3124,7 +4001,7 @@ impl LowerCtx {
                     remote,
                 );
             }
-            for &(fd, binding) in &inherited_inputs {
+            for &(fd, binding, inherited_readwrite) in &inherited_inputs {
                 if child_streams.bindings.contains_key(&fd)
                     || child_streams.explicit_bindings.contains(&fd)
                 {
@@ -3150,7 +4027,22 @@ impl LowerCtx {
                     false,
                     remote,
                 );
-                self.canonical.mark_endpoint_direction(child_endpoint, true);
+                if inherited_readwrite {
+                    let _ = self.canonical_add_edge(
+                        group,
+                        CanonicalOperation::StreamTransfer,
+                        child_endpoint,
+                        binding,
+                        provenance,
+                        CanonicalAccessMode::Transfer,
+                        false,
+                        readwrite_certainty,
+                        false,
+                        remote,
+                    );
+                } else {
+                    self.canonical.mark_endpoint_direction(child_endpoint, true);
+                }
             }
         }
     }
@@ -3267,6 +4159,86 @@ impl LowerCtx {
         synthetic_fallback
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn append_dynamic_structural_unknown(
+        &mut self,
+        start: usize,
+        end: usize,
+        depth: usize,
+        label: &str,
+        reason: &str,
+        in_pipeline: bool,
+        in_cond: bool,
+        in_sub: bool,
+        in_bg: bool,
+    ) {
+        if let Some(carrier) = self.first_intent_at_depth(start, end, depth) {
+            if let Some(intent) = self.intents.get_mut(carrier) {
+                append_unknown_reason(&mut intent.effects, reason);
+            }
+            return;
+        }
+        let intents = vec![IntentKind::ControlFlowCheck];
+        let mut effects = effects_from_intents(
+            label,
+            None,
+            false,
+            EffectInputs {
+                intents: &intents,
+                positional: &[],
+                env_keys: &[],
+                raw_args: &[],
+                unresolved_network_targets: &[],
+            },
+        );
+        effects.push(Effect::Unknown {
+            reason: reason.to_string(),
+        });
+        let entry = catalog::lookup_catalog_entry_with_flavor(label, self.hints.flavor);
+        let family = entry
+            .as_ref()
+            .map(|e| e.family)
+            .unwrap_or(CoreutilFamily::ShellBuiltin);
+        let flavor = entry
+            .as_ref()
+            .map(|e| e.flavor)
+            .unwrap_or(EnvironmentFlavor::Auto);
+        let tags = entry
+            .as_ref()
+            .map(|e| e.tags)
+            .unwrap_or(CommandTagSet::EMPTY);
+        let carrier_index = self.intents.len();
+        self.push_intent(CommandIntent {
+            program: label.to_string(),
+            family,
+            intents,
+            flavor,
+            delegated_program: None,
+            remote_hosts: Vec::new(),
+            tags,
+            effects,
+            flags: Vec::new(),
+            positional_args: Vec::new(),
+            env_keys: Vec::new(),
+            redirects: Vec::new(),
+            variables_used: Vec::new(),
+            has_variable: false,
+            has_command_sub: false,
+            in_pipeline,
+            in_conditional: in_cond,
+            in_subshell: in_sub,
+            in_background: in_bg,
+        });
+        if let Some(occurrence) = self.canonical_begin_occurrence(CanonicalOccurrenceKind::Compound)
+        {
+            self.canonical
+                .set_occurrence_metadata(occurrence, label, label, "", &[], &[], false);
+            self.canonical
+                .set_occurrence_command_index(occurrence, carrier_index);
+            self.canonical_command_indices.insert(carrier_index);
+        }
+    }
+
     // Lower all statements in an `IrProgram` into `CommandIntent`s.
     fn lower_program(
         &mut self,
@@ -3304,6 +4276,13 @@ impl LowerCtx {
             }
             IrStatement::For(ir_for) | IrStatement::Select(ir_for) => {
                 self.has_conditionals = true;
+                let loop_start = self.intents.len();
+                let dynamic_loop_word = ir_for.items.as_ref().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        lower_word_has_dynamic_arithmetic(item)
+                            || lower_word_has_dynamic_parameter_suffix(item)
+                    })
+                });
                 if let Some(items) = &ir_for.items {
                     if !self.redirect_target_prescan_active {
                         for item in items {
@@ -3315,6 +4294,21 @@ impl LowerCtx {
                     }
                 }
                 self.lower_program(&ir_for.body, true, in_sub, in_bg, in_pipeline);
+                if dynamic_loop_word {
+                    let end = self.intents.len();
+                    let depth = self.substitution_depth;
+                    self.append_dynamic_structural_unknown(
+                        loop_start,
+                        end,
+                        depth,
+                        "for",
+                        "dynamic loop word is not resolvable",
+                        in_pipeline,
+                        true,
+                        in_sub,
+                        in_bg,
+                    );
+                }
             }
             IrStatement::ArithmeticFor {
                 init,
@@ -3476,6 +4470,15 @@ impl LowerCtx {
             }
             IrStatement::Case(ir_case) => {
                 self.has_conditionals = true;
+                let case_start = self.intents.len();
+                let dynamic_case_word = lower_word_has_dynamic_arithmetic(&ir_case.word)
+                    || lower_word_has_dynamic_parameter_suffix(&ir_case.word)
+                    || ir_case.arms.iter().any(|arm| {
+                        arm.patterns.iter().any(|pattern| {
+                            lower_word_has_dynamic_arithmetic(pattern)
+                                || lower_word_has_dynamic_parameter_suffix(pattern)
+                        })
+                    });
                 if !self.redirect_target_prescan_active {
                     self.pre_reserve_word_subs(&ir_case.word);
                     for arm in &ir_case.arms {
@@ -3490,6 +4493,21 @@ impl LowerCtx {
                         self.lower_nested_subs(pattern, true, in_sub, in_bg);
                     }
                     self.lower_program(&arm.body, true, in_sub, in_bg, in_pipeline);
+                }
+                if dynamic_case_word {
+                    let end = self.intents.len();
+                    let depth = self.substitution_depth;
+                    self.append_dynamic_structural_unknown(
+                        case_start,
+                        end,
+                        depth,
+                        "case",
+                        "dynamic case word is not resolvable",
+                        in_pipeline,
+                        true,
+                        in_sub,
+                        in_bg,
+                    );
                 }
             }
             IrStatement::Function(func) => {
@@ -4002,7 +5020,7 @@ impl LowerCtx {
             }
             match elem {
                 IrPipelineElement::Command(cmd) => {
-                    let (mut intent, occurrence) =
+                    let (mut intent, occurrence, pending_requests, delegated_path) =
                         self.lower_command(cmd, is_pipe, in_cond, in_sub, in_bg);
                     if let Some(occurrence) = occurrence {
                         if self.pending_descriptor_unknown.remove(&occurrence) {
@@ -4012,8 +5030,30 @@ impl LowerCtx {
                             );
                         }
                     }
+                    let mut pending_requests = pending_requests;
+                    if element_index > 0 {
+                        if let Some(IrPipelineElement::Command(left_cmd)) =
+                            pl.elements.get(element_index - 1)
+                        {
+                            if let Some(script) = shell_pipe_literal_input(left_cmd, cmd) {
+                                let nested = self.attach_shell_text(
+                                    &mut intent,
+                                    &script,
+                                    occurrence,
+                                    "shell pipe",
+                                    self.ssh_remote_depth > 0,
+                                );
+                                pending_requests.extend(nested);
+                            }
+                        }
+                    }
                     let command_index = self.intents.len();
-                    self.push_intent(intent);
+                    self.push_intent_with_path(intent, delegated_path);
+                    for (request_offset, mut request) in pending_requests.into_iter().enumerate() {
+                        request.command_index = command_index;
+                        request.occurrence_index = request_offset;
+                        self.network_requests.push(request);
+                    }
                     if let Some(occurrence) = occurrence {
                         self.canonical
                             .set_occurrence_command_index(occurrence, command_index);
@@ -4072,6 +5112,27 @@ impl LowerCtx {
                         reserved_redirects,
                     );
                     let intents_after = self.intents.len();
+                    let compound_dynamic_heredoc = redirects.iter().any(|redirect| {
+                        redirect.here_doc_expanding
+                            && redirect
+                                .here_doc_body
+                                .as_deref()
+                                .is_some_and(dynamic_heredoc_body)
+                    });
+                    if compound_dynamic_heredoc {
+                        let depth = self.substitution_depth;
+                        self.append_dynamic_structural_unknown(
+                            intents_before,
+                            intents_after,
+                            depth,
+                            ":redirect",
+                            "dynamic here-document content is not resolvable",
+                            is_pipe,
+                            in_cond,
+                            in_sub,
+                            in_bg,
+                        );
+                    }
                     if let Some(occurrence) = group_occurrence {
                         if compound_unresolved_descriptor {
                             pipeline_descriptor_owners.insert(occurrence);
@@ -5452,7 +6513,12 @@ impl LowerCtx {
         in_conditional: bool,
         in_subshell: bool,
         in_background: bool,
-    ) -> (CommandIntent, Option<OccurrenceId>) {
+    ) -> (
+        CommandIntent,
+        Option<OccurrenceId>,
+        Vec<NetworkRequestOccurrence>,
+        Option<String>,
+    ) {
         let canonical_overflow_before = self.canonical.overflow_count();
         let canonical_occurrence =
             self.canonical_begin_occurrence(CanonicalOccurrenceKind::Command);
@@ -5504,6 +6570,8 @@ impl LowerCtx {
         let mut wrapper_unknown_applet = false;
         let mut wrapper_installer_targets = None;
         let mut wrapper_unresolved_runner = None;
+        let mut wrapper_network_segments: Vec<(String, Vec<String>)> = Vec::new();
+        let mut delegated_path: Option<String> = None;
         if cmd.program.is_some()
             && matches!(
                 base_name.as_str(),
@@ -5523,6 +6591,13 @@ impl LowerCtx {
                     | "xargs"
                     | "docker"
                     | "podman"
+                    | "stdbuf"
+                    | "builtin"
+                    | "taskset"
+                    | "ionice"
+                    | "chrt"
+                    | "kubectl"
+                    | "exec"
             )
         {
             if let Some(resolved) = resolve_wrappers(&base_name, &raw_args) {
@@ -5540,10 +6615,12 @@ impl LowerCtx {
                     }
                 }
                 delegated_program = resolved.delegated_program;
+                delegated_path = resolved.delegated_path;
                 wrapper_programs = resolved.programs;
                 wrapper_unknown_applet = resolved.unknown_applet.is_some();
                 wrapper_installer_targets = resolved.installer_targets;
                 wrapper_unresolved_runner = resolved.unresolved_runner;
+                wrapper_network_segments = resolved.network_segments;
             }
         }
         if matches!(
@@ -5807,6 +6884,24 @@ impl LowerCtx {
                 if matches!(wrapper_name.as_str(), "env" | "busybox") {
                     continue;
                 }
+                if matches!(
+                    wrapper_name.as_str(),
+                    "taskset" | "ionice" | "chrt" | "ssh-agent"
+                ) {
+                    let runner = format!("{wrapper_name} delegated command");
+                    let kind = IntentKind::ArbitraryExec {
+                        runner: runner.clone(),
+                    };
+                    if !intents.iter().any(|intent| {
+                        matches!(intent, IntentKind::ArbitraryExec { runner: existing } if existing == &runner)
+                    }) && !intents
+                        .iter()
+                        .any(|intent| matches!(intent, IntentKind::ArbitraryExec { .. }))
+                    {
+                        intents.insert(0, kind.clone());
+                        command_intents.insert(0, kind);
+                    }
+                }
                 let Some(entry) =
                     catalog::lookup_catalog_entry_with_flavor(wrapper_name, self.hints.flavor)
                 else {
@@ -5815,10 +6910,17 @@ impl LowerCtx {
                 for catalog_intent in entry.intents {
                     let kind = match catalog_intent {
                         CatalogIntent::PrivilegeEscalation => IntentKind::PrivilegeEscalation,
-                        CatalogIntent::ProcessControl => IntentKind::ProcessControl {
-                            targets: Vec::new(),
-                            signal: None,
-                        },
+                        CatalogIntent::ProcessControl => {
+                            if matches!(wrapper_name.as_str(), "taskset" | "ionice" | "chrt") {
+                                // CPU/IO scheduler launchers delegate execution
+                                // rather than controlling an unrelated process.
+                                continue;
+                            }
+                            IntentKind::ProcessControl {
+                                targets: Vec::new(),
+                                signal: None,
+                            }
+                        }
                         CatalogIntent::ArbitraryExec => IntentKind::ArbitraryExec {
                             runner: wrapper_name.clone(),
                         },
@@ -5851,6 +6953,66 @@ impl LowerCtx {
                     push_unique(&mut intents, kind.clone());
                     push_unique(&mut command_intents, kind);
                 }
+            }
+        }
+        for (wrapper_name, wrapper_args) in &wrapper_network_segments {
+            let wrapper_flags = flags_from_raw(wrapper_args);
+            let wrapper_positional = positional_from_raw(wrapper_args);
+            let analysis = analyze_network(
+                wrapper_name,
+                &wrapper_flags,
+                &wrapper_positional,
+                wrapper_args,
+                &[
+                    crate::vocab::NetworkOperation::Send,
+                    crate::vocab::NetworkOperation::Receive,
+                ],
+                None,
+            );
+            let mut operations = analysis.operations.clone();
+            if operations.is_empty()
+                && (!analysis.targets.is_empty()
+                    || !analysis.domains.is_empty()
+                    || !analysis.ip_addresses.is_empty())
+            {
+                operations = vec![
+                    crate::vocab::NetworkOperation::Send,
+                    crate::vocab::NetworkOperation::Receive,
+                ];
+            }
+            for operation in operations {
+                let intent = match operation {
+                    crate::vocab::NetworkOperation::Send => IntentKind::NetworkSend {
+                        targets: analysis.targets.clone(),
+                        domains: analysis.domains.clone(),
+                        ip_addresses: analysis.ip_addresses.clone(),
+                        ports: analysis.ports.clone(),
+                    },
+                    crate::vocab::NetworkOperation::Receive => IntentKind::NetworkReceive {
+                        targets: analysis.targets.clone(),
+                        domains: analysis.domains.clone(),
+                        ip_addresses: analysis.ip_addresses.clone(),
+                        ports: analysis.ports.clone(),
+                    },
+                    crate::vocab::NetworkOperation::Resolve => IntentKind::DnsResolve {
+                        domains: analysis.domains.clone(),
+                        ip_addresses: analysis.ip_addresses.clone(),
+                        ports: analysis.ports.clone(),
+                        raw_operands: analysis.raw_operands.clone(),
+                    },
+                    crate::vocab::NetworkOperation::Listen => IntentKind::NetworkListen {
+                        ports: analysis.bind_ports.clone(),
+                    },
+                };
+                push_unique(&mut intents, intent.clone());
+                push_unique(&mut command_intents, intent);
+            }
+            if analysis.listen {
+                let intent = IntentKind::NetworkListen {
+                    ports: analysis.bind_ports.clone(),
+                };
+                push_unique(&mut intents, intent.clone());
+                push_unique(&mut command_intents, intent);
             }
         }
         if wrapper_env_assignments
@@ -5910,9 +7072,11 @@ impl LowerCtx {
             );
         }
         if cmd.redirects.iter().any(|redirect| {
-            redirect.here_doc_body.as_deref().is_some_and(|body| {
-                body.contains("$(") || body.contains('`') || body.contains("${")
-            })
+            redirect.here_doc_expanding
+                && redirect
+                    .here_doc_body
+                    .as_deref()
+                    .is_some_and(dynamic_heredoc_body)
         }) {
             append_unknown_reason(
                 &mut effects,
@@ -5982,6 +7146,7 @@ impl LowerCtx {
             in_subshell,
             in_background,
         };
+        let mut pending_network_requests: Vec<NetworkRequestOccurrence> = Vec::new();
         if let Some(occurrence) = canonical_occurrence {
             let effective = intent.effective_program().to_string();
             let unresolved_program = canonical_program_unresolved(&intent.program)
@@ -6003,16 +7168,113 @@ impl LowerCtx {
                 unresolved_program,
             );
             let remote = self.ssh_remote_depth > 0;
-            self.canonical_record_command_edges(occurrence, &command_intents, remote);
+            let effective_label = intent.effective_program().to_string();
+            let program_label = intent.program.clone();
+            let delegated_label = intent.delegated_program.clone().unwrap_or_default();
+            let flags_label = intent.flags.clone();
+            let positional_label = intent.positional_args.clone();
+            self.canonical_record_command_edges(
+                occurrence,
+                &command_intents,
+                &raw_args,
+                &flags_label,
+                &positional_label,
+                &program_label,
+                &effective_label,
+                &delegated_label,
+                remote,
+            );
             if find_program && super::classify::find_search_roots(&raw_args).is_empty() {
                 self.canonical_record_implicit_read(occurrence);
             }
             if self.canonical_record_redirects(occurrence, &cmd.redirects, self.dialect, remote) {
                 append_unknown_reason(&mut intent.effects, DYNAMIC_DESCRIPTOR_UNKNOWN_REASON);
             }
+            let effective_lower = intent.effective_program().to_string();
+            if effective_lower == "eval" {
+                let script = raw_args.join(" ");
+                if !script.is_empty() {
+                    let nested = self.attach_shell_text(
+                        &mut intent,
+                        &script,
+                        canonical_occurrence,
+                        "eval",
+                        remote,
+                    );
+                    pending_network_requests.extend(nested);
+                }
+            } else if is_shell_interpreter(&effective_lower) {
+                match shell_invocation(&raw_args) {
+                    ShellInvocation::Command(script) => {
+                        let nested = self.attach_shell_text(
+                            &mut intent,
+                            &script,
+                            canonical_occurrence,
+                            "shell -c",
+                            remote,
+                        );
+                        pending_network_requests.extend(nested);
+                    }
+                    ShellInvocation::Stdin => {
+                        if let Some(body) = literal_shell_stdin_script(&cmd.redirects) {
+                            let nested = self.attach_shell_text(
+                                &mut intent,
+                                &body,
+                                canonical_occurrence,
+                                "shell stdin",
+                                remote,
+                            );
+                            pending_network_requests.extend(nested);
+                        }
+                    }
+                    ShellInvocation::Script(_) => {}
+                }
+            } else if effective_lower == "su" {
+                if let Some(script) = su_command_string(&raw_args) {
+                    let nested = self.attach_shell_text(
+                        &mut intent,
+                        &script,
+                        canonical_occurrence,
+                        "su -c",
+                        remote,
+                    );
+                    pending_network_requests.extend(nested);
+                }
+            } else if effective_lower == "find" {
+                for script in find_exec_commands(&raw_args) {
+                    let nested = self.attach_shell_text(
+                        &mut intent,
+                        &script,
+                        canonical_occurrence,
+                        "find -exec",
+                        remote,
+                    );
+                    pending_network_requests.extend(nested);
+                }
+            }
         }
         if ssh_remote {
-            self.attach_ssh_remote_command(&mut intent, &raw_args, canonical_occurrence);
+            self.attach_ssh_remote_command(
+                &mut intent,
+                &raw_args,
+                canonical_occurrence,
+                &mut pending_network_requests,
+            );
+            if let Some(remote) = crate::network::ssh_remote_invocation(&raw_args) {
+                let remote_base = remote.command.split_whitespace().next().unwrap_or("");
+                if is_shell_interpreter(remote_base) {
+                    if let Some(body) = literal_shell_stdin_script(&cmd.redirects) {
+                        let nested = self.attach_shell_text(
+                            &mut intent,
+                            &body,
+                            canonical_occurrence,
+                            "ssh shell stdin",
+                            true,
+                        );
+                        pending_network_requests.extend(nested);
+                    }
+                }
+            }
         }
         let overflow_after = self.canonical.overflow_count();
         append_canonical_overflow(
@@ -6024,7 +7286,136 @@ impl LowerCtx {
             self.pending_command_occurrences.pop();
         }
         self.canonical_parent = previous_canonical_parent;
-        (intent, canonical_occurrence)
+        let outer_program = intent.program.clone();
+        let effective_program = intent.effective_program().to_string();
+        let own_extraction =
+            super::request::extract_network_requests(&outer_program, &effective_program, &raw_args);
+        pending_network_requests.extend(own_extraction.occurrences);
+        if own_extraction.incomplete {
+            append_unknown_reason(
+                &mut intent.effects,
+                "network request evidence budget exceeded",
+            );
+            self.canonical.force_incomplete();
+        }
+        const MAX_NETWORK_REQUEST_OCCURRENCES: usize = 4096;
+        if pending_network_requests.len() > MAX_NETWORK_REQUEST_OCCURRENCES {
+            pending_network_requests.truncate(MAX_NETWORK_REQUEST_OCCURRENCES);
+            append_unknown_reason(
+                &mut intent.effects,
+                "network request occurrence budget exceeded",
+            );
+            self.canonical.force_incomplete();
+        }
+        for (offset, request) in pending_network_requests.iter_mut().enumerate() {
+            request.command_index = 0;
+            request.occurrence_index = offset;
+        }
+        (
+            intent,
+            canonical_occurrence,
+            pending_network_requests,
+            delegated_path,
+        )
+    }
+
+    fn attach_shell_text(
+        &mut self,
+        intent: &mut CommandIntent,
+        script: &str,
+        outer_occurrence: Option<OccurrenceId>,
+        label: &str,
+        remote: bool,
+    ) -> Vec<NetworkRequestOccurrence> {
+        const MAX_SHELL_EXEC_DEPTH: usize = 4;
+        if script.contains('$')
+            || script.contains('`')
+            || script.contains("{{")
+            || script.contains("}}")
+            || script.contains("<(")
+            || script.contains(">(")
+        {
+            intent.effects.push(Effect::Unknown {
+                reason: format!("{label} command string is dynamic"),
+            });
+            self.canonical.force_incomplete();
+            return Vec::new();
+        }
+        if self.shell_exec_depth >= MAX_SHELL_EXEC_DEPTH {
+            intent.effects.push(Effect::Unknown {
+                reason: "shell interpreter nesting limit exceeded".to_string(),
+            });
+            self.canonical.force_incomplete();
+            return Vec::new();
+        }
+        let program = match abalone_syntax::parse_script(script, self.dialect) {
+            Ok(program) => program,
+            Err(_) => {
+                intent.effects.push(Effect::Unknown {
+                    reason: format!("{label} command string could not be parsed"),
+                });
+                self.canonical.force_incomplete();
+                return Vec::new();
+            }
+        };
+        let mut nested = LowerCtx::new(self.dialect, self.hints);
+        nested.shell_exec_depth = self.shell_exec_depth + 1;
+        nested.ssh_remote_depth = self.ssh_remote_depth;
+        nested.lower_program(&program, false, false, false, false);
+        if nested.intents.iter().any(|nested_intent| {
+            nested_intent.program.contains('$') || nested_intent.program.contains('`')
+        }) {
+            intent.effects.push(Effect::Unknown {
+                reason: format!("{label} nested command program is dynamic"),
+            });
+            self.canonical.force_incomplete();
+        }
+        let nested_requests = std::mem::take(&mut nested.network_requests);
+        let nested_canonical = std::mem::take(&mut nested.canonical).into_graph();
+        if !self
+            .canonical
+            .merge_remote_graph(nested_canonical, outer_occurrence, remote)
+        {
+            self.canonical.force_incomplete();
+            intent.effects.push(Effect::Unknown {
+                reason: CANONICAL_EVIDENCE_OVERFLOW_REASON.to_string(),
+            });
+        }
+        let mut seen_intents: HashSet<IntentKind> = intent.intents.iter().cloned().collect();
+        let mut seen_flags: HashSet<String> = intent.flags.iter().cloned().collect();
+        let mut seen_args: HashSet<String> = intent.positional_args.iter().cloned().collect();
+        let mut seen_env: HashSet<String> = intent.env_keys.iter().cloned().collect();
+        let mut seen_variables: HashSet<String> = intent.variables_used.iter().cloned().collect();
+        for nested_intent in nested.intents {
+            if nested_intent.in_conditional {
+                intent.in_conditional = true;
+            }
+            for kind in nested_intent.intents {
+                push_unique_intent(&mut intent.intents, &mut seen_intents, kind);
+            }
+            for effect in nested_intent.effects {
+                if !intent.effects.contains(&effect) {
+                    intent.effects.push(effect);
+                }
+            }
+            intent.tags = intent.tags.union(nested_intent.tags);
+            for flag in nested_intent.flags {
+                push_unique_owned(&mut intent.flags, &mut seen_flags, flag);
+            }
+            for arg in nested_intent.positional_args {
+                push_unique_owned(&mut intent.positional_args, &mut seen_args, arg);
+            }
+            for key in nested_intent.env_keys {
+                push_unique_owned(&mut intent.env_keys, &mut seen_env, key);
+            }
+            for variable in nested_intent.variables_used {
+                push_unique_owned(&mut intent.variables_used, &mut seen_variables, variable);
+            }
+            intent.redirects.extend(nested_intent.redirects);
+            intent.has_variable |= nested_intent.has_variable;
+            intent.has_command_sub |= nested_intent.has_command_sub;
+        }
+        nested_requests
     }
 
     fn attach_ssh_remote_command(
@@ -6032,6 +7423,7 @@ impl LowerCtx {
         intent: &mut CommandIntent,
         raw_args: &[String],
         outer_occurrence: Option<OccurrenceId>,
+        nested_requests: &mut Vec<NetworkRequestOccurrence>,
     ) {
         let Some(remote) = crate::network::ssh_remote_invocation(raw_args) else {
             return;
@@ -6064,6 +7456,7 @@ impl LowerCtx {
         let mut remote_ctx = LowerCtx::new(self.dialect, self.hints);
         remote_ctx.ssh_remote_depth = self.ssh_remote_depth + 1;
         remote_ctx.lower_program(&program, false, false, false, false);
+        nested_requests.extend(std::mem::take(&mut remote_ctx.network_requests));
         if remote_ctx.intents.iter().any(|remote_intent| {
             remote_intent.program.contains('$') || remote_intent.program.contains('`')
         }) {
@@ -6075,7 +7468,7 @@ impl LowerCtx {
         let remote_canonical = std::mem::take(&mut remote_ctx.canonical).into_graph();
         if !self
             .canonical
-            .merge_remote_graph(remote_canonical, outer_occurrence)
+            .merge_remote_graph(remote_canonical, outer_occurrence, true)
         {
             self.canonical.force_incomplete();
             intent.effects.push(Effect::Unknown {

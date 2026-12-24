@@ -313,7 +313,12 @@ fn wrapper_command_after_options(
             }
             break;
         }
-        if reject_lookup && matches!(arg.as_str(), "-v" | "-V" | "--version") {
+        if reject_lookup
+            && (matches!(arg.as_str(), "--version")
+                || (!arg.starts_with("--")
+                    && arg.starts_with('-')
+                    && arg[1..].chars().any(|ch| matches!(ch, 'v' | 'V'))))
+        {
             return None;
         }
         if arg.starts_with("--") {
@@ -348,6 +353,47 @@ fn wrapper_command_after_options(
     Some((command, i + 1))
 }
 
+fn wrapper_leading_control_flag(
+    current: &[String],
+    short_chars: &str,
+    long_flags: &[&str],
+    value_options: &[&str],
+    short_value_chars: &str,
+) -> bool {
+    let mut i = 0usize;
+    while i < current.len() {
+        let arg = &current[i];
+        if arg == "--" || !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        if arg.starts_with("--") {
+            let name = arg.split('=').next().unwrap_or(arg);
+            if long_flags.contains(&name) {
+                return true;
+            }
+            if value_options.contains(&name) && !arg.contains('=') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let short = &arg[1..];
+        let mut consumes_next = false;
+        for (offset, ch) in short.char_indices() {
+            if short_chars.contains(ch) {
+                return true;
+            }
+            if short_value_chars.contains(ch) {
+                consumes_next = offset + ch.len_utf8() == short.len();
+                break;
+            }
+        }
+        i += if consumes_next { 2 } else { 1 };
+    }
+    false
+}
+
 fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usize)> {
     match name {
         "sudo" | "doas" => wrapper_command_after_options(
@@ -369,30 +415,7 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
             false,
         ),
         "timeout" => {
-            let value_options = ["--signal", "--kill-after"];
-            let mut i = 0;
-            while i < current.len() {
-                let arg = &current[i];
-                if arg == "--" {
-                    i += 1;
-                    break;
-                }
-                if arg.starts_with("--") {
-                    i += take_wrapper_option_value(current, i, &value_options).unwrap_or(1);
-                } else if arg.starts_with('-') && arg != "-" {
-                    let consumes = arg == "-s"
-                        || arg == "-k"
-                        || (arg.starts_with('-') && (arg.ends_with('s') || arg.ends_with('k')));
-                    i += if consumes { 2 } else { 1 };
-                } else {
-                    break;
-                }
-            }
-            // First positional is DURATION; the command follows it.
-            current.get(i)?;
-            i += 1;
-            let command = current.get(i)?.clone();
-            Some((command, i + 1))
+            wrapper_command_after_options(current, &["--signal", "--kill-after"], "sk", 1, false)
         }
         "nohup" | "setsid" => wrapper_command_after_options(current, &[], "", 0, false),
         "time" => wrapper_command_after_options(
@@ -457,17 +480,127 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
             0,
             false,
         ),
-        "docker" | "podman" => {
+        "exec" => wrapper_command_after_options(current, &[], "a", 0, false),
+        "stdbuf" => wrapper_command_after_options(
+            current,
+            &["--input", "--output", "--error"],
+            "ioe",
+            0,
+            false,
+        ),
+        "builtin" => wrapper_command_after_options(current, &[], "", 0, false),
+        "taskset" => {
+            if wrapper_leading_control_flag(current, "p", &["--pid"], &["--cpu-list"], "c") {
+                return None;
+            }
+            let mut i = 0usize;
+            let mut has_cpu_list = false;
+            while i < current.len() {
+                let arg = &current[i];
+                if arg == "--" {
+                    i += 1;
+                    break;
+                }
+                if arg.starts_with("--") {
+                    if arg == "--cpu-list" {
+                        has_cpu_list = true;
+                        i += 2;
+                    } else if arg.starts_with("--cpu-list=") {
+                        has_cpu_list = true;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if arg.starts_with('-') && arg != "-" {
+                    if arg[1..].chars().any(|ch| ch == 'c') {
+                        has_cpu_list = true;
+                        let consumes_next = arg.ends_with('c');
+                        i += if consumes_next { 2 } else { 1 };
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if !has_cpu_list {
+                // `taskset MASK COMMAND...`: skip the mask operand.
+                current.get(i)?;
+                i += 1;
+            }
+            let command = current.get(i)?.clone();
+            Some((command, i + 1))
+        }
+        "ionice" => {
+            if wrapper_leading_control_flag(
+                current,
+                "pPuhV",
+                &["--pid", "--pgid", "--uid", "--help", "--version"],
+                &["--class", "--classdata"],
+                "cn",
+            ) {
+                return None;
+            }
+            wrapper_command_after_options(current, &["--class", "--classdata"], "cn", 0, false)
+        }
+        "chrt" => {
+            if wrapper_leading_control_flag(
+                current,
+                "pmhV",
+                &["--pid", "--max", "--help", "--version"],
+                &["--sched-runtime", "--sched-period", "--sched-deadline"],
+                "TPD",
+            ) {
+                return None;
+            }
+            wrapper_command_after_options(
+                current,
+                &["--sched-runtime", "--sched-period", "--sched-deadline"],
+                "TPD",
+                1,
+                false,
+            )
+        }
+        "kubectl" => {
+            let value_flags = [
+                "--kubeconfig",
+                "--context",
+                "--namespace",
+                "-n",
+                "--cluster",
+                "--user",
+                "--server",
+                "-s",
+                "--token",
+                "--as",
+                "--as-group",
+                "--api-group",
+                "--certificate-authority",
+                "--client-certificate",
+                "--client-key",
+                "--request-timeout",
+                "--tls-server-name",
+                "--cache-dir",
+                "--profile",
+                "--profile-output",
+                "-v",
+            ];
             let mut i = 0;
-            while i < current.len() && current[i] != "exec" && current[i] != "container" {
-                if current[i].starts_with('-') {
+            while i < current.len() {
+                let arg = &current[i];
+                if arg == "--" {
+                    i += 1;
+                    break;
+                }
+                if value_flags.contains(&arg.as_str()) {
+                    i += 2;
+                } else if arg.starts_with('-') {
                     i += 1;
                 } else {
                     break;
                 }
-            }
-            if current.get(i).map(String::as_str) == Some("container") {
-                i += 1;
             }
             if current.get(i).map(String::as_str) != Some("exec") {
                 return None;
@@ -477,17 +610,184 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
             wrapper_command_after_options(
                 rest,
                 &[
-                    "--user",
-                    "--workdir",
+                    "--container",
+                    "--namespace",
+                    "--filename",
                     "--env",
-                    "--env-file",
-                    "--detach-keys",
+                    "--pod-running-timeout",
                 ],
-                "uwe",
+                "cnf",
                 1,
                 false,
             )
             .map(|(command, next)| (command, i + next))
+        }
+        "docker" | "podman" => {
+            let global_value_flags = [
+                "-H",
+                "--host",
+                "--context",
+                "-c",
+                "--config",
+                "--log-level",
+                "-l",
+                "--tlscacert",
+                "--tlscert",
+                "--tlskey",
+                "--url",
+                "--connection",
+                "--identity",
+                "--root",
+                "--runroot",
+                "--storage-driver",
+                "--storage-opt",
+                "--namespace",
+                "--events-backend",
+            ];
+            let mut i = 0;
+            while i < current.len() && current[i] != "exec" && current[i] != "container" {
+                let arg = &current[i];
+                if arg == "--" {
+                    i += 1;
+                    break;
+                }
+                if global_value_flags.contains(&arg.as_str()) {
+                    i += 2;
+                } else if arg.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if current.get(i).map(String::as_str) == Some("container") {
+                i += 1;
+            }
+            let subcommand = current.get(i).map(String::as_str)?;
+            if subcommand == "exec" {
+                i += 1;
+                let rest = &current[i..];
+                return wrapper_command_after_options(
+                    rest,
+                    &[
+                        "--user",
+                        "--workdir",
+                        "--env",
+                        "--env-file",
+                        "--detach-keys",
+                    ],
+                    "uwe",
+                    1,
+                    false,
+                )
+                .map(|(command, next)| (command, i + next));
+            }
+            if subcommand == "run" {
+                i += 1;
+                let mut explicit_entrypoint: Option<String> = None;
+                let run_value_flags = [
+                    "-v",
+                    "--volume",
+                    "-p",
+                    "--publish",
+                    "-e",
+                    "--env",
+                    "--env-file",
+                    "--name",
+                    "--network",
+                    "--net",
+                    "--user",
+                    "-u",
+                    "--workdir",
+                    "-w",
+                    "--entrypoint",
+                    "--label",
+                    "-l",
+                    "--mount",
+                    "--device",
+                    "--cap-add",
+                    "--cap-drop",
+                    "--security-opt",
+                    "--restart",
+                    "--memory",
+                    "-m",
+                    "--cpus",
+                    "--cpu-shares",
+                    "--ulimit",
+                    "--add-host",
+                    "--hostname",
+                    "-h",
+                    "--pid",
+                    "--ipc",
+                    "--log-driver",
+                    "--log-opt",
+                    "--tmpfs",
+                    "--volumes-from",
+                    "--platform",
+                    "--pull",
+                    "--runtime",
+                    "--gpus",
+                    "--dns",
+                    "--dns-search",
+                    "--dns-opt",
+                    "--link",
+                    "--expose",
+                    "--health-cmd",
+                    "--stop-signal",
+                    "--stop-timeout",
+                    "--shm-size",
+                    "--sysctl",
+                    "--group-add",
+                    "--userns",
+                    "--uts",
+                    "--cgroupns",
+                ];
+                while i < current.len() {
+                    let arg = &current[i];
+                    if arg == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if arg == "--entrypoint" {
+                        explicit_entrypoint = current.get(i + 1).cloned().filter(|v| !v.is_empty());
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(value) = arg.strip_prefix("--entrypoint=") {
+                        explicit_entrypoint = (!value.is_empty()).then(|| value.to_string());
+                        i += 1;
+                        continue;
+                    }
+                    if run_value_flags.contains(&arg.as_str()) {
+                        i += 2;
+                    } else if arg.starts_with("--") {
+                        i += 1;
+                    } else if arg.starts_with('-') && arg != "-" {
+                        let short = &arg[1..];
+                        let mut consumes_next = false;
+                        for (offset, ch) in short.char_indices() {
+                            if matches!(ch, 'v' | 'p' | 'e' | 'u' | 'w' | 'l' | 'm' | 'h') {
+                                if offset + ch.len_utf8() == short.len() {
+                                    consumes_next = true;
+                                }
+                                break;
+                            }
+                        }
+                        i += if consumes_next { 2 } else { 1 };
+                    } else {
+                        break;
+                    }
+                }
+                // First positional after options is the image; remaining
+                // operands are the container command.
+                current.get(i)?;
+                i += 1;
+                if let Some(entrypoint) = explicit_entrypoint {
+                    return Some((entrypoint, i));
+                }
+                let command = current.get(i)?.clone();
+                return Some((command, i + 1));
+            }
+            None
         }
         _ => None,
     }
@@ -495,6 +795,11 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
 
 pub(super) struct WrapperResolution {
     pub(super) delegated_program: Option<String>,
+    /// Literal delegated executable path before wrapper basename normalization.
+    pub(super) delegated_path: Option<String>,
+    /// Raw argument slices for wrapper-specific network analysis (docker/
+    /// podman global options before `exec`, including after outer wrappers).
+    pub(super) network_segments: Vec<(String, Vec<String>)>,
     /// Unrecognized BusyBox applet operand, handled as an unmodeled external command.
     pub(super) unknown_applet: Option<String>,
     /// BusyBox installer destinations when `--install` is active.
@@ -518,7 +823,29 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
     let mut unresolved_runner = None;
     let mut unknown_applet = None;
     let mut installer_targets = None;
+    let mut network_segments = Vec::new();
+    let mut delegated_path: Option<String> = None;
+    let mut iterations = 0usize;
     loop {
+        iterations += 1;
+        if iterations > 16 {
+            unresolved_runner = Some(current_name.clone());
+            resolved = true;
+            break;
+        }
+        if matches!(current_name.as_str(), "docker" | "podman" | "kubectl") {
+            let suffix_bytes = current
+                .iter()
+                .map(|arg| arg.len().saturating_add(8))
+                .sum::<usize>();
+            if network_segments.len() < 8 && suffix_bytes <= 1_048_576 {
+                network_segments.push((current_name.clone(), current.to_vec()));
+            } else if network_segments.len() >= 8 || suffix_bytes > 1_048_576 {
+                unresolved_runner = Some(current_name.clone());
+                resolved = true;
+                break;
+            }
+        }
         if current_name == "busybox" {
             match parse_busybox_raw(current) {
                 BusyboxParse::Applet { name, next } => {
@@ -535,10 +862,14 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
                         resolved = true;
                         break;
                     }
+                    let stop_after_applet = matches!(name.as_str(), "taskset" | "ionice" | "chrt");
                     current_name = name;
                     programs.push(current_name.clone());
                     current = &current[next..];
                     resolved = true;
+                    if stop_after_applet {
+                        break;
+                    }
                     continue;
                 }
                 BusyboxParse::Dynamic => {
@@ -573,6 +904,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
                 break;
             }
             if let Some((command_name, next)) = parsed.command {
+                delegated_path = Some(command_name.clone());
                 let base = command_name
                     .rsplit('/')
                     .next()
@@ -587,6 +919,7 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
             break;
         }
         if let Some((command_name, next)) = wrapper_inner_command(&current_name, current) {
+            delegated_path = Some(command_name.clone());
             let base = command_name
                 .rsplit('/')
                 .next()
@@ -608,6 +941,8 @@ pub(super) fn resolve_wrappers(name: &str, raw_args: &[String]) -> Option<Wrappe
         .then_some(current_name);
     Some(WrapperResolution {
         delegated_program,
+        delegated_path,
+        network_segments,
         unknown_applet,
         installer_targets,
         programs,

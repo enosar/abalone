@@ -26,7 +26,12 @@ Rust.  Each definition maps to the retained source paths documented below.
   descriptor binding snapshots, generic/exact provenance matching,
   substitutions/compound boundaries, and the semantic read → transform → write
   equivalence projection.
-- `AbaloneProofs.lean`: library root importing all five modules.
+- `AbaloneProofs/RemainingFeatures.lean`: builtin/stream projection and
+  execution-sink ownership (#8/#9), ordered network request direction/payload/
+  URL-length/conservative-unknown model (#11), symbolic prior-command state and
+  cross-command facts (#12), and history repetition signature/count/run model
+  (#13).
+- `AbaloneProofs.lean`: library root importing all six modules.
 
 ## Model (`AbaloneProofs/Invariants.lean`)
 
@@ -328,6 +333,50 @@ descriptor lowering, graph bounds, Cedar adapter evaluation, or runtime data
 flow. Compound branches are not chained; trap/function bodies are not treated
 as immediate group output; and no arbitrary stdin→stdout transfer is assumed.
 See the Rust correspondence and limitations below.
+
+## Model (`AbaloneProofs/RemainingFeatures.lean`, issues #8/#9/#11/#12/#13)
+
+- Builtin stream model: `BuiltinKind`, `DataSource`, `SemanticEdge`, and
+  `builtinEdges` map echo/printf/cat/tee/base64/exec/eval/shell facts to canonical
+  operations. `stream_and_decode_do_not_execute` proves stream/plumbing/decode/
+  encode facts never infer execution while explicit exec/eval/shell sinks do;
+  `base64_projection_equivalence_witness` proves the direct and substitution
+  read→decode→write projections agree on input/transforms/completeness while
+  retaining distinct program provenance; `same_script_write_then_execute_witness`
+  covers a literal write followed by script execution.
+- Network request model: `NetRequest`, `NetDirection`, `PayloadCategory`,
+  `requestSignature`, `primaryDirection`, `literalUrlLength`,
+  `withinLengthCap`, `concreteSignature?`, and `orderedHosts` model normalized
+  request facts. `network_request_invariants_witness` covers GET receive/POST
+  send, unknown dynamic length absence, boundary caps, no fabricated signature
+  for unresolved hosts, and ordered duplicate occurrences;
+  `wrapper_signature_equivalence` proves payload/outer spelling-independent
+  signatures.
+- History state model: `PathState`, `Provenance`, overwrite/append/transfer
+  transitions, `historyRelations`, and `HistoryRelation` model prior-state
+  overwrite/append/rename retention, untrusted flags, uncertain state, and
+  execution/read cross-boundary facts. `history_execution_facts_witness`,
+  `overwrite_removes_prior_downloaded_provenance`,
+  `append_preserves_prior_downloaded_provenance`,
+  `prior_transition_marks_untrusted_prior`, and
+  `history_state_transition_invariants` prove provenance replacement/retention
+  and untrusted preservation.
+- Repetition model: `countOccurrences`, `runFromEnd`/`runEnding`,
+  `countIfSupplied`/`runIfSupplied`, and command-unit lists model totals,
+  consecutive runs, intervening resets, unknown resets, and omitted/empty
+  history boundaries. `runEnding_append_nonmatching`,
+  `runEnding_append_matching_first`, `no_history_fields_absent`,
+  `repetition_facts_witness`, `unknown_intervening_resets_run`, and
+  `explicit_empty_history_still_counts_current` cover recurrence and boundaries.
+  `remaining_features_consistency_witness` combines all models.
+- Axiom audit: `#print axioms` is emitted for every key theorem/witness. The
+  build uses no `sorry`, `admit`, or custom axioms; standard Lean axioms
+  (`propext`, `Quot.sound`) appear only where `simp`/`decide` require them.
+- Limitations: these are abstract specification models. Rust lowering and Cedar
+  adapters are by-definition mappings, not mechanically refined code. The
+  network model does not model HTTP wire behavior/DNS/runtime payload content;
+  history is symbolic lexical state without cwd/`..`/filesystem/output; and
+  builtin options are statically approximated.
 
 ## Model (`AbaloneProofs/SshRemote.lean`)
 
@@ -694,5 +743,6 @@ All affected proof modules can be checked together with:
 ```sh
 forge-check lean -- lean/AbaloneProofs/Invariants.lean \
   lean/AbaloneProofs/ShellSyntax.lean lean/AbaloneProofs/SshRemote.lean \
-  lean/AbaloneProofs/DecisionReasons.lean lean/AbaloneProofs/CanonicalFlow.lean
+  lean/AbaloneProofs/DecisionReasons.lean lean/AbaloneProofs/CanonicalFlow.lean \
+  lean/AbaloneProofs/RemainingFeatures.lean
 ```

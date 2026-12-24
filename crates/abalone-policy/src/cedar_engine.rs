@@ -378,8 +378,9 @@ impl CedarValidator {
             .canonical
             .command_view_budgeted(command_index, view_budget);
         let result = (|| -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
-            let context = build_command_context(intent, intent_prog, risk, &canonical_view)
-                .map_err(|e| ValidationViolation::new("cedar_context", e))?;
+            let context =
+                build_command_context(command_index, intent, intent_prog, risk, &canonical_view)
+                    .map_err(|e| ValidationViolation::new("cedar_context", e))?;
 
             let request = Request::new(
                 self.principal.clone(),
@@ -776,9 +777,26 @@ fn has_truncate_write(intent: &CommandIntent) -> bool {
     })
 }
 
-fn affected_path_ancestors(paths: &[String]) -> Vec<String> {
+const MAX_AFFECTED_PATH_ANCESTORS: usize = 16_384;
+const MAX_AFFECTED_PATH_ANCESTOR_BYTES: usize = 1_048_576;
+const MAX_AFFECTED_FILE_NAMES: usize = 16_384;
+const MAX_AFFECTED_FILE_NAME_BYTES: usize = 1_048_576;
+
+fn path_slice_len(parts: &[&str], absolute: bool) -> usize {
+    if parts.is_empty() {
+        return 1;
+    }
+    let parts_len = parts.iter().map(|part| part.len()).sum::<usize>();
+    let separators = parts.len().saturating_sub(1);
+    parts_len
+        .saturating_add(separators)
+        .saturating_add(if absolute { 1 } else { 0 })
+}
+
+fn affected_path_ancestors(paths: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut retained_bytes = 0usize;
     for path in paths {
         if path.is_empty()
             || path == "unknown.invalid/unresolved-path"
@@ -793,6 +811,15 @@ fn affected_path_ancestors(paths: &[String]) -> Vec<String> {
             .filter(|part| !part.is_empty() && *part != ".")
             .collect();
         loop {
+            let candidate_len = path_slice_len(&parts, absolute);
+            if out.len() >= MAX_AFFECTED_PATH_ANCESTORS
+                || retained_bytes
+                    .saturating_add(candidate_len)
+                    .saturating_add(32)
+                    > MAX_AFFECTED_PATH_ANCESTOR_BYTES
+            {
+                return Err("affected_path_ancestors materialization budget exceeded".to_string());
+            }
             let candidate = if absolute {
                 if parts.is_empty() {
                     "/".to_string()
@@ -805,6 +832,9 @@ fn affected_path_ancestors(paths: &[String]) -> Vec<String> {
                 parts.join("/")
             };
             if seen.insert(candidate.clone()) {
+                retained_bytes = retained_bytes
+                    .saturating_add(candidate.len())
+                    .saturating_add(32);
                 out.push(candidate);
             }
             if parts.is_empty() {
@@ -813,18 +843,20 @@ fn affected_path_ancestors(paths: &[String]) -> Vec<String> {
             parts.pop();
             if !absolute && parts.is_empty() {
                 if seen.insert(".".to_string()) {
+                    retained_bytes = retained_bytes.saturating_add(33);
                     out.push(".".to_string());
                 }
                 break;
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn affected_file_names(paths: &[String]) -> Vec<String> {
+fn affected_file_names(paths: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut retained_bytes = 0usize;
     for path in paths {
         if path.is_empty()
             || path == "/"
@@ -834,15 +866,25 @@ fn affected_file_names(paths: &[String]) -> Vec<String> {
             continue;
         }
         if let Some(name) = path.rsplit('/').next() {
-            if !name.is_empty() && name != "." && name != ".." && seen.insert(name.to_string()) {
-                out.push(name.to_string());
+            if !name.is_empty() && name != "." && name != ".." {
+                if out.len() >= MAX_AFFECTED_FILE_NAMES
+                    || retained_bytes.saturating_add(name.len()).saturating_add(32)
+                        > MAX_AFFECTED_FILE_NAME_BYTES
+                {
+                    return Err("file_names materialization budget exceeded".to_string());
+                }
+                if seen.insert(name.to_string()) {
+                    retained_bytes = retained_bytes.saturating_add(name.len()).saturating_add(32);
+                    out.push(name.to_string());
+                }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn build_command_context(
+    command_index: usize,
     intent: &CommandIntent,
     prog: &IntentProgram,
     risk: &RiskScore,
@@ -935,6 +977,194 @@ fn build_command_context(
     let canonical_target_matches_expr = RestrictedExpression::new_set(canonical_target_records);
     let canonical_operation_targets_expr =
         RestrictedExpression::new_set(canonical_operation_target_records);
+    let command_requests: Vec<_> = prog
+        .network_requests
+        .iter()
+        .filter(|request| request.command_index == command_index)
+        .collect();
+    let mut request_records = Vec::with_capacity(command_requests.len());
+    let mut request_matches = Vec::new();
+    let mut payload_records = Vec::new();
+    let mut payload_matches = Vec::new();
+    let mut network_directions = Vec::new();
+    let mut network_payloads = Vec::new();
+    let mut network_url_lengths = Vec::new();
+    let mut seen_directions = HashSet::new();
+    let mut seen_payloads = HashSet::new();
+    let mut seen_url_lengths = HashSet::new();
+    let mut max_url_length = 0i64;
+    let mut network_projection_bytes = 0usize;
+    let mut network_incomplete = false;
+    for request in &command_requests {
+        if seen_directions.insert(request.direction.as_str().to_string()) {
+            network_directions.push(request.direction.as_str().to_string());
+        }
+        if let Some(length) = request.url_bytes {
+            let length = i64::try_from(length).unwrap_or(i64::MAX);
+            if seen_url_lengths.insert(length) {
+                network_url_lengths.push(length);
+            }
+            max_url_length = max_url_length.max(length);
+        }
+        request_records.push(
+            RestrictedExpression::new_record([
+                (
+                    "program".to_string(),
+                    RestrictedExpression::new_string(request.program.clone()),
+                ),
+                (
+                    "delegated_program".to_string(),
+                    RestrictedExpression::new_string(request.delegated_program.clone()),
+                ),
+                (
+                    "host".to_string(),
+                    RestrictedExpression::new_string(request.host.clone()),
+                ),
+                (
+                    "method".to_string(),
+                    RestrictedExpression::new_string(request.method.clone()),
+                ),
+                (
+                    "direction".to_string(),
+                    RestrictedExpression::new_string(request.direction.as_str().to_string()),
+                ),
+                (
+                    "url".to_string(),
+                    RestrictedExpression::new_string(request.raw_url.clone()),
+                ),
+                (
+                    "url_length".to_string(),
+                    RestrictedExpression::new_long(
+                        request
+                            .url_bytes
+                            .map(|length| i64::try_from(length).unwrap_or(i64::MAX))
+                            .unwrap_or(-1),
+                    ),
+                ),
+                (
+                    "unresolved".to_string(),
+                    RestrictedExpression::new_bool(request.unresolved),
+                ),
+            ])
+            .map_err(|e| format!("network request record error: {e}"))?,
+        );
+        request_matches.push(
+            RestrictedExpression::new_record([
+                (
+                    "program".to_string(),
+                    RestrictedExpression::new_string(request.program.clone()),
+                ),
+                (
+                    "delegated_program".to_string(),
+                    RestrictedExpression::new_string(request.delegated_program.clone()),
+                ),
+                (
+                    "host".to_string(),
+                    RestrictedExpression::new_string(request.host.clone()),
+                ),
+                (
+                    "method".to_string(),
+                    RestrictedExpression::new_string(request.method.clone()),
+                ),
+                (
+                    "direction".to_string(),
+                    RestrictedExpression::new_string(request.direction.as_str().to_string()),
+                ),
+            ])
+            .map_err(|e| format!("network request match record error: {e}"))?,
+        );
+        for link in &request.payload_links {
+            let link_bytes = request.program.len()
+                + request.delegated_program.len()
+                + request.host.len()
+                + request.method.len()
+                + link.source.len()
+                + 256;
+            if network_projection_bytes.saturating_add(link_bytes) > 2 * 1024 * 1024 {
+                network_incomplete = true;
+                break;
+            }
+            network_projection_bytes = network_projection_bytes.saturating_add(link_bytes);
+            let payload = link.category;
+            if seen_payloads.insert(payload.as_str().to_string()) {
+                network_payloads.push(payload.as_str().to_string());
+            }
+            let source = link.source.as_str();
+            payload_records.push(
+                RestrictedExpression::new_record([
+                    (
+                        "program".to_string(),
+                        RestrictedExpression::new_string(request.program.clone()),
+                    ),
+                    (
+                        "delegated_program".to_string(),
+                        RestrictedExpression::new_string(request.delegated_program.clone()),
+                    ),
+                    (
+                        "host".to_string(),
+                        RestrictedExpression::new_string(request.host.clone()),
+                    ),
+                    (
+                        "method".to_string(),
+                        RestrictedExpression::new_string(request.method.clone()),
+                    ),
+                    (
+                        "direction".to_string(),
+                        RestrictedExpression::new_string(request.direction.as_str().to_string()),
+                    ),
+                    (
+                        "payload".to_string(),
+                        RestrictedExpression::new_string(payload.as_str().to_string()),
+                    ),
+                    (
+                        "source".to_string(),
+                        RestrictedExpression::new_string(source.to_string()),
+                    ),
+                ])
+                .map_err(|e| format!("network payload record error: {e}"))?,
+            );
+            payload_matches.push(
+                RestrictedExpression::new_record([
+                    (
+                        "program".to_string(),
+                        RestrictedExpression::new_string(request.program.clone()),
+                    ),
+                    (
+                        "delegated_program".to_string(),
+                        RestrictedExpression::new_string(request.delegated_program.clone()),
+                    ),
+                    (
+                        "payload".to_string(),
+                        RestrictedExpression::new_string(payload.as_str().to_string()),
+                    ),
+                    (
+                        "source".to_string(),
+                        RestrictedExpression::new_string(source.to_string()),
+                    ),
+                ])
+                .map_err(|e| format!("network payload match record error: {e}"))?,
+            );
+        }
+    }
+    let network_request_records_expr = RestrictedExpression::new_set(request_records);
+    let network_request_matches_expr = RestrictedExpression::new_set(request_matches);
+    let network_payload_records_expr = RestrictedExpression::new_set(payload_records);
+    let network_payload_matches_expr = RestrictedExpression::new_set(payload_matches);
+    let network_directions_expr = RestrictedExpression::new_set(
+        network_directions
+            .into_iter()
+            .map(RestrictedExpression::new_string),
+    );
+    let network_payloads_expr = RestrictedExpression::new_set(
+        network_payloads
+            .into_iter()
+            .map(RestrictedExpression::new_string),
+    );
+    let network_url_lengths_expr = RestrictedExpression::new_set(
+        network_url_lengths
+            .into_iter()
+            .map(RestrictedExpression::new_long),
+    );
     let remote_hosts_expr = RestrictedExpression::new_set(
         intent
             .remote_hosts
@@ -984,16 +1214,15 @@ fn build_command_context(
             .cloned()
             .map(RestrictedExpression::new_string),
     );
+    let affected_path_ancestors = affected_path_ancestors(&affected_paths)?;
     let affected_path_ancestors_expr = RestrictedExpression::new_set(
-        affected_path_ancestors(&affected_paths)
+        affected_path_ancestors
             .into_iter()
             .map(RestrictedExpression::new_string),
     );
-    let file_names_expr = RestrictedExpression::new_set(
-        affected_file_names(&affected_paths)
-            .into_iter()
-            .map(RestrictedExpression::new_string),
-    );
+    let file_names = affected_file_names(&affected_paths)?;
+    let file_names_expr =
+        RestrictedExpression::new_set(file_names.into_iter().map(RestrictedExpression::new_string));
     let affected_ports_expr = RestrictedExpression::new_set(
         intent
             .affected_ports()
@@ -1061,7 +1290,7 @@ fn build_command_context(
     let has_git_push_rewrite = has_git_push_rewrite(intent);
     let has_truncate = has_truncate_write(intent);
 
-    let pairs = vec![
+    let mut pairs = vec![
         (
             "dialect".to_string(),
             RestrictedExpression::new_string(prog.dialect.as_str().to_string()),
@@ -1231,7 +1460,260 @@ fn build_command_context(
             "canonical_operation_targets".to_string(),
             canonical_operation_targets_expr,
         ),
+        (
+            "network_request_records".to_string(),
+            network_request_records_expr,
+        ),
+        (
+            "network_request_matches".to_string(),
+            network_request_matches_expr,
+        ),
+        (
+            "network_payload_records".to_string(),
+            network_payload_records_expr,
+        ),
+        (
+            "network_payload_matches".to_string(),
+            network_payload_matches_expr,
+        ),
+        ("network_directions".to_string(), network_directions_expr),
+        ("network_payloads".to_string(), network_payloads_expr),
+        ("network_url_lengths".to_string(), network_url_lengths_expr),
+        (
+            "network_max_url_length".to_string(),
+            RestrictedExpression::new_long(max_url_length),
+        ),
+        (
+            "network_request_count".to_string(),
+            RestrictedExpression::new_long(command_requests.len() as i64),
+        ),
+        (
+            "network_incomplete".to_string(),
+            RestrictedExpression::new_bool(network_incomplete),
+        ),
     ];
+    if let Some(history) = prog.history.as_ref() {
+        let empty_facts = abalone_intent::intent::CommandHistoryFacts::default();
+        let facts = history
+            .current_commands
+            .get(command_index)
+            .unwrap_or(&empty_facts);
+        let mut history_facts: Vec<String> = Vec::new();
+        let mut history_edges = Vec::new();
+        for edge in &facts.edges {
+            if !history_facts
+                .iter()
+                .any(|existing| existing == &edge.relation)
+            {
+                history_facts.push(edge.relation.clone());
+            }
+            history_edges.push(
+                RestrictedExpression::new_record([
+                    (
+                        "relation".to_string(),
+                        RestrictedExpression::new_string(edge.relation.clone()),
+                    ),
+                    (
+                        "target".to_string(),
+                        RestrictedExpression::new_string(edge.target.clone()),
+                    ),
+                    (
+                        "raw_target".to_string(),
+                        RestrictedExpression::new_string(edge.raw_target.clone()),
+                    ),
+                    (
+                        "provenance".to_string(),
+                        RestrictedExpression::new_string(edge.provenance.join(",")),
+                    ),
+                    (
+                        "program".to_string(),
+                        RestrictedExpression::new_string(edge.program.clone()),
+                    ),
+                    (
+                        "delegated_program".to_string(),
+                        RestrictedExpression::new_string(edge.delegated_program.clone()),
+                    ),
+                    (
+                        "source_url".to_string(),
+                        RestrictedExpression::new_string(
+                            edge.source_url.clone().unwrap_or_default(),
+                        ),
+                    ),
+                    (
+                        "untrusted_prior".to_string(),
+                        RestrictedExpression::new_bool(edge.untrusted_prior),
+                    ),
+                ])
+                .map_err(|e| format!("history edge record error: {e}"))?,
+            );
+        }
+        let state_record = |state: &abalone_intent::intent::PriorPathState| {
+            RestrictedExpression::new_record([
+                (
+                    "path".to_string(),
+                    RestrictedExpression::new_string(state.path.clone()),
+                ),
+                (
+                    "raw_path".to_string(),
+                    RestrictedExpression::new_string(state.raw_path.clone()),
+                ),
+                (
+                    "provenance".to_string(),
+                    RestrictedExpression::new_string(state.provenance.join(",")),
+                ),
+                (
+                    "program".to_string(),
+                    RestrictedExpression::new_string(state.program.clone()),
+                ),
+                (
+                    "delegated_program".to_string(),
+                    RestrictedExpression::new_string(state.delegated_program.clone()),
+                ),
+                (
+                    "source_url".to_string(),
+                    RestrictedExpression::new_string(state.source_url.clone().unwrap_or_default()),
+                ),
+                (
+                    "executable".to_string(),
+                    RestrictedExpression::new_bool(state.executable),
+                ),
+                (
+                    "uncertain".to_string(),
+                    RestrictedExpression::new_bool(state.uncertain),
+                ),
+                (
+                    "untrusted_prior".to_string(),
+                    RestrictedExpression::new_bool(state.untrusted_prior),
+                ),
+                (
+                    "written_by_prior_command".to_string(),
+                    RestrictedExpression::new_bool(state.written_by_prior_command),
+                ),
+            ])
+        };
+        const MAX_CONTEXT_HISTORY_STATES: usize = 4_096;
+        let truncated = history.prior_states.len() > MAX_CONTEXT_HISTORY_STATES
+            || facts.touched_states.len() > MAX_CONTEXT_HISTORY_STATES;
+        let mut prior_state_records = Vec::new();
+        for state in history.prior_states.iter().take(MAX_CONTEXT_HISTORY_STATES) {
+            prior_state_records
+                .push(state_record(state).map_err(|e| format!("history prior state error: {e}"))?);
+        }
+        let mut current_state_records = Vec::new();
+        for state in facts.touched_states.iter().take(MAX_CONTEXT_HISTORY_STATES) {
+            current_state_records.push(
+                state_record(state).map_err(|e| format!("history current state error: {e}"))?,
+            );
+        }
+        let mut request_matches = Vec::new();
+        for request in &facts.request_matches {
+            request_matches.push(
+                RestrictedExpression::new_record([
+                    (
+                        "program".to_string(),
+                        RestrictedExpression::new_string(request.program.clone()),
+                    ),
+                    (
+                        "outer_program".to_string(),
+                        RestrictedExpression::new_string(request.outer_program.clone()),
+                    ),
+                    (
+                        "delegated_program".to_string(),
+                        RestrictedExpression::new_string(request.delegated_program.clone()),
+                    ),
+                    (
+                        "host".to_string(),
+                        RestrictedExpression::new_string(request.host.clone()),
+                    ),
+                    (
+                        "method".to_string(),
+                        RestrictedExpression::new_string(request.method.clone()),
+                    ),
+                    (
+                        "direction".to_string(),
+                        RestrictedExpression::new_string(request.direction.clone()),
+                    ),
+                    (
+                        "matching_requests".to_string(),
+                        RestrictedExpression::new_long(request.matching_requests as i64),
+                    ),
+                    (
+                        "matching_run".to_string(),
+                        RestrictedExpression::new_long(request.matching_run as i64),
+                    ),
+                ])
+                .map_err(|e| format!("history request match error: {e}"))?,
+            );
+        }
+        if truncated {
+            // Context-level state cap makes incompleteness policy-visible.
+            // The flag below includes this local truncation.
+        }
+        pairs.push((
+            "history_present".to_string(),
+            RestrictedExpression::new_bool(true),
+        ));
+        pairs.push((
+            "history_untrusted_prior".to_string(),
+            RestrictedExpression::new_bool(true),
+        ));
+        pairs.push((
+            "history_prior_command_count".to_string(),
+            RestrictedExpression::new_long(history.prior_command_count as i64),
+        ));
+        pairs.push((
+            "history_malformed".to_string(),
+            RestrictedExpression::new_bool(history.prior_malformed),
+        ));
+        pairs.push((
+            "history_denied".to_string(),
+            RestrictedExpression::new_bool(history.prior_denied),
+        ));
+        pairs.push((
+            "history_unknown".to_string(),
+            RestrictedExpression::new_bool(history.prior_unknown),
+        ));
+        pairs.push((
+            "history_incomplete".to_string(),
+            RestrictedExpression::new_bool(history.incomplete || truncated),
+        ));
+        pairs.push((
+            "history_facts".to_string(),
+            RestrictedExpression::new_set(
+                history_facts
+                    .into_iter()
+                    .map(RestrictedExpression::new_string),
+            ),
+        ));
+        pairs.push((
+            "history_edges".to_string(),
+            RestrictedExpression::new_set(history_edges),
+        ));
+        pairs.push((
+            "history_prior_states".to_string(),
+            RestrictedExpression::new_set(prior_state_records),
+        ));
+        pairs.push((
+            "history_current_states".to_string(),
+            RestrictedExpression::new_set(current_state_records),
+        ));
+        pairs.push((
+            "history_request_matches".to_string(),
+            RestrictedExpression::new_set(request_matches),
+        ));
+        if let Some(matching_requests) = facts.matching_requests {
+            pairs.push((
+                "history_matching_requests".to_string(),
+                RestrictedExpression::new_long(matching_requests as i64),
+            ));
+        }
+        if let Some(matching_run) = facts.matching_run {
+            pairs.push((
+                "history_matching_run".to_string(),
+                RestrictedExpression::new_long(matching_run as i64),
+            ));
+        }
+    }
 
     Context::from_pairs(pairs).map_err(|e| format!("context error: {e}"))
 }

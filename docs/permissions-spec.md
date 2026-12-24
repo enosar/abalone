@@ -428,6 +428,90 @@ record bytes fail closed). Provenance fact materialization is bounded with
 in projection completeness. It is not byte-for-byte equivalence and does not
 imply execution; decode/plumbing alone never emits an `execute` operation.
 
+### Network request context
+
+Execute context exposes the ordered request model (issue #11), independently of
+legacy deduplicated target sets:
+
+- `network_request_records`: Cedar set of `{program, delegated_program, host,
+  method, direction, url, url_length, unresolved}` (full records; `url_length`
+  is `-1` when dynamic/unresolved).
+- `network_request_matches`: Cedar set of `{program, delegated_program, host,
+  method, direction}` for correlated exact request rules.
+- `network_payload_records`: Cedar set of `{program, delegated_program, host,
+  method, direction, payload, source}`; `network_payload_matches` is the
+  compact `{program, delegated_program, payload, source}` projection.
+- `network_directions` (`send`, `receive`, `bidirectional`, `listen`,
+  `resolve`), `network_payloads` (`url_query`, `header`, `cookie`, `auth`,
+  `body`, `form`, `file`, `stdin`, `config`), `network_url_lengths` (known
+  literal URL byte lengths), `network_max_url_length` (0 when none known), and
+  `network_request_count`, and `network_incomplete` (true when Cedar payload
+  projection hit its retained-byte budget).
+
+Raw URL values are credential/query/fragment-redacted in these policy facts while
+matching the existing action-redaction conventions (legacy structured network
+targets retain their own raw evidence); literal URL byte length is computed from
+the source spelling before redaction. Dynamic/unresolved requests leave
+`url_length == -1` and never invent host/length matches. Proxy/resolver endpoints
+remain in legacy network target evidence but are not counted as application
+request occurrences. Policies can cap URL length or deny outward payloads:
+
+```cedar
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context.network_max_url_length > 2048 ||
+    context.network_payloads.contains("file") ||
+    context.network_payloads.contains("stdin")
+};
+```
+
+### Prior-command history context
+
+Only `check_with_history` /
+`check_with_hints_and_history` and `evaluate_with_history` /
+`evaluate_with_hints_and_history` attach history context; existing stateless
+methods omit all history fields. Passing `&[]` is explicitly empty history
+(history present, current request counts as 1), while omitting history has no
+history fields at all. Guard optional repetition fields with
+`context has history_matching_requests`.
+
+- `history_present`, `history_untrusted_prior`, `history_prior_command_count`,
+  `history_malformed`, `history_denied`, `history_unknown`,
+  `history_incomplete`.
+- `history_facts`: set of relation labels (`execution_of_prior_file`,
+  `download_to_execution`, `decoded_to_execution`,
+  `read_of_prior_downloaded_file`, `read_of_prior_file`).
+- `history_edges`: correlated records `{relation, target, raw_target,
+  provenance, program, delegated_program, source_url, untrusted_prior}`.
+- `history_prior_states` / `history_current_states`: path-state records
+  `{path, raw_path, provenance, program, delegated_program, source_url,
+  executable, uncertain, untrusted_prior, written_by_prior_command}`.
+- `history_matching_requests`, `history_matching_run` (maximum across current
+  concrete request signatures; absent when the current command has no concrete
+  request or when history is omitted), plus `history_request_matches` records
+  `{program, outer_program, delegated_program, host, method, direction,
+  matching_requests, matching_run}`. Repetition signatures use canonical
+  wrapper-resolved program, host, normalized method, and direction; dynamic/
+  unknown URLs never fabricate a match. Prior commands are untrusted for run/
+  total counting; policy thresholds remain author-authored.
+
+```cedar
+permit(principal, action == Abalone::Action::"syntax", resource);
+permit(principal, action == Abalone::Action::"execute", resource);
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context has history_matching_requests &&
+    context.history_matching_requests >= 5 &&
+    (context.program == "curl" || context.delegated_program == "curl")
+};
+forbid(principal, action == Abalone::Action::"execute", resource) when {
+    context has history_present &&
+    context.history_facts.contains("download_to_execution")
+};
+```
+
+Versioned executable generic/exact/adversarial fixtures live in
+[`tests/fixtures/policy_cases/`](../tests/fixtures/policy_cases/README.md);
+they are test data, not a runtime default policy pack.
+
 ### Syntax requests
 
 `Action::"syntax"` uses the configured principal and resource

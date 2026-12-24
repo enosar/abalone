@@ -9,6 +9,9 @@ pub struct IntentProgram {
     pub dialect: ShellDialect,
     pub hints: IntentHints,
     pub intents: Vec<CommandIntent>,
+    /// Parallel literal delegated executable paths before wrapper basename
+    /// normalization, used for history execution matching.
+    pub delegated_paths: Vec<Option<String>>,
     pub has_pipes: bool,
     pub has_conditionals: bool,
     pub has_subshells: bool,
@@ -16,6 +19,12 @@ pub struct IntentProgram {
     /// Canonical read/write/stream dataflow graph lowered from the syntax and
     /// command intents. Structural provenance only; never runtime state.
     pub canonical: CanonicalGraph,
+    /// Ordered network request occurrences across all commands (issue #11).
+    /// Retained before target deduplication for exact request-level policy.
+    pub network_requests: Vec<NetworkRequestOccurrence>,
+    /// Optional symbolic prior-command history analysis (#12/#13). `None` for
+    /// stateless checks with omitted history.
+    pub history: Option<HistoryAnalysis>,
 }
 
 /// Standardized semantic intent kind for a lowered command.

@@ -130,6 +130,9 @@ pub enum CanonicalEndpointKind {
     BraceGroup,
     Compound,
     Closed,
+    Literal,
+    Variable,
+    Execution,
     Unknown,
 }
 
@@ -150,6 +153,9 @@ impl CanonicalEndpointKind {
             CanonicalEndpointKind::BraceGroup => "brace_group",
             CanonicalEndpointKind::Compound => "compound",
             CanonicalEndpointKind::Closed => "closed",
+            CanonicalEndpointKind::Literal => "literal",
+            CanonicalEndpointKind::Variable => "variable",
+            CanonicalEndpointKind::Execution => "execution",
             CanonicalEndpointKind::Unknown => "unknown",
         }
     }
@@ -196,6 +202,9 @@ impl CanonicalEndpoint {
             CanonicalEndpointKind::BraceGroup => "brace_group".to_string(),
             CanonicalEndpointKind::Compound => "compound".to_string(),
             CanonicalEndpointKind::Closed => "closed".to_string(),
+            CanonicalEndpointKind::Literal => format!("literal:{}", self.value),
+            CanonicalEndpointKind::Variable => format!("variable:{}", self.value),
+            CanonicalEndpointKind::Execution => format!("execution:{}", self.value),
             CanonicalEndpointKind::Unknown => "unknown".to_string(),
         }
     }
@@ -686,6 +695,18 @@ fn endpoint_label_hash<H: Hasher>(endpoint: &CanonicalEndpoint, hasher: &mut H) 
         CanonicalEndpointKind::BraceGroup => "brace_group".hash(hasher),
         CanonicalEndpointKind::Compound => "compound".hash(hasher),
         CanonicalEndpointKind::Closed => "closed".hash(hasher),
+        CanonicalEndpointKind::Literal => {
+            "literal:".hash(hasher);
+            endpoint.value.hash(hasher);
+        }
+        CanonicalEndpointKind::Variable => {
+            "variable:".hash(hasher);
+            endpoint.value.hash(hasher);
+        }
+        CanonicalEndpointKind::Execution => {
+            "execution:".hash(hasher);
+            endpoint.value.hash(hasher);
+        }
         CanonicalEndpointKind::Unknown => "unknown".hash(hasher),
     }
 }
@@ -1127,6 +1148,7 @@ struct StreamExposure {
     exposed_input: HashSet<OccurrenceId>,
     exposed_output_endpoints: HashSet<EndpointId>,
     exposed_input_endpoints: HashSet<EndpointId>,
+    incomplete: bool,
 }
 
 struct CommandMembership<'a> {
@@ -1265,6 +1287,13 @@ impl<'a> CommandMembership<'a> {
         }
         candidates.sort_unstable();
         candidates.dedup();
+        const MAX_VIEW_CANDIDATE_EDGES: usize = 65_536;
+        if candidates.len() > MAX_VIEW_CANDIDATE_EDGES {
+            candidates.truncate(MAX_VIEW_CANDIDATE_EDGES);
+            if let Some(exposure) = &mut self.exposure {
+                exposure.incomplete = true;
+            }
+        }
         candidates
     }
 
@@ -1352,9 +1381,43 @@ impl<'a> CommandMembership<'a> {
             }
         }
         let mut exposure = StreamExposure::default();
+        let mut allowed_owners = self.target_ancestors.clone();
+        allowed_owners.extend(self.target_occurrences.iter().copied());
+        // Do not traverse compound connector routes into sibling child
+        // commands sharing an ancestor: sibling-to-sibling exposure is the
+        // quadratic amplification path (#24). Non-sibling external boundary
+        // owners remain traversable so captures attached through a shared
+        // boundary stay policy-visible.
+        let mut blocked_siblings: HashSet<OccurrenceId> = HashSet::new();
+        let occurrence_index = graph.occurrence_index();
+        for ancestor in self
+            .target_ancestors
+            .iter()
+            .copied()
+            .chain(self.target_occurrences.iter().copied())
+        {
+            if let Some(children) = occurrence_index.children.get(&ancestor) {
+                blocked_siblings.extend(children.iter().copied());
+            }
+        }
+        for target in self
+            .target_occurrences
+            .iter()
+            .copied()
+            .chain(self.target_ancestors.iter().copied())
+        {
+            blocked_siblings.remove(&target);
+        }
+        const MAX_EXPOSURE_VISITS: usize = 16_384;
+        let mut visits = 0usize;
         let mut stack = stdout_starts;
         let mut seen = HashSet::new();
         while let Some(endpoint_id) = stack.pop() {
+            visits = visits.saturating_add(1);
+            if visits > MAX_EXPOSURE_VISITS {
+                exposure.incomplete = true;
+                break;
+            }
             if !seen.insert(endpoint_id) {
                 continue;
             }
@@ -1367,12 +1430,27 @@ impl<'a> CommandMembership<'a> {
                 exposure.exposed_output.insert(owner);
             }
             if let Some(next) = adjacency.outgoing.get(&endpoint_id) {
-                stack.extend(next.iter().copied());
+                for &candidate in next {
+                    let owner = graph
+                        .endpoints
+                        .get(candidate)
+                        .and_then(|endpoint| endpoint.owner);
+                    if owner.is_none_or(|owner| {
+                        allowed_owners.contains(&owner) || !blocked_siblings.contains(&owner)
+                    }) {
+                        stack.push(candidate);
+                    }
+                }
             }
         }
         let mut stack = stdin_starts;
         let mut seen = HashSet::new();
         while let Some(endpoint_id) = stack.pop() {
+            visits = visits.saturating_add(1);
+            if visits > MAX_EXPOSURE_VISITS {
+                exposure.incomplete = true;
+                break;
+            }
             if !seen.insert(endpoint_id) {
                 continue;
             }
@@ -1385,7 +1463,17 @@ impl<'a> CommandMembership<'a> {
                 exposure.exposed_input.insert(owner);
             }
             if let Some(previous) = adjacency.incoming.get(&endpoint_id) {
-                stack.extend(previous.iter().copied());
+                for &candidate in previous {
+                    let owner = graph
+                        .endpoints
+                        .get(candidate)
+                        .and_then(|endpoint| endpoint.owner);
+                    if owner.is_none_or(|owner| {
+                        allowed_owners.contains(&owner) || !blocked_siblings.contains(&owner)
+                    }) {
+                        stack.push(candidate);
+                    }
+                }
             }
         }
         self.exposure = Some(exposure);
@@ -1921,6 +2009,14 @@ impl CanonicalGraph {
         let mut provenance_bytes = 0usize;
         let mut materialized_bytes = 0usize;
         let candidate_edges = membership.candidate_edges();
+        if membership
+            .exposure
+            .as_ref()
+            .is_some_and(|exposure| exposure.incomplete)
+        {
+            view.incomplete = true;
+            view.unresolved = true;
+        }
         for edge_index in candidate_edges {
             let Some(edge) = self.edges.get(edge_index) else {
                 continue;
@@ -2780,6 +2876,7 @@ impl CanonicalBuilder {
         &mut self,
         mut remote: CanonicalGraph,
         outer_occurrence: Option<OccurrenceId>,
+        mark_remote: bool,
     ) -> bool {
         let occurrence_offset = self.graph.occurrences.len();
         let endpoint_offset = self.graph.endpoints.len();
@@ -2826,7 +2923,7 @@ impl CanonicalBuilder {
         }
         for occurrence in &mut remote.occurrences {
             occurrence.id = occurrence.id.saturating_add(occurrence_offset);
-            occurrence.remote = true;
+            occurrence.remote |= mark_remote;
             // Remote command indices refer to the remote lowering context,
             // whose intents are never appended to the local intent list. Clear
             // them so command views reach remote facts only through the
@@ -2845,13 +2942,13 @@ impl CanonicalBuilder {
         }
         for provenance in &mut remote.provenance {
             provenance.occurrence = provenance.occurrence.saturating_add(occurrence_offset);
-            provenance.remote = true;
+            provenance.remote |= mark_remote;
         }
         for edge in &mut remote.edges {
             edge.source = edge.source.saturating_add(endpoint_offset);
             edge.target = edge.target.saturating_add(endpoint_offset);
             edge.provenance = edge.provenance.saturating_add(provenance_offset);
-            edge.remote = true;
+            edge.remote |= mark_remote;
         }
         self.graph.occurrences.append(&mut remote.occurrences);
         self.graph.endpoints.append(&mut remote.endpoints);

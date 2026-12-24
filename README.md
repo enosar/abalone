@@ -101,6 +101,9 @@ use abalone::{EnvironmentFlavor, IntentHints};
 
 let hints = IntentHints::new().with_flavor(EnvironmentFlavor::Bsd);
 let result = engine.check_with_hints("ls -la", ShellDialect::Bash, hints)?;
+// Optional untrusted prior-command history (same dialect/hints):
+// engine.check_with_history("sh script", ShellDialect::Bash, &prior_commands)?;
+// engine.evaluate_with_history("./script", ShellDialect::Bash, &prior_commands)?;
 assert_eq!(result.intent_ir.intents[0].flavor, EnvironmentFlavor::Bsd);
 # Ok::<(), abalone::AbaloneError>(())
 ```

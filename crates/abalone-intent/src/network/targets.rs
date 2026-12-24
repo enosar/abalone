@@ -172,7 +172,7 @@ pub(super) fn is_dns_owner_name(raw: &str) -> bool {
 /// Classify a DNS query target, accepting underscore owner labels as domains
 /// while preserving IP-literal classification and rejecting dynamic or
 /// malformed values.
-pub(super) fn classify_dns_query(raw: &str) -> Option<(NetworkTargetKind, String)> {
+pub(crate) fn classify_dns_query(raw: &str) -> Option<(NetworkTargetKind, String)> {
     if let Some(classified) = classify_host(raw) {
         return Some(classified);
     }

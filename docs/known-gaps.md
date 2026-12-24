@@ -111,14 +111,26 @@ target, it emits policy-visible `Effect::Unknown { reason }` (category
   `Unknown`; oversized canonical redirect targets become unresolved truncated
   markers instead of crowding structural facts; per-view fact materialization
   is bounded and marks the view incomplete on overflow; projection-state
-  search exhaustion is reported by `CanonicalProjectionReport.incomplete`. Decoding/plumbing alone does not infer an
-  `execute` edge; command-specific stream transformations and execution sinks
-  remain future adapter work (#8/#9), so a script may have disconnected read and
-  write edges without a semantic equivalence projection. The projection is a
-  relationship abstraction, not a byte-for-byte or runtime proof. Ksh/Mksh `|&`
-  and Fish `>|`/`<>` are rejected fail-closed rather than silently modeled with
-  different semantics. SSH remote occurrences are kept under the outer carrier
-  with `remote = true`; exact local/remote runtime equivalence is not claimed.
+  search exhaustion is reported by `CanonicalProjectionReport.incomplete`.
+  Modeled builtins/stream tools (`echo`, `printf`, `read`, `mapfile`, `cat`,
+  `tee`, `cp`, `install`, `mv`, `dd`, `truncate`, `base64`, `exec`, `eval`,
+  `source`/`.`, and shell interpreters) now emit their canonical stream/file/
+  decode/encode/execute facts, but they remain static approximations: option
+  matrices are not exhaustive, recursive shell-command analysis has a depth
+  limit, and execution/plumbing alone is not runtime proof. Unmodeled options
+  or dynamic inputs stay conservative/`Unknown`. Network request extraction
+  covers HTTP/transfer/DNS/remote families and an explicit conservative fallback
+  for other cataloged network-capable commands; it does not infer payload
+  contents, resolve runtime DNS, or model arbitrary protocol semantics.
+  Symbolic prior-command history is caller-supplied static text only: it cannot
+  inspect filesystem contents, command output, `cd`/environment resolution,
+  symlinks, or `..` beyond lexical normalization, and it never turns a prior
+  command into trusted state. The projection is a relationship abstraction, not
+  a byte-for-byte or runtime proof. Ksh/Mksh `|&` and Fish `>|`/`<>` are
+  rejected fail-closed rather than silently modeled with different semantics;
+  Fish `(cmd)` command substitution is explicitly rejected. SSH remote
+  occurrences are kept under the outer carrier with `remote = true`; exact
+  local/remote runtime equivalence is not claimed.
 
 - **Performance budgets:** Parser and analysis work budgets fail closed
   conservatively when exceeded; extremely large or deeply nested inputs may be

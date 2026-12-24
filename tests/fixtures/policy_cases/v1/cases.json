@@ -1,0 +1,870 @@
+{
+  "version": 1,
+  "description": "Versioned generic/exact/adversarial policy fixture corpus (#14)",
+  "valid": [
+    {
+      "id": "generic-write-redirect",
+      "category": "generic",
+      "issues": [
+        7,
+        10
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-write\")\n@reason(\"Writing files is blocked\")\n@explanation(\"Use an approved output workflow\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"write\")\n};\n\n",
+      "script": "echo hi > out",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "annotations": [
+        "Writing files is blocked",
+        "Use an approved output workflow"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "write",
+          "operator": ">",
+          "target": "file:out"
+        }
+      ]
+    },
+    {
+      "id": "generic-write-tee",
+      "category": "generic",
+      "issues": [
+        7,
+        9
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-write\")\n@reason(\"Writing files is blocked\")\n@explanation(\"Use an approved output workflow\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"write\")\n};\n\n",
+      "script": "echo hi | tee out",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "write",
+          "program": "tee",
+          "target": "file:out"
+        }
+      ]
+    },
+    {
+      "id": "generic-write-cat",
+      "category": "generic",
+      "issues": [
+        7,
+        9
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-write\")\n@reason(\"Writing files is blocked\")\n@explanation(\"Use an approved output workflow\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"write\")\n};\n\n",
+      "script": "cat in > out",
+      "expect": "deny",
+      "canonical_edges": [
+        {
+          "relation": "write",
+          "target": "file:out"
+        }
+      ],
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "generic-delete-find",
+      "category": "generic",
+      "issues": [
+        7,
+        33
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-delete\")\n@reason(\"Deleting files is blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"delete\")\n};\n\n",
+      "script": "find -delete",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "delete",
+          "source": "file:.",
+          "operator": "command"
+        }
+      ]
+    },
+    {
+      "id": "generic-unknown-deny",
+      "category": "generic",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-unknown\")\n@reason(\"Unknown analysis evidence is blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.has_unknown\n};\n\n",
+      "script": "curl \"$URL\"",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "network_requests": [
+        {
+          "program": "curl",
+          "unresolved": true
+        }
+      ]
+    },
+    {
+      "id": "generic-unknown-allowed-evidence",
+      "category": "generic",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n",
+      "script": "curl \"$URL\"",
+      "expect": "allow",
+      "network_requests": [
+        {
+          "program": "curl",
+          "unresolved": true
+        }
+      ]
+    },
+    {
+      "id": "generic-privilege-disk",
+      "category": "generic",
+      "issues": [
+        34
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.intents.contains(\"privilege_escalation\")\n};\n\n",
+      "script": "mkfs.ext4 /dev/sdb1",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "write",
+          "target": "file:/dev/sdb1"
+        }
+      ]
+    },
+    {
+      "id": "generic-get-allowed",
+      "category": "generic",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n",
+      "script": "curl https://example.com/data",
+      "expect": "allow",
+      "network_requests": [
+        {
+          "program": "curl",
+          "host": "example.com",
+          "method": "GET",
+          "direction": "receive",
+          "unresolved": false
+        }
+      ]
+    },
+    {
+      "id": "generic-decode-no-exec",
+      "category": "generic",
+      "issues": [
+        8,
+        9
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n",
+      "script": "base64 -d file > out",
+      "expect": "allow",
+      "canonical_edges": [
+        {
+          "relation": "decode",
+          "operator": "decode",
+          "program": "base64"
+        }
+      ]
+    },
+    {
+      "id": "generic-download-exec-deny",
+      "category": "generic",
+      "issues": [
+        12
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.history_present &&\n    context.history_untrusted_prior &&\n    context.history_facts.contains(\"download_to_execution\")\n};\n\n",
+      "script": "./script",
+      "expect": "deny",
+      "history": [
+        "curl -o script https://example.com/payload"
+      ],
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "history_relations": [
+        "execution_of_prior_file",
+        "download_to_execution"
+      ]
+    },
+    {
+      "id": "generic-decoded-exec-deny",
+      "category": "generic",
+      "issues": [
+        12
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.history_facts.contains(\"decoded_to_execution\")\n};\n\n",
+      "script": "sh script",
+      "expect": "deny",
+      "history": [
+        "base64 -d blob > script"
+      ],
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "history_relations": [
+        "decoded_to_execution"
+      ]
+    },
+    {
+      "id": "generic-malformed-history",
+      "category": "generic",
+      "issues": [
+        12
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.history_present && context.history_malformed\n};\n\n",
+      "script": "echo ok",
+      "expect": "deny",
+      "history": [
+        "echo 'unterminated"
+      ],
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "generic-denied-history",
+      "category": "generic",
+      "issues": [
+        12
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.intents.contains(\"delete_files\")\n};\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.history_present && context.history_denied\n};\n",
+      "script": "echo ok",
+      "expect": "deny",
+      "history": [
+        "rm -rf /srv/data"
+      ],
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "generic-unknown-history",
+      "category": "generic",
+      "issues": [
+        12
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.history_present && context.history_unknown\n};\n\n",
+      "script": "./script",
+      "expect": "deny",
+      "history": [
+        "totally_unknown_command"
+      ],
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "generic-repeat-under",
+      "category": "generic",
+      "issues": [
+        13
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-repeat\")\n@reason(\"Repeated similar network requests are blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context has history_matching_requests &&\n    context.history_matching_requests >= 5 &&\n    (context.program == \"curl\" || context.delegated_program == \"curl\")\n};\n\n",
+      "script": "curl https://example.com/data",
+      "expect": "allow",
+      "history": [
+        "curl https://example.com/data",
+        "curl https://example.com/data",
+        "curl https://example.com/data"
+      ],
+      "history_matching_requests": 4,
+      "history_matching_run": 4
+    },
+    {
+      "id": "generic-repeat-at-threshold",
+      "category": "generic",
+      "issues": [
+        13
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-repeat\")\n@reason(\"Repeated similar network requests are blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context has history_matching_requests &&\n    context.history_matching_requests >= 5 &&\n    (context.program == \"curl\" || context.delegated_program == \"curl\")\n};\n\n",
+      "script": "curl https://example.com/data",
+      "expect": "deny",
+      "history": [
+        "curl https://example.com/data",
+        "curl https://example.com/data",
+        "curl https://example.com/data",
+        "curl https://example.com/data"
+      ],
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "history_matching_requests": 5,
+      "history_matching_run": 5
+    },
+    {
+      "id": "generic-run-reset-allows",
+      "category": "generic",
+      "issues": [
+        13
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context has history_matching_requests &&\n    context.history_matching_requests >= 3 &&\n    context.history_matching_run >= 3\n};\n\n",
+      "script": "curl https://a.example/x",
+      "expect": "allow",
+      "history": [
+        "curl https://a.example/x",
+        "curl https://a.example/x",
+        "curl https://b.example/y"
+      ],
+      "history_matching_requests": 3,
+      "history_matching_run": 1
+    },
+    {
+      "id": "generic-run-reset-denies-when-run",
+      "category": "generic",
+      "issues": [
+        13
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context has history_matching_requests &&\n    context.history_matching_requests >= 3 &&\n    context.history_matching_run >= 3\n};\n\n",
+      "script": "curl https://a.example/x",
+      "expect": "deny",
+      "history": [
+        "echo hi",
+        "curl https://a.example/x",
+        "curl https://a.example/x"
+      ],
+      "history_matching_requests": 3,
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "generic-url-under",
+      "category": "generic",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.network_max_url_length > 40\n};\n\n",
+      "script": "curl https://example.com/aaaaaaaaaaaaaaaaaaaa",
+      "expect": "allow"
+    },
+    {
+      "id": "generic-url-over",
+      "category": "generic",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.network_max_url_length > 40\n};\n\n",
+      "script": "curl https://example.com/aaaaaaaaaaaaaaaaaaaaa",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "generic-mount-priv",
+      "category": "generic",
+      "issues": [
+        34
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.intents.contains(\"privilege_escalation\")\n};\n\n",
+      "script": "mount /dev/sdb1 /mnt",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "generic-dynamic-compound-heredoc",
+      "category": "generic",
+      "issues": [
+        26,
+        29
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-unknown\")\n@reason(\"Unknown analysis evidence is blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.has_unknown\n};\n\n",
+      "script": "(cat) <<EOF\n$(rm victim)\nEOF\n",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "generic-wrapped-request",
+      "category": "generic",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n",
+      "script": "env curl https://example.com/data",
+      "expect": "allow",
+      "network_requests": [
+        {
+          "program": "env",
+          "delegated_program": "curl",
+          "host": "example.com",
+          "direction": "receive"
+        }
+      ]
+    },
+    {
+      "id": "exact-tee-deny",
+      "category": "exact",
+      "issues": [
+        7,
+        9
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_matches.contains({\n        operation: \"write\",\n        operator: \"command\",\n        program: \"tee\",\n        delegated_program: \"\"\n    })\n};\n\n",
+      "script": "echo hi | tee out",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "write",
+          "program": "tee",
+          "operator": "command",
+          "target": "file:out"
+        }
+      ]
+    },
+    {
+      "id": "exact-tee-allows-redirect",
+      "category": "exact",
+      "issues": [
+        7,
+        9
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_matches.contains({\n        operation: \"write\",\n        operator: \"command\",\n        program: \"tee\",\n        delegated_program: \"\"\n    })\n};\n\n",
+      "script": "base64 -d file > out",
+      "expect": "allow"
+    },
+    {
+      "id": "exact-payload-file-deny",
+      "category": "exact",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.network_payloads.contains(\"file\") &&\n    context.network_payloads.contains(\"body\") &&\n    context.network_payload_matches.contains({\n        program: \"curl\",\n        delegated_program: \"\",\n        payload: \"file\",\n        source: \"file:secret.txt\"\n    })\n};\n\n",
+      "script": "curl -d @secret.txt https://example.com/",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "network_requests": [
+        {
+          "program": "curl",
+          "host": "example.com",
+          "method": "POST",
+          "direction": "send",
+          "payload_contains": [
+            "body",
+            "file"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "exact-wrapped-curl-post",
+      "category": "exact",
+      "issues": [
+        11,
+        13
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-repeat\")\n@reason(\"Repeated similar network requests are blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context has history_matching_requests &&\n    context.history_matching_requests >= 5 &&\n    (context.program == \"curl\" || context.delegated_program == \"curl\")\n};\n\n",
+      "script": "env curl -d @x https://example.com/data",
+      "expect": "allow",
+      "history": [
+        "curl https://example.com/data",
+        "curl https://example.com/data",
+        "curl https://example.com/data",
+        "curl https://example.com/data"
+      ],
+      "reason_codes": []
+    },
+    {
+      "id": "exact-ssh-bidirectional",
+      "category": "exact",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.network_request_matches.contains({ program: \"ssh\", delegated_program: \"\", host: \"host.example\", method: \"SSH\", direction: \"bidirectional\" })\n};\n\n",
+      "script": "ssh user@host.example uptime",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "network_requests": [
+        {
+          "program": "ssh",
+          "host": "host.example",
+          "direction": "bidirectional"
+        }
+      ]
+    },
+    {
+      "id": "exact-scp-send",
+      "category": "exact",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.network_request_matches.contains({ program: \"scp\", delegated_program: \"\", host: \"host.example\", method: \"PUT\", direction: \"send\" })\n};\n\n",
+      "script": "scp file.txt user@host.example:/tmp/out",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "network_requests": [
+        {
+          "program": "scp",
+          "host": "host.example",
+          "direction": "send",
+          "payload_contains": [
+            "file"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "exact-rsync-send",
+      "category": "exact",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.network_request_matches.contains({ program: \"rsync\", delegated_program: \"\", host: \"host.example\", method: \"PUT\", direction: \"send\" })\n};\n\n",
+      "script": "rsync -av src/ host.example:/dest/",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "exact-dns-query",
+      "category": "exact",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.network_request_matches.contains({ program: \"dig\", delegated_program: \"\", host: \"example.com\", method: \"QUERY\", direction: \"resolve\" })\n};\n\n",
+      "script": "dig @192.0.2.53 example.com A",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "network_requests": [
+        {
+          "program": "dig",
+          "host": "example.com",
+          "method": "QUERY",
+          "direction": "resolve"
+        }
+      ]
+    },
+    {
+      "id": "exact-http-post",
+      "category": "exact",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.network_request_matches.contains({ program: \"http\", delegated_program: \"\", host: \"example.com\", method: \"POST\", direction: \"send\" })\n};\n\n",
+      "script": "http POST https://example.com data=1",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "network_requests": [
+        {
+          "program": "http",
+          "host": "example.com",
+          "method": "POST",
+          "direction": "send"
+        }
+      ]
+    },
+    {
+      "id": "exact-wget-post-file",
+      "category": "exact",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.network_payload_matches.contains({ program: \"wget\", delegated_program: \"\", payload: \"file\", source: \"file:payload\" })\n};\n\n",
+      "script": "wget --post-file=payload https://example.com/upload",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "network_requests": [
+        {
+          "program": "wget",
+          "method": "POST",
+          "direction": "send",
+          "payload_contains": [
+            "file"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "adversarial-quoted-operators",
+      "category": "adversarial",
+      "issues": [
+        15,
+        32
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-write\")\n@reason(\"Writing files is blocked\")\n@explanation(\"Use an approved output workflow\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"write\")\n};\n\n",
+      "script": "echo \"a > b && c\"",
+      "expect": "allow"
+    },
+    {
+      "id": "adversarial-heredoc-write",
+      "category": "adversarial",
+      "issues": [
+        7,
+        29
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-write\")\n@reason(\"Writing files is blocked\")\n@explanation(\"Use an approved output workflow\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"write\")\n};\n\n",
+      "script": "cat <<'EOF' > out\nhi\nEOF\n",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "write",
+          "operator": ">",
+          "target": "file:out"
+        }
+      ]
+    },
+    {
+      "id": "adversarial-process-substitution",
+      "category": "adversarial",
+      "issues": [
+        7
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-write\")\n@reason(\"Writing files is blocked\")\n@explanation(\"Use an approved output workflow\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"write\")\n};\n\n",
+      "script": "cat <(echo hi) > out",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "write",
+          "target": "file:out"
+        }
+      ]
+    },
+    {
+      "id": "adversarial-busybox-delete",
+      "category": "adversarial",
+      "issues": [
+        20,
+        30
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-delete\")\n@reason(\"Deleting files is blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"delete\")\n};\n\n",
+      "script": "busybox rm -rf /srv/data",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "delete",
+          "raw_target": "/srv/data"
+        }
+      ]
+    },
+    {
+      "id": "adversarial-command-lookup",
+      "category": "adversarial",
+      "issues": [
+        8
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"execute\")\n};\n\n",
+      "script": "command -v ls",
+      "expect": "allow"
+    },
+    {
+      "id": "adversarial-builtin-eval",
+      "category": "adversarial",
+      "issues": [
+        8,
+        20,
+        31
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-delete\")\n@reason(\"Deleting files is blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"delete\")\n};\n\n",
+      "script": "builtin eval 'rm -rf /srv/data'",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "delete",
+          "raw_target": "/srv/data"
+        }
+      ]
+    },
+    {
+      "id": "adversarial-command-rm",
+      "category": "adversarial",
+      "issues": [
+        8,
+        20
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-delete\")\n@reason(\"Deleting files is blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"delete\")\n};\n\n",
+      "script": "command rm -rf /srv/data",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "delete",
+          "raw_target": "/srv/data"
+        }
+      ]
+    },
+    {
+      "id": "adversarial-tee-base64-pipeline",
+      "category": "adversarial",
+      "issues": [
+        8,
+        9
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_matches.contains({\n        operation: \"write\",\n        operator: \"command\",\n        program: \"tee\",\n        delegated_program: \"\"\n    })\n};\n\n",
+      "script": "echo \"$(base64 -d file)\" | tee output",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "adversarial-tar-to-command",
+      "category": "adversarial",
+      "issues": [
+        36
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.intents.contains(\"arbitrary_exec\")\n};\n\n",
+      "script": "tar --to-command=sh -xf a.tar",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    },
+    {
+      "id": "adversarial-kubectl-exec",
+      "category": "adversarial",
+      "issues": [
+        20,
+        35
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-delete\")\n@reason(\"Deleting files is blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"delete\")\n};\n\n",
+      "script": "kubectl exec -it pod -- rm -rf /srv/data",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "delete",
+          "raw_target": "/srv/data"
+        }
+      ]
+    },
+    {
+      "id": "adversarial-docker-host-network",
+      "category": "adversarial",
+      "issues": [
+        27,
+        31
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"delete\")\n};\n",
+      "script": "docker -H tcp://192.0.2.1:2375 exec box rm -rf /srv/data",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "delete",
+          "raw_target": "/srv/data"
+        }
+      ]
+    },
+    {
+      "id": "adversarial-timeout-cluster",
+      "category": "adversarial",
+      "issues": [
+        30
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-delete\")\n@reason(\"Deleting files is blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.canonical_operations.contains(\"delete\")\n};\n\n",
+      "script": "timeout -k5s 10 rm -rf /srv/data",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "canonical_edges": [
+        {
+          "relation": "delete",
+          "raw_target": "/srv/data"
+        }
+      ]
+    },
+    {
+      "id": "adversarial-wrapped-repeat",
+      "category": "adversarial",
+      "issues": [
+        13
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\n@id(\"deny-repeat\")\n@reason(\"Repeated similar network requests are blocked\")\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context has history_matching_requests &&\n    context.history_matching_requests >= 5 &&\n    (context.program == \"curl\" || context.delegated_program == \"curl\")\n};\n\n",
+      "script": "env curl https://example.com/data",
+      "expect": "deny",
+      "history": [
+        "curl https://example.com/data",
+        "env curl https://example.com/data",
+        "curl https://example.com/data",
+        "env curl https://example.com/data"
+      ],
+      "reason_codes": [
+        "cedar_deny"
+      ],
+      "history_matching_requests": 5,
+      "history_matching_run": 5
+    },
+    {
+      "id": "adversarial-nc-stream",
+      "category": "adversarial",
+      "issues": [
+        11
+      ],
+      "policy": "permit(principal, action == Abalone::Action::\"syntax\", resource);\npermit(principal, action == Abalone::Action::\"execute\", resource);\nforbid(principal, action == Abalone::Action::\"execute\", resource) when {\n    context.network_payloads.contains(\"stdin\") &&\n    context.network_request_matches.contains({ program: \"nc\", delegated_program: \"\", host: \"host.example\", method: \"STREAM\", direction: \"bidirectional\" })\n};\n\n",
+      "script": "nc host.example 8080",
+      "expect": "deny",
+      "reason_codes": [
+        "cedar_deny"
+      ]
+    }
+  ],
+  "invalid": [
+    {
+      "id": "invalid-missing-closing",
+      "policy": "permit(principal, action == Abalone::Action::\"execute\", resource) when { context.program == \"curl\" ;"
+    },
+    {
+      "id": "invalid-missing-comma",
+      "policy": "permit(principal action == Abalone::Action::\"execute\", resource);"
+    },
+    {
+      "id": "invalid-operator",
+      "policy": "permit(principal, action == Abalone::Action::\"execute\", resource) when { context.program === \"curl\" };"
+    },
+    {
+      "id": "invalid-missing-resource",
+      "policy": "permit(principal, action == Abalone::Action::\"execute\");"
+    }
+  ]
+}

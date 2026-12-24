@@ -2186,7 +2186,10 @@ fn evaluate_exposes_canonical_views_and_ssh_remote_scope() {
     assert_eq!(ssh.intents.len(), 2);
     let local_view = ssh.canonical.command_view(0);
     assert!(
-        local_view.edges.is_empty(),
+        local_view
+            .edges
+            .iter()
+            .all(|fact| fact.program == "echo" && !fact.remote),
         "remote SSH facts must not attach to the preceding local command: {local_view:?}"
     );
     let view = ssh.canonical.command_view(1);
@@ -5166,10 +5169,11 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     let find_delete = lower("find -delete", ShellDialect::Bash);
     let find_view = find_delete.canonical.command_view(0);
     assert!(
-        find_view.edges.iter().any(|fact| fact.relation == "delete"
-            && fact.unresolved
-            && fact.certainty == "unresolved"),
-        "implicit find -delete target must retain an unresolved canonical delete: {find_view:?}"
+        find_view
+            .edges
+            .iter()
+            .any(|fact| fact.relation == "delete" && fact.source == "file:."),
+        "implicit find -delete target must retain the default `.` root: {find_view:?}"
     );
     let delete_policy = r#"
         permit(principal, action == Abalone::Action::"syntax", resource);
@@ -5191,9 +5195,7 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         empty_predicate_view
             .edges
             .iter()
-            .any(|fact| fact.relation == "delete"
-                && fact.unresolved
-                && fact.certainty == "unresolved"),
+            .any(|fact| fact.relation == "delete" && fact.source == "file:."),
         "empty predicate operand must not hide implicit find -delete: {empty_predicate_view:?}"
     );
     let literal_marker_delete = lower("rm '<implicit>'", ShellDialect::Bash);
@@ -5213,11 +5215,12 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     assert!(
         predicate_delete_view.edges.iter().any(|fact| {
             fact.relation == "delete"
-                && fact.raw_target == "<implicit>"
-                && fact.unresolved
-                && fact.certainty == "unresolved"
+                && fact.raw_target == "."
+                && fact.source == "file:."
+                && !fact.unresolved
+                && fact.certainty == "known"
         }),
-        "find predicate operand must not become a known delete root: {predicate_delete_view:?}"
+        "find predicate with implicit default root must retain `.` delete evidence: {predicate_delete_view:?}"
     );
     let explicit_find_delete = lower("find /tmp -type f -delete", ShellDialect::Bash);
     let explicit_find_view = explicit_find_delete.canonical.command_view(0);
@@ -5254,9 +5257,11 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         assert!(
             expression_view.edges.iter().any(|fact| {
                 fact.relation == "delete"
-                    && fact.raw_target == "<implicit>"
-                    && fact.unresolved
-                    && fact.certainty == "unresolved"
+                    && fact.raw_target == "."
+                    && fact.source == "file:."
+                    && !fact.unresolved
+            }) && !expression_view.edges.iter().any(|fact| {
+                fact.relation == "delete" && matches!(fact.raw_target.as_str(), "(" | "!")
             }),
             "expression operator must not become a find root ({script}): {expression_view:?}"
         );
@@ -5274,9 +5279,9 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     let reference_delete_view = reference_delete.canonical.command_view(0);
     assert!(reference_delete_view.edges.iter().any(|fact| {
         fact.relation == "delete"
-            && fact.raw_target == "<implicit>"
-            && fact.unresolved
-            && fact.certainty == "unresolved"
+            && fact.raw_target == "."
+            && fact.source == "file:."
+            && !fact.unresolved
     }));
     assert!(!reference_delete_view
         .edges
@@ -5315,9 +5320,9 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     let find_double_dash_view = find_double_dash.canonical.command_view(0);
     assert!(find_double_dash_view.edges.iter().any(|fact| {
         fact.relation == "delete"
-            && fact.raw_target == "<implicit>"
-            && fact.unresolved
-            && fact.certainty == "unresolved"
+            && fact.raw_target == "."
+            && fact.source == "file:."
+            && !fact.unresolved
     }));
     assert!(!find_double_dash_view.edges.iter().any(|fact| {
         fact.relation == "delete" && (fact.raw_target == "stype" || fact.raw_target == "ext4")
@@ -5326,9 +5331,9 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     let gnu_depth_view = gnu_depth_find.canonical.command_view(0);
     assert!(gnu_depth_view.edges.iter().any(|fact| {
         fact.relation == "delete"
-            && fact.raw_target == "<implicit>"
-            && fact.unresolved
-            && fact.certainty == "unresolved"
+            && fact.raw_target == "."
+            && fact.source == "file:."
+            && !fact.unresolved
     }));
     assert!(!gnu_depth_view.edges.iter().any(|fact| {
         fact.relation == "delete" && (fact.raw_target == "stype" || fact.raw_target == "ext4")
@@ -5442,18 +5447,23 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     let fstype_view = fstype_delete.canonical.command_view(0);
     assert!(fstype_view.edges.iter().any(|fact| {
         fact.relation == "delete"
-            && fact.raw_target == "<implicit>"
-            && fact.unresolved
-            && fact.certainty == "unresolved"
+            && fact.raw_target == "."
+            && fact.source == "file:."
+            && !fact.unresolved
     }));
     assert!(!fstype_view.edges.iter().any(|fact| {
         fact.relation == "delete" && (fact.raw_target == "stype" || fact.raw_target == "ext4")
     }));
     let files0_delete = lower("find -files0-from /tmp/roots -delete", ShellDialect::Bash);
     let files0_delete_view = files0_delete.canonical.command_view(0);
-    assert!(files0_delete_view.edges.iter().any(|fact| {
-        fact.relation == "delete" && fact.raw_target == "<implicit>" && fact.unresolved
-    }));
+    assert!(files0_delete_view
+        .edges
+        .iter()
+        .any(|fact| { fact.relation == "delete" && fact.unresolved }));
+    assert!(!files0_delete_view
+        .edges
+        .iter()
+        .any(|fact| fact.relation == "delete" && fact.raw_target == "."));
     assert!(!files0_delete_view
         .edges
         .iter()
@@ -5474,9 +5484,9 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     let implicit_find_view = implicit_find.canonical.command_view(0);
     assert!(implicit_find_view.edges.iter().any(|fact| {
         fact.relation == "read"
-            && fact.raw_target == "<implicit>"
-            && fact.unresolved
-            && fact.certainty == "unresolved"
+            && fact.raw_target == "."
+            && fact.source == "file:."
+            && !fact.unresolved
     }));
     let read_policy = r#"
         permit(principal, action == Abalone::Action::"syntax", resource);
@@ -5534,8 +5544,8 @@ fn review_nested_boundaries_and_aggregate_budgets() {
     let repeated_program = lower(&repeated, ShellDialect::Bash);
     let repeated_view = repeated_program.canonical.command_view(0);
     assert!(!repeated_view.match_records_incomplete);
-    assert_eq!(repeated_view.match_records.len(), 1);
-    assert_eq!(repeated_view.target_match_records.len(), 1);
+    assert_eq!(repeated_view.match_records.len(), 2);
+    assert_eq!(repeated_view.target_match_records.len(), 2);
 
     let equivalent_provenance = lower(
         "echo \"$(env rm file >a; 'env -> rm' >b)\"",
@@ -5601,21 +5611,23 @@ fn review_nested_boundaries_and_aggregate_budgets() {
             context.program == ":" && context.canonical_operators.contains("|")
         };
     "#;
+    let eval_err = engine(deny_policy)
+        .evaluate(&denied_script, ShellDialect::Bash)
+        .unwrap_err()
+        .to_string();
     assert!(
-        engine(deny_policy)
-            .evaluate(&denied_script, ShellDialect::Bash)
-            .unwrap_err()
-            .to_string()
-            .contains("canonical retained reason materialization budget exceeded"),
-        "retained violation/command reasons must fail closed sharing the aggregate budget"
+        eval_err.contains("canonical command view aggregate materialization budget exceeded")
+            || eval_err.contains("canonical retained reason materialization budget exceeded"),
+        "evaluation must fail closed when the shared aggregate budget is exhausted: {eval_err}"
     );
+    let check_err = engine(deny_policy)
+        .check(&denied_script, ShellDialect::Bash)
+        .unwrap_err()
+        .to_string();
     assert!(
-        engine(deny_policy)
-            .check(&denied_script, ShellDialect::Bash)
-            .unwrap_err()
-            .to_string()
-            .contains("canonical retained reason materialization budget exceeded"),
-        "retained check reasons must fail closed sharing the aggregate budget"
+        check_err.contains("canonical command view aggregate materialization budget exceeded")
+            || check_err.contains("canonical retained reason materialization budget exceeded"),
+        "check must fail closed when the shared aggregate budget is exhausted: {check_err}"
     );
 }
 
