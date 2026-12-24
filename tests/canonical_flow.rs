@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use abalone::{
     lower_to_intent, parse_script, score_intent_program, Abalone, CanonicalAccessMode,
     CanonicalCertainty, CanonicalEdgeFact, CanonicalEndpointKind, CanonicalGraph,
@@ -782,6 +784,215 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
         "read-write process redirect must not invent a file target: {:?}",
         readwrite_process.canonical.endpoints()
     );
+    let nested_inherited_direction = lower(
+        "echo \"$( { { tee /dev/fd/0 >/dev/null 2>&-; }; } 0>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let nested_inherited_tee = nested_inherited_direction
+        .intents
+        .iter()
+        .position(|intent| intent.program == "tee")
+        .expect("nested inherited tee");
+    let nested_inherited_view = nested_inherited_direction
+        .canonical
+        .command_view(nested_inherited_tee);
+    assert!(
+        nested_inherited_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "nested inherited fd0 output alias must expose capture: {nested_inherited_view:?}"
+    );
+    let pipeline_group = lower("printf x | { cat; }", ShellDialect::Bash);
+    let pipeline_cat = pipeline_group
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("pipeline group cat");
+    let pipeline_cat_occurrence = pipeline_group
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(pipeline_cat))
+        .expect("pipeline group cat occurrence");
+    let pipeline_group_occurrence = pipeline_cat_occurrence
+        .parent
+        .expect("pipeline cat parent group");
+    let pipeline_printf = pipeline_group
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("pipeline printf");
+    let pipeline_printf_occurrence = pipeline_group
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(pipeline_printf))
+        .expect("pipeline printf occurrence")
+        .id;
+    let pipeline_endpoint = |owner: usize, value: &str| {
+        pipeline_group
+            .canonical
+            .endpoints()
+            .iter()
+            .position(|endpoint| {
+                endpoint.kind == CanonicalEndpointKind::Stream
+                    && endpoint.owner == Some(owner)
+                    && endpoint.value == value
+            })
+            .unwrap_or_else(|| panic!("missing pipeline endpoint {owner}:{value}"))
+    };
+    let producer_stdout = pipeline_endpoint(pipeline_printf_occurrence, "1");
+    let group_stdin = pipeline_endpoint(pipeline_group_occurrence, "0");
+    let cat_stdin = pipeline_endpoint(pipeline_cat_occurrence.id, "0");
+    assert!(
+        pipeline_group.canonical.edges().iter().any(|edge| {
+            edge.source == producer_stdout
+                && edge.target == group_stdin
+                && edge.operation == CanonicalOperation::StreamTransfer
+        }) && pipeline_group.canonical.edges().iter().any(|edge| {
+            edge.source == group_stdin
+                && edge.target == cat_stdin
+                && edge.operation == CanonicalOperation::StreamTransfer
+        }),
+        "pipeline-installed group stdin must stay input-directed: {:?}",
+        pipeline_group.canonical.edges()
+    );
+    let shadowed_route = lower("{ { printf hi; } 3>&9 1>&3; } 3>out", ShellDialect::Bash);
+    let shadowed_printf = shadowed_route
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("shadowed route printf");
+    let shadowed_occurrence = shadowed_route
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(shadowed_printf))
+        .expect("shadowed printf occurrence")
+        .id;
+    let mut shadowed_reachable: Vec<usize> = shadowed_route
+        .canonical
+        .endpoints()
+        .iter()
+        .enumerate()
+        .filter(|(_, endpoint)| endpoint.owner == Some(shadowed_occurrence))
+        .map(|(id, _)| id)
+        .collect();
+    let mut shadowed_seen = HashSet::new();
+    let mut shadowed_file_out = None;
+    while let Some(endpoint) = shadowed_reachable.pop() {
+        if !shadowed_seen.insert(endpoint) {
+            continue;
+        }
+        if let Some(target) = shadowed_route.canonical.endpoints().get(endpoint) {
+            if target.kind == CanonicalEndpointKind::File && target.value == "out" {
+                shadowed_file_out = Some(endpoint);
+                break;
+            }
+        }
+        for edge in shadowed_route.canonical.edges() {
+            if edge.source == endpoint
+                && matches!(
+                    edge.operation,
+                    CanonicalOperation::StreamTransfer
+                        | CanonicalOperation::Read
+                        | CanonicalOperation::Write
+                )
+            {
+                shadowed_reachable.push(edge.target);
+            }
+        }
+    }
+    assert!(
+        shadowed_file_out.is_none(),
+        "shadowed unresolved descriptor must not recover outer file route: {:?}",
+        shadowed_route.canonical.edges()
+    );
+    let compound_readwrite = lower("{ cat; } <> <(printf hi)", ShellDialect::Bash);
+    let compound_readwrite_cat = compound_readwrite
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("compound read-write cat");
+    let compound_readwrite_process = compound_readwrite
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionInput)
+        .expect("compound read-write process endpoint");
+    let compound_readwrite_cat_occurrence = compound_readwrite
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(compound_readwrite_cat))
+        .expect("compound read-write cat occurrence")
+        .id;
+    let compound_readwrite_cat_stdin = compound_readwrite
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(compound_readwrite_cat_occurrence)
+                && endpoint.value == "0"
+        })
+        .expect("compound read-write cat stdin");
+    let mut compound_readwrite_reachable = vec![compound_readwrite_process];
+    let mut compound_readwrite_seen = HashSet::new();
+    let mut compound_readwrite_connected = false;
+    while let Some(endpoint) = compound_readwrite_reachable.pop() {
+        if endpoint == compound_readwrite_cat_stdin {
+            compound_readwrite_connected = true;
+            break;
+        }
+        if !compound_readwrite_seen.insert(endpoint) {
+            continue;
+        }
+        for edge in compound_readwrite.canonical.edges() {
+            if edge.source == endpoint && edge.operation == CanonicalOperation::StreamTransfer {
+                compound_readwrite_reachable.push(edge.target);
+            }
+        }
+    }
+    assert!(
+        compound_readwrite_connected,
+        "compound read-write process redirect must connect process input to cat stdin: {:?}",
+        compound_readwrite.canonical.edges()
+    );
+    let inherited_nonstandard = lower(
+        "printf x > >( { read -u 3 v </dev/null; } 3<&0 )",
+        ShellDialect::Bash,
+    );
+    let inherited_nonstandard_read = inherited_nonstandard
+        .intents
+        .iter()
+        .position(|intent| intent.program == "read")
+        .expect("inherited nonstandard read");
+    let inherited_nonstandard_view = inherited_nonstandard
+        .canonical
+        .command_view(inherited_nonstandard_read);
+    assert!(
+        inherited_nonstandard_view
+            .operators
+            .contains(&">(...)".to_string()),
+        "inherited nonstandard fd alias must remain visible: {inherited_nonstandard_view:?}"
+    );
+    let ordinary_pipe_both = lower("printf hi |& wc", ShellDialect::Bash);
+    assert!(
+        !ordinary_pipe_both.canonical.incomplete,
+        "ordinary |& pipeline must stay complete: {:?}",
+        ordinary_pipe_both.canonical.edges()
+    );
+    let implicit_descriptor_target = lower("printf hi >out |& wc", ShellDialect::Bash);
+    let implicit_descriptor_view = implicit_descriptor_target.canonical.command_view(0);
+    assert!(implicit_descriptor_view
+        .operation_target_records
+        .iter()
+        .all(|record| record.target.as_ref() != "1"));
+    assert!(implicit_descriptor_view
+        .operation_target_records
+        .iter()
+        .any(|record| record.target.as_ref() == "out"));
     let implicit_stderr_destination = lower("printf hi > >(cat) |& wc", ShellDialect::Bash);
     let implicit_stderr_process = implicit_stderr_destination
         .canonical

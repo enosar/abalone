@@ -493,10 +493,21 @@ pub(crate) struct ExplicitDirections {
     pub(crate) output: HashSet<EndpointId>,
 }
 
+impl ExplicitDirections {
+    pub(crate) fn set(&mut self, endpoint: EndpointId, input: bool) {
+        self.input.remove(&endpoint);
+        self.output.remove(&endpoint);
+        if input {
+            self.input.insert(endpoint);
+        } else {
+            self.output.insert(endpoint);
+        }
+    }
+}
+
 pub(crate) fn explicit_directions_for(
     edges: &[CanonicalEdge],
     provenance: &[CanonicalProvenance],
-    overrides: &HashMap<EndpointId, bool>,
 ) -> ExplicitDirections {
     let mut directions: HashMap<EndpointId, bool> = HashMap::new();
     for edge in edges {
@@ -510,9 +521,6 @@ pub(crate) fn explicit_directions_for(
                 directions.remove(&edge.target);
             }
         }
-    }
-    for (&endpoint, &input) in overrides {
-        directions.insert(endpoint, input);
     }
     let mut directions_out = ExplicitDirections::default();
     for (endpoint, input) in directions {
@@ -1714,7 +1722,11 @@ impl CanonicalGraph {
 
     pub(crate) fn explicit_directions(&self) -> &ExplicitDirections {
         self.direction_cache.get_or_init(|| {
-            explicit_directions_for(&self.edges, &self.provenance, &self.direction_overrides)
+            let mut directions = explicit_directions_for(&self.edges, &self.provenance);
+            for (&endpoint, &input) in &self.direction_overrides {
+                directions.set(endpoint, input);
+            }
+            directions
         })
     }
 
@@ -2547,7 +2559,10 @@ fn retained_bytes(value: &str) -> usize {
 }
 
 fn slice_bytes(values: &[String]) -> usize {
-    values.iter().map(|value| value.len()).sum()
+    values
+        .iter()
+        .map(|value| value.len().saturating_add(std::mem::size_of::<String>()))
+        .sum()
 }
 
 /// Bounded canonical graph builder used while lowering. Budget overflow never

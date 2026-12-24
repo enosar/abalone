@@ -68,6 +68,9 @@ struct CanonicalStreams {
     rebound_slots: HashMap<u32, EndpointId>,
     /// Descriptor fds whose current binding is an input direction.
     input_bindings: HashSet<u32>,
+    /// Standard fds whose inherited binding is an output direction even
+    /// though the descriptor number defaults to input (notably `0>&1`).
+    output_bindings: HashSet<u32>,
     /// Pre-implicit-`|&` stderr override state for pipeline certainty.
     pipeline_stderr_overridden: Option<bool>,
     /// Separate stream routing endpoints for group file-open bindings so
@@ -1002,6 +1005,23 @@ impl LowerCtx {
         bindings.insert(1, Some(stdout));
         bindings.insert(2, Some(stderr));
         let explicit_bindings = std::mem::take(&mut self.pending_pipeline_fds);
+        let mut input_bindings = HashSet::new();
+        let mut output_bindings = HashSet::new();
+        for fd in 0..=2 {
+            match self.canonical_inherited_standard_direction(parent, fd) {
+                Some(true) => {
+                    input_bindings.insert(fd);
+                }
+                Some(false) if fd == 0 => {
+                    output_bindings.insert(fd);
+                }
+                _ => {}
+            }
+        }
+        if explicit_bindings.contains(&0) {
+            input_bindings.insert(0);
+            output_bindings.remove(&0);
+        }
         self.canonical_streams.insert(
             occurrence,
             CanonicalStreams {
@@ -1012,7 +1032,8 @@ impl LowerCtx {
                 bindings,
                 explicit_bindings,
                 rebound_slots: HashMap::new(),
-                input_bindings: HashSet::new(),
+                input_bindings,
+                output_bindings,
                 pipeline_stderr_overridden: None,
                 stream_routes: HashMap::new(),
                 deferred_descriptor_sources: HashMap::new(),
@@ -1146,6 +1167,7 @@ impl LowerCtx {
         stored.bindings.insert(2, stdout_binding);
         stored.explicit_bindings.insert(2);
         stored.input_bindings.remove(&2);
+        stored.output_bindings.remove(&2);
         stored.rebound_slots.remove(&2);
         stored.deferred_descriptor_sources.remove(&2);
         if let Some(route) = stdout_route {
@@ -1177,6 +1199,40 @@ impl LowerCtx {
                 | CanonicalOccurrenceKind::Function
                 | CanonicalOccurrenceKind::Substitution
         )
+    }
+
+    fn canonical_inherited_standard_direction(
+        &self,
+        occurrence: Option<OccurrenceId>,
+        fd: u32,
+    ) -> Option<bool> {
+        let mut current = occurrence;
+        let mut depth = 0usize;
+        while let Some(id) = current {
+            let Some(scope) = self.canonical.graph().occurrences().get(id) else {
+                break;
+            };
+            if Self::canonical_scope_blocks_inheritance(scope.kind) {
+                break;
+            }
+            if let Some(streams) = self.canonical_streams.get(&id) {
+                if streams.input_bindings.contains(&fd) {
+                    return Some(true);
+                }
+                if streams.output_bindings.contains(&fd) {
+                    return Some(false);
+                }
+                if streams.explicit_bindings.contains(&fd) {
+                    return Some(Self::canonical_stream_fd_input(streams, fd));
+                }
+            }
+            current = scope.parent;
+            depth += 1;
+            if depth > self.canonical.graph().occurrences().len() {
+                break;
+            }
+        }
+        None
     }
 
     fn canonical_enclosing_binding(
@@ -1832,7 +1888,9 @@ impl LowerCtx {
                     );
                     streams.deferred_descriptor_sources.remove(&target_fd);
                     streams.rebound_slots.remove(&target_fd);
-                    streams.input_bindings.remove(&target_fd);
+                    // Read-write descriptors keep input capability so group
+                    // connectors preserve the source-to-child direction.
+                    streams.input_bindings.insert(target_fd);
                     streams.explicit_bindings.insert(target_fd);
                     streams
                         .bindings
@@ -1999,12 +2057,14 @@ impl LowerCtx {
                                 CanonicalDescriptorOperand::Close => continue,
                             };
                             let inherited_route = match source_binding_before {
-                                Some(Some(_)) => {
-                                    streams.stream_routes.get(&source_fd).copied().or_else(|| {
-                                        self.canonical_enclosing_stream_route(occurrence, source_fd)
-                                    })
+                                // A locally explicit source binding shadows any
+                                // enclosing route; only an absent local binding
+                                // may resolve against ancestors.
+                                Some(Some(_)) => streams.stream_routes.get(&source_fd).copied(),
+                                None => {
+                                    self.canonical_enclosing_stream_route(occurrence, source_fd)
                                 }
-                                _ => None,
+                                Some(None) => None,
                             };
                             let (source_ep, unresolved, certainty, target_binding) =
                                 match source_binding_before {
@@ -2420,8 +2480,13 @@ impl LowerCtx {
     }
 
     fn canonical_stream_fd_input(streams: &CanonicalStreams, fd: u32) -> bool {
-        streams.input_bindings.contains(&fd)
-            || (!streams.explicit_bindings.contains(&fd) && fd == 0)
+        if streams.input_bindings.contains(&fd) {
+            return true;
+        }
+        if streams.output_bindings.contains(&fd) {
+            return false;
+        }
+        !streams.explicit_bindings.contains(&fd) && fd == 0
     }
 
     fn canonical_endpoint_is_stream(&self, endpoint: EndpointId) -> bool {
@@ -2767,6 +2832,53 @@ impl LowerCtx {
                     false,
                     remote,
                 );
+            }
+            let mut inherited_fds: Vec<u32> = group_streams
+                .bindings
+                .keys()
+                .copied()
+                .filter(|fd| *fd > 2)
+                .collect();
+            inherited_fds.sort_unstable();
+            for fd in inherited_fds {
+                if child_streams.bindings.contains_key(&fd)
+                    || child_streams.explicit_bindings.contains(&fd)
+                {
+                    continue;
+                }
+                let Some(Some(binding)) = group_streams.bindings.get(&fd).copied() else {
+                    continue;
+                };
+                let input_direction = Self::canonical_stream_fd_input(&group_streams, fd);
+                if !input_direction {
+                    // Output-only inherited descriptors are command-specific
+                    // write sinks; exposing their snapshot would fabricate
+                    // capture paths until command semantics are modeled.
+                    continue;
+                }
+                let Some(child_endpoint) = self.canonical.add_endpoint(
+                    CanonicalEndpointKind::Stream,
+                    Some(child),
+                    &fd.to_string(),
+                    false,
+                ) else {
+                    continue;
+                };
+                let (source, target) = (binding, child_endpoint);
+                let _ = self.canonical_add_edge(
+                    group,
+                    CanonicalOperation::StreamTransfer,
+                    source,
+                    target,
+                    provenance,
+                    CanonicalAccessMode::Transfer,
+                    false,
+                    certainty,
+                    false,
+                    remote,
+                );
+                self.canonical
+                    .mark_endpoint_direction(child_endpoint, input_direction);
             }
         }
     }
@@ -3794,7 +3906,7 @@ impl LowerCtx {
                 let stdout_binding = streams.bindings.get(&1).copied().flatten();
                 let occurrence = *occurrence;
                 if let Some(target) = stdout_binding {
-                    if Some(target) != streams.bindings.get(&2).copied().flatten() {
+                    if target != streams.stdout {
                         let edge_remote = remote
                             || self
                                 .canonical
@@ -3802,10 +3914,19 @@ impl LowerCtx {
                                 .occurrences()
                                 .get(occurrence)
                                 .is_some_and(|occurrence| occurrence.remote);
-                        if let Some(provenance) =
-                            self.canonical
-                                .add_provenance(occurrence, "2>&", "1", edge_remote)
-                        {
+                        let target_label = self
+                            .canonical
+                            .graph()
+                            .endpoints()
+                            .get(target)
+                            .map(|endpoint| endpoint.value.clone())
+                            .unwrap_or_default();
+                        if let Some(provenance) = self.canonical.add_provenance(
+                            occurrence,
+                            "2>&",
+                            &target_label,
+                            edge_remote,
+                        ) {
                             let _ = self.canonical_add_edge(
                                 occurrence,
                                 CanonicalOperation::StreamTransfer,
@@ -3909,11 +4030,15 @@ impl LowerCtx {
                 }
                 let mut stdout_starts = Vec::new();
                 let mut stdin_starts = Vec::new();
-                let directions = explicit_directions_for(
+                let mut directions = explicit_directions_for(
                     &graph.edges()[pipeline_edges_before..],
                     graph.provenance(),
-                    graph.direction_overrides(),
                 );
+                for id in pipeline_endpoints_before..graph.endpoints().len() {
+                    if let Some(&input) = graph.direction_overrides().get(&id) {
+                        directions.set(id, input);
+                    }
+                }
                 for (id, endpoint) in graph.endpoints()[pipeline_endpoints_before..]
                     .iter()
                     .enumerate()
