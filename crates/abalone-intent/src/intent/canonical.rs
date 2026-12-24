@@ -738,8 +738,9 @@ impl EdgeIndex {
                 .and_then(|provenance| graph.occurrences.get(provenance.occurrence))
                 .map(|occurrence| occurrence.kind);
             let is_capture_operator = matches!(operator, "$(...)" | "<(...)" | ">(...)");
+            let is_pipe_boundary = matches!(operator, "|" | "|&");
             let is_shared_boundary = operator != "compound"
-                && (matches!(operator, "|" | "|&")
+                && (is_pipe_boundary
                     || (owner_kind.is_some_and(|kind| kind != CanonicalOccurrenceKind::Command)
                         && !operator.is_empty()
                         && !matches!(operator, "command" | "$(...)" | "<(...)" | ">(...)")));
@@ -808,8 +809,8 @@ impl EdgeIndex {
                 if keep_endpoint {
                     index.by_endpoint.entry(owner).or_default().push(edge_index);
                 }
-                if is_shared_boundary || is_capture_operator {
-                    let keep_exposure = if is_shared_boundary {
+                if is_pipe_boundary || is_capture_operator {
+                    let keep_exposure = if is_pipe_boundary {
                         match &shared_key {
                             Some(key) => seen_exposure.entry(owner).or_default().insert(*key),
                             None => true,
@@ -825,7 +826,7 @@ impl EdgeIndex {
                             .push(edge_index);
                     }
                 }
-                if is_shared_boundary {
+                if is_pipe_boundary {
                     let keep_shared = match &shared_key {
                         Some(key) => seen_shared_endpoint.entry(owner).or_default().insert(*key),
                         None => true,

@@ -275,7 +275,10 @@ def RedirectKind.isFileOpen : RedirectKind → Bool
 def redirectKindFor (operator : String) (target : Endpoint) : RedirectKind :=
   let kind := parseRedirectKind operator
   let readWrite := kind == .readWrite
-  let fileOpen := kind.isFileOpen
+  let combinedPath := kind == .duplicateOut &&
+    (target.kind == .file || target.kind == .network ||
+      hasPrefix "/dev/tcp/" target.value || hasPrefix "/dev/udp/" target.value)
+  let fileOpen := kind.isFileOpen || combinedPath
   if fileOpen && hasPrefix "/dev/udp/" target.value then
     if readWrite then .networkUdpReadWrite else .networkUdp
   else if fileOpen && (target.kind == .network || hasPrefix "/dev/tcp/" target.value) then
@@ -495,6 +498,17 @@ theorem redirect_projection_sound :
       .hereString ∧
     isFileWriteRedirect "<<<"
         { kind := .hereString, value := "/dev/tcp/example.org/443" } = false := by
+  decide
+
+theorem combined_network_redirect_witness :
+    redirectKindFor ">&" (networkEndpoint "/dev/tcp/example.org/443") = .networkTcp ∧
+    redirectOperationsFor ">&" (networkEndpoint "/dev/tcp/example.org/443") =
+      [.streamTransfer] ∧
+    redirectKindFor ">&" (networkEndpoint "/dev/udp/example.org/53") = .networkUdp ∧
+    redirectOperationsFor ">&" (networkEndpoint "/dev/udp/example.org/53") =
+      [.streamTransfer] ∧
+    redirectKindFor ">&" (fileEndpoint "/dev/tcp/example.org/443") = .networkTcp ∧
+    redirectKindFor ">&" (fileEndpoint "/dev/udp/example.org/53") = .networkUdp := by
   decide
 
 /-- Bidirectional redirects preserve opposite directions for file `<>` and
@@ -1561,6 +1575,7 @@ theorem canonical_flow_consistency_witness :
 /-! ## Axiom audit -/
 
 #print axioms redirect_projection_sound
+#print axioms combined_network_redirect_witness
 #print axioms redirect_bidirectional_witness
 #print axioms pipe_both_preserves_stderr
 #print axioms overridden_pipe_not_fully_known

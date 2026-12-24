@@ -381,13 +381,15 @@ connectors composed with the enclosing group's final descriptor bindings
 against explicit enclosing bindings including nonstandard descriptors,
 file-open route stream bindings, duplication chains, closed standard
 descriptors, and nested compounds while stopping at trap/function/substitution
-boundaries and omitting connectors for closed bindings, group file-open and
-read-write redirects bound to separate stream route endpoints so file
-connectivity (including nonstandard descriptors and bidirectional opens) is
-preserved without exposing the original captured stream, implicit `|&`
-binding overwrites finalized before compound-body connectors, stderr-alias
-survival rather than connector spelling, and only externally exposed pipeline
-stages), tracks capture exposure over endpoint identities starting from both
+boundaries and omitting connectors for closed bindings, group input,
+file-open, read-write, and combined redirects bound to separate stream route
+endpoints so file connectivity (including nonstandard descriptors and
+bidirectional opens) is preserved without exposing the original captured
+stream, implicit `|&` bindings installed before compound-body lowering and
+connectors, pipeline-installed stdin/stdout stage descriptors honored during
+inherited lookup, pre-implicit stderr override state preserved for pipeline
+certainty, stderr-alias survival rather than connector spelling, and only
+externally exposed pipeline stages), tracks capture exposure over endpoint identities starting from both
 stdout and stderr endpoints (plus process-substitution input) so captured
 stderr is visible through compound boundaries without fabricating capture for
 redirected uncaptured streams, and reuses the pipeline trap boundary for
@@ -430,9 +432,11 @@ carrier (including indexed producer/unindexed compound consumer) and check an
 unindexed boundary owner directly even beneath an indexed outer ancestor,
 child-specific group connectors follow only the child provenance owner,
 shared pipe boundaries recognize indexed compound ancestors of the viewing
-command through dedicated shared-boundary candidate selection, group redirect
-facts are scoped by their provenance boundary with endpoint-owner attribution
-reserved for actual pipeline connectors, and owner-only provenance keeps
+command through dedicated shared-boundary candidate selection, endpoint-based
+shared/exposure indexes retain only pipe boundaries and capture edges while
+group redirect facts are provenance-indexed and scoped by their provenance
+boundary (endpoint-owner attribution is reserved for actual pipeline
+connectors), and owner-only provenance keeps
 unindexed compound-producer ownership and endpoint-confirmed capture exposure
 for indexed compound boundaries only when an exposed compound stream path
 reaches that production boundary (so redirected children and unrelated

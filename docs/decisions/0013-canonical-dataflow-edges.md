@@ -128,12 +128,15 @@ model.
   nonstandard child descriptors, file-open route bindings, duplication chains
   across nested compounds, inherited closed standard descriptors, explicit
   local binding tracking, and stopping at trap/function/substitution
-  boundaries), binds group file-open and read-write redirects to separate
-  stream route endpoints so connectivity survives without original-stream
-  capture exposure, finalizes `|&` overwrites before compound-body connectors,
-  and recognizes shared pipe boundaries through indexed compound ancestors
-  with group redirects scoped by provenance boundary; explicit nonfinal-stage
-  inherited stderr survives ordinary `|`; endpoint-level capture exposure
+  boundaries), binds group input, file-open, read-write, and combined
+  redirects to separate stream route endpoints so connectivity survives
+  without original-stream capture exposure, installs `|&` bindings before
+  compound-body lowering/connectors, honors pipeline-installed stage
+  descriptors in inherited lookup and preserves pre-implicit stderr override
+  state for pipeline certainty, and recognizes shared pipe boundaries through
+  indexed compound ancestors with endpoint-based shared/exposure indexes
+  restricted to pipe/capture edges while group redirects are provenance-scoped;
+  explicit nonfinal-stage inherited stderr survives ordinary `|`; endpoint-level capture exposure
   includes stdout/stderr/process-input endpoints and indexed compound boundaries
   when an exposed path reaches the boundary so captured stderr survives
   compound boundaries without fabricated capture for uncaptured redirected
@@ -144,7 +147,8 @@ model.
   candidate selection includes indexed compound ancestors and separates
   exposure-relevant capture/shared edges from owner-only descriptor
   modifications, Lean network classification is gated to eligible file-open
-  operators with typed here-string witnesses, and numbered redirect prefixes
+  operators with combined `>&` filename/network resolution and typed
+  here-string/TCP/UDP witnesses, and numbered redirect prefixes
   normalize for Lean semantic classification while preserving provenance
   spelling; occurrence metadata/provenance/match/target identities are
   cached with collision-checked equality, SSH dedup flags live outside the

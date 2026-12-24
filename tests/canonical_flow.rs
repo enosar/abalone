@@ -1567,12 +1567,22 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
         let boundary = grouped_graph
             .endpoints()
             .iter()
-            .position(|endpoint| {
+            .enumerate()
+            .position(|(endpoint_id, endpoint)| {
                 endpoint.kind == CanonicalEndpointKind::Stream
                     && endpoint.owner == Some(group_occurrence)
                     && endpoint.value == fd
+                    && grouped_graph.edges().iter().any(|edge| {
+                        edge.operation == CanonicalOperation::StreamTransfer
+                            && edge.source == endpoint_id
+                            && edge.target == combined_endpoint
+                            && grouped_graph
+                                .provenance()
+                                .get(edge.provenance)
+                                .is_some_and(|provenance| provenance.operator == "&>")
+                    })
             })
-            .expect("boundary stream endpoint");
+            .expect("boundary route stream endpoint");
         assert!(grouped_graph.edges().iter().any(|edge| {
             edge.operation == CanonicalOperation::StreamTransfer
                 && edge.source == producer
@@ -2132,6 +2142,118 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             .contains(&"$(...)".to_string()),
         "inner group connectors must see |& overwrite before capture routing: {group_pipe_both_view:?}"
     );
+    let compound_pipe_both_body = lower(
+        "echo \"$( { { printf hi 1>&2 2>&-; } 1>&3 2>/dev/null |& cat >/dev/null; } 3>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let compound_body_printf = compound_pipe_both_body
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("compound body printf");
+    let compound_body_view = compound_pipe_both_body
+        .canonical
+        .command_view(compound_body_printf);
+    assert!(
+        compound_body_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "compound |& bindings must be installed before lowering body redirects: {compound_body_view:?}"
+    );
+    let pipeline_inherited = lower("{ ls missing 2>&1 | cat; } 1>&-", ShellDialect::Bash);
+    let pipeline_inherited_ls = pipeline_inherited
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("pipeline inherited ls");
+    let pipeline_inherited_view = pipeline_inherited
+        .canonical
+        .command_view(pipeline_inherited_ls);
+    assert!(
+        pipeline_inherited_view.edges.iter().any(|fact| {
+            fact.operator == "2>&" && !fact.unresolved && fact.certainty != "unresolved"
+        }),
+        "producer stdout pipe must satisfy 2>&1 despite closed outer stdout: {pipeline_inherited_view:?}"
+    );
+    let pipeline_no_capture = lower(
+        "echo \"$( { ls missing 2>&1 | cat; } 1>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let pipeline_no_capture_ls = pipeline_no_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("pipeline no capture ls");
+    let pipeline_no_capture_view = pipeline_no_capture
+        .canonical
+        .command_view(pipeline_no_capture_ls);
+    assert!(
+        !pipeline_no_capture_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "nonfinal producer must not inherit substitution capture through 1>&1: {pipeline_no_capture_view:?}"
+    );
+    let plain_group_pipe_both = lower("{ echo hi; } |& cat", ShellDialect::Bash);
+    assert!(!plain_group_pipe_both.canonical.incomplete);
+    for edge in plain_group_pipe_both.canonical.edges() {
+        let operator = plain_group_pipe_both
+            .canonical
+            .provenance()
+            .get(edge.provenance)
+            .map(|provenance| provenance.operator.as_str())
+            .unwrap_or("");
+        if operator == "|&" {
+            assert_eq!(edge.certainty.as_str(), "known");
+        }
+    }
+    let combined_route_capture = lower(
+        "echo \"$( { printf hi 2>&-; } 3>&1 &>out 2>&3 3>&- )\"",
+        ShellDialect::Bash,
+    );
+    let combined_route_printf = combined_route_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("combined route printf");
+    let combined_route_view = combined_route_capture
+        .canonical
+        .command_view(combined_route_printf);
+    assert!(
+        !combined_route_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "combined redirect route must not fall back to captured stdout: {combined_route_view:?}"
+    );
+    assert!(
+        combined_route_view
+            .edges
+            .iter()
+            .any(|fact| fact.relation == "write" && fact.target == "file:out"),
+        "combined redirect route must retain file output connectivity: {combined_route_view:?}"
+    );
+    let input_route_capture = lower(
+        "printf data > >( { cat 3<&-; } 3<&0 <in )",
+        ShellDialect::Bash,
+    );
+    let input_route_cat = input_route_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("input route cat");
+    let input_route_view = input_route_capture.canonical.command_view(input_route_cat);
+    assert!(
+        !input_route_view
+            .operators
+            .contains(&">(...)".to_string()),
+        "input redirect route must not fall back to process substitution input: {input_route_view:?}"
+    );
+    assert!(
+        input_route_view
+            .edges
+            .iter()
+            .any(|fact| fact.relation == "read" && fact.source == "file:in"),
+        "input redirect route must retain file input connectivity: {input_route_view:?}"
+    );
     let trap_inherited = lower(
         "echo \"$( { trap 'ls missing >/dev/null 2>&3' USR1; } 3>&1 )\"",
         ShellDialect::Bash,
@@ -2498,6 +2620,32 @@ fn review_projection_dedup_exhaustion_and_view_materialization_bounds() {
             .map(|(index, _)| index)
             .expect("repeated inherited cat command");
         let command_view = repeated_inherited_program.canonical.command_view(command);
+        assert!(command_view.operators.contains(&"$(...)".to_string()));
+        assert_eq!(
+            command_view
+                .edges
+                .iter()
+                .filter(|fact| fact.operator == "2>&")
+                .count(),
+            1
+        );
+    }
+    let mut repeated_sibling_groups = "echo \"$( { ".to_string();
+    for index in 0..30 {
+        repeated_sibling_groups.push_str(&format!("{{ cat g{index}; }} 2>&3; "));
+    }
+    repeated_sibling_groups.push_str("} 3>&1 )\"");
+    let repeated_sibling_program = lower(&repeated_sibling_groups, ShellDialect::Bash);
+    for index in 0..30 {
+        let command = repeated_sibling_program
+            .intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| intent.program == "cat")
+            .nth(index)
+            .map(|(index, _)| index)
+            .expect("repeated sibling group cat");
+        let command_view = repeated_sibling_program.canonical.command_view(command);
         assert!(command_view.operators.contains(&"$(...)".to_string()));
         assert_eq!(
             command_view
