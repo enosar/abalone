@@ -332,6 +332,12 @@ impl CedarValidator {
             .collect();
         if !errors.is_empty() {
             let diagnostic = errors.join("; ");
+            if !view_budget.charge_view(&canonical_view) {
+                return Err(ValidationViolation::new(
+                    "cedar_context",
+                    "canonical reason-fact materialization budget exceeded",
+                ));
+            }
             let mut facts = DecisionFacts::for_command_with_view(intent, &canonical_view);
             facts.evaluation_diagnostic = Some(diagnostic.clone());
             let reason = DecisionReason::new(
@@ -356,6 +362,12 @@ impl CedarValidator {
         let explanations = feedback.explanations();
 
         if response.decision() != Decision::Allow {
+            if !view_budget.charge_view(&canonical_view) {
+                return Err(ValidationViolation::new(
+                    "cedar_context",
+                    "canonical reason-fact materialization budget exceeded",
+                ));
+            }
             let facts = DecisionFacts::for_command_with_view(intent, &canonical_view);
             let reason = if !policy_ids.is_empty() {
                 DecisionReason::new(
@@ -445,10 +457,22 @@ impl CedarValidator {
         intent_prog: &IntentProgram,
         risk: &RiskScore,
     ) -> (Vec<ValidationViolation>, Vec<String>, Vec<String>) {
+        let mut view_budget = CanonicalViewBudget::evaluation();
+        self.evaluate_with_feedback_budgeted(syntax_ir, intent_prog, risk, &mut view_budget)
+    }
+
+    /// Budgeted form of [`Self::evaluate_with_feedback`] sharing one aggregate
+    /// canonical-view/reason-fact materialization budget with callers.
+    pub fn evaluate_with_feedback_budgeted(
+        &self,
+        syntax_ir: &IrProgram,
+        intent_prog: &IntentProgram,
+        risk: &RiskScore,
+        view_budget: &mut CanonicalViewBudget,
+    ) -> (Vec<ValidationViolation>, Vec<String>, Vec<String>) {
         let mut violations = Vec::new();
         let mut policy_ids = Vec::new();
         let mut explanations = Vec::new();
-        let mut view_budget = CanonicalViewBudget::evaluation();
 
         // Layer 1: Evaluate Cedar against core shell Syntax IR (`Action::"syntax"`).
         let (syntax_ids, syntax_explanations) =
@@ -462,7 +486,7 @@ impl CedarValidator {
                 intent,
                 intent_prog,
                 risk,
-                &mut view_budget,
+                view_budget,
             ) {
                 Ok((ids, exps)) => {
                     merge_unique(&mut policy_ids, ids);

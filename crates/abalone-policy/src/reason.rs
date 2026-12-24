@@ -367,6 +367,26 @@ impl DecisionFacts {
         }
     }
 
+    /// Approximate retained bytes of canonical edge/provenance facts, used to
+    /// charge independently retained reason copies against one aggregate view
+    /// materialization budget.
+    #[must_use]
+    pub fn canonical_retained_bytes(&self) -> usize {
+        let edges = self.canonical_edges.as_ref().map_or(0, |edges| {
+            edges
+                .iter()
+                .map(CanonicalEdgeFact::retained_bytes)
+                .sum::<usize>()
+        });
+        let provenance = self.provenance.as_ref().map_or(0, |facts| {
+            facts
+                .iter()
+                .map(ProvenanceFact::retained_bytes)
+                .sum::<usize>()
+        });
+        edges.saturating_add(provenance)
+    }
+
     /// Whether the facts carry unknown-analysis evidence (supporting context,
     /// not a reason code by itself).
     #[must_use]

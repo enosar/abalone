@@ -284,11 +284,47 @@ pub struct CanonicalEdgeFact {
     pub remote: bool,
 }
 
+impl CanonicalEdgeFact {
+    /// Approximate retained bytes for aggregate view budgeting.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        let strings = [
+            &self.source,
+            &self.relation,
+            &self.target,
+            &self.operator,
+            &self.program,
+            &self.delegated_program,
+            &self.raw_target,
+            &self.access,
+            &self.certainty,
+        ];
+        strings
+            .into_iter()
+            .fold(256usize, |total, value| {
+                total.saturating_add(value.len()).saturating_add(32)
+            })
+            .saturating_add(view_string_vec_bytes(&self.flags))
+            .saturating_add(view_string_vec_bytes(&self.args))
+    }
+}
+
 /// Compact provenance fact exposed alongside canonical edges.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProvenanceFact {
     pub origin: String,
     pub detail: String,
+}
+
+impl ProvenanceFact {
+    /// Approximate retained bytes for aggregate view budgeting.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.origin
+            .len()
+            .saturating_add(self.detail.len())
+            .saturating_add(64)
+    }
 }
 
 /// Compact correlated match record for Cedar `canonical_matches`; constructed
@@ -355,6 +391,34 @@ impl CanonicalViewBudget {
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
         self.exhausted
+    }
+
+    /// Charge one retained command view against the aggregate budget.
+    pub fn charge_view(&mut self, view: &CanonicalCommandView) -> bool {
+        self.charge_bytes(view.retained_bytes())
+    }
+
+    /// Charge bytes against the aggregate budget, marking exhaustion on
+    /// overflow.
+    pub fn charge_bytes(&mut self, bytes: usize) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        if bytes <= self.remaining_bytes {
+            self.remaining_bytes -= bytes;
+            true
+        } else {
+            self.exhausted = true;
+            false
+        }
+    }
+}
+
+impl CanonicalCommandView {
+    /// Approximate retained bytes for aggregate view budgeting.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        canonical_view_retained_bytes(self)
     }
 }
 
@@ -649,7 +713,7 @@ impl<'a> CommandMembership<'a> {
                 provenance_owner.is_some_and(|owner| self.owner_matches_command(owner))
             }
             EdgeViewScope::OwnerOnly => {
-                if provenance_owner.is_some_and(|owner| self.owner_chain_matches_command(owner)) {
+                if provenance_owner.is_some_and(|owner| self.owner_matches_command(owner)) {
                     return true;
                 }
                 let source_owner = self
@@ -688,6 +752,33 @@ impl<'a> CommandMembership<'a> {
             }
         }
     }
+}
+
+fn provenance_fact_matches(
+    fact: &ProvenanceFact,
+    origin: &str,
+    program: &str,
+    delegated_program: &str,
+) -> bool {
+    if fact.origin != origin {
+        return false;
+    }
+    if delegated_program.is_empty() {
+        return fact.detail == program;
+    }
+    let bytes = fact.detail.as_bytes();
+    let program_bytes = program.as_bytes();
+    let delegated_bytes = delegated_program.as_bytes();
+    bytes.len()
+        == program_bytes
+            .len()
+            .saturating_add(4)
+            .saturating_add(delegated_bytes.len())
+        && bytes.starts_with(program_bytes)
+        && bytes
+            .get(program_bytes.len()..program_bytes.len().saturating_add(4))
+            .is_some_and(|separator| separator == b" -> ")
+        && bytes.ends_with(delegated_bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1140,7 +1231,11 @@ impl CanonicalGraph {
                     provenance_bytes = provenance_bytes.saturating_add(provenance_fact_bytes);
                     view.provenance.push(provenance_fact);
                 }
-            } else {
+            } else if !view
+                .provenance
+                .iter()
+                .any(|fact| provenance_fact_matches(fact, operator, program, delegated_program))
+            {
                 view.incomplete = true;
             }
             let source_label = self.endpoint_label_or_unknown(edge.source);
@@ -1241,16 +1336,13 @@ impl CanonicalGraph {
             };
         }
         let view = self.command_view(command_index);
-        let bytes = canonical_view_retained_bytes(&view);
-        if bytes > budget.remaining_bytes {
-            budget.exhausted = true;
+        if !budget.charge_bytes(canonical_view_retained_bytes(&view)) {
             return CanonicalCommandView {
                 incomplete: true,
                 view_budget_exhausted: true,
                 ..CanonicalCommandView::default()
             };
         }
-        budget.remaining_bytes -= bytes;
         view
     }
 

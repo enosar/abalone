@@ -1504,6 +1504,22 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
     assert!(self_dup_facts
         .iter()
         .all(|fact| fact.unresolved && fact.certainty == "unresolved"));
+
+    let existing_self_dup = lower("cat 0<>io 0<&0", ShellDialect::Bash);
+    let existing_report = existing_self_dup.canonical.project_equivalence();
+    assert!(
+        existing_report.iter().any(|projection| projection.complete),
+        "ordinary self-duplication must preserve active opens: {existing_report:?}"
+    );
+
+    let both_pipe = lower("{ echo hi |& cat; } 2>err", ShellDialect::Bash);
+    assert!(!all_facts(&both_pipe).iter().any(|fact| {
+        fact.operator == "compound" && fact.program == "echo" && fact.source == "stderr"
+    }));
+    let plain_pipe = lower("{ echo hi | cat; } 2>err", ShellDialect::Bash);
+    assert!(all_facts(&plain_pipe).iter().any(|fact| {
+        fact.operator == "compound" && fact.program == "echo" && fact.source == "stderr"
+    }));
 }
 
 #[test]
@@ -1767,6 +1783,21 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         "unowned capture endpoint must not attach to sibling command: {redirected_view:?}"
     );
 
+    let wrapped_producer = lower(
+        "for x in $( { printf hi; } ); do :; done",
+        ShellDialect::Bash,
+    );
+    let producer_index = wrapped_producer
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("wrapped producer intent");
+    let producer_view = wrapped_producer.canonical.command_view(producer_index);
+    assert!(
+        producer_view.operators.contains(&"$(...)".to_string()),
+        "unindexed compound producer must retain capture ownership: {producer_view:?}"
+    );
+
     // Identical provenance IDs with repeated redirects must not exhaust record
     // caches before content deduplication.
     let repeated = format!("echo hi{}", " 2>&1".repeat(33_000));
@@ -1795,6 +1826,22 @@ fn review_nested_boundaries_and_aggregate_budgets() {
             .check(&aggregate_script, ShellDialect::Bash)
             .is_err(),
         "check must fail closed when aggregate canonical view budget is exhausted"
+    );
+
+    let denied_body = vec![":"; 128].join("; ");
+    let denied_script = format!("echo {huge_arg} | {{ {denied_body}; }}");
+    let deny_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource) when {
+            context.program == ":" && context.canonical_operators.contains("|")
+        };
+    "#;
+    assert!(
+        engine(deny_policy)
+            .evaluate(&denied_script, ShellDialect::Bash)
+            .is_err(),
+        "retained violation/command reasons must share the aggregate budget"
     );
 }
 
@@ -1927,6 +1974,14 @@ fn review_materialization_preserves_correlated_cedar_and_target_boundaries() {
     assert!(unresolved_report
         .iter()
         .any(|projection| projection.input == "file:io" && !projection.complete));
+
+    let large_program = "p".repeat(550_000);
+    let duplicate_provenance_script = format!("{large_program} 2>&1 2>&1");
+    let duplicate_provenance = lower(&duplicate_provenance_script, ShellDialect::Bash);
+    let duplicate_view = duplicate_provenance.canonical.command_view(0);
+    assert!(!duplicate_view.incomplete);
+    assert_eq!(duplicate_view.provenance.len(), 1);
+    assert!(!duplicate_view.match_records_incomplete);
 
     let exact_target = "a".repeat(4096);
     let exact_script = format!("echo hi >{exact_target}");

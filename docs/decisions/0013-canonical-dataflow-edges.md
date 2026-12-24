@@ -92,9 +92,13 @@ model.
   hiding exact matches; cache entries are content-interned so repeated
   identical redirects do not consume the budget. Provenance fact
   materialization is separately bounded with `incomplete` on overflow. An
-  aggregate 64 MiB view budget spans evaluation, reason facts, and retained
-  facade command views; exhaustion sets `view_budget_exhausted` and returns a
-  fail-closed error rather than retaining unbounded cross-view copies. Canonical redirect target evidence uses a
+  aggregate 64 MiB view budget spans evaluation, retained facade command
+  views, violation/command reasons, normalized reason copies, and check-result
+  reasons; exhaustion sets `view_budget_exhausted` and returns a fail-closed
+  error rather than retaining unbounded cross-view copies. Provenance
+  deduplication precedes its byte-budget test, group connectors exclude
+  stderr consumed by `|&`, and existing ordinary self-duplication preserves
+  active opens while move/absent self-duplication stays conservative. Canonical redirect target evidence uses a
   tighter cap than legacy evidence so massive here-string/here-doc payloads
   become unresolved truncated markers instead of starving structural facts.
   Dynamic/truncated and invalid network redirect targets are unresolved using
@@ -108,7 +112,8 @@ model.
   ancestry, and non-redirect trap boundaries retain `"trap"` provenance for
   listing captures. Shared boundary edges (pipes/group redirects) are distinguished
   from child-specific `compound` connectors, which follow only the child
-  provenance owner, and owner-only endpoints admit only indexed-chain
+  provenance owner; owner-only provenance retains unindexed ownership for
+  compound producers while endpoint fallback admits only indexed-chain
   attribution, so nested sibling/capture leaks do not occur; unindexed boundary
   owners remain visible beneath indexed outer ancestors; group connectors
   also respect pipeline first/last exposure and immediate trap boundaries

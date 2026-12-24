@@ -388,9 +388,11 @@ preserving command-origin effects, descriptor snapshots, closures, and boundary
 connectors; modification edges are not registered as active opens (so historical
 duplication/closure facts stay known on later target rebinding), move source
 closures invalidate active opens for the closed source, self-duplication reads
-the pre-redirection binding state, and combined output replacement invalidates
-active opens for both fds 1 and 2.
-Dynamic/truncated and invalid `/dev/tcp`/`/dev/udp` targets are `unresolved`
+the pre-redirection binding state (an existing ordinary self-duplicate keeps
+its active opens), and combined output replacement invalidates active opens for
+both fds 1 and 2. Group body connectors respect first/last stream exposure and
+exclude stderr consumed by an outgoing `|&` connector while preserving stderr
+for ordinary `|`. Dynamic/truncated and invalid `/dev/tcp`/`/dev/udp` targets are `unresolved`
 using the same host validation as legacy network intents. Canonical evidence has independent count/byte
 budgets; overflow retains known facts, sets `CanonicalGraph.incomplete`, and
 emits `Effect::Unknown`. Canonical redirect target copies are bounded more
@@ -412,9 +414,10 @@ shared boundary edges (pipes, group redirects) attach to each side's command
 carrier (including indexed producer/unindexed compound consumer) and check an
 unindexed boundary owner directly even beneath an indexed outer ancestor,
 child-specific group connectors follow only the child provenance owner, and
-owner-only edges use endpoint fallback only through indexed ancestor chains
-(not unindexed capture endpoints), preventing nested sibling leaks. Membership
-uses one precomputed command-ancestry set per view. Trap handler commands stay
+owner-only provenance keeps unindexed compound-producer ownership while endpoint
+fallback uses only indexed ancestor chains (not unindexed capture endpoints),
+preventing nested sibling leaks. Membership uses one precomputed
+command-ancestry set per view. Trap handler commands stay
 under an unindexed boundary so a synthetic trap carrier does not import sibling
 handler effects; non-redirect trap boundaries still carry `"trap"` metadata for
 listing captures. Compact correlated `match_records`/`target_match_records`
@@ -422,10 +425,12 @@ are built independently of bounded full edge-fact materialization, content-
 interned as `Arc<str>` (identical redirects share cache charges), deduplicated
 before per-record budget charges, and bounded by effective record bytes
 (`match_records_incomplete = true`), and Cedar evaluation fails closed on that
-flag rather than silently missing exact matches. An aggregate 64 MiB view
-materialization budget spans evaluation/reason/retained views; exhaustion sets
-`view_budget_exhausted` and fails closed instead of retaining per-command copies
-across large groups.
+flag rather than silently missing exact matches. Deduplication is checked
+before provenance-budget charging (including large duplicate program evidence).
+An aggregate 64 MiB view materialization budget spans evaluation contexts,
+retained per-command views, violation/command reasons, normalized reason copies,
+and check-result reasons; exhaustion sets `view_budget_exhausted` and fails
+closed instead of retaining per-command copies across large groups.
 `CanonicalGraph::project_equivalence()` returns a
 `CanonicalProjectionReport { projections, incomplete }` for semantic read →
 ordered decode/encode → write projections over connected directed paths only,

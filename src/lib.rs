@@ -177,15 +177,26 @@ impl Abalone {
         let intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
         let risk = score_intent_program(&intent_ir);
 
+        let mut view_budget = CanonicalViewBudget::evaluation();
         let (mut violations, policy_ids, explanations) = self
             .validator
-            .evaluate_with_feedback(&syntax_ir, &intent_ir, &risk);
+            .evaluate_with_feedback_budgeted(&syntax_ir, &intent_ir, &risk, &mut view_budget);
         reject_predecision_violation(&violations)?;
 
         if let Some(max) = self.validator.max_risk_score() {
             if risk.score() > max {
                 violations.push(risk_threshold_violation(&risk, max));
             }
+        }
+        let retained_reason_bytes = violations
+            .iter()
+            .filter_map(|violation| violation.reason.as_ref())
+            .map(|reason| reason.facts.canonical_retained_bytes())
+            .sum::<usize>();
+        if retained_reason_bytes > 0 && !view_budget.charge_bytes(retained_reason_bytes) {
+            return Err(AbaloneError::CedarSpec(
+                "canonical retained reason materialization budget exceeded".to_string(),
+            ));
         }
         let reasons = normalize_reasons(
             violations
@@ -248,8 +259,7 @@ impl Abalone {
             self.validator.evaluate_syntax_feedback(&syntax_ir, dialect);
         reject_predecision_violation(&syntax_violations)?;
         let mut commands = Vec::with_capacity(intent_ir.intents.len());
-        let mut evaluation_budget = CanonicalViewBudget::evaluation();
-        let mut canonical_view_budget = CanonicalViewBudget::evaluation();
+        let mut view_budget = CanonicalViewBudget::evaluation();
         let mut all_actions = Vec::new();
         let mut any_cmd_denied = false;
         let mut reasons: Vec<DecisionReason> = syntax_violations
@@ -263,37 +273,56 @@ impl Abalone {
             for a in &actions {
                 all_actions.push(format!("{program_label}: {a}"));
             }
-            let (violation, cmd_policy_ids, cmd_explanations, cmd_reasons) =
-                match self.validator.evaluate_single_command_feedback_budgeted(
-                    intent,
-                    &intent_ir,
-                    &risk,
-                    &mut evaluation_budget,
-                ) {
-                    Ok((ids, exps)) => (None, ids, exps, Vec::new()),
-                    Err(violation) => {
-                        reject_predecision_violation(std::slice::from_ref(&violation))?;
-                        let ids = violation.policy_ids.clone();
-                        let exps = violation.explanations.clone();
-                        let cmd_reasons = normalize_reasons(
-                            violation.reason.as_deref().cloned().into_iter().collect(),
-                        );
-                        (Some(violation), ids, exps, cmd_reasons)
-                    }
-                };
+            let evaluation_result = self.validator.evaluate_single_command_feedback_budgeted(
+                intent,
+                &intent_ir,
+                &risk,
+                &mut view_budget,
+            );
             let canonical = intent_ir
                 .canonical
-                .command_view_budgeted(command_index, &mut canonical_view_budget);
+                .command_view_budgeted(command_index, &mut view_budget);
             if canonical.view_budget_exhausted {
                 return Err(AbaloneError::CedarSpec(
                     "canonical command view aggregate materialization budget exceeded".to_string(),
                 ));
             }
+            let (violation, cmd_policy_ids, cmd_explanations, cmd_reasons) = match evaluation_result
+            {
+                Ok((ids, exps)) => (None, ids, exps, Vec::new()),
+                Err(violation) => {
+                    reject_predecision_violation(std::slice::from_ref(&violation))?;
+                    let ids = violation.policy_ids.clone();
+                    let exps = violation.explanations.clone();
+                    let retained_bytes = violation
+                        .reason
+                        .as_ref()
+                        .map_or(0, |reason| reason.facts.canonical_retained_bytes());
+                    if retained_bytes > 0 && !view_budget.charge_bytes(retained_bytes) {
+                        return Err(AbaloneError::CedarSpec(
+                            "canonical retained reason materialization budget exceeded".to_string(),
+                        ));
+                    }
+                    let cmd_reasons = normalize_reasons(
+                        violation.reason.as_deref().cloned().into_iter().collect(),
+                    );
+                    (Some(violation), ids, exps, cmd_reasons)
+                }
+            };
             let cmd_allowed = violation.is_none();
             extend_unique(&mut policy_ids, &cmd_policy_ids);
             extend_unique(&mut explanations, &cmd_explanations);
             if !cmd_allowed {
                 any_cmd_denied = true;
+            }
+            let retained_reason_bytes = cmd_reasons
+                .iter()
+                .map(|reason| reason.facts.canonical_retained_bytes())
+                .sum::<usize>();
+            if retained_reason_bytes > 0 && !view_budget.charge_bytes(retained_reason_bytes) {
+                return Err(AbaloneError::CedarSpec(
+                    "canonical retained reason materialization budget exceeded".to_string(),
+                ));
             }
             reasons.extend(cmd_reasons.iter().cloned());
             commands.push(CommandEvaluation {

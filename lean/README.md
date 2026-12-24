@@ -596,16 +596,17 @@ and structured syntax facts) remain as noted below.
   flow, trap/function immediacy, descriptor binding generations, or
   command-specific transformations/execution sinks (#8/#9). Rust graph and
   per-view fact/provenance/record and aggregate 64 MiB view materialization
-  budgets with content-interned compact correlated records, canonical
+  budgets (including independently retained reason copies) with content-interned
+  compact correlated records and dedup-before-budget provenance, canonical
   target-cap truncation, compound overflow before allocation, pipeline
   connector overflow `Unknown` emission, trap stage-boundary reuse without
   carrier-index ancestry import or listing-provenance loss, active redirect-open
-  tracking (preserving modifications/snapshots/command-origin endpoints and
-  move source closes), union boundary vs child-connector vs owner-only
-  membership, pipeline-stage substitution/group exposure, SSH scope merging,
-  projection search exhaustion reporting, and Cedar record projection are
-  adapter requirements checked by deterministic tests in
-  `tests/canonical_flow.rs` and the
+  tracking (preserving modifications/snapshots/command-origin endpoints, move
+  source closes and existing ordinary self-duplication), boundary/child/
+  owner-only membership, pipeline-stage substitution/group exposure and `|&`
+  stderr consumption, SSH scope merging, projection search exhaustion
+  reporting, and Cedar record projection are adapter requirements checked by
+  deterministic tests in `tests/canonical_flow.rs` and the
   `property_canonical_graph_invariants_match_lean_canonical_flow` /
   `property_canonical_budget_overflow_is_policy_visible_unknown` properties.
 - Mapping paths for decision reasons are the retained Rust surfaces:

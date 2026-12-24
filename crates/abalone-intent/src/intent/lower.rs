@@ -68,6 +68,7 @@ struct CanonicalStreams {
     command_fds: HashMap<u32, EndpointId>,
     pipeline_first: bool,
     pipeline_last: bool,
+    stderr_consumed_by_pipe: bool,
 }
 
 fn canonical_file_target_unresolved(target: &str) -> bool {
@@ -945,6 +946,7 @@ impl LowerCtx {
                 command_fds: HashMap::new(),
                 pipeline_first: true,
                 pipeline_last: true,
+                stderr_consumed_by_pipe: false,
             },
         );
         Some(occurrence)
@@ -1060,10 +1062,12 @@ impl LowerCtx {
         occurrence: OccurrenceId,
         first: bool,
         last: bool,
+        stderr_consumed_by_pipe: bool,
     ) {
         if let Some(streams) = self.canonical_streams.get_mut(&occurrence) {
             streams.pipeline_first = first;
             streams.pipeline_last = last;
+            streams.stderr_consumed_by_pipe = stderr_consumed_by_pipe;
         }
     }
 
@@ -1399,15 +1403,20 @@ impl LowerCtx {
                     // target fd (notably self-duplication `3>&3`).
                     let source_binding_before =
                         source_fd_for_binding.and_then(|fd| streams.bindings.get(&fd).copied());
+                    let self_duplicate_existing = matches!(operand, Some(CanonicalDescriptorOperand::Duplicate(fd)) if fd == target_fd)
+                        && matches!(source_binding_before, Some(Some(_)));
                     let Some(target_stream) =
                         self.canonical_ensure_fd_endpoint(occurrence, &mut streams, target_fd)
                     else {
                         continue;
                     };
                     // Replacing the target descriptor supersedes its active open
-                    // route; the modification edge itself is historical and is not
-                    // registered as an active open for later weakening.
-                    self.canonical_weaken_active_redirect_edges(&mut streams, &[target_fd]);
+                    // route; ordinary self-duplication of an existing binding keeps
+                    // that binding and its active opens intact. Modification edges
+                    // themselves are historical and not registered as active opens.
+                    if !self_duplicate_existing {
+                        self.canonical_weaken_active_redirect_edges(&mut streams, &[target_fd]);
+                    }
                     match operand {
                         Some(CanonicalDescriptorOperand::Close) => {
                             let Some(closed) = self.canonical.add_endpoint(
@@ -1499,7 +1508,9 @@ impl LowerCtx {
                                 unresolved,
                                 remote,
                             );
-                            streams.active_redirect_edges.remove(&target_fd);
+                            if !self_duplicate_existing {
+                                streams.active_redirect_edges.remove(&target_fd);
+                            }
                             streams.bindings.insert(target_fd, target_binding);
                             if is_move {
                                 self.canonical_weaken_active_redirect_edges(
@@ -1818,7 +1829,7 @@ impl LowerCtx {
                     remote,
                 );
             }
-            if stderr_unoverridden {
+            if !child_streams.stderr_consumed_by_pipe && stderr_unoverridden {
                 let _ = self.canonical_add_edge(
                     group,
                     CanonicalOperation::StreamTransfer,
@@ -2593,7 +2604,13 @@ impl LowerCtx {
             if let Some((occurrence, _)) = entry {
                 let first = index == 0;
                 let last = index + 1 == element_streams.len();
-                self.canonical_set_pipeline_exposure(*occurrence, first, last);
+                let stderr_consumed_by_pipe = pl.pipes.get(index) == Some(&IrPipelineOp::PipeBoth);
+                self.canonical_set_pipeline_exposure(
+                    *occurrence,
+                    first,
+                    last,
+                    stderr_consumed_by_pipe,
+                );
             }
         }
         let remote = self.ssh_remote_depth > 0;
