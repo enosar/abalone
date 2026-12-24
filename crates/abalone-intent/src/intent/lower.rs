@@ -2284,7 +2284,9 @@ impl LowerCtx {
                                 streams.rebound_slots.remove(&target_fd);
                             }
                             streams.input_bindings.remove(&target_fd);
-                            streams.readwrite_bindings.remove(&target_fd);
+                            if !self_duplicate_existing {
+                                streams.readwrite_bindings.remove(&target_fd);
+                            }
                             streams.explicit_bindings.insert(target_fd);
                             if let Some(slot) = rebound_slot {
                                 streams.rebound_slots.insert(target_fd, slot);
@@ -2642,6 +2644,9 @@ impl LowerCtx {
             })
             .map(|occurrence| occurrence.id)
             .collect();
+        if children.is_empty() {
+            return;
+        }
         let Some(group_streams) = self.canonical_streams.get(&group).cloned() else {
             return;
         };
@@ -2689,10 +2694,7 @@ impl LowerCtx {
         group_fds.sort_unstable();
         group_fds.dedup();
         for fd in group_fds {
-            if inherited_seen.insert(fd)
-                && group_streams.input_bindings.contains(&fd)
-                && !group_streams.readwrite_bindings.contains(&fd)
-            {
+            if inherited_seen.insert(fd) && group_streams.input_bindings.contains(&fd) {
                 if let Some(Some(binding)) = group_streams.bindings.get(&fd).copied() {
                     inherited_inputs.push((fd, binding));
                 }
@@ -2734,9 +2736,14 @@ impl LowerCtx {
             let stdin_input = Self::canonical_stream_fd_input(&group_streams, 0);
             let stdout_input = Self::canonical_stream_fd_input(&group_streams, 1);
             let stderr_input = Self::canonical_stream_fd_input(&group_streams, 2);
-            let stdin_readwrite = single_child && group_streams.readwrite_bindings.contains(&0);
-            let stdout_readwrite = single_child && group_streams.readwrite_bindings.contains(&1);
-            let stderr_readwrite = single_child && group_streams.readwrite_bindings.contains(&2);
+            let stdin_readwrite = group_streams.readwrite_bindings.contains(&0);
+            let stdout_readwrite = group_streams.readwrite_bindings.contains(&1);
+            let stderr_readwrite = group_streams.readwrite_bindings.contains(&2);
+            let readwrite_certainty = if single_child {
+                certainty
+            } else {
+                CanonicalCertainty::Possible
+            };
             if child_streams.pipeline_first && stdin_unoverridden {
                 if let Some(target) = group_stdin_target {
                     if stdin_readwrite {
@@ -2748,7 +2755,7 @@ impl LowerCtx {
                             provenance,
                             CanonicalAccessMode::Transfer,
                             false,
-                            certainty,
+                            readwrite_certainty,
                             false,
                             remote,
                         );
@@ -2760,7 +2767,7 @@ impl LowerCtx {
                             provenance,
                             CanonicalAccessMode::Transfer,
                             false,
-                            certainty,
+                            readwrite_certainty,
                             false,
                             remote,
                         );
@@ -2800,7 +2807,7 @@ impl LowerCtx {
                             provenance,
                             CanonicalAccessMode::Transfer,
                             false,
-                            certainty,
+                            readwrite_certainty,
                             false,
                             remote,
                         );
@@ -2812,7 +2819,7 @@ impl LowerCtx {
                             provenance,
                             CanonicalAccessMode::Transfer,
                             false,
-                            certainty,
+                            readwrite_certainty,
                             false,
                             remote,
                         );
@@ -2852,7 +2859,7 @@ impl LowerCtx {
                             provenance,
                             CanonicalAccessMode::Transfer,
                             false,
-                            certainty,
+                            readwrite_certainty,
                             false,
                             remote,
                         );
@@ -2864,7 +2871,7 @@ impl LowerCtx {
                             provenance,
                             CanonicalAccessMode::Transfer,
                             false,
-                            certainty,
+                            readwrite_certainty,
                             false,
                             remote,
                         );
