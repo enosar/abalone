@@ -1567,6 +1567,7 @@ impl LowerCtx {
                     streams.deferred_descriptor_sources.remove(&target_fd);
                     streams.rebound_slots.remove(&target_fd);
                     streams.input_bindings.remove(&target_fd);
+                    streams.readwrite_bindings.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
                     streams.input_bindings.insert(target_fd);
                     streams
@@ -1680,6 +1681,7 @@ impl LowerCtx {
                     streams.deferred_descriptor_sources.remove(&target_fd);
                     streams.rebound_slots.remove(&target_fd);
                     streams.input_bindings.remove(&target_fd);
+                    streams.readwrite_bindings.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
                     streams
                         .bindings
@@ -1825,6 +1827,8 @@ impl LowerCtx {
                     streams.rebound_slots.remove(&2);
                     streams.input_bindings.remove(&1);
                     streams.input_bindings.remove(&2);
+                    streams.readwrite_bindings.remove(&1);
+                    streams.readwrite_bindings.remove(&2);
                     streams.explicit_bindings.insert(1);
                     streams.explicit_bindings.insert(2);
                     streams
@@ -2065,6 +2069,7 @@ impl LowerCtx {
                     streams.deferred_descriptor_sources.remove(&target_fd);
                     streams.rebound_slots.remove(&target_fd);
                     streams.input_bindings.remove(&target_fd);
+                    streams.readwrite_bindings.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
                     streams.input_bindings.insert(target_fd);
                     streams
@@ -2297,6 +2302,7 @@ impl LowerCtx {
                                 streams.stream_routes.remove(&source_fd);
                                 streams.deferred_descriptor_sources.remove(&source_fd);
                                 streams.rebound_slots.remove(&source_fd);
+                                streams.readwrite_bindings.remove(&source_fd);
                                 streams.bindings.insert(source_fd, None);
                                 streams.explicit_bindings.insert(source_fd);
                             }
@@ -2330,6 +2336,7 @@ impl LowerCtx {
                             streams.deferred_descriptor_sources.remove(&target_fd);
                             streams.rebound_slots.remove(&target_fd);
                             streams.input_bindings.remove(&target_fd);
+                            streams.readwrite_bindings.remove(&target_fd);
                             streams.explicit_bindings.insert(target_fd);
                             streams.bindings.insert(target_fd, None);
                         }

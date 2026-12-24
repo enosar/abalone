@@ -1087,6 +1087,62 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
             .contains(&">(...)".to_string()),
         "rebound input alias must clear stale read-write capability: {rebound_readwrite_view:?}"
     );
+    let overwritten_readwrite = lower("{ printf x; } 1<>a >b", ShellDialect::Bash);
+    let overwritten_readwrite_printf = overwritten_readwrite
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("overwritten read-write printf");
+    let overwritten_readwrite_occurrence = overwritten_readwrite
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(overwritten_readwrite_printf))
+        .expect("overwritten read-write printf occurrence")
+        .id;
+    let overwritten_readwrite_stdout = overwritten_readwrite
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(overwritten_readwrite_occurrence)
+                && endpoint.value == "1"
+        })
+        .expect("overwritten read-write stdout");
+    let overwritten_readwrite_file = overwritten_readwrite
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| endpoint.kind == CanonicalEndpointKind::File && endpoint.value == "a")
+        .expect("overwritten read-write file");
+    let mut overwritten_readwrite_reachable = vec![overwritten_readwrite_file];
+    let mut overwritten_readwrite_seen = HashSet::new();
+    let mut overwritten_readwrite_reconnected = false;
+    while let Some(endpoint) = overwritten_readwrite_reachable.pop() {
+        if endpoint == overwritten_readwrite_stdout {
+            overwritten_readwrite_reconnected = true;
+            break;
+        }
+        if !overwritten_readwrite_seen.insert(endpoint) {
+            continue;
+        }
+        for edge in overwritten_readwrite.canonical.edges() {
+            if edge.source == endpoint
+                && matches!(
+                    edge.operation,
+                    CanonicalOperation::StreamTransfer | CanonicalOperation::Read
+                )
+            {
+                overwritten_readwrite_reachable.push(edge.target);
+            }
+        }
+    }
+    assert!(
+        !overwritten_readwrite_reconnected,
+        "later redirect must clear stale read-write capability: {:?}",
+        overwritten_readwrite.canonical.edges()
+    );
     let closed_stdout_pipe_both = lower("printf x 1>&- |& cat", ShellDialect::Bash);
     let closed_stdout_printf = closed_stdout_pipe_both
         .intents
