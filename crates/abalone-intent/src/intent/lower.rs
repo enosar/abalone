@@ -22,6 +22,7 @@ const TRAP_EVIDENCE_MAX_BYTES: usize = 1024 * 1024;
 
 const TRAP_REDIRECT_EVIDENCE_OVERFLOW_REASON: &str =
     "trap redirect evidence exceeded the bounded synthesis budget";
+const MAX_INHERITED_DESCRIPTORS: usize = 128;
 // Arithmetic-loop header variable evidence is bounded once per loop and
 // attached to the first body intent at the loop's lowering depth; later body
 // intents receive only the constant-size `has_variable` presence flag.
@@ -71,6 +72,8 @@ struct CanonicalStreams {
     /// Standard fds whose inherited binding is an output direction even
     /// though the descriptor number defaults to input (notably `0>&1`).
     output_bindings: HashSet<u32>,
+    /// Descriptor fds opened for both reading and writing (`<>`).
+    readwrite_bindings: HashSet<u32>,
     /// Pre-implicit-`|&` stderr override state for pipeline certainty.
     pipeline_stderr_overridden: Option<bool>,
     /// Separate stream routing endpoints for group file-open bindings so
@@ -1022,6 +1025,10 @@ impl LowerCtx {
             input_bindings.insert(0);
             output_bindings.remove(&0);
         }
+        if explicit_bindings.contains(&1) {
+            input_bindings.remove(&1);
+            output_bindings.remove(&1);
+        }
         self.canonical_streams.insert(
             occurrence,
             CanonicalStreams {
@@ -1034,6 +1041,7 @@ impl LowerCtx {
                 rebound_slots: HashMap::new(),
                 input_bindings,
                 output_bindings,
+                readwrite_bindings: HashSet::new(),
                 pipeline_stderr_overridden: None,
                 stream_routes: HashMap::new(),
                 deferred_descriptor_sources: HashMap::new(),
@@ -1199,6 +1207,57 @@ impl LowerCtx {
                 | CanonicalOccurrenceKind::Function
                 | CanonicalOccurrenceKind::Substitution
         )
+    }
+
+    fn canonical_ancestor_nonstandard_inputs(
+        &self,
+        occurrence: OccurrenceId,
+    ) -> Vec<(u32, EndpointId)> {
+        let mut current = self
+            .canonical
+            .graph()
+            .occurrences()
+            .get(occurrence)
+            .and_then(|occurrence| occurrence.parent);
+        let mut seen = HashSet::new();
+        let mut inputs = Vec::new();
+        let mut depth = 0usize;
+        while let Some(id) = current {
+            let Some(scope) = self.canonical.graph().occurrences().get(id) else {
+                break;
+            };
+            if Self::canonical_scope_blocks_inheritance(scope.kind) {
+                break;
+            }
+            if let Some(streams) = self.canonical_streams.get(&id) {
+                let mut fds: Vec<u32> = streams
+                    .explicit_bindings
+                    .iter()
+                    .chain(streams.input_bindings.iter())
+                    .chain(streams.output_bindings.iter())
+                    .copied()
+                    .filter(|fd| *fd > 2)
+                    .collect();
+                fds.sort_unstable();
+                fds.dedup();
+                for fd in fds {
+                    if !seen.insert(fd) {
+                        continue;
+                    }
+                    if streams.input_bindings.contains(&fd) {
+                        if let Some(Some(binding)) = streams.bindings.get(&fd).copied() {
+                            inputs.push((fd, binding));
+                        }
+                    }
+                }
+            }
+            current = scope.parent;
+            depth += 1;
+            if depth > self.canonical.graph().occurrences().len() {
+                break;
+            }
+        }
+        inputs
     }
 
     fn canonical_inherited_standard_direction(
@@ -1888,9 +1947,10 @@ impl LowerCtx {
                     );
                     streams.deferred_descriptor_sources.remove(&target_fd);
                     streams.rebound_slots.remove(&target_fd);
-                    // Read-write descriptors keep input capability so group
-                    // connectors preserve the source-to-child direction.
+                    // Read-write descriptors keep both capabilities; group
+                    // connectors emit both directions for the route.
                     streams.input_bindings.insert(target_fd);
+                    streams.readwrite_bindings.insert(target_fd);
                     streams.explicit_bindings.insert(target_fd);
                     streams
                         .bindings
@@ -2559,6 +2619,31 @@ impl LowerCtx {
         } else {
             CanonicalCertainty::Known
         };
+        let mut inherited_inputs = Vec::new();
+        let mut inherited_seen = HashSet::new();
+        let mut group_fds: Vec<u32> = group_streams
+            .bindings
+            .keys()
+            .copied()
+            .filter(|fd| *fd > 2 && group_streams.input_bindings.contains(fd))
+            .collect();
+        group_fds.sort_unstable();
+        for fd in group_fds {
+            if inherited_seen.insert(fd) {
+                if let Some(Some(binding)) = group_streams.bindings.get(&fd).copied() {
+                    inherited_inputs.push((fd, binding));
+                }
+            }
+        }
+        for (fd, binding) in self.canonical_ancestor_nonstandard_inputs(group) {
+            if inherited_seen.insert(fd) {
+                inherited_inputs.push((fd, binding));
+            }
+        }
+        if inherited_inputs.len() > MAX_INHERITED_DESCRIPTORS {
+            inherited_inputs.truncate(MAX_INHERITED_DESCRIPTORS);
+            self.canonical.force_incomplete();
+        }
         for child in children {
             let Some(child_streams) = self.canonical_streams.get(&child).cloned() else {
                 continue;
@@ -2585,73 +2670,163 @@ impl LowerCtx {
             let stdin_input = Self::canonical_stream_fd_input(&group_streams, 0);
             let stdout_input = Self::canonical_stream_fd_input(&group_streams, 1);
             let stderr_input = Self::canonical_stream_fd_input(&group_streams, 2);
+            let stdin_readwrite = group_streams.readwrite_bindings.contains(&0);
+            let stdout_readwrite = group_streams.readwrite_bindings.contains(&1);
+            let stderr_readwrite = group_streams.readwrite_bindings.contains(&2);
             if child_streams.pipeline_first && stdin_unoverridden {
                 if let Some(target) = group_stdin_target {
-                    let (source, target) = if stdin_input {
-                        (target, child_streams.stdin)
+                    if stdin_readwrite {
+                        let _ = self.canonical_add_edge(
+                            group,
+                            CanonicalOperation::StreamTransfer,
+                            target,
+                            child_streams.stdin,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            certainty,
+                            false,
+                            remote,
+                        );
+                        let _ = self.canonical_add_edge(
+                            group,
+                            CanonicalOperation::StreamTransfer,
+                            child_streams.stdin,
+                            target,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            certainty,
+                            false,
+                            remote,
+                        );
+                        self.canonical
+                            .mark_endpoint_direction(child_streams.stdin, true);
                     } else {
-                        (child_streams.stdin, target)
-                    };
-                    let _ = self.canonical_add_edge(
-                        group,
-                        CanonicalOperation::StreamTransfer,
-                        source,
-                        target,
-                        provenance,
-                        CanonicalAccessMode::Transfer,
-                        false,
-                        certainty,
-                        false,
-                        remote,
-                    );
-                    self.canonical
-                        .mark_endpoint_direction(child_streams.stdin, stdin_input);
+                        let (source, target) = if stdin_input {
+                            (target, child_streams.stdin)
+                        } else {
+                            (child_streams.stdin, target)
+                        };
+                        let _ = self.canonical_add_edge(
+                            group,
+                            CanonicalOperation::StreamTransfer,
+                            source,
+                            target,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            certainty,
+                            false,
+                            remote,
+                        );
+                        self.canonical
+                            .mark_endpoint_direction(child_streams.stdin, stdin_input);
+                    }
                 }
             }
             if child_streams.pipeline_last && stdout_unoverridden {
                 if let Some(target) = group_stdout_target {
-                    let (source, target) = if stdout_input {
-                        (target, child_streams.stdout)
+                    if stdout_readwrite {
+                        let _ = self.canonical_add_edge(
+                            group,
+                            CanonicalOperation::StreamTransfer,
+                            target,
+                            child_streams.stdout,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            certainty,
+                            false,
+                            remote,
+                        );
+                        let _ = self.canonical_add_edge(
+                            group,
+                            CanonicalOperation::StreamTransfer,
+                            child_streams.stdout,
+                            target,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            certainty,
+                            false,
+                            remote,
+                        );
+                        self.canonical
+                            .mark_endpoint_direction(child_streams.stdout, false);
                     } else {
-                        (child_streams.stdout, target)
-                    };
-                    let _ = self.canonical_add_edge(
-                        group,
-                        CanonicalOperation::StreamTransfer,
-                        source,
-                        target,
-                        provenance,
-                        CanonicalAccessMode::Transfer,
-                        false,
-                        certainty,
-                        false,
-                        remote,
-                    );
-                    self.canonical
-                        .mark_endpoint_direction(child_streams.stdout, stdout_input);
+                        let (source, target) = if stdout_input {
+                            (target, child_streams.stdout)
+                        } else {
+                            (child_streams.stdout, target)
+                        };
+                        let _ = self.canonical_add_edge(
+                            group,
+                            CanonicalOperation::StreamTransfer,
+                            source,
+                            target,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            certainty,
+                            false,
+                            remote,
+                        );
+                        self.canonical
+                            .mark_endpoint_direction(child_streams.stdout, stdout_input);
+                    }
                 }
             }
             if stderr_unoverridden {
                 if let Some(target) = group_stderr_target {
-                    let (source, target) = if stderr_input {
-                        (target, child_streams.stderr)
+                    if stderr_readwrite {
+                        let _ = self.canonical_add_edge(
+                            group,
+                            CanonicalOperation::StreamTransfer,
+                            target,
+                            child_streams.stderr,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            certainty,
+                            false,
+                            remote,
+                        );
+                        let _ = self.canonical_add_edge(
+                            group,
+                            CanonicalOperation::StreamTransfer,
+                            child_streams.stderr,
+                            target,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            certainty,
+                            false,
+                            remote,
+                        );
+                        self.canonical
+                            .mark_endpoint_direction(child_streams.stderr, false);
                     } else {
-                        (child_streams.stderr, target)
-                    };
-                    let _ = self.canonical_add_edge(
-                        group,
-                        CanonicalOperation::StreamTransfer,
-                        source,
-                        target,
-                        provenance,
-                        CanonicalAccessMode::Transfer,
-                        false,
-                        certainty,
-                        false,
-                        remote,
-                    );
-                    self.canonical
-                        .mark_endpoint_direction(child_streams.stderr, stderr_input);
+                        let (source, target) = if stderr_input {
+                            (target, child_streams.stderr)
+                        } else {
+                            (child_streams.stderr, target)
+                        };
+                        let _ = self.canonical_add_edge(
+                            group,
+                            CanonicalOperation::StreamTransfer,
+                            source,
+                            target,
+                            provenance,
+                            CanonicalAccessMode::Transfer,
+                            false,
+                            certainty,
+                            false,
+                            remote,
+                        );
+                        self.canonical
+                            .mark_endpoint_direction(child_streams.stderr, stderr_input);
+                    }
                 }
             }
             let local_child_endpoints: HashSet<EndpointId> = child_streams
@@ -2833,27 +3008,10 @@ impl LowerCtx {
                     remote,
                 );
             }
-            let mut inherited_fds: Vec<u32> = group_streams
-                .bindings
-                .keys()
-                .copied()
-                .filter(|fd| *fd > 2)
-                .collect();
-            inherited_fds.sort_unstable();
-            for fd in inherited_fds {
+            for &(fd, binding) in &inherited_inputs {
                 if child_streams.bindings.contains_key(&fd)
                     || child_streams.explicit_bindings.contains(&fd)
                 {
-                    continue;
-                }
-                let Some(Some(binding)) = group_streams.bindings.get(&fd).copied() else {
-                    continue;
-                };
-                let input_direction = Self::canonical_stream_fd_input(&group_streams, fd);
-                if !input_direction {
-                    // Output-only inherited descriptors are command-specific
-                    // write sinks; exposing their snapshot would fabricate
-                    // capture paths until command semantics are modeled.
                     continue;
                 }
                 let Some(child_endpoint) = self.canonical.add_endpoint(
@@ -2864,12 +3022,11 @@ impl LowerCtx {
                 ) else {
                     continue;
                 };
-                let (source, target) = (binding, child_endpoint);
                 let _ = self.canonical_add_edge(
                     group,
                     CanonicalOperation::StreamTransfer,
-                    source,
-                    target,
+                    binding,
+                    child_endpoint,
                     provenance,
                     CanonicalAccessMode::Transfer,
                     false,
@@ -2877,8 +3034,7 @@ impl LowerCtx {
                     false,
                     remote,
                 );
-                self.canonical
-                    .mark_endpoint_direction(child_endpoint, input_direction);
+                self.canonical.mark_endpoint_direction(child_endpoint, true);
             }
         }
     }

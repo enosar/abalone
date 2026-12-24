@@ -977,6 +977,149 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
             .contains(&">(...)".to_string()),
         "inherited nonstandard fd alias must remain visible: {inherited_nonstandard_view:?}"
     );
+    let nested_inherited_nonstandard = lower(
+        "printf x > >( { { read -u 3 v </dev/null; }; } 3<&0 )",
+        ShellDialect::Bash,
+    );
+    let nested_inherited_read = nested_inherited_nonstandard
+        .intents
+        .iter()
+        .position(|intent| intent.program == "read")
+        .expect("nested inherited read");
+    let nested_inherited_view = nested_inherited_nonstandard
+        .canonical
+        .command_view(nested_inherited_read);
+    assert!(
+        nested_inherited_view
+            .operators
+            .contains(&">(...)".to_string()),
+        "nested inherited nonstandard fd must stay visible: {nested_inherited_view:?}"
+    );
+    let readwrite_output = lower("{ printf x; } 1<>out", ShellDialect::Bash);
+    let readwrite_output_printf = readwrite_output
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("read-write output printf");
+    let readwrite_output_occurrence = readwrite_output
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(readwrite_output_printf))
+        .expect("read-write output printf occurrence")
+        .id;
+    let readwrite_output_stdout = readwrite_output
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(readwrite_output_occurrence)
+                && endpoint.value == "1"
+        })
+        .expect("read-write output stdout");
+    let readwrite_output_file = readwrite_output
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::File && endpoint.value == "out"
+        })
+        .expect("read-write output file");
+    let mut readwrite_output_reachable = vec![readwrite_output_stdout];
+    let mut readwrite_output_seen = HashSet::new();
+    let mut readwrite_output_connected = false;
+    while let Some(endpoint) = readwrite_output_reachable.pop() {
+        if endpoint == readwrite_output_file {
+            readwrite_output_connected = true;
+            break;
+        }
+        if !readwrite_output_seen.insert(endpoint) {
+            continue;
+        }
+        for edge in readwrite_output.canonical.edges() {
+            if edge.source == endpoint
+                && matches!(
+                    edge.operation,
+                    CanonicalOperation::StreamTransfer | CanonicalOperation::Write
+                )
+            {
+                readwrite_output_reachable.push(edge.target);
+            }
+        }
+    }
+    assert!(
+        readwrite_output_connected,
+        "compound read-write redirect must preserve stdout-to-file connectivity: {:?}",
+        readwrite_output.canonical.edges()
+    );
+    let inherited_pipeline_stdout = lower("{ { printf x; } | cat; } 1<in", ShellDialect::Bash);
+    let inherited_pipeline_printf = inherited_pipeline_stdout
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("inherited pipeline stdout printf");
+    let inherited_pipeline_cat = inherited_pipeline_stdout
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("inherited pipeline stdout cat");
+    let inherited_pipeline_printf_occurrence = inherited_pipeline_stdout
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(inherited_pipeline_printf))
+        .expect("inherited pipeline printf occurrence")
+        .id;
+    let inherited_pipeline_cat_occurrence = inherited_pipeline_stdout
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(inherited_pipeline_cat))
+        .expect("inherited pipeline cat occurrence")
+        .id;
+    let inherited_pipeline_stdout_endpoint = inherited_pipeline_stdout
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(inherited_pipeline_printf_occurrence)
+                && endpoint.value == "1"
+        })
+        .expect("inherited pipeline printf stdout");
+    let inherited_pipeline_stdin_endpoint = inherited_pipeline_stdout
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(inherited_pipeline_cat_occurrence)
+                && endpoint.value == "0"
+        })
+        .expect("inherited pipeline cat stdin");
+    let mut inherited_pipeline_reachable = vec![inherited_pipeline_stdout_endpoint];
+    let mut inherited_pipeline_seen = HashSet::new();
+    let mut inherited_pipeline_connected = false;
+    while let Some(endpoint) = inherited_pipeline_reachable.pop() {
+        if endpoint == inherited_pipeline_stdin_endpoint {
+            inherited_pipeline_connected = true;
+            break;
+        }
+        if !inherited_pipeline_seen.insert(endpoint) {
+            continue;
+        }
+        for edge in inherited_pipeline_stdout.canonical.edges() {
+            if edge.source == endpoint && edge.operation == CanonicalOperation::StreamTransfer {
+                inherited_pipeline_reachable.push(edge.target);
+            }
+        }
+    }
+    assert!(
+        inherited_pipeline_connected,
+        "pipeline-installed stdout must reset inherited input direction: {:?}",
+        inherited_pipeline_stdout.canonical.edges()
+    );
     let ordinary_pipe_both = lower("printf hi |& wc", ShellDialect::Bash);
     assert!(
         !ordinary_pipe_both.canonical.incomplete,

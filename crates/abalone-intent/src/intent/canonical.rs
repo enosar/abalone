@@ -2592,6 +2592,9 @@ impl CanonicalBuilder {
     }
 
     pub(crate) fn mark_endpoint_direction(&mut self, id: EndpointId, input: bool) {
+        if !self.graph.direction_overrides().contains_key(&id) && !self.charge(32) {
+            return;
+        }
         self.graph.mark_endpoint_direction(id, input);
     }
 
