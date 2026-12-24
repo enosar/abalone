@@ -993,6 +993,8 @@ fn build_command_context(
     let mut seen_payloads = HashSet::new();
     let mut seen_url_lengths = HashSet::new();
     let mut max_url_length = 0i64;
+    let mut network_projection_bytes = 0usize;
+    let mut network_incomplete = false;
     for request in &command_requests {
         if seen_directions.insert(request.direction.as_str().to_string()) {
             network_directions.push(request.direction.as_str().to_string());
@@ -1072,6 +1074,17 @@ fn build_command_context(
             .map_err(|e| format!("network request match record error: {e}"))?,
         );
         for link in &request.payload_links {
+            let link_bytes = request.program.len()
+                + request.delegated_program.len()
+                + request.host.len()
+                + request.method.len()
+                + link.source.len()
+                + 256;
+            if network_projection_bytes.saturating_add(link_bytes) > 2 * 1024 * 1024 {
+                network_incomplete = true;
+                break;
+            }
+            network_projection_bytes = network_projection_bytes.saturating_add(link_bytes);
             let payload = link.category;
             if seen_payloads.insert(payload.as_str().to_string()) {
                 network_payloads.push(payload.as_str().to_string());
@@ -1473,6 +1486,10 @@ fn build_command_context(
         (
             "network_request_count".to_string(),
             RestrictedExpression::new_long(command_requests.len() as i64),
+        ),
+        (
+            "network_incomplete".to_string(),
+            RestrictedExpression::new_bool(network_incomplete),
         ),
     ];
     if let Some(history) = prog.history.as_ref() {

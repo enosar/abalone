@@ -340,3 +340,108 @@ fn review_dd_mixed_flows_connect_redirect_descriptors_and_remote_wrapper_paths()
         analysis.current_commands[0]
     );
 }
+
+#[test]
+fn review_final_round_transition_archive_descriptor_and_request_edge_cases() {
+    // touch preserves downloaded content provenance; chmod 600 is not executable.
+    let touched = history_of(
+        "sh script",
+        &[
+            "curl -o script https://example.com/x".into(),
+            "touch script".into(),
+        ],
+    );
+    assert!(touched.current_commands[0]
+        .edges
+        .iter()
+        .any(|edge| edge.relation == "download_to_execution"));
+    let chmod600 = history_of(
+        "./script",
+        &["echo hi > script".into(), "chmod 600 script".into()],
+    );
+    assert!(
+        !chmod600
+            .prior_states
+            .iter()
+            .find(|state| state.path == "script")
+            .unwrap()
+            .executable
+    );
+
+    // Shell input redirection and conditional nested shell deletions preserve provenance.
+    let stdin_history = history_of(
+        "sh < script",
+        &["curl -o script https://example.com/x".into()],
+    );
+    assert!(stdin_history.current_commands[0]
+        .edges
+        .iter()
+        .any(|edge| edge.relation == "download_to_execution"));
+    let nested_conditional = history_of(
+        "sh script",
+        &[
+            "curl -o script https://example.com/x".into(),
+            "sh -c 'if false; then rm script; fi'".into(),
+        ],
+    );
+    assert!(nested_conditional.current_commands[0]
+        .edges
+        .iter()
+        .any(|edge| edge.relation == "download_to_execution"));
+
+    // Bulk mount mutations and explicit container entrypoints remain conservative.
+    let mount = program("mount -a -n");
+    assert!(!program("mount -a -n").intents[0]
+        .intents
+        .contains(&IntentKind::SystemInspect));
+    let _ = mount;
+    let entry = program("docker run --entrypoint /bin/sh alpine -c 'rm victim'");
+    assert!(entry.intents.iter().any(|intent| {
+        intent.effects.iter().any(|effect| {
+            matches!(effect, abalone::Effect::FileDelete { paths, .. } if paths.iter().any(|p| p == "victim"))
+        })
+    }), "{entry:?}");
+
+    // Archive append/update and compression explicit outputs model real targets.
+    let tar = program("tar -rf archive.tar file");
+    assert!(tar.intents[0].effects.iter().any(|effect| {
+        matches!(effect, abalone::Effect::FileWrite { paths, append: true } if paths.iter().any(|p| p == "archive.tar"))
+    }), "{:?}", tar.intents[0]);
+    let zstd = program("zstd -o result.zst input");
+    assert!(zstd.intents[0].effects.iter().any(|effect| {
+        matches!(effect, abalone::Effect::FileWrite { paths, .. } if paths.iter().any(|p| p == "result.zst"))
+    }), "{:?}", zstd.intents[0]);
+    assert!(!zstd.intents[0].effects.iter().any(|effect| {
+        matches!(effect, abalone::Effect::FileWrite { paths, .. } if paths.iter().any(|p| p == "result.zst.zst"))
+    }));
+
+    // Request source/grammar edge cases.
+    let scp = requests("scp report host.example:");
+    assert!(scp
+        .iter()
+        .any(|r| r.direction == NetworkRequestDirection::Send));
+    let multi = requests("scp first.txt second.txt host.example:/dest/");
+    assert!(multi.iter().any(
+        |r| r.payload_links.iter().any(|l| l.source == "file:first.txt")
+            && r.payload_links
+                .iter()
+                .any(|l| l.source == "file:second.txt")
+    ));
+    let dns = requests("dig _dmarc.example.org TXT");
+    assert!(dns.iter().any(|r| r.host == "_dmarc.example.org"));
+    assert!(requests("git status").is_empty());
+    let dynamic = requests("curl \"$URL\" https://example.com/");
+    assert_eq!(dynamic.len(), 2, "{dynamic:?}");
+    let httpie = requests("http https://example.com/search?q=value");
+    assert_eq!(httpie[0].method, "GET");
+    let data_raw = requests("curl --data-raw @example https://example.com/");
+    assert!(data_raw[0]
+        .payload_links
+        .iter()
+        .all(|link| link.category != NetworkPayloadCategory::File));
+
+    // Original history count is preserved after admission truncation.
+    let history: Vec<String> = (0..4099).map(|_| "echo x".to_string()).collect();
+    let analysis = history_of("echo hi", &history);
+    assert_eq!(analysis.prior_command_count, 4099);
+}

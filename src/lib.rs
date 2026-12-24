@@ -225,7 +225,9 @@ impl Abalone {
         let mut intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
         if let Some(history) = history {
             let prior = self.prior_history_inputs(history, dialect, hints);
-            intent_ir.history = Some(build_history_analysis(&prior, &intent_ir));
+            let mut analysis = build_history_analysis(&prior, &intent_ir);
+            analysis.prior_command_count = history.len();
+            intent_ir.history = Some(analysis);
         }
         let risk = score_intent_program(&intent_ir);
 
@@ -345,7 +347,9 @@ impl Abalone {
         let mut intent_ir = lower_to_intent_with_hints(&syntax_ir, dialect, hints);
         if let Some(history) = history {
             let prior = self.prior_history_inputs(history, dialect, hints);
-            intent_ir.history = Some(build_history_analysis(&prior, &intent_ir));
+            let mut analysis = build_history_analysis(&prior, &intent_ir);
+            analysis.prior_command_count = history.len();
+            intent_ir.history = Some(analysis);
         }
         let risk = score_intent_program(&intent_ir);
 

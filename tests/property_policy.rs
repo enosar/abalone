@@ -3773,7 +3773,8 @@ namespace Abalone {
       network_payloads: Set<String>,
       network_url_lengths: Set<Long>,
       network_max_url_length: Long,
-      network_request_count: Long
+      network_request_count: Long,
+      network_incomplete: Bool
     }
   };
   action "syntax" appliesTo {

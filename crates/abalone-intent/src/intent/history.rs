@@ -426,21 +426,15 @@ fn chmod_mode_effect(intent: &CommandIntent) -> (bool, bool) {
                 continue;
             }
         }
-        if value.chars().all(|ch| ch.is_ascii_digit()) && !value.is_empty() {
-            let mode = value.parse::<u32>().unwrap_or(0);
-            let octal = format!("{mode:o}");
-            let permission_digits: String = octal
+        if value.chars().all(|ch| matches!(ch, '0'..='7')) && !value.is_empty() && value.len() <= 4
+        {
+            let permission_digits: Vec<u32> = value
                 .chars()
                 .rev()
                 .take(3)
-                .collect::<String>()
-                .chars()
-                .rev()
+                .filter_map(|digit| digit.to_digit(8))
                 .collect();
-            let any_execute = permission_digits
-                .chars()
-                .any(|digit| digit.to_digit(8).is_some_and(|value| value & 1 == 1));
-            if any_execute {
+            if permission_digits.iter().any(|digit| digit & 1 == 1) {
                 set = true;
             } else {
                 clear = true;
@@ -483,6 +477,7 @@ pub fn build_history_analysis(
         analysis.incomplete = true;
     }
     let mut states: BTreeMap<String, PriorPathState> = BTreeMap::new();
+    let mut retained_prior_bytes = 0usize;
     let mut unknown_seen = false;
     for (input_index, input) in prior.iter().enumerate() {
         if input_index >= MAX_HISTORY_PRIOR_COMMANDS {
@@ -515,9 +510,9 @@ pub fn build_history_analysis(
         let program = input.program.as_ref().expect("checked Some");
         let pipeline_downloads = pipeline_downloads(program);
         for (command_index, intent) in program.intents.iter().enumerate() {
-            if !intent.remote_hosts.is_empty() {
+            let remote_carrier = !intent.remote_hosts.is_empty();
+            if remote_carrier {
                 analysis.prior_unknown = true;
-                continue;
             }
             let view = program.canonical.command_view(command_index);
             let command_unknown = intent.has_unknown()
@@ -563,6 +558,9 @@ pub fn build_history_analysis(
             let mut delete_paths = Vec::new();
             let mut modify_paths = Vec::new();
             for effect in &intent.effects {
+                if remote_carrier {
+                    continue;
+                }
                 match effect {
                     Effect::FileRead { paths } => {
                         for (path, raw) in normalized_paths(paths) {
@@ -598,12 +596,35 @@ pub fn build_history_analysis(
                     _ => {}
                 }
             }
-            for (path, raw) in view_file_reads(&view) {
-                if !read_paths
-                    .iter()
-                    .any(|(existing, _): &(String, String)| existing == &path)
-                {
-                    read_paths.push((path, raw));
+            if remote_carrier {
+                for redirect in &intent.redirects {
+                    if redirect.is_write {
+                        for (path, _) in normalized_paths(std::slice::from_ref(&redirect.target)) {
+                            if !write_paths.iter().any(|(existing, _)| existing == &path) {
+                                write_paths.push((path, false));
+                            }
+                        }
+                    } else if matches!(redirect.kind, RedirectKind::Stdin | RedirectKind::ReadWrite)
+                    {
+                        for (path, raw) in normalized_paths(std::slice::from_ref(&redirect.target))
+                        {
+                            if !read_paths
+                                .iter()
+                                .any(|(existing, _): &(String, String)| existing == &path)
+                            {
+                                read_paths.push((path, raw));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (path, raw) in view_file_reads(&view) {
+                    if !read_paths
+                        .iter()
+                        .any(|(existing, _): &(String, String)| existing == &path)
+                    {
+                        read_paths.push((path, raw));
+                    }
                 }
             }
             let effective = intent.effective_program().to_string();
@@ -754,6 +775,30 @@ pub fn build_history_analysis(
                             written_by_prior_command: true,
                         }
                     }
+                } else if effective == "touch" {
+                    if let Some(previous) = existing.clone() {
+                        let mut kept = previous;
+                        kept.uncertain |= state_uncertain;
+                        kept.written_by_prior_command = true;
+                        kept.untrusted_prior = true;
+                        for label in &new_labels {
+                            kept.add_provenance(label);
+                        }
+                        kept
+                    } else {
+                        PriorPathState {
+                            path: destination.clone(),
+                            raw_path: destination.clone(),
+                            provenance: new_labels.clone(),
+                            program: intent.program.clone(),
+                            delegated_program: intent.delegated_program.clone().unwrap_or_default(),
+                            source_url: source_url.clone(),
+                            executable: false,
+                            uncertain: state_uncertain,
+                            untrusted_prior: true,
+                            written_by_prior_command: true,
+                        }
+                    }
                 } else {
                     PriorPathState {
                         path: destination.clone(),
@@ -784,6 +829,12 @@ pub fn build_history_analysis(
                         state.add_provenance("unknown");
                     }
                 }
+                let state_bytes = state.retained_bytes();
+                if retained_prior_bytes.saturating_add(state_bytes) > 8 * 1024 * 1024 {
+                    analysis.incomplete = true;
+                    break;
+                }
+                retained_prior_bytes = retained_prior_bytes.saturating_add(state_bytes);
                 if states.len() >= MAX_HISTORY_STATES && !states.contains_key(destination) {
                     analysis.incomplete = true;
                     break;
@@ -836,12 +887,36 @@ pub fn build_history_analysis(
         let mut executed_paths: Vec<(String, String)> = Vec::new();
         if has_execute_edge {
             for edge in &view.edges {
-                if edge.relation != "execute" || edge.raw_target.is_empty() {
+                if edge.relation != "execute" || edge.operator != "execute" {
+                    continue;
+                }
+                if edge.raw_target.is_empty() {
                     continue;
                 }
                 if let Some(path) = normalize_history_path(&edge.raw_target) {
                     if !executed_paths.iter().any(|(existing, _)| existing == &path) {
                         executed_paths.push((path, edge.raw_target.clone()));
+                    }
+                }
+            }
+            let shell_stdin_mode = matches!(
+                intent.effective_program(),
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "fish"
+            ) && !intent.flags.iter().any(|flag| {
+                flag == "-c"
+                    || flag == "--command"
+                    || (flag.starts_with('-') && flag[1..].contains('c'))
+            }) && intent
+                .positional_args
+                .iter()
+                .all(|arg| arg.starts_with('-'));
+            if shell_stdin_mode {
+                for entry in &read_paths {
+                    if !executed_paths
+                        .iter()
+                        .any(|(existing, _)| existing == &entry.0)
+                    {
+                        executed_paths.push(entry.clone());
                     }
                 }
             }
@@ -872,6 +947,7 @@ pub fn build_history_analysis(
         let mut seen_edges: HashSet<(String, String)> = HashSet::new();
         let mut touched_paths: HashSet<String> = HashSet::new();
         let mut edge_truncated = false;
+        let mut retained_edge_bytes = 0usize;
         let mut push_edge = |facts: &mut CommandHistoryFacts,
                              seen: &mut HashSet<(String, String)>,
                              relation: &str,
@@ -880,9 +956,17 @@ pub fn build_history_analysis(
                              state: &PriorPathState,
                              touched: &mut HashSet<String>| {
             if seen.insert((relation.to_string(), path.to_string())) {
-                if facts.edges.len() >= MAX_HISTORY_EDGES_PER_COMMAND {
+                let edge_bytes = 256usize
+                    .saturating_add(relation.len())
+                    .saturating_add(path.len())
+                    .saturating_add(raw.len())
+                    .saturating_add(state.retained_bytes());
+                if facts.edges.len() >= MAX_HISTORY_EDGES_PER_COMMAND
+                    || retained_edge_bytes.saturating_add(edge_bytes) > 4 * 1024 * 1024
+                {
                     edge_truncated = true;
                 } else {
+                    retained_edge_bytes = retained_edge_bytes.saturating_add(edge_bytes);
                     facts.edges.push(HistoryEdgeFact {
                         relation: relation.to_string(),
                         target: path.to_string(),

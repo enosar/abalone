@@ -445,7 +445,8 @@ legacy deduplicated target sets:
   `resolve`), `network_payloads` (`url_query`, `header`, `cookie`, `auth`,
   `body`, `form`, `file`, `stdin`, `config`), `network_url_lengths` (known
   literal URL byte lengths), `network_max_url_length` (0 when none known), and
-  `network_request_count`.
+  `network_request_count`, and `network_incomplete` (true when Cedar payload
+  projection hit its retained-byte budget).
 
 Raw URL values are credential/query/fragment-redacted in these policy facts while
 matching the existing action-redaction conventions (legacy structured network

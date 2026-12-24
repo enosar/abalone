@@ -378,6 +378,7 @@ fn tar_intents(raw_args: &[String]) -> Vec<IntentKind> {
     let mut arbitrary = false;
     let mut runner = String::from("tar");
     let mut mode_create = false;
+    let mut mode_append = false;
     let mut mode_extract = false;
     let mut mode_list = false;
     let mut archive: Option<String> = None;
@@ -454,6 +455,11 @@ fn tar_intents(raw_args: &[String]) -> Vec<IntentKind> {
                     i += 1;
                     continue;
                 }
+                "--append" | "--update" => {
+                    mode_append = true;
+                    i += 1;
+                    continue;
+                }
                 "--list" => {
                     mode_list = true;
                     i += 1;
@@ -487,7 +493,8 @@ fn tar_intents(raw_args: &[String]) -> Vec<IntentKind> {
                     'c' => mode_create = true,
                     'x' => mode_extract = true,
                     't' => mode_list = true,
-                    'z' | 'j' | 'J' | 'v' | 'p' | 'k' | 'm' | 'P' | 'h' | 'S' | 'u' | 'r' => {}
+                    'z' | 'j' | 'J' | 'v' | 'p' | 'k' | 'm' | 'P' | 'h' | 'S' => {}
+                    'r' | 'u' => mode_append = true,
                     'f' => {
                         if j + 1 < letters.len() {
                             archive = Some(letters[j + 1..].iter().collect());
@@ -535,6 +542,7 @@ fn tar_intents(raw_args: &[String]) -> Vec<IntentKind> {
                     'c' => mode_create = true,
                     'x' => mode_extract = true,
                     't' => mode_list = true,
+                    'r' | 'u' => mode_append = true,
                     'f' => {
                         if let Some(value) = raw_args.get(i + 1) {
                             archive = Some(value.clone());
@@ -568,14 +576,26 @@ fn tar_intents(raw_args: &[String]) -> Vec<IntentKind> {
     if arbitrary {
         intents.push(IntentKind::ArbitraryExec { runner });
     }
-    if !mode_create {
+    if !mode_create && !mode_append {
         if let Some(ref archive) = archive {
             intents.push(IntentKind::ReadFiles {
                 targets: vec![archive.clone()],
             });
         }
     }
-    if mode_create {
+    if mode_append {
+        if let Some(archive) = archive.clone() {
+            intents.push(IntentKind::WriteFiles {
+                targets: vec![archive],
+                append: true,
+            });
+        }
+        if !operands.is_empty() {
+            intents.push(IntentKind::ReadFiles {
+                targets: operands.clone(),
+            });
+        }
+    } else if mode_create {
         let reads: Vec<String> = operands.clone();
         if !reads.is_empty() {
             intents.push(IntentKind::ReadFiles { targets: reads });
@@ -586,7 +606,7 @@ fn tar_intents(raw_args: &[String]) -> Vec<IntentKind> {
                 append: false,
             });
         }
-    } else if mode_extract || (!mode_list && !mode_create) {
+    } else if mode_extract || (!mode_list && !mode_create && !mode_append) {
         let writes = destination.unwrap_or_else(|| ".".to_string());
         intents.push(IntentKind::WriteFiles {
             targets: vec![writes],
@@ -718,6 +738,7 @@ fn compression_intents(name: &str, raw_args: &[String]) -> Vec<IntentKind> {
     let mut test_or_list = false;
     let mut stdout = false;
     let mut operands = Vec::new();
+    let mut explicit_output: Option<String> = None;
     let mut i = 0usize;
     let mut end_options = false;
     while i < raw_args.len() {
@@ -726,6 +747,27 @@ fn compression_intents(name: &str, raw_args: &[String]) -> Vec<IntentKind> {
             end_options = true;
             i += 1;
             continue;
+        }
+        if !end_options && (arg == "-o" || arg == "--output") {
+            if let Some(value) = raw_args.get(i + 1) {
+                explicit_output = Some(value.clone());
+                i += 2;
+                continue;
+            }
+        }
+        if !end_options {
+            if let Some(value) = arg.strip_prefix("--output=") {
+                explicit_output = Some(value.to_string());
+                i += 1;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("-o") {
+                if !value.is_empty() {
+                    explicit_output = Some(value.to_string());
+                    i += 1;
+                    continue;
+                }
+            }
         }
         if !end_options && arg.starts_with("--") {
             if arg == "--decompress" || arg == "--uncompress" {
@@ -766,7 +808,13 @@ fn compression_intents(name: &str, raw_args: &[String]) -> Vec<IntentKind> {
     }
     if !test_or_list && !stdout {
         let mut writes = Vec::new();
+        if let Some(output) = &explicit_output {
+            writes.push(output.clone());
+        }
         for operand in &operands {
+            if explicit_output.is_some() {
+                break;
+            }
             let output = if decompress {
                 let suffixes: &[&str] = match name {
                     "gunzip" | "gzip" => &[".gz", ".Z"],
@@ -1179,12 +1227,29 @@ pub(super) fn classify_intents(
             | "newfs_msdos"
             | "mkdosfs"
     ) {
-        let read_only = flags.iter().any(|flag| {
-            matches!(
-                flag.as_str(),
-                "-l" | "--list" | "-n" | "--no-act" | "-p" | "--print"
-            )
-        }) && positional.is_empty();
+        let bulk_mutating = matches!(name, "mount" | "umount")
+            && flags.iter().any(|flag| {
+                matches!(
+                    flag.as_str(),
+                    "-a" | "--all"
+                        | "-f"
+                        | "--fake"
+                        | "-l"
+                        | "--lazy"
+                        | "--force"
+                        | "--move"
+                        | "--bind"
+                        | "--rbind"
+                )
+            });
+        let read_only = !bulk_mutating
+            && flags.iter().any(|flag| {
+                matches!(
+                    flag.as_str(),
+                    "-l" | "--list" | "-n" | "--no-act" | "-p" | "--print"
+                )
+            })
+            && positional.is_empty();
         let mut intents = Vec::new();
         if read_only {
             intents.push(IntentKind::SystemInspect);

@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use crate::network::{
-    download_url_candidates, split_scp_remote, split_url_scheme, transfer_operand_args,
+    download_url_candidates, split_transfer_scp_remote, split_url_scheme, transfer_operand_args,
 };
 
 /// Primary normalized direction of a network request occurrence.
@@ -370,10 +370,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                         i += 1;
                         continue;
                     }
-                    (
-                        "curl",
-                        "--data" | "--data-ascii" | "--data-binary" | "--data-raw" | "--json",
-                    )
+                    ("curl", "--data" | "--data-ascii" | "--data-binary" | "--json")
                     | ("wget", "--post-data" | "--body-data")
                     | ("http" | "https" | "xh", "--raw" | "--form") => {
                         if let Some((v, next)) = value {
@@ -408,6 +405,21 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                                     payload_source_for_value(&v),
                                 );
                             }
+                            i = next;
+                            continue;
+                        }
+                    }
+                    ("curl", "--data-raw") => {
+                        if let Some((v, next)) = value {
+                            has_data = true;
+                            add_payload(
+                                &mut payloads,
+                                &mut sources,
+                                &mut payload_links,
+                                NetworkPayloadCategory::Body,
+                                "literal".to_string(),
+                            );
+                            let _ = v;
                             i = next;
                             continue;
                         }
@@ -600,12 +612,11 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                 let mut offset = 0usize;
                 while offset < chars.len() {
                     let ch = chars[offset];
-                    let rest: String = chars[offset + 1..].iter().collect();
                     let takes_arg = crate::network::short_option_takes_arg(effective, ch);
                     let mut value = None;
                     if takes_arg {
-                        if !rest.is_empty() {
-                            value = Some(rest.clone());
+                        if offset + 1 < chars.len() {
+                            value = Some(chars[offset + 1..].iter().collect());
                         } else if let Some(next) = args.get(i + 1) {
                             value = Some(next.clone());
                             consumed_next = true;
@@ -626,8 +637,7 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
                         ("curl", 'd') => {
                             if let Some(v) = &value {
                                 has_data = true;
-                                let source =
-                                    file_backed_value(v).unwrap_or_else(|| "literal".to_string());
+                                let source = payload_source_for_value(v);
                                 if force_get {
                                     add_payload(
                                         &mut payloads,
@@ -793,7 +803,16 @@ fn collect_http_details(effective: &str, args: &[String]) -> HttpDetails {
             }
             items.push(item.clone());
         }
+        let mut destination_consumed = false;
         for item in items {
+            if !destination_consumed
+                && (item.contains("://")
+                    || item.starts_with('/')
+                    || (!item.contains(':') && !item.contains('=')))
+            {
+                destination_consumed = true;
+                continue;
+            }
             if item.starts_with("--") || item.starts_with('-') {
                 continue;
             }
@@ -1073,9 +1092,21 @@ fn http_requests(
             .saturating_add(effective_program.len())
             .saturating_add(details.method.len())
             .saturating_add(detail_bytes);
-        let mut destinations = download_url_candidates(effective_program, segment);
+        let literals = download_url_candidates(effective_program, segment);
+        let operands = transfer_operand_args(effective_program, segment);
+        let mut destinations = Vec::new();
+        for operand in &operands {
+            if is_dynamic(operand) || literals.contains(operand) {
+                destinations.push(operand.clone());
+            }
+        }
+        for literal in literals {
+            if !destinations.contains(&literal) {
+                destinations.push(literal);
+            }
+        }
         if destinations.is_empty() {
-            destinations = transfer_operand_args(effective_program, segment);
+            destinations = operands;
         }
         for destination in destinations {
             let estimate = base_estimate
@@ -1145,7 +1176,7 @@ fn transfer_requests(
     let mut incomplete = false;
     let mut remote_positions = Vec::new();
     for (index, operand) in operands.iter().enumerate() {
-        if split_scp_remote(operand).is_some() {
+        if split_transfer_scp_remote(operand).is_some() {
             remote_positions.push((index, operand.clone()));
         }
     }
@@ -1154,12 +1185,6 @@ fn transfer_requests(
         && matches!(effective_program, "scp" | "sftp" | "rsync" | "rclone")
     {
         for (index, operand) in remote_positions {
-            let source_index = if index == last_index {
-                operands.len().saturating_sub(2)
-            } else {
-                last_index
-            };
-            let source = operands.get(source_index).cloned();
             let is_destination = index == last_index;
             let direction = if operands.len() > 1 && is_destination {
                 NetworkRequestDirection::Send
@@ -1172,13 +1197,28 @@ fn transfer_requests(
             let mut sources = Vec::new();
             let mut payload_links = Vec::new();
             if direction == NetworkRequestDirection::Send {
-                add_payload(
-                    &mut payloads,
-                    &mut sources,
-                    &mut payload_links,
-                    NetworkPayloadCategory::File,
-                    source.map_or_else(|| "literal".to_string(), |path| format!("file:{path}")),
-                );
+                let mut added_source = false;
+                for local in &operands {
+                    if split_transfer_scp_remote(local).is_none() {
+                        add_payload(
+                            &mut payloads,
+                            &mut sources,
+                            &mut payload_links,
+                            NetworkPayloadCategory::File,
+                            format!("file:{local}"),
+                        );
+                        added_source = true;
+                    }
+                }
+                if !added_source {
+                    add_payload(
+                        &mut payloads,
+                        &mut sources,
+                        &mut payload_links,
+                        NetworkPayloadCategory::File,
+                        "literal".to_string(),
+                    );
+                }
             }
             let method = match direction {
                 NetworkRequestDirection::Send => "PUT",
@@ -1295,7 +1335,7 @@ fn transfer_requests(
                     .next()
                     .unwrap_or(candidate)
                     .trim_matches(['[', ']']);
-                return crate::network::classify_host(host).is_some();
+                return crate::network::classify_dns_query(host).is_some();
             }
             if is_listen_tool && !listen_flag && candidate.parse::<u16>().is_ok() {
                 return false;
@@ -1450,6 +1490,16 @@ pub(crate) fn extract_network_requests(
             | "rustscan"
     ) {
         return transfer_requests(outer_program, effective_program, raw_args);
+    }
+    if effective_program == "git"
+        && !raw_args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "clone" | "fetch" | "pull" | "push" | "ls-remote" | "send-email" | "submodule"
+            )
+        })
+    {
+        return NetworkRequestExtraction::default();
     }
     // Explicit conservative fallback for other cataloged network-capable
     // commands: extract URL/host-shaped operands without inventing missing

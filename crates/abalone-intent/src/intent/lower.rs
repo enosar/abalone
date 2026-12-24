@@ -317,18 +317,19 @@ fn shell_invocation(raw_args: &[String]) -> ShellInvocation {
             let mut offset = 0usize;
             while offset < chars.len() {
                 let ch = chars[offset];
-                let rest: String = chars[offset + 1..].iter().collect();
                 match ch {
                     'c' => {
                         command_mode = true;
-                        if !rest.is_empty() && rest.chars().any(|c| !SHELL_OPTION_CHARS.contains(c))
-                        {
-                            return ShellInvocation::Command(rest);
+                        if offset + 1 < chars.len() {
+                            let rest: String = chars[offset + 1..].iter().collect();
+                            if rest.chars().any(|c| !SHELL_OPTION_CHARS.contains(c)) {
+                                return ShellInvocation::Command(rest);
+                            }
                         }
                     }
                     's' => return ShellInvocation::Stdin,
                     'o' => {
-                        if rest.is_empty() {
+                        if offset + 1 >= chars.len() {
                             i += 1;
                         }
                         break;
@@ -1176,7 +1177,6 @@ pub(super) struct LowerCtx {
     // trap's depth while substitution commands are lowered one level deeper.
     intent_substitution_depths: Vec<usize>,
     delegated_paths: Vec<Option<String>>,
-    pending_delegated_path: Option<String>,
     substitution_depth: usize,
     // Pre-reserved effectful redirect targets (keyed by IR address) collected
     // across sibling nested substitutions of an enclosing redirect target.
@@ -1211,7 +1211,6 @@ impl LowerCtx {
             intents: Vec::new(),
             intent_substitution_depths: Vec::new(),
             delegated_paths: Vec::new(),
-            pending_delegated_path: None,
             substitution_depth: 0,
             reserved_effectful_targets: HashMap::new(),
             redirect_target_prescan_active: false,
@@ -1238,10 +1237,13 @@ impl LowerCtx {
     }
 
     fn push_intent(&mut self, intent: CommandIntent) {
+        self.push_intent_with_path(intent, None);
+    }
+
+    fn push_intent_with_path(&mut self, intent: CommandIntent, delegated_path: Option<String>) {
         self.intent_substitution_depths
             .push(self.substitution_depth);
-        self.delegated_paths
-            .push(self.pending_delegated_path.take());
+        self.delegated_paths.push(delegated_path);
         self.intents.push(intent);
     }
 
@@ -3056,10 +3058,40 @@ impl LowerCtx {
                 &variable,
                 unresolved,
             ) {
+                let mut read_fd = 0u32;
+                let mut arg_index = 0usize;
+                while arg_index < raw_args.len() {
+                    let arg = &raw_args[arg_index];
+                    if arg == "-u" || arg == "--fd" {
+                        if let Some(value) = raw_args.get(arg_index + 1) {
+                            if let Ok(fd) = value.parse::<u32>() {
+                                read_fd = fd;
+                            }
+                        }
+                        arg_index += 2;
+                        continue;
+                    }
+                    if let Some(value) = arg.strip_prefix("--fd=") {
+                        if let Ok(fd) = value.parse::<u32>() {
+                            read_fd = fd;
+                        }
+                    } else if let Some(value) = arg.strip_prefix("-u") {
+                        if let Ok(fd) = value.parse::<u32>() {
+                            read_fd = fd;
+                        }
+                    }
+                    arg_index += 1;
+                }
+                let read_source = if read_fd == 0 {
+                    stream_stdin
+                } else {
+                    self.canonical_ensure_command_endpoint(occurrence, streams, read_fd)
+                        .unwrap_or(stream_stdin)
+                };
                 let _ = self.canonical_add_fact_edge(
                     occurrence,
                     CanonicalOperation::Read,
-                    stream_stdin,
+                    read_source,
                     variable_ep,
                     "builtin",
                     &variable,
@@ -3091,7 +3123,7 @@ impl LowerCtx {
         if effective == "dd" {
             let has_if = raw_args.iter().any(|arg| arg.starts_with("if="));
             let has_of = raw_args.iter().any(|arg| arg.starts_with("of="));
-            if !has_if && streams.explicit_bindings.contains(&0) {
+            if !has_if {
                 if let Some(command_input) = command_stdin {
                     let _ = self.canonical_add_fact_edge(
                         occurrence,
@@ -3106,7 +3138,7 @@ impl LowerCtx {
                     );
                 }
             }
-            if !has_of && streams.explicit_bindings.contains(&1) {
+            if !has_of {
                 if let Some(command_output) = command_stdout {
                     let _ = self.canonical_add_fact_edge(
                         occurrence,
@@ -3371,7 +3403,9 @@ impl LowerCtx {
                 }
             }
         }
-        if program == "exec" && (!positional.is_empty() || !raw_args.is_empty()) {
+        if program == "exec"
+            && (!positional.is_empty() || !raw_args.is_empty() || !delegated_program.is_empty())
+        {
             let text = raw_args.join(" ");
             let unresolved = text.contains('$') || text.contains('`');
             if let Some(target) = self.canonical.add_endpoint(
@@ -4986,7 +5020,7 @@ impl LowerCtx {
             }
             match elem {
                 IrPipelineElement::Command(cmd) => {
-                    let (mut intent, occurrence, pending_requests) =
+                    let (mut intent, occurrence, pending_requests, delegated_path) =
                         self.lower_command(cmd, is_pipe, in_cond, in_sub, in_bg);
                     if let Some(occurrence) = occurrence {
                         if self.pending_descriptor_unknown.remove(&occurrence) {
@@ -5014,7 +5048,7 @@ impl LowerCtx {
                         }
                     }
                     let command_index = self.intents.len();
-                    self.push_intent(intent);
+                    self.push_intent_with_path(intent, delegated_path);
                     for (request_offset, mut request) in pending_requests.into_iter().enumerate() {
                         request.command_index = command_index;
                         request.occurrence_index = request_offset;
@@ -6483,6 +6517,7 @@ impl LowerCtx {
         CommandIntent,
         Option<OccurrenceId>,
         Vec<NetworkRequestOccurrence>,
+        Option<String>,
     ) {
         let canonical_overflow_before = self.canonical.overflow_count();
         let canonical_occurrence =
@@ -6536,7 +6571,7 @@ impl LowerCtx {
         let mut wrapper_installer_targets = None;
         let mut wrapper_unresolved_runner = None;
         let mut wrapper_network_segments: Vec<(String, Vec<String>)> = Vec::new();
-        self.pending_delegated_path = None;
+        let mut delegated_path: Option<String> = None;
         if cmd.program.is_some()
             && matches!(
                 base_name.as_str(),
@@ -6580,7 +6615,7 @@ impl LowerCtx {
                     }
                 }
                 delegated_program = resolved.delegated_program;
-                self.pending_delegated_path = resolved.delegated_path;
+                delegated_path = resolved.delegated_path;
                 wrapper_programs = resolved.programs;
                 wrapper_unknown_applet = resolved.unknown_applet.is_some();
                 wrapper_installer_targets = resolved.installer_targets;
@@ -7276,7 +7311,12 @@ impl LowerCtx {
             request.command_index = 0;
             request.occurrence_index = offset;
         }
-        (intent, canonical_occurrence, pending_network_requests)
+        (
+            intent,
+            canonical_occurrence,
+            pending_network_requests,
+            delegated_path,
+        )
     }
 
     fn attach_shell_text(
@@ -7347,6 +7387,9 @@ impl LowerCtx {
         let mut seen_env: HashSet<String> = intent.env_keys.iter().cloned().collect();
         let mut seen_variables: HashSet<String> = intent.variables_used.iter().cloned().collect();
         for nested_intent in nested.intents {
+            if nested_intent.in_conditional {
+                intent.in_conditional = true;
+            }
             for kind in nested_intent.intents {
                 push_unique_intent(&mut intent.intents, &mut seen_intents, kind);
             }

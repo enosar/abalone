@@ -683,6 +683,7 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
             }
             if subcommand == "run" {
                 i += 1;
+                let mut explicit_entrypoint: Option<String> = None;
                 let run_value_flags = [
                     "-v",
                     "--volume",
@@ -746,6 +747,16 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
                         i += 1;
                         break;
                     }
+                    if arg == "--entrypoint" {
+                        explicit_entrypoint = current.get(i + 1).cloned();
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(value) = arg.strip_prefix("--entrypoint=") {
+                        explicit_entrypoint = Some(value.to_string());
+                        i += 1;
+                        continue;
+                    }
                     if run_value_flags.contains(&arg.as_str()) {
                         i += 2;
                     } else if arg.starts_with("--") {
@@ -770,6 +781,9 @@ fn wrapper_inner_command(name: &str, current: &[String]) -> Option<(String, usiz
                 // operands are the container command.
                 current.get(i)?;
                 i += 1;
+                if let Some(entrypoint) = explicit_entrypoint {
+                    return Some((entrypoint, i));
+                }
                 let command = current.get(i)?.clone();
                 return Some((command, i + 1));
             }
