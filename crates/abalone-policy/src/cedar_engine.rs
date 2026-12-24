@@ -298,7 +298,7 @@ impl CedarValidator {
             Ok(index) => index,
             Err(error) => return (None, Err(error)),
         };
-        self.evaluate_single_command_feedback_budgeted_at_with_view(
+        self.evaluate_single_command_feedback_at_with_view(
             command_index,
             intent,
             intent_prog,

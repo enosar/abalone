@@ -2,8 +2,8 @@ use abalone::{
     lower_to_intent, parse_script, score_intent_program, Abalone, CanonicalAccessMode,
     CanonicalCertainty, CanonicalEdgeFact, CanonicalEndpointKind, CanonicalGraph,
     CanonicalOccurrence, CanonicalOccurrenceKind, CanonicalOperation, CanonicalOutputAccess,
-    CanonicalProjection, CanonicalProvenance, Effect, IrPipelineOp, IrStatement, RedirectKind,
-    ShellDialect, ValidationSpec,
+    CanonicalProjection, CanonicalProvenance, CanonicalViewBudget, Effect, IrPipelineOp,
+    IrStatement, RedirectKind, ShellDialect, ValidationSpec,
 };
 use abalone_policy::cedar_engine::CedarValidator;
 
@@ -1625,22 +1625,114 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
         "dynamic descriptor must emit policy-visible Unknown"
     );
 
-    let sibling_substitution = lower("echo \"$(printf a; printf b)\"", ShellDialect::Bash);
-    let first_printf = sibling_substitution
+    let long_dynamic_target = format!("${}", "F".repeat(5_000));
+    let long_dynamic_descriptor = format!("echo hi 2>&\"{long_dynamic_target}\"");
+    let long_descriptor = lower(&long_dynamic_descriptor, ShellDialect::Bash);
+    assert!(long_descriptor.intents[0]
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason }
+                if reason.contains("dynamic descriptor redirect target")
+        )));
+    let static_quoted_descriptor = lower("echo hi 2>&'$FD'", ShellDialect::Bash);
+    assert!(!static_quoted_descriptor.intents[0].has_unknown());
+    let descriptor_with_sub = lower("echo \"$(printf a)\" 2>&\"$FD\"", ShellDialect::Bash);
+    let descriptor_printf = descriptor_with_sub
         .intents
         .iter()
         .position(|intent| intent.program == "printf")
-        .expect("first printf intent");
-    let first_printf_view = sibling_substitution.canonical.command_view(first_printf);
-    assert_eq!(
-        first_printf_view
-            .match_records
+        .expect("nested printf intent");
+    assert!(
+        !descriptor_with_sub.intents[descriptor_printf].has_unknown(),
+        "dynamic descriptor must not mark unrelated nested command unknown"
+    );
+    let combined_dynamic = lower("echo hi >&\"$OUT\"", ShellDialect::Bash);
+    assert!(
+        !combined_dynamic.intents[0]
+            .effects
             .iter()
-            .filter(|record| record.operator.as_ref() == "$(...)")
+            .any(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+            )),
+        "combined file write must not add descriptor Unknown: {:?}",
+        combined_dynamic.intents[0].effects
+    );
+    let synthetic_descriptor = lower("((1)) 2>&\"$FD\"", ShellDialect::Bash);
+    let synthetic_descriptor_intent = synthetic_descriptor
+        .intents
+        .iter()
+        .find(|intent| intent.program == ":pipeline")
+        .expect("synthetic descriptor carrier");
+    assert!(synthetic_descriptor_intent
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+        )));
+    assert!(!synthetic_descriptor_intent
+        .effects
+        .iter()
+        .any(|effect| matches!(
+            effect,
+            Effect::Unknown { reason } if reason.contains("canonical dataflow evidence")
+        )));
+    let ssh_dynamic_descriptor = lower("ssh prod 'echo hi 2>&\"$FD\"'", ShellDialect::Bash);
+    let ssh_descriptor_intent = ssh_dynamic_descriptor
+        .intents
+        .iter()
+        .find(|intent| intent.program == "ssh")
+        .expect("ssh intent");
+    assert_eq!(
+        ssh_descriptor_intent
+            .effects
+            .iter()
+            .filter(|effect| matches!(
+                effect,
+                Effect::Unknown { reason } if reason.contains("dynamic descriptor redirect target")
+            ))
             .count(),
         1,
-        "child view must not collect sibling capture edges: {first_printf_view:?}"
+        "SSH fold must deduplicate dynamic descriptor Unknown: {:?}",
+        ssh_descriptor_intent.effects
     );
+
+    let permission_policy = r#"
+        permit(principal, action == Abalone::Action::"syntax", resource);
+        permit(principal, action == Abalone::Action::"execute", resource);
+    "#;
+    let validator = CedarValidator::new(&ValidationSpec::from_policy(permission_policy))
+        .expect("validator compiles");
+    let cloned_program = lower("echo ok", ShellDialect::Bash);
+    let cloned_intent = cloned_program.intents[0].clone();
+    let cloned_risk = score_intent_program(&cloned_program);
+    let mut cloned_budget = CanonicalViewBudget::evaluation();
+    let (cloned_view, cloned_result) = validator
+        .evaluate_single_command_feedback_budgeted_with_view(
+            &cloned_intent,
+            &cloned_program,
+            &cloned_risk,
+            &mut cloned_budget,
+        );
+    assert!(cloned_result.is_ok());
+    assert!(cloned_view.is_some());
+
+    let sibling_substitution = lower("echo \"$(cat a; printf b)\"", ShellDialect::Bash);
+    let first_sibling = sibling_substitution
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("first sibling intent");
+    let first_sibling_view = sibling_substitution.canonical.command_view(first_sibling);
+    assert!(first_sibling_view.match_records.iter().any(|record| {
+        record.operator.as_ref() == "$(...)" && record.program.as_ref() == "cat"
+    }));
+    assert!(!first_sibling_view.match_records.iter().any(|record| {
+        record.operator.as_ref() == "$(...)" && record.program.as_ref() == "printf"
+    }));
 
     let both_pipe = lower("{ echo hi |& cat; } 2>err", ShellDialect::Bash);
     assert!(!all_facts(&both_pipe).iter().any(|fact| {
@@ -2340,6 +2432,14 @@ fn review_pipeline_connector_overflow_reports_unknown() {
         .all_actions
         .iter()
         .any(|action| action.contains("non-executing")));
+    let synthetic_pipeline_risk = score_intent_program(&trap_pipe);
+    let literal_pipeline_risk = score_intent_program(&lower(":pipeline", ShellDialect::Bash));
+    assert!(
+        synthetic_pipeline_risk.score() < literal_pipeline_risk.score(),
+        "synthetic :pipeline carrier must not receive unmodeled external risk: {} vs {}",
+        synthetic_pipeline_risk.score(),
+        literal_pipeline_risk.score()
+    );
 
     let ssh_overflow_script = format!("ssh user@prod '{prefix_budget_script}'");
     let ssh_overflow_syntax = parse_script(&ssh_overflow_script, ShellDialect::Bash)
@@ -2677,6 +2777,32 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         }),
         "explicit find search root must stay known: {explicit_find_view:?}"
     );
+    for script in ["find -L /tmp -type f -delete", "find -P /tmp -delete"] {
+        let optioned = lower(script, ShellDialect::Bash);
+        let optioned_view = optioned.canonical.command_view(0);
+        assert!(
+            optioned_view.edges.iter().any(|fact| {
+                fact.relation == "delete"
+                    && fact.raw_target == "/tmp"
+                    && !fact.unresolved
+                    && fact.certainty == "known"
+            }),
+            "traversal options must preserve explicit find root ({script}): {optioned_view:?}"
+        );
+    }
+    for script in ["find '(' -type f ')' -delete", "find ! -type f -delete"] {
+        let expression = lower(script, ShellDialect::Bash);
+        let expression_view = expression.canonical.command_view(0);
+        assert!(
+            expression_view.edges.iter().any(|fact| {
+                fact.relation == "delete"
+                    && fact.raw_target == "<implicit>"
+                    && fact.unresolved
+                    && fact.certainty == "unresolved"
+            }),
+            "expression operator must not become a find root ({script}): {expression_view:?}"
+        );
+    }
     let mktemp = lower("mktemp", ShellDialect::Bash);
     let mktemp_view = mktemp.canonical.command_view(0);
     assert!(

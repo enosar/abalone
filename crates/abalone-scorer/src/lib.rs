@@ -159,10 +159,16 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
         .delegated_program
         .as_deref()
         .unwrap_or(&intent.program);
-    let profile = if intent.family == CoreutilFamily::ShellBuiltin
+    let synthetic_marker = intent.family == CoreutilFamily::ShellBuiltin
         && intent.delegated_program.is_none()
-        && matches!(intent.program.as_str(), ":assign" | ":redirect")
-    {
+        && (matches!(intent.program.as_str(), ":assign" | ":redirect")
+            || (intent.program == ":pipeline"
+                && !intent.intents.is_empty()
+                && intent
+                    .intents
+                    .iter()
+                    .all(|kind| matches!(kind, IntentKind::ControlFlowCheck))));
+    let profile = if synthetic_marker {
         abalone_intent::coreutils::CommandProfile {
             family: CoreutilFamily::ShellBuiltin,
             base_risk: 2,

@@ -83,6 +83,41 @@ fn finish_classification(
     }
 }
 
+fn find_search_roots(raw_args: &[String]) -> Vec<String> {
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if matches!(arg, "-H" | "-L" | "-P") {
+            index += 1;
+            continue;
+        }
+        if arg == "-D" {
+            index = index.saturating_add(2).min(raw_args.len());
+            continue;
+        }
+        if let Some(level) = arg.strip_prefix("-O") {
+            if !level.is_empty() && level.chars().all(|ch| ch.is_ascii_digit()) {
+                index += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    let mut roots = Vec::new();
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if matches!(arg, "(" | ")" | "!" | "-not" | "-a" | "-o" | ",") {
+            break;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            break;
+        }
+        roots.push(arg.to_string());
+        index += 1;
+    }
+    roots
+}
+
 pub(super) fn classify_intents(
     name: &str,
     flags: &[String],
@@ -147,11 +182,7 @@ pub(super) fn classify_intents(
                 runner: "find -exec".to_string(),
             });
         }
-        let find_search_roots: Vec<String> = raw_args
-            .iter()
-            .take_while(|arg| !arg.starts_with('-') || arg.as_str() == "-")
-            .cloned()
-            .collect();
+        let find_search_roots = find_search_roots(raw_args);
         if has_predicate(&["-delete"]) {
             intents.push(IntentKind::DeleteFiles {
                 targets: find_search_roots.clone(),

@@ -1118,6 +1118,7 @@ impl LowerCtx {
         };
         let mut unresolved_descriptor = false;
         for redirect in redirects {
+            let target_dynamic = !redirect.target.is_fully_static();
             let (bounded_target, bounded_truncated) = bounded_redirect_target(&redirect.target);
             let effective = lower_redirect_with_target(redirect, dialect, bounded_target.clone());
             let target_truncated =
@@ -1595,7 +1596,7 @@ impl LowerCtx {
                                 true,
                                 remote,
                             );
-                            if canonical_program_unresolved(&raw_target) {
+                            if target_dynamic {
                                 unresolved_descriptor = true;
                             }
                             streams.active_redirect_edges.remove(&target_fd);
@@ -2613,6 +2614,7 @@ impl LowerCtx {
         anchors: &[OccurrenceId],
         truncated: bool,
         overflow: bool,
+        descriptor_unknown: bool,
         in_cond: bool,
         in_sub: bool,
         in_bg: bool,
@@ -2634,6 +2636,11 @@ impl LowerCtx {
         if overflow || truncated {
             effects.push(Effect::Unknown {
                 reason: CANONICAL_EVIDENCE_OVERFLOW_REASON.to_string(),
+            });
+        }
+        if descriptor_unknown {
+            effects.push(Effect::Unknown {
+                reason: DYNAMIC_DESCRIPTOR_UNKNOWN_REASON.to_string(),
             });
         }
         let carrier_index = self.intents.len();
@@ -2712,6 +2719,7 @@ impl LowerCtx {
             self.has_pipes = true;
         }
         let pipeline_intents_start = self.intents.len();
+        let mut pipeline_unresolved_descriptor = false;
         let pipeline_occurrences_before = self.canonical.graph().occurrences().len();
         let pipeline_endpoints_before = self.canonical.graph().endpoints().len();
         let pipeline_edges_before = self.canonical.graph().edges().len();
@@ -2771,6 +2779,7 @@ impl LowerCtx {
                             self.dialect,
                             self.ssh_remote_depth > 0,
                         );
+                        pipeline_unresolved_descriptor |= compound_unresolved_descriptor;
                         if let Some(index) = trailing.synthetic_carrier {
                             self.canonical
                                 .set_occurrence_command_index(occurrence, index);
@@ -2851,7 +2860,6 @@ impl LowerCtx {
         let pipeline_intents_end = self.intents.len();
         let mut orphan_anchors = Vec::new();
         let mut anchors_truncated = false;
-        let mut pipeline_unresolved_descriptor = false;
         if pipeline_edges_after > pipeline_edges_before {
             let graph = self.canonical.graph();
             let pending_commands = &self.pending_command_occurrences;
@@ -2986,12 +2994,6 @@ impl LowerCtx {
                 let Some(provenance) = graph.provenance().get(edge.provenance) else {
                     continue;
                 };
-                if edge.certainty == CanonicalCertainty::Unresolved
-                    && canonical_program_unresolved(&provenance.raw_target)
-                    && (provenance.operator.ends_with(">&") || provenance.operator.ends_with("<&"))
-                {
-                    pipeline_unresolved_descriptor = true;
-                }
                 if provenance.operator == "compound" {
                     continue;
                 }
@@ -3077,14 +3079,6 @@ impl LowerCtx {
                 );
             }
         }
-        if pipeline_unresolved_descriptor && pipeline_intents_end > pipeline_intents_start {
-            for index in pipeline_intents_start..pipeline_intents_end {
-                append_unknown_reason(
-                    &mut self.intents[index].effects,
-                    DYNAMIC_DESCRIPTOR_UNKNOWN_REASON,
-                );
-            }
-        }
         if !orphan_anchors.is_empty()
             || anchors_truncated
             || (pipeline_intents_end == pipeline_intents_start
@@ -3093,7 +3087,8 @@ impl LowerCtx {
             self.push_pipeline_carrier(
                 &orphan_anchors,
                 anchors_truncated,
-                pipeline_overflow || pipeline_unresolved_descriptor,
+                pipeline_overflow,
+                pipeline_unresolved_descriptor,
                 in_cond,
                 in_sub,
                 in_bg,
@@ -4539,14 +4534,23 @@ impl LowerCtx {
                 push_unique_intent(&mut intent.intents, &mut seen_intents, kind);
             }
             for effect in remote_intent.effects {
-                if matches!(
-                    &effect,
-                    Effect::Unknown { reason } if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
-                ) && intent.effects.iter().any(|existing| {
-                    matches!(
-                        existing,
-                        Effect::Unknown { reason } if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
-                    )
+                let dedup_reason = match &effect {
+                    Effect::Unknown { reason }
+                        if reason == CANONICAL_EVIDENCE_OVERFLOW_REASON
+                            || reason == DYNAMIC_DESCRIPTOR_UNKNOWN_REASON =>
+                    {
+                        Some(reason.as_str())
+                    }
+                    _ => None,
+                };
+                if dedup_reason.is_some_and(|reason| {
+                    intent.effects.iter().any(|existing| {
+                        matches!(
+                            existing,
+                            Effect::Unknown { reason: existing_reason }
+                                if existing_reason == reason
+                        )
+                    })
                 }) {
                     continue;
                 }

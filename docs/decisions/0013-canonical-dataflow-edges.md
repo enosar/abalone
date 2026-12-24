@@ -106,12 +106,15 @@ model.
   occurrence (shared descriptor metadata visible, capture not inherited), any
   pipeline-entry overflow (including stage allocation before connectors) without
   a command recipient emits a bounded `:pipeline` control-flow carrier,
-  delete intents without usable targets (including empty predicate operands and
-  excluding find predicate arguments from search roots) retain unresolved
-  `<implicit>` delete endpoints, target-less write intents retain unresolved
-  `<implicit>` writes while literal marker names stay known, dynamic descriptor
-  operands propagate `Unknown`, projection edge visits are bounded, and
-  shared-boundary ancestor indexing avoids substitution sibling amplification, command-less/orphan non-compound canonical operations get a
+  delete intents without usable targets (parsing traversal options separately
+  and stopping roots at expression operators) retain unresolved `<implicit>`
+  delete endpoints, target-less write intents retain unresolved `<implicit>`
+  writes while literal marker names stay known, dynamic descriptors are
+  detected from original static-word metadata before truncation and propagate
+  `Unknown` only to relevant carriers, projection edge visits are bounded,
+  synthetic `:pipeline` risk stays builtin-level, SSH folding deduplicates
+  dynamic-descriptor as well as overflow `Unknown` markers, and shared-boundary
+  ancestor indexing avoids substitution sibling amplification, command-less/orphan non-compound canonical operations get a
   bounded `:pipeline` carrier anchored only to genuinely unrepresented owners
   (capture exposure records all reached owners and indexed ancestors;
   truncation fails closed), endpoint-less carriers derive exposure from any
