@@ -1909,6 +1909,33 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
         aliased_view.operators.contains(&"$(...)".to_string()),
         "surviving stderr alias must retain substitution capture: {aliased_view:?}"
     );
+    let compound_alias = lower(
+        "echo \"$( { ls missing 2>&1 >/dev/null; } )\"",
+        ShellDialect::Bash,
+    );
+    let compound_alias_ls = compound_alias
+        .intents
+        .iter()
+        .position(|intent| intent.program == "ls")
+        .expect("compound alias ls intent");
+    let compound_alias_view = compound_alias.canonical.command_view(compound_alias_ls);
+    assert!(
+        compound_alias_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "compound boundary must preserve surviving alias capture: {compound_alias_view:?}"
+    );
+    let pipe_both_process_sub = lower(
+        "echo hi > >(cat 2<&0 </dev/null |& cat)",
+        ShellDialect::Bash,
+    );
+    assert!(
+        !all_facts(&pipe_both_process_sub)
+            .iter()
+            .any(|fact| fact.operator == ">(...)"),
+        "implicit |& overwrite must invalidate process-substitution input alias"
+    );
+
     let overwritten_alias = lower("echo \"$(ls missing >/dev/null 2>&1)\"", ShellDialect::Bash);
     let overwritten_ls = overwritten_alias
         .intents
@@ -3112,6 +3139,38 @@ fn review_nested_boundaries_and_aggregate_budgets() {
         .edges
         .iter()
         .any(|fact| { fact.relation == "read" && fact.raw_target == "-name" }));
+
+    let fstype_delete = lower("find -fstype ext4 -delete", ShellDialect::Bash);
+    let fstype_view = fstype_delete.canonical.command_view(0);
+    assert!(fstype_view.edges.iter().any(|fact| {
+        fact.relation == "delete"
+            && fact.raw_target == "<implicit>"
+            && fact.unresolved
+            && fact.certainty == "unresolved"
+    }));
+    assert!(!fstype_view.edges.iter().any(|fact| {
+        fact.relation == "delete" && (fact.raw_target == "stype" || fact.raw_target == "ext4")
+    }));
+    let files0_delete = lower("find -files0-from /tmp/roots -delete", ShellDialect::Bash);
+    let files0_delete_view = files0_delete.canonical.command_view(0);
+    assert!(files0_delete_view.edges.iter().any(|fact| {
+        fact.relation == "delete" && fact.raw_target == "<implicit>" && fact.unresolved
+    }));
+    assert!(!files0_delete_view
+        .edges
+        .iter()
+        .any(|fact| { fact.relation == "delete" && fact.raw_target == "/tmp/roots" }));
+    assert!(files0_delete_view.edges.iter().any(|fact| {
+        fact.relation == "read" && fact.raw_target == "/tmp/roots" && !fact.unresolved
+    }));
+    let ok_find = lower(
+        "find /tmp -ok echo {} + -fprintf ';' -newer \"$REFERENCE\"",
+        ShellDialect::Bash,
+    );
+    let ok_view = ok_find.canonical.command_view(0);
+    assert!(ok_view.edges.iter().any(|fact| {
+        fact.relation == "read" && fact.raw_target == "$REFERENCE" && fact.unresolved
+    }));
 
     let implicit_find = lower("find -type f", ShellDialect::Bash);
     let implicit_find_view = implicit_find.canonical.command_view(0);

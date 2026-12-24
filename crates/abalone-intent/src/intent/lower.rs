@@ -1891,12 +1891,15 @@ impl LowerCtx {
             else {
                 continue;
             };
-            let stdin_unoverridden =
-                child_streams.bindings.get(&0).copied().flatten() == Some(child_streams.stdin);
-            let stdout_unoverridden =
-                child_streams.bindings.get(&1).copied().flatten() == Some(child_streams.stdout);
-            let stderr_unoverridden =
-                child_streams.bindings.get(&2).copied().flatten() == Some(child_streams.stderr);
+            let binding_alias = |endpoint| {
+                child_streams
+                    .bindings
+                    .values()
+                    .any(|binding| *binding == Some(endpoint))
+            };
+            let stdin_unoverridden = binding_alias(child_streams.stdin);
+            let stdout_unoverridden = binding_alias(child_streams.stdout);
+            let stderr_unoverridden = binding_alias(child_streams.stderr);
             if child_streams.pipeline_first && stdin_unoverridden {
                 let _ = self.canonical_add_edge(
                     group,
@@ -2931,6 +2934,19 @@ impl LowerCtx {
         }
         let remote = self.ssh_remote_depth > 0;
         self.canonical_connect_pipeline(&pl.pipes, &element_streams, remote);
+        for (index, entry) in element_streams.iter_mut().enumerate() {
+            if pl.pipes.get(index) != Some(&IrPipelineOp::PipeBoth) {
+                continue;
+            }
+            if let Some((occurrence, streams)) = entry.as_mut() {
+                let stdout_binding = streams.bindings.get(&1).copied().flatten();
+                streams.bindings.insert(2, stdout_binding);
+                let occurrence = *occurrence;
+                if let Some(stored) = self.canonical_streams.get_mut(&occurrence) {
+                    stored.bindings.insert(2, stdout_binding);
+                }
+            }
+        }
         let pipeline_edges_after = self.canonical.graph().edges().len();
         let pipeline_overflow_after = self.canonical.overflow_count();
         let pipeline_overflow = pipeline_overflow_after > pipeline_overflow_before;

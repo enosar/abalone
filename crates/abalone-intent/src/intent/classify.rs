@@ -105,6 +105,20 @@ fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
         if arg == "!" || arg == "(" {
             break;
         }
+        if matches!(
+            arg,
+            "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+                | "-fls"
+                | "-fstype"
+                | "-files0-from"
+                | "-false"
+                | "-follow"
+                | "-flags"
+        ) {
+            break;
+        }
         if arg.starts_with('-') && arg.len() > 1 {
             let rest = &arg[1..];
             let mut cursor = 0usize;
@@ -151,7 +165,7 @@ fn find_expression_read_files(raw_args: &[String], mut index: usize) -> Vec<Stri
     while index < raw_args.len() {
         let arg = raw_args[index].as_str();
         match arg {
-            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+            "-exec" | "-execdir" => {
                 index += 1;
                 let mut previous: Option<&str> = None;
                 while index < raw_args.len() {
@@ -161,6 +175,16 @@ fn find_expression_read_files(raw_args: &[String], mut index: usize) -> Vec<Stri
                         break;
                     }
                     previous = Some(token);
+                }
+            }
+            "-ok" | "-okdir" => {
+                index += 1;
+                while index < raw_args.len() {
+                    let token = raw_args[index].as_str();
+                    index += 1;
+                    if token == ";" {
+                        break;
+                    }
                 }
             }
             "-fprintf" => {
