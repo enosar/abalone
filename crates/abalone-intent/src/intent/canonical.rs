@@ -488,6 +488,40 @@ impl PartialEq<CanonicalProjectionReport> for Vec<CanonicalProjection> {
 type ProjectionQueueState = (EndpointId, Vec<CanonicalOperation>, bool);
 
 #[derive(Debug, Default)]
+pub(crate) struct ExplicitDirections {
+    pub(crate) input: HashSet<EndpointId>,
+    pub(crate) output: HashSet<EndpointId>,
+}
+
+pub(crate) fn explicit_directions_for(
+    edges: &[CanonicalEdge],
+    provenance: &[CanonicalProvenance],
+) -> ExplicitDirections {
+    let mut directions: HashMap<EndpointId, bool> = HashMap::new();
+    for edge in edges {
+        if let Some(provenance) = provenance.get(edge.provenance) {
+            let operator = provenance.operator.as_str();
+            if operator.ends_with('<') || operator.ends_with("<&") {
+                directions.insert(edge.target, true);
+            } else if operator.ends_with('>') || operator.ends_with(">&") {
+                directions.insert(edge.target, false);
+            } else if operator.ends_with(">-") || operator.ends_with("<&-") {
+                directions.remove(&edge.target);
+            }
+        }
+    }
+    let mut directions_out = ExplicitDirections::default();
+    for (endpoint, input) in directions {
+        if input {
+            directions_out.input.insert(endpoint);
+        } else {
+            directions_out.output.insert(endpoint);
+        }
+    }
+    directions_out
+}
+
+#[derive(Debug, Default)]
 struct StreamAdjacency {
     outgoing: HashMap<EndpointId, Vec<EndpointId>>,
     incoming: HashMap<EndpointId, Vec<EndpointId>>,
@@ -866,7 +900,7 @@ pub struct CanonicalGraph {
     /// prevented complete graph construction.
     pub incomplete: bool,
     stream_adjacency: OnceLock<StreamAdjacency>,
-    input_direction_cache: OnceLock<HashSet<EndpointId>>,
+    direction_cache: OnceLock<ExplicitDirections>,
     occurrence_index: OnceLock<OccurrenceIndex>,
     endpoint_index: OnceLock<EndpointIndex>,
     edge_index: OnceLock<EdgeIndex>,
@@ -894,7 +928,7 @@ impl Clone for CanonicalGraph {
             edges: self.edges.clone(),
             incomplete: self.incomplete,
             stream_adjacency: OnceLock::new(),
-            input_direction_cache: OnceLock::new(),
+            direction_cache: OnceLock::new(),
             occurrence_index: OnceLock::new(),
             endpoint_index: OnceLock::new(),
             edge_index: OnceLock::new(),
@@ -923,7 +957,7 @@ impl Default for CanonicalGraph {
             edges: Vec::new(),
             incomplete: false,
             stream_adjacency: OnceLock::new(),
-            input_direction_cache: OnceLock::new(),
+            direction_cache: OnceLock::new(),
             occurrence_index: OnceLock::new(),
             endpoint_index: OnceLock::new(),
             edge_index: OnceLock::new(),
@@ -963,7 +997,7 @@ impl CanonicalGraph {
     /// Mutable edge access that invalidates derived stream adjacency.
     pub fn edge_mut(&mut self, id: usize) -> Option<&mut CanonicalEdge> {
         self.stream_adjacency = OnceLock::new();
-        self.input_direction_cache = OnceLock::new();
+        self.direction_cache = OnceLock::new();
         self.edge_index = OnceLock::new();
         self.edges.get_mut(id)
     }
@@ -971,7 +1005,7 @@ impl CanonicalGraph {
     /// Mutable provenance access that invalidates derived stream adjacency.
     pub fn provenance_mut(&mut self, id: ProvenanceId) -> Option<&mut CanonicalProvenance> {
         self.stream_adjacency = OnceLock::new();
-        self.input_direction_cache = OnceLock::new();
+        self.direction_cache = OnceLock::new();
         self.edge_index = OnceLock::new();
         self.provenance.get_mut(id)
     }
@@ -1279,7 +1313,7 @@ impl<'a> CommandMembership<'a> {
         }
         let mut stdout_starts = Vec::new();
         let mut stdin_starts = Vec::new();
-        let input_endpoints = graph.input_directed_endpoints();
+        let directions = graph.explicit_directions();
         for owner in exposure_occurrences {
             let Some(endpoints) = endpoint_index.by_owner.get(&owner) else {
                 continue;
@@ -1289,7 +1323,11 @@ impl<'a> CommandMembership<'a> {
                     continue;
                 };
                 if endpoint.kind == CanonicalEndpointKind::Stream {
-                    if endpoint.value == "0" || input_endpoints.contains(&id) {
+                    if directions.input.contains(&id) {
+                        stdin_starts.push(id);
+                    } else if directions.output.contains(&id) {
+                        stdout_starts.push(id);
+                    } else if endpoint.value == "0" {
                         stdin_starts.push(id);
                     } else {
                         stdout_starts.push(id);
@@ -1657,26 +1695,9 @@ impl CanonicalGraph {
             .get_or_init(|| StreamAdjacency::from_graph(self))
     }
 
-    pub(crate) fn input_directed_endpoints(&self) -> &HashSet<EndpointId> {
-        self.input_direction_cache.get_or_init(|| {
-            let mut directions: HashMap<EndpointId, bool> = HashMap::new();
-            for edge in &self.edges {
-                if let Some(provenance) = self.provenance.get(edge.provenance) {
-                    let operator = provenance.operator.as_str();
-                    if operator.ends_with('<') || operator.ends_with("<&") {
-                        directions.insert(edge.target, true);
-                    } else if operator.ends_with('>') || operator.ends_with(">&") {
-                        directions.insert(edge.target, false);
-                    } else if operator.ends_with(">-") || operator.ends_with("<&-") {
-                        directions.remove(&edge.target);
-                    }
-                }
-            }
-            directions
-                .into_iter()
-                .filter_map(|(endpoint, input)| input.then_some(endpoint))
-                .collect()
-        })
+    pub(crate) fn explicit_directions(&self) -> &ExplicitDirections {
+        self.direction_cache
+            .get_or_init(|| explicit_directions_for(&self.edges, &self.provenance))
     }
 
     fn occurrence_index(&self) -> &OccurrenceIndex {
@@ -1696,7 +1717,7 @@ impl CanonicalGraph {
     /// Append an occurrence and return its stable index.
     pub fn push_occurrence(&mut self, mut occurrence: CanonicalOccurrence) -> OccurrenceId {
         self.stream_adjacency = OnceLock::new();
-        self.input_direction_cache = OnceLock::new();
+        self.direction_cache = OnceLock::new();
         self.occurrence_index = OnceLock::new();
         self.edge_index = OnceLock::new();
         let id = self.occurrences.len();
@@ -1708,7 +1729,7 @@ impl CanonicalGraph {
     /// Append an endpoint and return its stable index.
     pub fn push_endpoint(&mut self, endpoint: CanonicalEndpoint) -> EndpointId {
         self.stream_adjacency = OnceLock::new();
-        self.input_direction_cache = OnceLock::new();
+        self.direction_cache = OnceLock::new();
         self.endpoint_index = OnceLock::new();
         self.edge_index = OnceLock::new();
         let id = self.endpoints.len();
@@ -1719,7 +1740,7 @@ impl CanonicalGraph {
     /// Append provenance and return its stable index.
     pub fn push_provenance(&mut self, provenance: CanonicalProvenance) -> ProvenanceId {
         self.stream_adjacency = OnceLock::new();
-        self.input_direction_cache = OnceLock::new();
+        self.direction_cache = OnceLock::new();
         self.edge_index = OnceLock::new();
         let id = self.provenance.len();
         self.provenance.push(provenance);
@@ -1729,7 +1750,7 @@ impl CanonicalGraph {
     /// Append a directed edge.
     pub fn push_edge(&mut self, edge: CanonicalEdge) -> usize {
         self.stream_adjacency = OnceLock::new();
-        self.input_direction_cache = OnceLock::new();
+        self.direction_cache = OnceLock::new();
         self.edge_index = OnceLock::new();
         let id = self.edges.len();
         self.edges.push(edge);
@@ -2460,7 +2481,12 @@ impl CanonicalGraph {
                             }
                         }
                         CanonicalOperation::Decode | CanonicalOperation::Encode => {
-                            let mut next_transforms = transforms.clone();
+                            // Build the history at its exact final length so the
+                            // queued state and its seen-set clone do not retain
+                            // growth slack that the byte accounting omits.
+                            let mut next_transforms =
+                                Vec::with_capacity(transforms.len().saturating_add(1));
+                            next_transforms.extend_from_slice(&transforms);
                             next_transforms.push(edge.operation);
                             let next = (edge.target, next_transforms, next_complete);
                             if !seen_states.contains(&next) {
@@ -2526,6 +2552,10 @@ impl CanonicalBuilder {
 
     pub(crate) fn graph(&self) -> &CanonicalGraph {
         &self.graph
+    }
+
+    pub(crate) fn endpoint_mut(&mut self, id: EndpointId) -> Option<&mut CanonicalEndpoint> {
+        self.graph.endpoint_mut(id)
     }
 
     pub(crate) fn overflow_count(&self) -> u64 {
@@ -2784,7 +2814,7 @@ impl CanonicalBuilder {
         self.graph.edges.append(&mut remote.edges);
         self.graph.incomplete |= remote.incomplete;
         self.graph.stream_adjacency = OnceLock::new();
-        self.graph.input_direction_cache = OnceLock::new();
+        self.graph.direction_cache = OnceLock::new();
         self.graph.occurrence_index = OnceLock::new();
         self.graph.endpoint_index = OnceLock::new();
         self.graph.edge_index = OnceLock::new();

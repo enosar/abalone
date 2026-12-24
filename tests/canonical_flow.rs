@@ -580,9 +580,157 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
         .canonical
         .endpoints()
         .iter()
-        .any(|endpoint| {
-            endpoint.kind == CanonicalEndpointKind::File && endpoint.value.contains("(cat)")
-        }));
+        .any(|endpoint| endpoint.kind == CanonicalEndpointKind::File));
+    let nested_process = lower("echo \"$(printf hi > >(cat))\"", ShellDialect::Bash);
+    let nested_process_printf = nested_process
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("nested process printf");
+    let nested_process_occurrence = nested_process
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(nested_process_printf))
+        .expect("nested process printf occurrence")
+        .id;
+    let nested_process_stdout = nested_process
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(nested_process_occurrence)
+                && endpoint.value == "1"
+        })
+        .expect("nested process stdout");
+    let nested_process_endpoint = nested_process
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionOutput)
+        .expect("nested process endpoint");
+    assert!(
+        nested_process.canonical.edges().iter().any(|edge| {
+            edge.operation == CanonicalOperation::StreamTransfer
+                && edge.source == nested_process_stdout
+                && edge.target == nested_process_endpoint
+        }),
+        "nested command-substitution redirect must target its process substitution: {:?}",
+        nested_process.canonical.edges()
+    );
+    let stale_process = lower(
+        "printf x > >(wc); echo \"$(printf hi > >(cat))\"",
+        ShellDialect::Bash,
+    );
+    let mut stale_process_programs = Vec::new();
+    for endpoint_id in 0..stale_process.canonical.endpoints().len() {
+        if stale_process.canonical.endpoints()[endpoint_id].kind
+            != CanonicalEndpointKind::ProcessSubstitutionOutput
+        {
+            continue;
+        }
+        if let Some(program) = stale_process
+            .canonical
+            .edges()
+            .iter()
+            .filter(|edge| edge.source == endpoint_id)
+            .filter_map(|edge| {
+                stale_process
+                    .canonical
+                    .endpoints()
+                    .get(edge.target)
+                    .and_then(|endpoint| endpoint.owner)
+            })
+            .find_map(|owner| {
+                stale_process
+                    .canonical
+                    .occurrences()
+                    .get(owner)
+                    .filter(|occurrence| occurrence.kind == CanonicalOccurrenceKind::Command)
+                    .map(|occurrence| occurrence.program.clone())
+            })
+        {
+            stale_process_programs.push(program);
+        }
+    }
+    assert!(stale_process_programs
+        .iter()
+        .any(|program| program == "cat"));
+    assert!(stale_process_programs.iter().any(|program| program == "wc"));
+    for script in ["{ printf hi; } > >(cat)", "{ printf hi; } &> >(cat)"] {
+        let compound_process = lower(script, ShellDialect::Bash);
+        let process_endpoint = compound_process
+            .canonical
+            .endpoints()
+            .iter()
+            .position(|endpoint| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionOutput)
+            .unwrap_or_else(|| panic!("compound process endpoint missing for {script}"));
+        assert!(
+            compound_process
+                .canonical
+                .edges()
+                .iter()
+                .any(|edge| edge.target == process_endpoint),
+            "compound redirect must target its process substitution for {script}: {:?}",
+            compound_process.canonical.edges()
+        );
+        assert!(
+            !compound_process
+                .canonical
+                .endpoints()
+                .iter()
+                .any(|endpoint| endpoint.kind == CanonicalEndpointKind::File),
+            "compound process redirect must not create a file target for {script}: {:?}",
+            compound_process.canonical.endpoints()
+        );
+    }
+    let nested_target_contexts = lower("{ printf hi > >(cat); } > >(wc)", ShellDialect::Bash);
+    let nested_target_endpoints: Vec<usize> = nested_target_contexts
+        .canonical
+        .endpoints()
+        .iter()
+        .enumerate()
+        .filter(|(_, endpoint)| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionOutput)
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(nested_target_endpoints.len(), 2);
+    for endpoint in nested_target_endpoints {
+        assert!(
+            nested_target_contexts
+                .canonical
+                .edges()
+                .iter()
+                .any(|edge| edge.target == endpoint),
+            "each nested redirect target context must record its own process substitution: {:?}",
+            nested_target_contexts.canonical.edges()
+        );
+    }
+    let trap_process = lower("trap - EXIT > >(cat)", ShellDialect::Bash);
+    let trap_process_endpoint = trap_process
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionOutput)
+        .expect("trap process endpoint");
+    assert!(
+        trap_process
+            .canonical
+            .edges()
+            .iter()
+            .any(|edge| edge.target == trap_process_endpoint),
+        "trap redirect must target its process substitution: {:?}",
+        trap_process.canonical.edges()
+    );
+    assert!(
+        !trap_process
+            .canonical
+            .endpoints()
+            .iter()
+            .any(|endpoint| endpoint.kind == CanonicalEndpointKind::File),
+        "trap process redirect must not create a file target: {:?}",
+        trap_process.canonical.endpoints()
+    );
     let pipeline_input_alias = lower(
         "printf data > >( { printf x | read -u 3 line 3<&0 </dev/null; } )",
         ShellDialect::Bash,
@@ -635,12 +783,101 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
             .contains(&"$(...)".to_string()),
         "local snapshot must not reconnect saved stderr to captured stdout: {local_snapshot_view:?}"
     );
+    let self_duplicate = lower(
+        "echo \"$( { { printf hi 1>&3 2>&-; } 3>&2 2>&1 2>&2; } )\"",
+        ShellDialect::Bash,
+    );
+    let self_duplicate_printf = self_duplicate
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("self duplicate printf");
+    let self_duplicate_view = self_duplicate.canonical.command_view(self_duplicate_printf);
+    assert!(
+        !self_duplicate_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "self-duplicate must preserve the saved stderr rebound slot: {self_duplicate_view:?}"
+    );
+    let explicit_fd0_output = lower(
+        "echo \"$( { tee /dev/fd/0 0>&3 >/dev/null 2>&-; } 3>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let explicit_fd0_tee = explicit_fd0_output
+        .intents
+        .iter()
+        .position(|intent| intent.program == "tee")
+        .expect("explicit fd0 tee");
+    let explicit_fd0_view = explicit_fd0_output.canonical.command_view(explicit_fd0_tee);
+    assert!(
+        explicit_fd0_view.operators.contains(&"$(...)".to_string()),
+        "explicit fd0 output direction must retain capture exposure: {explicit_fd0_view:?}"
+    );
+    let implicit_pipe_both = lower("{ printf hi 2<&0 1>&3 |& cat; } 3>&1", ShellDialect::Bash);
+    let implicit_pipe_both_printf = implicit_pipe_both
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("implicit pipe-both printf");
+    let implicit_pipe_both_view = implicit_pipe_both
+        .canonical
+        .command_view(implicit_pipe_both_printf);
+    assert!(
+        !implicit_pipe_both_view
+            .operators
+            .contains(&">(...)".to_string()),
+        "implicit |& must clear stale stderr input direction: {implicit_pipe_both_view:?}"
+    );
+    let implicit_pipe_both_occurrence = implicit_pipe_both
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.command_index == Some(implicit_pipe_both_printf))
+        .expect("implicit pipe-both printf occurrence")
+        .id;
+    let implicit_pipe_both_stderr_fd: Vec<usize> = implicit_pipe_both
+        .canonical
+        .endpoints()
+        .iter()
+        .enumerate()
+        .filter(|(_, endpoint)| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(implicit_pipe_both_occurrence)
+                && endpoint.value == "2"
+        })
+        .map(|(id, _)| id)
+        .collect();
+    assert!(
+        implicit_pipe_both.canonical.edges().iter().any(|edge| {
+            implicit_pipe_both_stderr_fd.contains(&edge.source)
+                && implicit_pipe_both
+                    .canonical
+                    .endpoints()
+                    .get(edge.target)
+                    .is_some_and(|endpoint| {
+                        endpoint.value == "1"
+                            && endpoint.owner != Some(implicit_pipe_both_occurrence)
+                    })
+        }),
+        "implicit |& must route the rebound stderr slot toward group stdout: {:?}",
+        implicit_pipe_both.canonical.edges()
+    );
     let combined_network = lower("printf hi &>/dev/tcp/example.com/80", ShellDialect::Bash);
     let combined_network_view = combined_network.canonical.command_view(0);
     assert!(combined_network_view
         .operation_target_records
         .iter()
         .any(|record| record.target.contains("/dev/tcp/example.com/80")));
+    let descriptor_target = lower("printf hi >out 2>&1", ShellDialect::Bash);
+    let descriptor_target_view = descriptor_target.canonical.command_view(0);
+    assert!(descriptor_target_view
+        .operation_target_records
+        .iter()
+        .any(|record| record.target.as_ref() == "out"));
+    assert!(descriptor_target_view
+        .operation_target_records
+        .iter()
+        .all(|record| record.target.as_ref() != "1"));
 
     let compound = lower("{ echo hi; } > out", ShellDialect::Bash);
     let compound_facts = all_facts(&compound);
@@ -4832,5 +5069,68 @@ fn projection_bounds_total_edge_visits() {
     assert!(
         report.incomplete,
         "edge visit cap must mark projection incomplete"
+    );
+}
+
+#[test]
+fn projection_bounds_wide_history_frontier() {
+    let mut graph = CanonicalGraph::new();
+    let occurrence = graph.push_occurrence(manual_occurrence(Some(0), "decode"));
+    let input = manual_endpoint(&mut graph, CanonicalEndpointKind::File, occurrence, "in");
+    let mut previous = manual_endpoint(&mut graph, CanonicalEndpointKind::Stream, occurrence, "0");
+    manual_edge(
+        &mut graph,
+        occurrence,
+        CanonicalOperation::Read,
+        input,
+        previous,
+        CanonicalAccessMode::Read,
+        CanonicalCertainty::Known,
+        "<",
+        "in",
+    );
+    for index in 0..300 {
+        let next = manual_endpoint(
+            &mut graph,
+            CanonicalEndpointKind::Stream,
+            occurrence,
+            &format!("chain{index}"),
+        );
+        manual_edge(
+            &mut graph,
+            occurrence,
+            CanonicalOperation::Decode,
+            previous,
+            next,
+            CanonicalAccessMode::Transfer,
+            CanonicalCertainty::Known,
+            "decode",
+            "",
+        );
+        previous = next;
+    }
+    for index in 0..5_600 {
+        let next = manual_endpoint(
+            &mut graph,
+            CanonicalEndpointKind::Stream,
+            occurrence,
+            &format!("fanout{index}"),
+        );
+        manual_edge(
+            &mut graph,
+            occurrence,
+            CanonicalOperation::Decode,
+            previous,
+            next,
+            CanonicalAccessMode::Transfer,
+            CanonicalCertainty::Known,
+            "decode",
+            "",
+        );
+    }
+    let report = graph.project_equivalence();
+    assert!(
+        report.incomplete,
+        "wide decode frontier must exhaust the retained-history budget"
     );
 }

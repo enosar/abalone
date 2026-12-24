@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::canonical::CanonicalBuilder;
+use super::canonical::{explicit_directions_for, CanonicalBuilder};
 use super::effects::{
     dev_network_target_unresolved, TRAP_EVIDENCE_OVERFLOW_REASON, TRUNCATED_REDIRECT_TARGET,
 };
@@ -928,7 +928,8 @@ pub(super) struct LowerCtx {
     pre_recorded_trap_redirects: HashMap<OccurrenceId, bool>,
     redirect_process_endpoints: HashMap<usize, (EndpointId, bool)>,
     redirect_target_process_redirect: Option<usize>,
-    process_substitution_depth: usize,
+    redirect_target_substitution_depth: usize,
+    redirect_process_placeholders: HashMap<usize, EndpointId>,
 }
 
 impl LowerCtx {
@@ -956,7 +957,8 @@ impl LowerCtx {
             pre_recorded_trap_redirects: HashMap::new(),
             redirect_process_endpoints: HashMap::new(),
             redirect_target_process_redirect: None,
-            process_substitution_depth: 0,
+            redirect_target_substitution_depth: 0,
+            redirect_process_placeholders: HashMap::new(),
         }
     }
 
@@ -1143,6 +1145,8 @@ impl LowerCtx {
         });
         stored.bindings.insert(2, stdout_binding);
         stored.explicit_bindings.insert(2);
+        stored.input_bindings.remove(&2);
+        stored.rebound_slots.remove(&2);
         stored.deferred_descriptor_sources.remove(&2);
         if let Some(route) = stdout_route {
             stored.stream_routes.insert(2, route);
@@ -1269,7 +1273,7 @@ impl LowerCtx {
             .get(occurrence)
             .is_some_and(|occurrence| occurrence.kind != CanonicalOccurrenceKind::Command);
         let mut unresolved_descriptor = false;
-        for (redirect_index, redirect) in redirects.iter().enumerate() {
+        for redirect in redirects {
             let target_dynamic = !redirect.target.is_fully_static();
             let (bounded_target, bounded_truncated) = bounded_redirect_target(&redirect.target);
             let effective = lower_redirect_with_target(redirect, dialect, bounded_target.clone());
@@ -1281,11 +1285,24 @@ impl LowerCtx {
                 bounded_target
             };
             let is_network = !effective.network_operations.is_empty();
-            let process_substitution = redirect_process_substitution(redirect).and_then(|_| {
-                self.redirect_process_endpoints
-                    .get(&redirect_index)
-                    .copied()
-            });
+            let redirect_key = redirect as *const IrRedirect as usize;
+            let process_substitution =
+                redirect_process_substitution(redirect).and_then(|is_output| {
+                    if let Some(endpoint) = self.redirect_process_endpoints.remove(&redirect_key) {
+                        return Some(endpoint);
+                    }
+                    let kind = if is_output {
+                        CanonicalEndpointKind::ProcessSubstitutionOutput
+                    } else {
+                        CanonicalEndpointKind::ProcessSubstitutionInput
+                    };
+                    let endpoint =
+                        self.canonical
+                            .add_endpoint(kind, Some(occurrence), &raw_target, false)?;
+                    self.redirect_process_placeholders
+                        .insert(redirect_key, endpoint);
+                    Some((endpoint, is_output))
+                });
             let file_target_unresolved = canonical_file_target_unresolved(&raw_target);
             let network_target_unresolved = canonical_network_target_unresolved(&raw_target)
                 || dev_network_target_unresolved(&raw_target, &effective.network_operations);
@@ -2052,7 +2069,9 @@ impl LowerCtx {
                             if let Some(route) = inherited_route {
                                 streams.stream_routes.insert(target_fd, route);
                             }
-                            streams.rebound_slots.remove(&target_fd);
+                            if !self_duplicate_existing {
+                                streams.rebound_slots.remove(&target_fd);
+                            }
                             streams.input_bindings.remove(&target_fd);
                             streams.explicit_bindings.insert(target_fd);
                             if let Some(slot) = rebound_slot {
@@ -3771,7 +3790,10 @@ impl LowerCtx {
                 }
                 let mut stdout_starts = Vec::new();
                 let mut stdin_starts = Vec::new();
-                let input_endpoints = graph.input_directed_endpoints();
+                let directions = explicit_directions_for(
+                    &graph.edges()[pipeline_edges_before..],
+                    graph.provenance(),
+                );
                 for (id, endpoint) in graph.endpoints()[pipeline_endpoints_before..]
                     .iter()
                     .enumerate()
@@ -3782,7 +3804,11 @@ impl LowerCtx {
                             .owner
                             .is_some_and(|owner| exposure_owners.contains(&owner))
                     {
-                        if endpoint.value == "0" || input_endpoints.contains(&id) {
+                        if directions.input.contains(&id) {
+                            stdin_starts.push(id);
+                        } else if directions.output.contains(&id) {
+                            stdout_starts.push(id);
+                        } else if endpoint.value == "0" {
                             stdin_starts.push(id);
                         } else {
                             stdout_starts.push(id);
@@ -4230,11 +4256,15 @@ impl LowerCtx {
     ) {
         let previous_prescan = self.redirect_target_prescan_active;
         let previous_redirect_process = self.redirect_target_process_redirect;
+        let previous_substitution_depth = self.redirect_target_substitution_depth;
         self.redirect_target_prescan_active = true;
-        for (index, r) in redirects.iter().enumerate() {
-            self.redirect_target_process_redirect = Some(index);
+        for r in redirects {
+            let key = r as *const IrRedirect as usize;
+            self.redirect_target_process_redirect = Some(key);
+            self.redirect_target_substitution_depth = 0;
             self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
             self.redirect_target_process_redirect = previous_redirect_process;
+            self.redirect_target_substitution_depth = previous_substitution_depth;
         }
         self.redirect_target_prescan_active = previous_prescan;
     }
@@ -5504,26 +5534,36 @@ impl LowerCtx {
             self.canonical_parent = Some(occurrence);
         }
         self.substitution_depth += 1;
-        self.process_substitution_depth = self.process_substitution_depth.saturating_add(1);
-        let process_depth = self.process_substitution_depth;
+        let redirect_target = self.redirect_target_process_redirect;
+        if redirect_target.is_some() {
+            self.redirect_target_substitution_depth =
+                self.redirect_target_substitution_depth.saturating_add(1);
+        }
         self.lower_program(prog, in_cond, true, in_bg, false);
-        self.process_substitution_depth = self.process_substitution_depth.saturating_sub(1);
         self.substitution_depth -= 1;
         self.canonical_parent = previous_parent;
         if let Some(occurrence) = substitution {
             self.canonical
                 .set_occurrence_metadata(occurrence, label, label, "", &[], &[], false);
-            let capture = self.canonical_connect_substitution(occurrence, process_output, label);
-            if process_depth == 1 {
-                if let (Some(capture), Some(index), Some(is_output)) = (
-                    capture,
-                    self.redirect_target_process_redirect,
-                    process_output,
-                ) {
+            let placeholder = if self.redirect_target_substitution_depth == 1 {
+                redirect_target.and_then(|key| self.redirect_process_placeholders.remove(&key))
+            } else {
+                None
+            };
+            let capture =
+                self.canonical_connect_substitution(occurrence, process_output, label, placeholder);
+            if let (Some(capture), Some(key), Some(is_output)) =
+                (capture, redirect_target, process_output)
+            {
+                if self.redirect_target_substitution_depth == 1 {
                     self.redirect_process_endpoints
-                        .insert(index, (capture, is_output));
+                        .insert(key, (capture, is_output));
                 }
             }
+        }
+        if redirect_target.is_some() {
+            self.redirect_target_substitution_depth =
+                self.redirect_target_substitution_depth.saturating_sub(1);
         }
     }
 
@@ -5532,6 +5572,7 @@ impl LowerCtx {
         substitution: OccurrenceId,
         process_output: Option<bool>,
         label: &str,
+        placeholder: Option<EndpointId>,
     ) -> Option<EndpointId> {
         let children: Vec<(OccurrenceId, CanonicalStreams)> = self
             .canonical
@@ -5580,9 +5621,18 @@ impl LowerCtx {
             Some(false) => CanonicalEndpointKind::ProcessSubstitutionInput,
             Some(true) => CanonicalEndpointKind::ProcessSubstitutionOutput,
         };
-        let capture =
+        let capture = if let Some(capture) = placeholder {
+            if let Some(endpoint) = self.canonical.endpoint_mut(capture) {
+                endpoint.kind = endpoint_kind;
+                endpoint.owner = Some(substitution);
+                endpoint.value = label.to_string();
+                endpoint.unresolved = false;
+            }
+            capture
+        } else {
             self.canonical
-                .add_endpoint(endpoint_kind, Some(substitution), label, false)?;
+                .add_endpoint(endpoint_kind, Some(substitution), label, false)?
+        };
         let operator = match process_output {
             None => "$(...)",
             Some(false) => "<(...)",
