@@ -2004,6 +2004,84 @@ fn review_pipeline_connector_overflow_reports_unknown() {
         .iter()
         .any(|intent| intent.has_unknown()));
 
+    let pending_capture = lower(
+        "echo \"$(for x in $(trap -p); do :; done)\"",
+        ShellDialect::Bash,
+    );
+    assert!(
+        !pending_capture
+            .intents
+            .iter()
+            .any(|intent| intent.program == ":pipeline"),
+        "pending enclosing command must represent its nested capture"
+    );
+    let pending_echo_view = pending_capture.canonical.command_view(0);
+    assert!(pending_echo_view.operators.contains(&"$(...)".to_string()));
+    let mut repeated_pending_script = "echo".to_string();
+    for _ in 0..17 {
+        repeated_pending_script.push_str(" \"$(for x in $(trap -p); do :; done)\"");
+    }
+    let repeated_pending = lower(&repeated_pending_script, ShellDialect::Bash);
+    assert!(!repeated_pending
+        .intents
+        .iter()
+        .any(|intent| intent.program == ":pipeline"));
+    assert!(!repeated_pending
+        .intents
+        .iter()
+        .any(|intent| intent.has_unknown()));
+
+    let mut stream_exposed = CanonicalGraph::new();
+    let command_occ = stream_exposed.push_occurrence(manual_occurrence(Some(0), "echo"));
+    let boundary_occ = stream_exposed.push_occurrence(manual_occurrence(None, "group"));
+    let command_out = manual_endpoint(
+        &mut stream_exposed,
+        CanonicalEndpointKind::Stream,
+        command_occ,
+        "1",
+    );
+    let boundary_out = manual_endpoint(
+        &mut stream_exposed,
+        CanonicalEndpointKind::Stream,
+        boundary_occ,
+        "1",
+    );
+    let capture_ep = manual_endpoint(
+        &mut stream_exposed,
+        CanonicalEndpointKind::CommandSubstitution,
+        boundary_occ,
+        "capture",
+    );
+    manual_edge(
+        &mut stream_exposed,
+        command_occ,
+        CanonicalOperation::StreamTransfer,
+        command_out,
+        boundary_out,
+        CanonicalAccessMode::Transfer,
+        CanonicalCertainty::Known,
+        "compound",
+        "",
+    );
+    manual_edge(
+        &mut stream_exposed,
+        boundary_occ,
+        CanonicalOperation::StreamTransfer,
+        boundary_out,
+        capture_ep,
+        CanonicalAccessMode::Transfer,
+        CanonicalCertainty::Known,
+        "$(...)",
+        "",
+    );
+    let stream_exposed_view = stream_exposed.command_view(0);
+    assert!(
+        stream_exposed_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "candidate edges must include stream-exposed owners outside ancestry: {stream_exposed_view:?}"
+    );
+
     let ssh_capture_pipeline = lower(
         "ssh prod 'echo $(printf hi)' | ((1)) 2>&1",
         ShellDialect::Bash,

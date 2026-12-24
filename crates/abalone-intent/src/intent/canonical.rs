@@ -541,19 +541,44 @@ impl OccurrenceIndex {
 }
 
 #[derive(Debug, Default)]
+struct EndpointIndex {
+    by_owner: HashMap<OccurrenceId, Vec<EndpointId>>,
+}
+
+impl EndpointIndex {
+    fn from_graph(graph: &CanonicalGraph) -> Self {
+        let mut index = Self::default();
+        for (endpoint_id, endpoint) in graph.endpoints.iter().enumerate() {
+            if let Some(owner) = endpoint.owner {
+                index.by_owner.entry(owner).or_default().push(endpoint_id);
+            }
+        }
+        index
+    }
+}
+
+#[derive(Debug, Default)]
 struct EdgeIndex {
-    by_occurrence: HashMap<OccurrenceId, Vec<usize>>,
+    by_provenance: HashMap<OccurrenceId, Vec<usize>>,
+    by_endpoint: HashMap<OccurrenceId, Vec<usize>>,
 }
 
 impl EdgeIndex {
     fn from_graph(graph: &CanonicalGraph) -> Self {
         let mut index = Self::default();
         for (edge_index, edge) in graph.edges.iter().enumerate() {
+            if let Some(owner) = graph
+                .provenance
+                .get(edge.provenance)
+                .map(|provenance| provenance.occurrence)
+            {
+                index
+                    .by_provenance
+                    .entry(owner)
+                    .or_default()
+                    .push(edge_index);
+            }
             let owners = [
-                graph
-                    .provenance
-                    .get(edge.provenance)
-                    .map(|provenance| provenance.occurrence),
                 graph
                     .endpoints
                     .get(edge.source)
@@ -563,7 +588,7 @@ impl EdgeIndex {
                     .get(edge.target)
                     .and_then(|endpoint| endpoint.owner),
             ];
-            let mut seen = [None, None, None];
+            let mut seen = [None, None];
             for owner in owners.into_iter().flatten() {
                 if seen.contains(&Some(owner)) {
                     continue;
@@ -571,11 +596,7 @@ impl EdgeIndex {
                 if let Some(slot) = seen.iter_mut().find(|slot| slot.is_none()) {
                     *slot = Some(owner);
                 }
-                index
-                    .by_occurrence
-                    .entry(owner)
-                    .or_default()
-                    .push(edge_index);
+                index.by_endpoint.entry(owner).or_default().push(edge_index);
             }
         }
         index
@@ -593,6 +614,7 @@ pub struct CanonicalGraph {
     pub incomplete: bool,
     stream_adjacency: OnceLock<StreamAdjacency>,
     occurrence_index: OnceLock<OccurrenceIndex>,
+    endpoint_index: OnceLock<EndpointIndex>,
     edge_index: OnceLock<EdgeIndex>,
 }
 
@@ -619,6 +641,7 @@ impl Clone for CanonicalGraph {
             incomplete: self.incomplete,
             stream_adjacency: OnceLock::new(),
             occurrence_index: OnceLock::new(),
+            endpoint_index: OnceLock::new(),
             edge_index: OnceLock::new(),
         }
     }
@@ -646,6 +669,7 @@ impl Default for CanonicalGraph {
             incomplete: false,
             stream_adjacency: OnceLock::new(),
             occurrence_index: OnceLock::new(),
+            endpoint_index: OnceLock::new(),
             edge_index: OnceLock::new(),
         }
     }
@@ -675,6 +699,7 @@ impl CanonicalGraph {
     /// Mutable endpoint access that invalidates derived stream adjacency.
     pub fn endpoint_mut(&mut self, id: EndpointId) -> Option<&mut CanonicalEndpoint> {
         self.stream_adjacency = OnceLock::new();
+        self.endpoint_index = OnceLock::new();
         self.edge_index = OnceLock::new();
         self.endpoints.get_mut(id)
     }
@@ -834,24 +859,38 @@ impl<'a> CommandMembership<'a> {
         }
     }
 
-    fn candidate_edges(&self) -> Vec<usize> {
+    fn candidate_edges(&mut self) -> Vec<usize> {
+        self.ensure_exposure();
         let occurrence_index = self.graph.occurrence_index();
-        let mut relevant = self.target_ancestors.clone();
+        let mut provenance_relevant = self.target_ancestors.clone();
+        let mut endpoint_relevant = HashSet::new();
         let mut stack = self.target_occurrences.clone();
         let mut seen_descendants = HashSet::new();
         while let Some(id) = stack.pop() {
             if !seen_descendants.insert(id) {
                 continue;
             }
-            relevant.insert(id);
+            provenance_relevant.insert(id);
+            endpoint_relevant.insert(id);
             if let Some(children) = occurrence_index.children.get(&id) {
                 stack.extend(children.iter().copied());
             }
         }
+        if let Some(exposure) = &self.exposure {
+            provenance_relevant.extend(exposure.exposed_output.iter().copied());
+            provenance_relevant.extend(exposure.exposed_input.iter().copied());
+            endpoint_relevant.extend(exposure.exposed_output.iter().copied());
+            endpoint_relevant.extend(exposure.exposed_input.iter().copied());
+        }
         let edge_index = self.graph.edge_index();
         let mut candidates = Vec::new();
-        for owner in relevant {
-            if let Some(edges) = edge_index.by_occurrence.get(&owner) {
+        for owner in provenance_relevant {
+            if let Some(edges) = edge_index.by_provenance.get(&owner) {
+                candidates.extend(edges.iter().copied());
+            }
+        }
+        for owner in endpoint_relevant {
+            if let Some(edges) = edge_index.by_endpoint.get(&owner) {
                 candidates.extend(edges.iter().copied());
             }
         }
@@ -905,12 +944,10 @@ impl<'a> CommandMembership<'a> {
         }
         let graph = self.graph;
         let adjacency = graph.stream_adjacency();
+        let endpoint_index = graph.endpoint_index();
         let mut exposure_occurrences = self.target_occurrences.clone();
         for target in &self.target_occurrences {
-            let has_endpoints = graph
-                .endpoints
-                .iter()
-                .any(|endpoint| endpoint.owner == Some(*target));
+            let has_endpoints = endpoint_index.by_owner.contains_key(target);
             if !has_endpoints {
                 if let Some(parent) = graph
                     .occurrences()
@@ -923,15 +960,20 @@ impl<'a> CommandMembership<'a> {
         }
         let mut stdout_starts = Vec::new();
         let mut stdin_starts = Vec::new();
-        for (id, endpoint) in graph.endpoints.iter().enumerate() {
-            let belongs_to_target = endpoint
-                .owner
-                .is_some_and(|owner| exposure_occurrences.contains(&owner));
-            if belongs_to_target && endpoint.kind == CanonicalEndpointKind::Stream {
-                if endpoint.value == "1" {
-                    stdout_starts.push(id);
-                } else if endpoint.value == "0" {
-                    stdin_starts.push(id);
+        for owner in exposure_occurrences {
+            let Some(endpoints) = endpoint_index.by_owner.get(&owner) else {
+                continue;
+            };
+            for &id in endpoints {
+                let Some(endpoint) = graph.endpoints.get(id) else {
+                    continue;
+                };
+                if endpoint.kind == CanonicalEndpointKind::Stream {
+                    if endpoint.value == "1" {
+                        stdout_starts.push(id);
+                    } else if endpoint.value == "0" {
+                        stdin_starts.push(id);
+                    }
                 }
             }
         }
@@ -1240,6 +1282,11 @@ impl CanonicalGraph {
             .get_or_init(|| OccurrenceIndex::from_graph(self))
     }
 
+    fn endpoint_index(&self) -> &EndpointIndex {
+        self.endpoint_index
+            .get_or_init(|| EndpointIndex::from_graph(self))
+    }
+
     fn edge_index(&self) -> &EdgeIndex {
         self.edge_index.get_or_init(|| EdgeIndex::from_graph(self))
     }
@@ -1258,6 +1305,7 @@ impl CanonicalGraph {
     /// Append an endpoint and return its stable index.
     pub fn push_endpoint(&mut self, endpoint: CanonicalEndpoint) -> EndpointId {
         self.stream_adjacency = OnceLock::new();
+        self.endpoint_index = OnceLock::new();
         self.edge_index = OnceLock::new();
         let id = self.endpoints.len();
         self.endpoints.push(endpoint);
@@ -2184,6 +2232,7 @@ impl CanonicalBuilder {
         self.graph.incomplete |= remote.incomplete;
         self.graph.stream_adjacency = OnceLock::new();
         self.graph.occurrence_index = OnceLock::new();
+        self.graph.endpoint_index = OnceLock::new();
         self.graph.edge_index = OnceLock::new();
         true
     }

@@ -887,6 +887,7 @@ pub(super) struct LowerCtx {
     canonical_parent: Option<OccurrenceId>,
     canonical_streams: HashMap<OccurrenceId, CanonicalStreams>,
     canonical_command_indices: HashSet<usize>,
+    pending_command_occurrences: Vec<OccurrenceId>,
 }
 
 impl LowerCtx {
@@ -908,6 +909,7 @@ impl LowerCtx {
             canonical_parent: None,
             canonical_streams: HashMap::new(),
             canonical_command_indices: HashSet::new(),
+            pending_command_occurrences: Vec::new(),
         }
     }
 
@@ -2806,6 +2808,7 @@ impl LowerCtx {
         let mut anchors_truncated = false;
         if pipeline_edges_after > pipeline_edges_before {
             let graph = self.canonical.graph();
+            let pending_commands = &self.pending_command_occurrences;
             let intent_range = pipeline_intents_start..pipeline_intents_end;
             let mut represented = HashSet::new();
             for occurrence in &graph.occurrences()[pipeline_occurrences_before..] {
@@ -2951,7 +2954,7 @@ impl LowerCtx {
                             let Some(node) = graph.occurrences().get(id) else {
                                 break;
                             };
-                            if node.command_index.is_some() {
+                            if node.command_index.is_some() || pending_commands.contains(&id) {
                                 indexed_ancestor = true;
                                 break;
                             }
@@ -2988,6 +2991,7 @@ impl LowerCtx {
                                 if node
                                     .command_index
                                     .is_some_and(|index| intent_range.contains(&index))
+                                    || pending_commands.contains(&id)
                                 {
                                     found = true;
                                     break;
@@ -3962,6 +3966,7 @@ impl LowerCtx {
             self.canonical_begin_occurrence(CanonicalOccurrenceKind::Command);
         let previous_canonical_parent = self.canonical_parent;
         if let Some(occurrence) = canonical_occurrence {
+            self.pending_command_occurrences.push(occurrence);
             self.canonical_parent = Some(occurrence);
         }
         let redirect_only =
@@ -4399,6 +4404,9 @@ impl LowerCtx {
             overflow_after,
             &mut intent.effects,
         );
+        if canonical_occurrence.is_some() {
+            self.pending_command_occurrences.pop();
+        }
         self.canonical_parent = previous_canonical_parent;
         (intent, canonical_occurrence)
     }

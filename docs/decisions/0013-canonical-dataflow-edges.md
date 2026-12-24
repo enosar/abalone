@@ -114,10 +114,11 @@ model.
   truncation fails closed), endpoint-less carriers derive exposure from any
   boundary parent, legacy evidence prefers real command carriers via the
   synthetic marker predicate, synthetic pipeline actions are described
-  non-executing, command views use cached occurrence/edge ownership indexes and
-  facade evaluation reuses the evaluated view, combined redirects connect
-  streams to the combined endpoint, SSH remote effect folding deduplicates
-  canonical-overflow `Unknown` markers, group connectors exclude stderr consumed by
+  non-executing, pending enclosing commands count as future indexed owners,
+  command views use cached occurrence/endpoint/edge ownership indexes including
+  stream-exposed owners and facade evaluation reuses the evaluated view,
+  combined redirects connect streams to the combined endpoint, SSH remote
+  effect folding deduplicates canonical-overflow `Unknown` markers, group connectors exclude stderr consumed by
   `|&` and instantiate its superseded active-open weakening, and existing
   ordinary self-duplication preserves active opens while move/absent
   self-duplication stays conservative. Canonical redirect target evidence uses a

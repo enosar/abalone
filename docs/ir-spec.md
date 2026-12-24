@@ -431,9 +431,13 @@ add one bounded `:pipeline` carrier anchoring up to 16 genuinely unrepresented
 owners (capture exposure traversal records every reached compound owner and
 recognizes indexed ancestors such as SSH carriers; compound plumbing and
 represented remote owners are skipped), with truncation or owner-allocation
-overflow marked incomplete/`Unknown`. Orphan/connector scans use pipeline-local
-or post-boundary occurrence slices, and command views use cached occurrence and
-candidate-edge ownership indexes; facade evaluation reuses the evaluated view. Endpoint-less
+overflow marked incomplete/`Unknown`. Pending enclosing command occurrences
+count as future indexed owners during orphan detection. Orphan/connector scans
+use pipeline-local or post-boundary occurrence slices, and command views use
+cached occurrence, endpoint-owner and candidate-edge ownership indexes
+(including stream-exposed owners reached through compound connectors); facade
+evaluation reuses the evaluated view while validating command resources before
+materializing it. Endpoint-less
 synthetic carriers derive exposure from their parent boundary for any boundary
 kind. Legacy loop/trap evidence prefers real command carriers (using the synthetic
 marker predicate, so literal external `:pipeline` commands keep priority) over

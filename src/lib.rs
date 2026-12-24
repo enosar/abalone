@@ -298,6 +298,9 @@ impl Abalone {
                     view
                 }
                 None => {
+                    if let Err(violation) = &evaluation_result {
+                        reject_predecision_violation(std::slice::from_ref(violation))?;
+                    }
                     let canonical = intent_ir
                         .canonical
                         .command_view_budgeted(command_index, &mut view_budget);

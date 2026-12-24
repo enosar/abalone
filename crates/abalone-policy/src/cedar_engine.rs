@@ -298,14 +298,13 @@ impl CedarValidator {
             Ok(index) => index,
             Err(error) => return (None, Err(error)),
         };
-        let (canonical_view, result) = self.evaluate_single_command_feedback_at_with_view(
+        self.evaluate_single_command_feedback_at_with_view(
             command_index,
             intent,
             intent_prog,
             risk,
             view_budget,
-        );
-        (Some(canonical_view), result)
+        )
     }
 
     #[allow(clippy::type_complexity)]
@@ -317,23 +316,29 @@ impl CedarValidator {
         risk: &RiskScore,
         view_budget: &mut CanonicalViewBudget,
     ) -> (
-        CanonicalCommandView,
+        Option<CanonicalCommandView>,
         Result<(Vec<String>, Vec<String>), ValidationViolation>,
     ) {
+        let action_execute =
+            EntityUid::from_str(r#"Abalone::Action::"execute""#).expect("valid static action uid");
+        let escaped_prog = intent.program.replace('\\', "\\\\").replace('"', "\\\"");
+        let resource_str = format!(r#"Abalone::Command::"{escaped_prog}""#);
+        let resource = match EntityUid::from_str(&resource_str) {
+            Ok(resource) => resource,
+            Err(error) => {
+                return (
+                    None,
+                    Err(ValidationViolation::new(
+                        "cedar_resource",
+                        format!("invalid command entity `{}`: {error}", intent.program),
+                    )),
+                );
+            }
+        };
         let canonical_view = intent_prog
             .canonical
             .command_view_budgeted(command_index, view_budget);
         let result = (|| -> Result<(Vec<String>, Vec<String>), ValidationViolation> {
-            let action_execute = EntityUid::from_str(r#"Abalone::Action::"execute""#)
-                .expect("valid static action uid");
-            let escaped_prog = intent.program.replace('\\', "\\\\").replace('"', "\\\"");
-            let resource_str = format!(r#"Abalone::Command::"{escaped_prog}""#);
-            let resource = EntityUid::from_str(&resource_str).map_err(|e| {
-                ValidationViolation::new(
-                    "cedar_resource",
-                    format!("invalid command entity `{}`: {e}", intent.program),
-                )
-            })?;
             let context = build_command_context(intent, intent_prog, risk, &canonical_view)
                 .map_err(|e| ValidationViolation::new("cedar_context", e))?;
 
@@ -441,7 +446,7 @@ impl CedarValidator {
 
             Ok((policy_ids, explanations))
         })();
-        (canonical_view, result)
+        (Some(canonical_view), result)
     }
 
     /// Evaluate Cedar `Action::"syntax"` on Layer 1 Syntax IR and return any violations.

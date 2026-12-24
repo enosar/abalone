@@ -601,10 +601,11 @@ and structured syntax facts) remain as noted below.
   provenance, cached stream adjacency behind encapsulated topology accessors,
   and exposed-path capture ownership (including all synthetic trap carriers,
   filtered pipeline/canonical-operation carriers (full capture exposure,
-  indexed-ancestor awareness, non-executing descriptions, legacy carrier
-  preference and evaluated-view/ownership caches), deferred handler-loop
-  occurrences, implicit `<implicit>` delete operations, combined-output stream
-  links and `|&` superseded active opens) under compound boundaries, canonical
+  indexed-ancestor awareness, pending enclosing owners, non-executing
+  descriptions, legacy carrier preference and evaluated-view/ownership
+  caches), deferred handler-loop occurrences, implicit `<implicit>` delete
+  operations, combined-output stream links and `|&` superseded active opens)
+  under compound boundaries, canonical
   target-cap truncation, compound overflow before allocation, pipeline
   connector overflow `Unknown` emission, trap stage-boundary reuse without
   carrier-index ancestry import or listing-provenance loss, active redirect-open
