@@ -487,6 +487,160 @@ fn substitutions_here_inputs_and_compounds_have_typed_canonical_endpoints() {
         edge.operation == CanonicalOperation::StreamTransfer
             && edge.source == process_redirect_endpoint
     }));
+    let multiple_process_redirect = lower("printf hi > >(cat) 2> >(wc)", ShellDialect::Bash);
+    let mut process_programs = Vec::new();
+    for (endpoint_id, endpoint) in multiple_process_redirect
+        .canonical
+        .endpoints()
+        .iter()
+        .enumerate()
+    {
+        if endpoint.kind != CanonicalEndpointKind::ProcessSubstitutionOutput {
+            continue;
+        }
+        if let Some(child) = multiple_process_redirect
+            .canonical
+            .edges()
+            .iter()
+            .filter(|edge| edge.source == endpoint_id)
+            .filter_map(|edge| {
+                multiple_process_redirect
+                    .canonical
+                    .endpoints()
+                    .get(edge.target)
+                    .and_then(|endpoint| endpoint.owner)
+            })
+            .find_map(|owner| {
+                multiple_process_redirect
+                    .canonical
+                    .occurrences()
+                    .get(owner)
+                    .filter(|occurrence| occurrence.kind == CanonicalOccurrenceKind::Command)
+                    .map(|occurrence| occurrence.program.clone())
+            })
+        {
+            process_programs.push(child);
+        }
+    }
+    assert!(process_programs.iter().any(|program| program == "cat"));
+    assert!(process_programs.iter().any(|program| program == "wc"));
+    let mixed_process_path = lower("printf hi > /tmp/log.>(cat)", ShellDialect::Bash);
+    let mixed_process_stdout = mixed_process_path
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| occurrence.program == "printf")
+        .and_then(|occurrence| {
+            mixed_process_path
+                .canonical
+                .endpoints()
+                .iter()
+                .position(|endpoint| {
+                    endpoint.kind == CanonicalEndpointKind::Stream
+                        && endpoint.owner == Some(occurrence.id)
+                        && endpoint.value == "1"
+                })
+        })
+        .expect("mixed process stdout");
+    let mixed_process_endpoint = mixed_process_path
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionOutput)
+        .expect("mixed process endpoint");
+    assert!(!mixed_process_path
+        .canonical
+        .edges()
+        .iter()
+        .any(|edge| edge.source == mixed_process_stdout && edge.target == mixed_process_endpoint));
+    let mixed_process_printf = mixed_process_path
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("mixed process printf intent");
+    let mixed_process_view = mixed_process_path
+        .canonical
+        .command_view(mixed_process_printf);
+    assert!(mixed_process_view
+        .edges
+        .iter()
+        .any(|fact| { fact.relation == "write" && fact.operator == ">" && fact.unresolved }));
+    let combined_process = lower("printf hi &> >(cat)", ShellDialect::Bash);
+    let combined_process_endpoint = combined_process
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| endpoint.kind == CanonicalEndpointKind::ProcessSubstitutionOutput)
+        .expect("combined process endpoint");
+    assert!(combined_process.canonical.edges().iter().any(|edge| {
+        edge.operation == CanonicalOperation::StreamTransfer
+            && edge.target == combined_process_endpoint
+    }));
+    assert!(!combined_process
+        .canonical
+        .endpoints()
+        .iter()
+        .any(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::File && endpoint.value.contains("(cat)")
+        }));
+    let pipeline_input_alias = lower(
+        "printf data > >( { printf x | read -u 3 line 3<&0 </dev/null; } )",
+        ShellDialect::Bash,
+    );
+    let pipeline_input_read = pipeline_input_alias
+        .intents
+        .iter()
+        .position(|intent| intent.program == "read")
+        .expect("pipeline input read");
+    let pipeline_input_view = pipeline_input_alias
+        .canonical
+        .command_view(pipeline_input_read);
+    assert!(
+        !pipeline_input_view
+            .operators
+            .contains(&">(...)".to_string()),
+        "pipeline input alias must not inherit enclosing process input: {pipeline_input_view:?}"
+    );
+    let final_direction = lower(
+        "echo \"$( { printf hi 3<&0 3>&1 >/dev/null; } 1>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let final_direction_printf = final_direction
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("final direction printf");
+    let final_direction_view = final_direction
+        .canonical
+        .command_view(final_direction_printf);
+    assert!(
+        final_direction_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "final output alias direction must preserve capture: {final_direction_view:?}"
+    );
+    let local_snapshot = lower(
+        "echo \"$( { { printf hi 1>&3 2>&-; } 3>&2 2>&1; } )\"",
+        ShellDialect::Bash,
+    );
+    let local_snapshot_printf = local_snapshot
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("local snapshot printf");
+    let local_snapshot_view = local_snapshot.canonical.command_view(local_snapshot_printf);
+    assert!(
+        !local_snapshot_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "local snapshot must not reconnect saved stderr to captured stdout: {local_snapshot_view:?}"
+    );
+    let combined_network = lower("printf hi &>/dev/tcp/example.com/80", ShellDialect::Bash);
+    let combined_network_view = combined_network.canonical.command_view(0);
+    assert!(combined_network_view
+        .operation_target_records
+        .iter()
+        .any(|record| record.target.contains("/dev/tcp/example.com/80")));
 
     let compound = lower("{ echo hi; } > out", ShellDialect::Bash);
     let compound_facts = all_facts(&compound);

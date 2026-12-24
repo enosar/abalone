@@ -866,6 +866,7 @@ pub struct CanonicalGraph {
     /// prevented complete graph construction.
     pub incomplete: bool,
     stream_adjacency: OnceLock<StreamAdjacency>,
+    input_direction_cache: OnceLock<HashSet<EndpointId>>,
     occurrence_index: OnceLock<OccurrenceIndex>,
     endpoint_index: OnceLock<EndpointIndex>,
     edge_index: OnceLock<EdgeIndex>,
@@ -893,6 +894,7 @@ impl Clone for CanonicalGraph {
             edges: self.edges.clone(),
             incomplete: self.incomplete,
             stream_adjacency: OnceLock::new(),
+            input_direction_cache: OnceLock::new(),
             occurrence_index: OnceLock::new(),
             endpoint_index: OnceLock::new(),
             edge_index: OnceLock::new(),
@@ -921,6 +923,7 @@ impl Default for CanonicalGraph {
             edges: Vec::new(),
             incomplete: false,
             stream_adjacency: OnceLock::new(),
+            input_direction_cache: OnceLock::new(),
             occurrence_index: OnceLock::new(),
             endpoint_index: OnceLock::new(),
             edge_index: OnceLock::new(),
@@ -960,6 +963,7 @@ impl CanonicalGraph {
     /// Mutable edge access that invalidates derived stream adjacency.
     pub fn edge_mut(&mut self, id: usize) -> Option<&mut CanonicalEdge> {
         self.stream_adjacency = OnceLock::new();
+        self.input_direction_cache = OnceLock::new();
         self.edge_index = OnceLock::new();
         self.edges.get_mut(id)
     }
@@ -967,6 +971,7 @@ impl CanonicalGraph {
     /// Mutable provenance access that invalidates derived stream adjacency.
     pub fn provenance_mut(&mut self, id: ProvenanceId) -> Option<&mut CanonicalProvenance> {
         self.stream_adjacency = OnceLock::new();
+        self.input_direction_cache = OnceLock::new();
         self.edge_index = OnceLock::new();
         self.provenance.get_mut(id)
     }
@@ -1274,19 +1279,7 @@ impl<'a> CommandMembership<'a> {
         }
         let mut stdout_starts = Vec::new();
         let mut stdin_starts = Vec::new();
-        let mut input_endpoints = HashSet::new();
-        for edge in &graph.edges {
-            if graph
-                .provenance
-                .get(edge.provenance)
-                .is_some_and(|provenance| {
-                    let operator = provenance.operator.as_str();
-                    operator.ends_with('<') || operator.ends_with("<&")
-                })
-            {
-                input_endpoints.insert(edge.target);
-            }
-        }
+        let input_endpoints = graph.input_directed_endpoints();
         for owner in exposure_occurrences {
             let Some(endpoints) = endpoint_index.by_owner.get(&owner) else {
                 continue;
@@ -1664,6 +1657,28 @@ impl CanonicalGraph {
             .get_or_init(|| StreamAdjacency::from_graph(self))
     }
 
+    pub(crate) fn input_directed_endpoints(&self) -> &HashSet<EndpointId> {
+        self.input_direction_cache.get_or_init(|| {
+            let mut directions: HashMap<EndpointId, bool> = HashMap::new();
+            for edge in &self.edges {
+                if let Some(provenance) = self.provenance.get(edge.provenance) {
+                    let operator = provenance.operator.as_str();
+                    if operator.ends_with('<') || operator.ends_with("<&") {
+                        directions.insert(edge.target, true);
+                    } else if operator.ends_with('>') || operator.ends_with(">&") {
+                        directions.insert(edge.target, false);
+                    } else if operator.ends_with(">-") || operator.ends_with("<&-") {
+                        directions.remove(&edge.target);
+                    }
+                }
+            }
+            directions
+                .into_iter()
+                .filter_map(|(endpoint, input)| input.then_some(endpoint))
+                .collect()
+        })
+    }
+
     fn occurrence_index(&self) -> &OccurrenceIndex {
         self.occurrence_index
             .get_or_init(|| OccurrenceIndex::from_graph(self))
@@ -1681,6 +1696,7 @@ impl CanonicalGraph {
     /// Append an occurrence and return its stable index.
     pub fn push_occurrence(&mut self, mut occurrence: CanonicalOccurrence) -> OccurrenceId {
         self.stream_adjacency = OnceLock::new();
+        self.input_direction_cache = OnceLock::new();
         self.occurrence_index = OnceLock::new();
         self.edge_index = OnceLock::new();
         let id = self.occurrences.len();
@@ -1692,6 +1708,7 @@ impl CanonicalGraph {
     /// Append an endpoint and return its stable index.
     pub fn push_endpoint(&mut self, endpoint: CanonicalEndpoint) -> EndpointId {
         self.stream_adjacency = OnceLock::new();
+        self.input_direction_cache = OnceLock::new();
         self.endpoint_index = OnceLock::new();
         self.edge_index = OnceLock::new();
         let id = self.endpoints.len();
@@ -1702,6 +1719,7 @@ impl CanonicalGraph {
     /// Append provenance and return its stable index.
     pub fn push_provenance(&mut self, provenance: CanonicalProvenance) -> ProvenanceId {
         self.stream_adjacency = OnceLock::new();
+        self.input_direction_cache = OnceLock::new();
         self.edge_index = OnceLock::new();
         let id = self.provenance.len();
         self.provenance.push(provenance);
@@ -1711,6 +1729,7 @@ impl CanonicalGraph {
     /// Append a directed edge.
     pub fn push_edge(&mut self, edge: CanonicalEdge) -> usize {
         self.stream_adjacency = OnceLock::new();
+        self.input_direction_cache = OnceLock::new();
         self.edge_index = OnceLock::new();
         let id = self.edges.len();
         self.edges.push(edge);
@@ -1837,8 +1856,7 @@ impl CanonicalGraph {
         let empty_detail_hash = occurrence_provenance_detail_hash(None);
         let mut seen_match_records: HashSet<CanonicalMatchRecord> = HashSet::new();
         let mut seen_target_match_records: HashSet<CanonicalTargetMatchRecord> = HashSet::new();
-        let mut seen_operation_target_records: HashSet<CanonicalOperationTargetRecord> =
-            HashSet::new();
+        let mut seen_operation_target_identities: HashSet<(&'static str, &str)> = HashSet::new();
         let mut seen_operations: HashSet<String> = HashSet::new();
         let mut seen_operators: HashSet<String> = HashSet::new();
         let mut seen_provenance_hashes: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -2034,7 +2052,7 @@ impl CanonicalGraph {
                             }
                         }
                     }
-                    if !records_exhausted && !target_identity_cached {
+                    if !records_exhausted {
                         let target_record = CanonicalTargetMatchRecord {
                             operation: Arc::clone(&operation),
                             operator: Arc::clone(&operator_arc),
@@ -2055,39 +2073,6 @@ impl CanonicalGraph {
                                 view.incomplete = true;
                             }
                         }
-                        let file_correlated_operation =
-                            self.endpoints.get(edge.source).is_some_and(|endpoint| {
-                                matches!(
-                                    endpoint.kind,
-                                    CanonicalEndpointKind::File | CanonicalEndpointKind::Network
-                                )
-                            }) || self.endpoints.get(edge.target).is_some_and(|endpoint| {
-                                matches!(
-                                    endpoint.kind,
-                                    CanonicalEndpointKind::File | CanonicalEndpointKind::Network
-                                )
-                            });
-                        if !records_exhausted && file_correlated_operation {
-                            let operation_target_record = CanonicalOperationTargetRecord {
-                                operation: Arc::clone(&operation),
-                                target: Arc::clone(&raw_target_arc),
-                            };
-                            if !seen_operation_target_records.contains(&operation_target_record) {
-                                let record_bytes = operation
-                                    .len()
-                                    .saturating_add(raw_target.len())
-                                    .saturating_add(96);
-                                if charge_view_budget(&mut record_budget, record_bytes) {
-                                    seen_operation_target_records
-                                        .insert(operation_target_record.clone());
-                                    view.operation_target_records.push(operation_target_record);
-                                } else {
-                                    records_exhausted = true;
-                                    view.match_records_incomplete = true;
-                                    view.incomplete = true;
-                                }
-                            }
-                        }
                     }
                 }
                 if !records_exhausted {
@@ -2096,6 +2081,44 @@ impl CanonicalGraph {
                     }
                     if !target_identity_cached {
                         seen_record_identities.insert(target_identity);
+                    }
+                }
+            }
+            let descriptor_modification = edge.operation == CanonicalOperation::Modify
+                && matches!(
+                    edge.mode,
+                    CanonicalAccessMode::Duplicate | CanonicalAccessMode::Close
+                );
+            let file_correlated_operation = !descriptor_modification
+                && (self.endpoints.get(edge.source).is_some_and(|endpoint| {
+                    matches!(
+                        endpoint.kind,
+                        CanonicalEndpointKind::File | CanonicalEndpointKind::Network
+                    )
+                }) || self.endpoints.get(edge.target).is_some_and(|endpoint| {
+                    matches!(
+                        endpoint.kind,
+                        CanonicalEndpointKind::File | CanonicalEndpointKind::Network
+                    )
+                }));
+            if !records_exhausted && file_correlated_operation {
+                let identity = (relation, raw_target);
+                if !seen_operation_target_identities.contains(&identity) {
+                    let record_bytes = relation
+                        .len()
+                        .saturating_add(raw_target.len())
+                        .saturating_add(96);
+                    if charge_view_budget(&mut record_budget, record_bytes) {
+                        seen_operation_target_identities.insert(identity);
+                        let operation_target_record = CanonicalOperationTargetRecord {
+                            operation: Arc::from(relation),
+                            target: Arc::from(raw_target),
+                        };
+                        view.operation_target_records.push(operation_target_record);
+                    } else {
+                        records_exhausted = true;
+                        view.match_records_incomplete = true;
+                        view.incomplete = true;
                     }
                 }
             }
@@ -2345,7 +2368,7 @@ impl CanonicalGraph {
             let mut seen_states: HashSet<(EndpointId, Vec<CanonicalOperation>, bool)> =
                 HashSet::new();
             let initial_state = (start.target, Vec::new(), base_complete);
-            let initial_bytes = projection_state_retained_bytes(&initial_state.1);
+            let initial_bytes = projection_state_retained_bytes(&initial_state.1).saturating_mul(2);
             if retained_state_bytes.saturating_add(initial_bytes)
                 > CANONICAL_MAX_PROJECTION_RETAINED_BYTES
             {
@@ -2423,7 +2446,8 @@ impl CanonicalGraph {
                         CanonicalOperation::StreamTransfer => {
                             let next = (edge.target, transforms.clone(), next_complete);
                             if !seen_states.contains(&next) {
-                                let bytes = projection_state_retained_bytes(&next.1);
+                                let bytes =
+                                    projection_state_retained_bytes(&next.1).saturating_mul(2);
                                 if retained_state_bytes.saturating_add(bytes)
                                     > CANONICAL_MAX_PROJECTION_RETAINED_BYTES
                                 {
@@ -2440,7 +2464,8 @@ impl CanonicalGraph {
                             next_transforms.push(edge.operation);
                             let next = (edge.target, next_transforms, next_complete);
                             if !seen_states.contains(&next) {
-                                let bytes = projection_state_retained_bytes(&next.1);
+                                let bytes =
+                                    projection_state_retained_bytes(&next.1).saturating_mul(2);
                                 if retained_state_bytes.saturating_add(bytes)
                                     > CANONICAL_MAX_PROJECTION_RETAINED_BYTES
                                 {
@@ -2759,6 +2784,7 @@ impl CanonicalBuilder {
         self.graph.edges.append(&mut remote.edges);
         self.graph.incomplete |= remote.incomplete;
         self.graph.stream_adjacency = OnceLock::new();
+        self.graph.input_direction_cache = OnceLock::new();
         self.graph.occurrence_index = OnceLock::new();
         self.graph.endpoint_index = OnceLock::new();
         self.graph.edge_index = OnceLock::new();

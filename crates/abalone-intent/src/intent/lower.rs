@@ -104,23 +104,10 @@ fn canonical_file_target_unresolved(target: &str) -> bool {
 }
 
 fn redirect_process_substitution(redirect: &IrRedirect) -> Option<bool> {
-    fn scan(parts: &[abalone_syntax::ir::IrWordPart]) -> Option<bool> {
-        for part in parts {
-            match part {
-                abalone_syntax::ir::IrWordPart::ProcessSub { is_output, .. } => {
-                    return Some(*is_output);
-                }
-                abalone_syntax::ir::IrWordPart::DoubleQuoted(inner) => {
-                    if let Some(output) = scan(inner) {
-                        return Some(output);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+    match redirect.target.parts.as_slice() {
+        [abalone_syntax::ir::IrWordPart::ProcessSub { is_output, .. }] => Some(*is_output),
+        _ => None,
     }
-    scan(&redirect.target.parts)
 }
 
 fn canonical_network_target_unresolved(target: &str) -> bool {
@@ -939,6 +926,9 @@ pub(super) struct LowerCtx {
     pending_descriptor_unknown: HashSet<OccurrenceId>,
     pending_pipeline_fds: HashSet<u32>,
     pre_recorded_trap_redirects: HashMap<OccurrenceId, bool>,
+    redirect_process_endpoints: HashMap<usize, (EndpointId, bool)>,
+    redirect_target_process_redirect: Option<usize>,
+    process_substitution_depth: usize,
 }
 
 impl LowerCtx {
@@ -964,6 +954,9 @@ impl LowerCtx {
             pending_descriptor_unknown: HashSet::new(),
             pending_pipeline_fds: HashSet::new(),
             pre_recorded_trap_redirects: HashMap::new(),
+            redirect_process_endpoints: HashMap::new(),
+            redirect_target_process_redirect: None,
+            process_substitution_depth: 0,
         }
     }
 
@@ -1276,7 +1269,7 @@ impl LowerCtx {
             .get(occurrence)
             .is_some_and(|occurrence| occurrence.kind != CanonicalOccurrenceKind::Command);
         let mut unresolved_descriptor = false;
-        for redirect in redirects {
+        for (redirect_index, redirect) in redirects.iter().enumerate() {
             let target_dynamic = !redirect.target.is_fully_static();
             let (bounded_target, bounded_truncated) = bounded_redirect_target(&redirect.target);
             let effective = lower_redirect_with_target(redirect, dialect, bounded_target.clone());
@@ -1288,22 +1281,11 @@ impl LowerCtx {
                 bounded_target
             };
             let is_network = !effective.network_operations.is_empty();
-            let process_substitution =
-                redirect_process_substitution(redirect).and_then(|is_output| {
-                    let kind = if is_output {
-                        CanonicalEndpointKind::ProcessSubstitutionOutput
-                    } else {
-                        CanonicalEndpointKind::ProcessSubstitutionInput
-                    };
-                    self.canonical
-                        .graph()
-                        .endpoints()
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(_, endpoint)| endpoint.kind == kind)
-                        .map(|(endpoint, _)| (endpoint, is_output))
-                });
+            let process_substitution = redirect_process_substitution(redirect).and_then(|_| {
+                self.redirect_process_endpoints
+                    .get(&redirect_index)
+                    .copied()
+            });
             let file_target_unresolved = canonical_file_target_unresolved(&raw_target);
             let network_target_unresolved = canonical_network_target_unresolved(&raw_target)
                 || dev_network_target_unresolved(&raw_target, &effective.network_operations);
@@ -1606,25 +1588,54 @@ impl LowerCtx {
                             );
                         }
                     }
-                    let Some(target_ep) = self.canonical.add_endpoint(
-                        if is_network {
-                            CanonicalEndpointKind::Network
-                        } else {
-                            CanonicalEndpointKind::File
-                        },
-                        Some(occurrence),
-                        &raw_target,
-                        target_unresolved,
-                    ) else {
-                        continue;
-                    };
-                    let (operation, edge_mode) = if is_network {
+                    let process_output = process_substitution
+                        .filter(|(_, is_output)| *is_output)
+                        .map(|(endpoint, _)| endpoint);
+                    let (
+                        target_ep,
+                        operation,
+                        edge_mode,
+                        edge_append,
+                        edge_certainty,
+                        edge_unresolved,
+                    ) = if let Some(target_ep) = process_output {
                         (
+                            target_ep,
                             CanonicalOperation::StreamTransfer,
                             CanonicalAccessMode::Transfer,
+                            false,
+                            CanonicalCertainty::Known,
+                            false,
                         )
                     } else {
-                        (CanonicalOperation::Write, mode)
+                        let Some(target_ep) = self.canonical.add_endpoint(
+                            if is_network {
+                                CanonicalEndpointKind::Network
+                            } else {
+                                CanonicalEndpointKind::File
+                            },
+                            Some(occurrence),
+                            &raw_target,
+                            target_unresolved,
+                        ) else {
+                            continue;
+                        };
+                        let (operation, edge_mode) = if is_network {
+                            (
+                                CanonicalOperation::StreamTransfer,
+                                CanonicalAccessMode::Transfer,
+                            )
+                        } else {
+                            (CanonicalOperation::Write, mode)
+                        };
+                        (
+                            target_ep,
+                            operation,
+                            edge_mode,
+                            if is_network { false } else { append },
+                            target_certainty,
+                            target_unresolved,
+                        )
                     };
                     let edge = self.canonical_add_edge(
                         occurrence,
@@ -1633,9 +1644,9 @@ impl LowerCtx {
                         target_ep,
                         provenance,
                         edge_mode,
-                        if is_network { false } else { append },
-                        target_certainty,
-                        target_unresolved,
+                        edge_append,
+                        edge_certainty,
+                        edge_unresolved,
                         remote,
                     );
                     Self::canonical_set_active_redirect_edges(&mut streams, &[1, 2], &[edge]);
@@ -1984,13 +1995,14 @@ impl LowerCtx {
                             let rebound_slot = match source_binding_before {
                                 Some(Some(source_ep))
                                     if target_fd <= 2
-                                        && self
-                                            .canonical
-                                            .graph()
-                                            .endpoints()
-                                            .get(source_ep)
-                                            .and_then(|endpoint| endpoint.owner)
-                                            != Some(occurrence) =>
+                                        && (target_fd != source_fd
+                                            || self
+                                                .canonical
+                                                .graph()
+                                                .endpoints()
+                                                .get(source_ep)
+                                                .and_then(|endpoint| endpoint.owner)
+                                                != Some(occurrence)) =>
                                 {
                                     self.canonical.add_endpoint(
                                         CanonicalEndpointKind::Stream,
@@ -2478,6 +2490,16 @@ impl LowerCtx {
                     );
                 }
             }
+            let local_child_endpoints: HashSet<EndpointId> = child_streams
+                .fds
+                .values()
+                .copied()
+                .chain([
+                    child_streams.stdin,
+                    child_streams.stdout,
+                    child_streams.stderr,
+                ])
+                .collect();
             let mut binding_fds: Vec<u32> = child_streams.bindings.keys().copied().collect();
             binding_fds.sort_unstable();
             for target_fd in binding_fds {
@@ -2508,15 +2530,13 @@ impl LowerCtx {
                 if !binding_is_stream {
                     continue;
                 }
-                let local_child_stream = binding == child_streams.stdin
-                    || binding == child_streams.stdout
-                    || binding == child_streams.stderr
-                    || child_streams
-                        .fds
-                        .values()
-                        .any(|&candidate| candidate == binding);
+                let local_child_stream = local_child_endpoints.contains(&binding);
                 if local_child_stream {
-                    if input_direction && target_fd != 0 && binding == child_streams.stdin {
+                    if input_direction
+                        && child_streams.pipeline_first
+                        && target_fd != 0
+                        && binding == child_streams.stdin
+                    {
                         if let Some(target) = group_stdin_target {
                             let _ = self.canonical_add_edge(
                                 group,
@@ -3751,19 +3771,7 @@ impl LowerCtx {
                 }
                 let mut stdout_starts = Vec::new();
                 let mut stdin_starts = Vec::new();
-                let mut input_endpoints = HashSet::new();
-                for edge in &graph.edges()[pipeline_edges_before..] {
-                    if graph
-                        .provenance()
-                        .get(edge.provenance)
-                        .is_some_and(|provenance| {
-                            let operator = provenance.operator.as_str();
-                            operator.ends_with('<') || operator.ends_with("<&")
-                        })
-                    {
-                        input_endpoints.insert(edge.target);
-                    }
-                }
+                let input_endpoints = graph.input_directed_endpoints();
                 for (id, endpoint) in graph.endpoints()[pipeline_endpoints_before..]
                     .iter()
                     .enumerate()
@@ -4221,9 +4229,12 @@ impl LowerCtx {
         in_bg: bool,
     ) {
         let previous_prescan = self.redirect_target_prescan_active;
+        let previous_redirect_process = self.redirect_target_process_redirect;
         self.redirect_target_prescan_active = true;
-        for r in redirects {
+        for (index, r) in redirects.iter().enumerate() {
+            self.redirect_target_process_redirect = Some(index);
             self.lower_nested_subs(&r.target, in_cond, in_sub, in_bg);
+            self.redirect_target_process_redirect = previous_redirect_process;
         }
         self.redirect_target_prescan_active = previous_prescan;
     }
@@ -5493,13 +5504,26 @@ impl LowerCtx {
             self.canonical_parent = Some(occurrence);
         }
         self.substitution_depth += 1;
+        self.process_substitution_depth = self.process_substitution_depth.saturating_add(1);
+        let process_depth = self.process_substitution_depth;
         self.lower_program(prog, in_cond, true, in_bg, false);
+        self.process_substitution_depth = self.process_substitution_depth.saturating_sub(1);
         self.substitution_depth -= 1;
         self.canonical_parent = previous_parent;
         if let Some(occurrence) = substitution {
             self.canonical
                 .set_occurrence_metadata(occurrence, label, label, "", &[], &[], false);
-            self.canonical_connect_substitution(occurrence, process_output, label);
+            let capture = self.canonical_connect_substitution(occurrence, process_output, label);
+            if process_depth == 1 {
+                if let (Some(capture), Some(index), Some(is_output)) = (
+                    capture,
+                    self.redirect_target_process_redirect,
+                    process_output,
+                ) {
+                    self.redirect_process_endpoints
+                        .insert(index, (capture, is_output));
+                }
+            }
         }
     }
 
@@ -5508,7 +5532,7 @@ impl LowerCtx {
         substitution: OccurrenceId,
         process_output: Option<bool>,
         label: &str,
-    ) {
+    ) -> Option<EndpointId> {
         let children: Vec<(OccurrenceId, CanonicalStreams)> = self
             .canonical
             .graph()
@@ -5556,12 +5580,9 @@ impl LowerCtx {
             Some(false) => CanonicalEndpointKind::ProcessSubstitutionInput,
             Some(true) => CanonicalEndpointKind::ProcessSubstitutionOutput,
         };
-        let Some(capture) =
+        let capture =
             self.canonical
-                .add_endpoint(endpoint_kind, Some(substitution), label, false)
-        else {
-            return;
-        };
+                .add_endpoint(endpoint_kind, Some(substitution), label, false)?;
         let operator = match process_output {
             None => "$(...)",
             Some(false) => "<(...)",
@@ -5611,5 +5632,6 @@ impl LowerCtx {
                 }
             }
         }
+        Some(capture)
     }
 }
