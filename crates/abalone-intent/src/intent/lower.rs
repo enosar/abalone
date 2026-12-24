@@ -64,6 +64,9 @@ struct CanonicalStreams {
     /// Descriptor fds explicitly redirected by this occurrence; default 0-2
     /// placeholders are inherited unless explicitly rebound locally.
     explicit_bindings: HashSet<u32>,
+    /// Distinct descriptor slot endpoints for standard fds rebound to
+    /// external destinations, keeping original stream endpoints separate.
+    rebound_slots: HashMap<u32, EndpointId>,
     /// Pre-implicit-`|&` stderr override state for pipeline certainty.
     pipeline_stderr_overridden: Option<bool>,
     /// Separate stream routing endpoints for group file-open bindings so
@@ -915,6 +918,7 @@ pub(super) struct LowerCtx {
     pending_command_occurrences: Vec<OccurrenceId>,
     pending_descriptor_unknown: HashSet<OccurrenceId>,
     pending_pipeline_fds: HashSet<u32>,
+    pre_recorded_trap_redirects: HashMap<OccurrenceId, bool>,
 }
 
 impl LowerCtx {
@@ -939,6 +943,7 @@ impl LowerCtx {
             pending_command_occurrences: Vec::new(),
             pending_descriptor_unknown: HashSet::new(),
             pending_pipeline_fds: HashSet::new(),
+            pre_recorded_trap_redirects: HashMap::new(),
         }
     }
 
@@ -992,6 +997,7 @@ impl LowerCtx {
                 fds,
                 bindings,
                 explicit_bindings,
+                rebound_slots: HashMap::new(),
                 pipeline_stderr_overridden: None,
                 stream_routes: HashMap::new(),
                 deferred_descriptor_sources: HashMap::new(),
@@ -1316,6 +1322,7 @@ impl LowerCtx {
                     );
                     Self::canonical_set_active_redirect_edges(&mut streams, &[target_fd], &[edge]);
                     streams.deferred_descriptor_sources.remove(&target_fd);
+                    streams.rebound_slots.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
                     streams
                         .bindings
@@ -1387,6 +1394,7 @@ impl LowerCtx {
                     );
                     Self::canonical_set_active_redirect_edges(&mut streams, &[target_fd], &[edge]);
                     streams.deferred_descriptor_sources.remove(&target_fd);
+                    streams.rebound_slots.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
                     streams
                         .bindings
@@ -1399,9 +1407,17 @@ impl LowerCtx {
                     } else {
                         CanonicalAccessMode::Clobber
                     };
-                    let Some(combined) =
+                    let combined = if group_boundary {
+                        self.canonical.add_endpoint(
+                            CanonicalEndpointKind::Stream,
+                            Some(occurrence),
+                            "1&2",
+                            false,
+                        )
+                    } else {
                         self.canonical_ensure_combined_endpoint(occurrence, &mut streams)
-                    else {
+                    };
+                    let Some(combined) = combined else {
                         continue;
                     };
                     self.canonical_weaken_active_redirect_edges(&mut streams, &[1, 2]);
@@ -1490,6 +1506,8 @@ impl LowerCtx {
                     Self::canonical_set_active_redirect_edges(&mut streams, &[1, 2], &[edge]);
                     streams.deferred_descriptor_sources.remove(&1);
                     streams.deferred_descriptor_sources.remove(&2);
+                    streams.rebound_slots.remove(&1);
+                    streams.rebound_slots.remove(&2);
                     streams.explicit_bindings.insert(1);
                     streams.explicit_bindings.insert(2);
                     streams
@@ -1596,6 +1614,7 @@ impl LowerCtx {
                         &[first_edge, second_edge],
                     );
                     streams.deferred_descriptor_sources.remove(&target_fd);
+                    streams.rebound_slots.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
                     streams
                         .bindings
@@ -1603,13 +1622,28 @@ impl LowerCtx {
                 }
                 RedirectKind::HereString | RedirectKind::HereDoc | RedirectKind::HereDocStrip => {
                     let target_fd = redirect.fd.unwrap_or(0);
-                    let Some(stream_ep) =
+                    let Some(mut stream_ep) =
                         self.canonical_ensure_fd_endpoint(occurrence, &mut streams, target_fd)
                     else {
                         continue;
                     };
                     self.canonical_weaken_active_redirect_edges(&mut streams, &[target_fd]);
                     streams.stream_routes.remove(&target_fd);
+                    let mut route_binding = None;
+                    if group_boundary {
+                        let value = target_fd.to_string();
+                        let Some(route) = self.canonical.add_endpoint(
+                            CanonicalEndpointKind::Stream,
+                            Some(occurrence),
+                            &value,
+                            false,
+                        ) else {
+                            continue;
+                        };
+                        streams.stream_routes.insert(target_fd, route);
+                        stream_ep = route;
+                        route_binding = Some(route);
+                    }
                     let kind = match effective.kind {
                         RedirectKind::HereString => CanonicalEndpointKind::HereString,
                         _ => CanonicalEndpointKind::HereDocument,
@@ -1646,8 +1680,11 @@ impl LowerCtx {
                     );
                     Self::canonical_set_active_redirect_edges(&mut streams, &[target_fd], &[edge]);
                     streams.deferred_descriptor_sources.remove(&target_fd);
+                    streams.rebound_slots.remove(&target_fd);
                     streams.explicit_bindings.insert(target_fd);
-                    streams.bindings.insert(target_fd, Some(source_ep));
+                    streams
+                        .bindings
+                        .insert(target_fd, Some(route_binding.unwrap_or(source_ep)));
                 }
                 RedirectKind::DupIn | RedirectKind::DupOut => {
                     let target_fd =
@@ -1717,6 +1754,7 @@ impl LowerCtx {
                             streams.active_redirect_edges.remove(&target_fd);
                             streams.stream_routes.remove(&target_fd);
                             streams.deferred_descriptor_sources.remove(&target_fd);
+                            streams.rebound_slots.remove(&target_fd);
                             streams.explicit_bindings.insert(target_fd);
                             streams.bindings.insert(target_fd, None);
                         }
@@ -1782,11 +1820,32 @@ impl LowerCtx {
                                         )
                                     }
                                 };
+                            let rebound_slot = match source_binding_before {
+                                Some(Some(source_ep))
+                                    if target_fd <= 2
+                                        && self
+                                            .canonical
+                                            .graph()
+                                            .endpoints()
+                                            .get(source_ep)
+                                            .and_then(|endpoint| endpoint.owner)
+                                            != Some(occurrence) =>
+                                {
+                                    self.canonical.add_endpoint(
+                                        CanonicalEndpointKind::Stream,
+                                        Some(occurrence),
+                                        &target_fd.to_string(),
+                                        false,
+                                    )
+                                }
+                                _ => None,
+                            };
+                            let edge_target = rebound_slot.unwrap_or(target_stream);
                             let _ = self.canonical_add_edge(
                                 occurrence,
                                 CanonicalOperation::Modify,
                                 source_ep,
-                                target_stream,
+                                edge_target,
                                 provenance,
                                 CanonicalAccessMode::Duplicate,
                                 false,
@@ -1820,7 +1879,11 @@ impl LowerCtx {
                             if let Some(route) = inherited_route {
                                 streams.stream_routes.insert(target_fd, route);
                             }
+                            streams.rebound_slots.remove(&target_fd);
                             streams.explicit_bindings.insert(target_fd);
+                            if let Some(slot) = rebound_slot {
+                                streams.rebound_slots.insert(target_fd, slot);
+                            }
                             streams.bindings.insert(target_fd, target_binding);
                             if is_move {
                                 self.canonical_weaken_active_redirect_edges(
@@ -1830,6 +1893,7 @@ impl LowerCtx {
                                 streams.active_redirect_edges.remove(&source_fd);
                                 streams.stream_routes.remove(&source_fd);
                                 streams.deferred_descriptor_sources.remove(&source_fd);
+                                streams.rebound_slots.remove(&source_fd);
                                 streams.bindings.insert(source_fd, None);
                                 streams.explicit_bindings.insert(source_fd);
                             }
@@ -1861,6 +1925,7 @@ impl LowerCtx {
                             streams.active_redirect_edges.remove(&target_fd);
                             streams.stream_routes.remove(&target_fd);
                             streams.deferred_descriptor_sources.remove(&target_fd);
+                            streams.rebound_slots.remove(&target_fd);
                             streams.explicit_bindings.insert(target_fd);
                             streams.bindings.insert(target_fd, None);
                         }
@@ -2256,15 +2321,18 @@ impl LowerCtx {
                 else {
                     continue;
                 };
-                let local_child_stream = self
-                    .canonical
-                    .graph()
-                    .endpoints()
-                    .get(binding)
-                    .is_some_and(|endpoint| {
-                        endpoint.kind == CanonicalEndpointKind::Stream
-                            && endpoint.owner == Some(child)
-                    });
+                let child_endpoint = child_streams
+                    .rebound_slots
+                    .get(&target_fd)
+                    .copied()
+                    .unwrap_or(child_endpoint);
+                let local_child_stream = binding == child_streams.stdin
+                    || binding == child_streams.stdout
+                    || binding == child_streams.stderr
+                    || child_streams
+                        .fds
+                        .values()
+                        .any(|&candidate| candidate == binding);
                 if local_child_stream || !self.canonical_endpoint_is_stream(binding) {
                     continue;
                 }
@@ -2898,12 +2966,16 @@ impl LowerCtx {
                     None => {}
                 }
                 let trap_unresolved_descriptor = if let Some(occurrence) = trap_occurrence {
-                    self.canonical_record_redirects(
-                        occurrence,
-                        &trap.redirects,
-                        self.dialect,
-                        self.ssh_remote_depth > 0,
-                    )
+                    if let Some(unresolved) = self.pre_recorded_trap_redirects.remove(&occurrence) {
+                        unresolved
+                    } else {
+                        self.canonical_record_redirects(
+                            occurrence,
+                            &trap.redirects,
+                            self.dialect,
+                            self.ssh_remote_depth > 0,
+                        )
+                    }
                 } else {
                     false
                 };
@@ -3212,6 +3284,18 @@ impl LowerCtx {
                             self.dialect,
                             self.ssh_remote_depth > 0,
                         );
+                        if let IrStatement::Trap(trap) = stmt.as_ref() {
+                            if !trap.redirects.is_empty() {
+                                let unresolved = self.canonical_record_redirects(
+                                    occurrence,
+                                    &trap.redirects,
+                                    self.dialect,
+                                    self.ssh_remote_depth > 0,
+                                );
+                                self.pre_recorded_trap_redirects
+                                    .insert(occurrence, unresolved);
+                            }
+                        }
                         if pl.pipes.get(element_index) == Some(&IrPipelineOp::PipeBoth) {
                             if let Some(stored) = self.canonical_streams.get_mut(&occurrence) {
                                 let stderr_overridden = stored.bindings.get(&2).copied().flatten()

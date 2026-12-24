@@ -112,7 +112,7 @@ model.
   writes while literal marker names stay known (find deletes use roots only;
   reads parse roots plus predicate-arity-aware file operands and implicit
   traversal reads, including BSD clustered/attached `-f` or unambiguous BSD
-  traversal options (`-E`, `-X`, `-d`, `-s`, `-x`) opening a BSD option phase
+  traversal options (`-E`, `-X`, `-s`, `-x`; `-d` stays GNU `-depth`) opening a BSD option phase
   where following `-f...` tokens (including `-fstype`) parse as attached roots
   until `--`/first operand while default `-f...` predicates break; once a
   traversal operand starts option scanning ends permanently so expression
@@ -128,12 +128,14 @@ model.
   nonstandard child descriptors, file-open route bindings, duplication chains
   across nested compounds, inherited closed standard descriptors, explicit
   local binding tracking, and stopping at trap/function/substitution
-  boundaries), binds group input, file-open, read-write, and combined
-  redirects to separate stream route endpoints so connectivity survives
-  without original-stream capture exposure, installs `|&` bindings before
-  compound-body lowering/connectors, honors pipeline-installed stage
-  descriptors in inherited lookup and preserves pre-implicit stderr override
-  state for pipeline certainty, and recognizes shared pipe boundaries through
+  boundaries), binds group input/here, file-open, read-write, and combined
+  redirects to separate stream route endpoints (distinct combined destination
+  per open) so connectivity survives without original-stream capture exposure,
+  uses distinct rebound descriptor slots so snapshots and rebound routes stay
+  separate, records trap redirects before implicit `|&`, installs `|&`
+  bindings before compound-body lowering/connectors, honors pipeline-installed
+  stage descriptors in inherited lookup and preserves pre-implicit stderr
+  override state for pipeline certainty, and recognizes shared pipe boundaries through
   indexed compound ancestors with endpoint-based shared/exposure indexes
   restricted to pipe/capture edges while group redirects are provenance-scoped;
   explicit nonfinal-stage inherited stderr survives ordinary `|`; endpoint-level capture exposure
@@ -144,11 +146,12 @@ model.
   inherited descriptor and capture traversal; orphan detection uses the same
   endpoint-level stderr exposure, shared-boundary edge index entries are
   semantically deduplicated by borrowed endpoint identities with collision-checked equality,
-  candidate selection includes indexed compound ancestors and separates
+  candidate selection includes indexed compound ancestors, separates
   exposure-relevant capture/shared edges from owner-only descriptor
-  modifications, Lean network classification is gated to eligible file-open
-  operators with combined `>&` filename/network resolution and typed
-  here-string/TCP/UDP witnesses, and numbered redirect prefixes
+  modifications, and excludes command-ancestor provenance redirects, Lean
+  network classification is gated to eligible file-open operators with
+  combined `>&` descriptor eligibility plus filename/network resolution and
+  typed here-string/TCP/UDP witnesses, and numbered redirect prefixes
   normalize for Lean semantic classification while preserving provenance
   spelling; occurrence metadata/provenance/match/target identities are
   cached with collision-checked equality, SSH dedup flags live outside the
@@ -167,7 +170,7 @@ model.
   stream-exposed owners and unindexed shared-boundary ancestors while compound
   child connectors stay provenance-indexed only, capture exposure checks both
   endpoint directions, and facade evaluation reuses the evaluated view,
-  combined redirects connect streams to the combined endpoint, SSH remote
+  combined redirects allocate distinct destinations per open, SSH remote
   effect folding deduplicates canonical-overflow `Unknown` markers, group connectors exclude stderr consumed by
   `|&` and instantiate its superseded active-open weakening, and existing
   ordinary self-duplication preserves active opens while move/absent

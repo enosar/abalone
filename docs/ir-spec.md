@@ -381,15 +381,18 @@ connectors composed with the enclosing group's final descriptor bindings
 against explicit enclosing bindings including nonstandard descriptors,
 file-open route stream bindings, duplication chains, closed standard
 descriptors, and nested compounds while stopping at trap/function/substitution
-boundaries and omitting connectors for closed bindings, group input,
+boundaries and omitting connectors for closed bindings, group input/here,
 file-open, read-write, and combined redirects bound to separate stream route
-endpoints so file connectivity (including nonstandard descriptors and
-bidirectional opens) is preserved without exposing the original captured
-stream, implicit `|&` bindings installed before compound-body lowering and
-connectors, pipeline-installed stdin/stdout stage descriptors honored during
-inherited lookup, pre-implicit stderr override state preserved for pipeline
-certainty, stderr-alias survival rather than connector spelling, and only
-externally exposed pipeline stages), tracks capture exposure over endpoint identities starting from both
+endpoints (combined opens allocate a distinct destination per open) so file
+connectivity (including nonstandard descriptors and bidirectional opens) is
+preserved without exposing the original captured stream, standard descriptors
+rebound to external destinations use distinct descriptor-slot endpoints so
+original snapshots and rebound routes stay separate, trap redirects recorded
+before implicit `|&` bindings, implicit `|&` bindings installed before
+compound-body lowering and connectors, pipeline-installed stdin/stdout stage
+descriptors honored during inherited lookup, pre-implicit stderr override
+state preserved for pipeline certainty, stderr-alias survival rather than
+connector spelling, and only externally exposed pipeline stages), tracks capture exposure over endpoint identities starting from both
 stdout and stderr endpoints (plus process-substitution input) so captured
 stderr is visible through compound boundaries without fabricating capture for
 redirected uncaptured streams, and reuses the pipeline trap boundary for
@@ -465,9 +468,11 @@ cached occurrence, endpoint-owner and candidate-edge ownership indexes with
 semantically deduplicated shared-boundary edge lists keyed by borrowed endpoint
 identities and collision-free equality rather than retained rendered copies,
 separate exposure-relevant capture/shared edge indexes so exposed owners do not
-pull owner-only descriptor modifications, and shared-boundary candidates for
-all compound ancestors (including indexed ones, with child-specific compound
-connectors excluded from endpoint indexing); facade
+pull owner-only descriptor modifications, provenance candidates restricted to
+non-command ancestors so enclosing command redirects cannot multiply nested
+substitution view scans, and shared-boundary candidates for all compound
+ancestors (including indexed ones, with child-specific compound connectors
+excluded from endpoint indexing); facade
 evaluation reuses the evaluated view while validating command resources before
 materializing it. Capture ownership checks output and input endpoints with OR
 so an unindexed owner owning both ends is recognized in either direction. Endpoint-less
@@ -484,7 +489,7 @@ plus file-bearing expression operands parsed with predicate arity (skipping
 non-file operands and delegated command arguments; `-exec`/`-execdir` end at
 `;` or `+` immediately after `{}` while interactive `-ok`/`-okdir` end only at
 `;`; BSD clustered/attached `-f` options and unambiguous BSD traversal options
-(`-E`, `-X`, `-d`, `-s`, `-x`) open the BSD option phase, in which subsequent
+(`-E`, `-X`, `-s`, `-x`; `-d` remains GNU `-depth`) open the BSD option phase, in which subsequent
 `-f...` tokens including predicate-like spellings such as `-fstype` parse as
 attached BSD roots until `--` or the first operand; after a traversal operand
 starts or `--` appears, option scanning permanently ends so expression-level

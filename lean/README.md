@@ -609,14 +609,15 @@ and structured syntax facts) remain as noted below.
   final-binding composition recorded before bodies, inherited nonstandard
   descriptors, file-route bindings, duplication chains and closed standard
   descriptors across eligible scopes, closed-binding connector omission,
-  separate group input/file/read-write/combined route exposure, pre-body `|&`
-  overwrites, pipeline-installed stage descriptors and certainty state,
+  separate group input/here/file/read-write/combined route exposure with
+  distinct combined destinations, rebound descriptor slots, trap-before-`|&`
+  redirects, pre-body `|&` overwrites, pipeline-installed stage descriptors and certainty state,
   indexed-compound shared pipe visibility, provenance-scoped group redirects,
   pipe/capture-restricted exposure-edge indexing separate from descriptor
   scans, endpoint-level stderr capture exposure, normalized numbered redirect
   prefixes and file-open-gated Lean network classification with combined `>&`
-  resolution and typed here-string/TCP/UDP witnesses while preserving
-  provenance spelling), cached
+  descriptor eligibility/resolution and typed here-string/TCP/UDP witnesses
+  while preserving provenance spelling), cached
   occurrence/provenance/match identity hashing, projection edge-visit bounds,
   builtin-risk synthetic carriers, combined-output stream links and `|&`
   superseded active opens) under compound boundaries, canonical

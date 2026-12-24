@@ -224,6 +224,8 @@ fn example_10_uses_canonical_generic_and_exact_rules() {
     assert!(!check(policy, "tee /etc/config"));
     assert!(!check(policy, "echo hi > \"$OUT\""));
     assert!(!check(policy, "echo hi | cat < in"));
+    assert!(!check(policy, "echo hi > /etc/config"));
+    assert!(check(policy, "cat /etc/config > out"));
 }
 
 #[test]

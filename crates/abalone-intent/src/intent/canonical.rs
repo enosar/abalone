@@ -1123,7 +1123,17 @@ impl<'a> CommandMembership<'a> {
     fn candidate_edges(&mut self) -> Vec<usize> {
         self.ensure_exposure();
         let occurrence_index = self.graph.occurrence_index();
-        let mut provenance_relevant = self.target_ancestors.clone();
+        let mut provenance_relevant: HashSet<OccurrenceId> = self
+            .target_ancestors
+            .iter()
+            .copied()
+            .filter(|&ancestor| {
+                self.graph
+                    .occurrences
+                    .get(ancestor)
+                    .is_some_and(|occurrence| occurrence.kind != CanonicalOccurrenceKind::Command)
+            })
+            .collect();
         let mut ancestor_endpoint_relevant = HashSet::new();
         let mut endpoint_relevant = HashSet::new();
         let mut stack = self.target_occurrences.clone();

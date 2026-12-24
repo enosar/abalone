@@ -2254,6 +2254,138 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             .any(|fact| fact.relation == "read" && fact.source == "file:in"),
         "input redirect route must retain file input connectivity: {input_route_view:?}"
     );
+    let here_input_capture = lower(
+        "printf data > >( { cat 3<&-; } 3<&0 <<<word )",
+        ShellDialect::Bash,
+    );
+    let here_input_cat = here_input_capture
+        .intents
+        .iter()
+        .position(|intent| intent.program == "cat")
+        .expect("here input route cat");
+    let here_input_view = here_input_capture.canonical.command_view(here_input_cat);
+    assert!(
+        !here_input_view.operators.contains(&">(...)".to_string()),
+        "here-input route must not fall back to process substitution input: {here_input_view:?}"
+    );
+    assert!(
+        here_input_view
+            .edges
+            .iter()
+            .any(|fact| fact.relation == "stream_transfer" && fact.operator == "<<<"),
+        "here-input route must retain here-string connectivity: {here_input_view:?}"
+    );
+    let rebound_snapshot = lower(
+        "echo \"$( { { printf hi 2>&-; } 1>&2 2>&3; } 3>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let rebound_printf = rebound_snapshot
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("rebound snapshot printf");
+    let rebound_view = rebound_snapshot.canonical.command_view(rebound_printf);
+    assert!(
+        !rebound_view.operators.contains(&"$(...)".to_string()),
+        "rebound descriptor slot must stay separate from original snapshot: {rebound_view:?}"
+    );
+    let trap_pipe = lower("trap -p 1>&2 |& cat", ShellDialect::Bash);
+    let trap_redirect = trap_pipe
+        .canonical
+        .edges()
+        .iter()
+        .find(|edge| {
+            trap_pipe
+                .canonical
+                .provenance()
+                .get(edge.provenance)
+                .is_some_and(|provenance| provenance.operator == "1>&")
+        })
+        .expect("trap stdout-two redirect");
+    let trap_source = trap_pipe
+        .canonical
+        .endpoints()
+        .get(trap_redirect.source)
+        .expect("trap redirect source endpoint");
+    assert_eq!(trap_source.label(), "stderr");
+    assert!(trap_pipe.canonical.edges().iter().any(|edge| {
+        trap_pipe
+            .canonical
+            .provenance()
+            .get(edge.provenance)
+            .is_some_and(|provenance| provenance.operator == "|&")
+            && edge.certainty.as_str() != "known"
+    }));
+    let repeated_combined = lower(
+        "echo \"$( { printf hi 1>&3 2>&-; } &>a 3>&1 &>b )\"",
+        ShellDialect::Bash,
+    );
+    let repeated_printf = repeated_combined
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("repeated combined printf");
+    let repeated_printf_stdout = repeated_combined
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| {
+            occurrence.command_index == Some(repeated_printf) && occurrence.program == "printf"
+        })
+        .expect("repeated combined printf occurrence");
+    let stdout_endpoints: Vec<usize> = repeated_combined
+        .canonical
+        .endpoints()
+        .iter()
+        .enumerate()
+        .filter(|(_, endpoint)| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(repeated_printf_stdout.id)
+                && endpoint.value == "1"
+        })
+        .map(|(endpoint, _)| endpoint)
+        .collect();
+    let route_endpoint = repeated_combined
+        .canonical
+        .edges()
+        .iter()
+        .find(|edge| {
+            edge.operation == CanonicalOperation::StreamTransfer
+                && stdout_endpoints.contains(&edge.source)
+                && repeated_combined
+                    .canonical
+                    .provenance()
+                    .get(edge.provenance)
+                    .is_some_and(|provenance| provenance.operator == "compound")
+        })
+        .map(|edge| edge.target)
+        .expect("repeated combined route endpoint");
+    let combined_endpoint = repeated_combined
+        .canonical
+        .edges()
+        .iter()
+        .find(|edge| {
+            edge.operation == CanonicalOperation::StreamTransfer && edge.source == route_endpoint
+        })
+        .map(|edge| edge.target)
+        .expect("repeated combined destination endpoint");
+    let combined_files: Vec<String> = repeated_combined
+        .canonical
+        .edges()
+        .iter()
+        .filter(|edge| {
+            edge.operation == CanonicalOperation::Write && edge.source == combined_endpoint
+        })
+        .filter_map(|edge| {
+            repeated_combined
+                .canonical
+                .endpoints()
+                .get(edge.target)
+                .map(|endpoint| endpoint.label())
+        })
+        .collect();
+    assert!(combined_files.iter().any(|file| file == "file:a"));
+    assert!(!combined_files.iter().any(|file| file == "file:b"));
     let trap_inherited = lower(
         "echo \"$( { trap 'ls missing >/dev/null 2>&3' USR1; } 3>&1 )\"",
         ShellDialect::Bash,
@@ -2655,6 +2787,26 @@ fn review_projection_dedup_exhaustion_and_view_materialization_bounds() {
                 .count(),
             1
         );
+    }
+    let mut outer_candidate = "echo".to_string();
+    for index in 0..20 {
+        outer_candidate.push_str(&format!(" \"$(cat f{index})\""));
+    }
+    for _ in 0..200 {
+        outer_candidate.push_str(" 2>&1");
+    }
+    let outer_candidate_program = lower(&outer_candidate, ShellDialect::Bash);
+    for index in 0..20 {
+        let command = outer_candidate_program
+            .intents
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| intent.program == "cat")
+            .nth(index)
+            .map(|(index, _)| index)
+            .expect("outer candidate cat");
+        let command_view = outer_candidate_program.canonical.command_view(command);
+        assert!(!command_view.edges.iter().any(|fact| fact.operator == "2>&"));
     }
 }
 
@@ -3731,6 +3883,17 @@ fn review_nested_boundaries_and_aggregate_budgets() {
             && fact.certainty == "unresolved"
     }));
     assert!(!find_double_dash_view.edges.iter().any(|fact| {
+        fact.relation == "delete" && (fact.raw_target == "stype" || fact.raw_target == "ext4")
+    }));
+    let gnu_depth_find = lower("find -d -fstype ext4 -delete", ShellDialect::Bash);
+    let gnu_depth_view = gnu_depth_find.canonical.command_view(0);
+    assert!(gnu_depth_view.edges.iter().any(|fact| {
+        fact.relation == "delete"
+            && fact.raw_target == "<implicit>"
+            && fact.unresolved
+            && fact.certainty == "unresolved"
+    }));
+    assert!(!gnu_depth_view.edges.iter().any(|fact| {
         fact.relation == "delete" && (fact.raw_target == "stype" || fact.raw_target == "ext4")
     }));
     let bsd_option_after_root = lower("find /tmp -d -fstype ext4 -delete", ShellDialect::Bash);

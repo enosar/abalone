@@ -272,10 +272,14 @@ def RedirectKind.isFileOpen : RedirectKind → Bool
   | .combinedAppend => true
   | _ => false
 
+def combinedDescriptorEligible (operator : String) : Bool :=
+  operator == ">&" || operator == "1>&"
+
 def redirectKindFor (operator : String) (target : Endpoint) : RedirectKind :=
   let kind := parseRedirectKind operator
   let readWrite := kind == .readWrite
-  let combinedPath := kind == .duplicateOut &&
+  let combinedKind := kind == .duplicateOut && combinedDescriptorEligible operator
+  let combinedPath := combinedKind &&
     (target.kind == .file || target.kind == .network ||
       hasPrefix "/dev/tcp/" target.value || hasPrefix "/dev/udp/" target.value)
   let fileOpen := kind.isFileOpen || combinedPath
@@ -283,7 +287,7 @@ def redirectKindFor (operator : String) (target : Endpoint) : RedirectKind :=
     if readWrite then .networkUdpReadWrite else .networkUdp
   else if fileOpen && (target.kind == .network || hasPrefix "/dev/tcp/" target.value) then
     if readWrite then .networkTcpReadWrite else .networkTcp
-  else if target.kind == .file && kind == .duplicateOut then
+  else if target.kind == .file && combinedKind then
     .combinedTruncate
   else kind
 
@@ -508,7 +512,12 @@ theorem combined_network_redirect_witness :
     redirectOperationsFor ">&" (networkEndpoint "/dev/udp/example.org/53") =
       [.streamTransfer] ∧
     redirectKindFor ">&" (fileEndpoint "/dev/tcp/example.org/443") = .networkTcp ∧
-    redirectKindFor ">&" (fileEndpoint "/dev/udp/example.org/53") = .networkUdp := by
+    redirectKindFor ">&" (fileEndpoint "/dev/udp/example.org/53") = .networkUdp ∧
+    redirectKindFor "1>&" (networkEndpoint "/dev/tcp/example.org/443") = .networkTcp ∧
+    redirectKindFor "2>&" (fileEndpoint "/dev/tcp/example.org/443") = .duplicateOut ∧
+    redirectOperationsFor "2>&" (fileEndpoint "/dev/tcp/example.org/443") =
+      [.modify] ∧
+    redirectKindFor "2>&" (networkEndpoint "/dev/udp/example.org/53") = .duplicateOut := by
   decide
 
 /-- Bidirectional redirects preserve opposite directions for file `<>` and
