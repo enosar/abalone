@@ -33,9 +33,9 @@ pub use canonical::{
     CanonicalAccessMode, CanonicalCertainty, CanonicalCommandView, CanonicalEdge,
     CanonicalEdgeFact, CanonicalEndpoint, CanonicalEndpointKind, CanonicalGraph,
     CanonicalMatchRecord, CanonicalOccurrence, CanonicalOccurrenceKind, CanonicalOperation,
-    CanonicalOutputAccess, CanonicalProjection, CanonicalProjectionReport, CanonicalProvenance,
-    CanonicalTargetMatchRecord, CanonicalViewBudget, EndpointId, OccurrenceId, ProvenanceFact,
-    ProvenanceId,
+    CanonicalOperationTargetRecord, CanonicalOutputAccess, CanonicalProjection,
+    CanonicalProjectionReport, CanonicalProvenance, CanonicalTargetMatchRecord,
+    CanonicalViewBudget, EndpointId, OccurrenceId, ProvenanceFact, ProvenanceId,
 };
 pub use effects::Effect;
 pub use lower::{lower_to_intent, lower_to_intent_with_hints};

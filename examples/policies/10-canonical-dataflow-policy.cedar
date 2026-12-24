@@ -11,30 +11,14 @@ permit(
 );
 
 @id("deny-canonical-sensitive-write")
-@reason("Block canonical writes to /etc/config (correlated target edge rule).")
+@reason("Block correlated canonical writes to /etc/config regardless of operator.")
 forbid(
     principal,
     action == Abalone::Action::"execute",
     resource
 ) when {
-    context.canonical_target_matches.contains({
+    context.canonical_operation_targets.contains({
         operation: "write",
-        operator: "command",
-        target: "/etc/config"
-    }) ||
-    context.canonical_target_matches.contains({
-        operation: "write",
-        operator: ">",
-        target: "/etc/config"
-    }) ||
-    context.canonical_target_matches.contains({
-        operation: "write",
-        operator: ">>",
-        target: "/etc/config"
-    }) ||
-    context.canonical_target_matches.contains({
-        operation: "write",
-        operator: ">|",
         target: "/etc/config"
     })
 };

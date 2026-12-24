@@ -22,7 +22,7 @@ arbitrary key/value metadata; `abalone` recognizes `@id`, `@reason`,
 | `07-strict-read-only-sandbox.cedar` | Advanced | Combines syntax restrictions, intent allowlist, environment flavor, risk threshold, effects, tags, and unknown-analysis rejection. |
 | `08-trusted-tool-paths.cedar` | Advanced | Blocks `PATH`/loader environment mutation, relative or writable-directory executable paths, and network tools not resolved through a known bare name or trusted absolute path. |
 | `09-ssh-remote-command-policy.cedar` | Intermediate | Correlates SSH transport hosts (`context.remote_hosts`) with conservative merged file effects (`context.affected_paths`) to block touching sensitive paths on selected hosts, and denies unresolved SSH remote-command analysis. |
-| `10-canonical-dataflow-policy.cedar` | Advanced | Uses canonical operations for generic writes, correlated `canonical_matches`/`canonical_target_matches` records for exact operator/program/target provenance, and `canonical_unresolved`/`canonical_incomplete` for uncertain routing. |
+| `10-canonical-dataflow-policy.cedar` | Advanced | Uses canonical operations for generic writes, correlated `canonical_matches`/`canonical_target_matches`/`canonical_operation_targets` records for exact provenance and operator-independent sensitive targets, and `canonical_unresolved`/`canonical_incomplete` for uncertain routing. |
 
 ## Evaluation rules to remember
 

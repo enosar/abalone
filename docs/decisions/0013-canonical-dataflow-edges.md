@@ -129,10 +129,11 @@ model.
   across nested compounds, inherited closed standard descriptors, explicit
   local binding tracking, and stopping at trap/function/substitution
   boundaries), binds group input/here, file-open, read-write, and combined
-  redirects to separate stream route endpoints (distinct combined destination
-  per open) so connectivity survives without original-stream capture exposure,
-  uses distinct rebound descriptor slots so snapshots and rebound routes stay
-  separate, records trap redirects before implicit `|&`, installs `|&`
+  redirects to separate stream route endpoints, allocates a distinct combined
+  destination for every open including simple commands, uses distinct rebound
+  descriptor slots for explicit and implicit `|&` external destinations so
+  snapshots and rebound routes stay separate, connects all surviving inherited
+  descriptor aliases, records trap redirects before implicit `|&`, installs `|&`
   bindings before compound-body lowering/connectors, honors pipeline-installed
   stage descriptors in inherited lookup and preserves pre-implicit stderr
   override state for pipeline certainty, and recognizes shared pipe boundaries through
@@ -153,7 +154,11 @@ model.
   combined `>&` descriptor eligibility plus filename/network resolution and
   typed here-string/TCP/UDP witnesses, and numbered redirect prefixes
   normalize for Lean semantic classification while preserving provenance
-  spelling; occurrence metadata/provenance/match/target identities are
+  spelling; command views expose operator-independent
+  `canonical_operation_targets` for correlated write/target policies, and
+  projection retains distinct histories under a bounded byte budget with
+  explicit `incomplete` reporting; occurrence metadata/provenance/match/target
+  identities are
   cached with collision-checked equality, SSH dedup flags live outside the
   remote-intent loop,
   projection edge visits are bounded,

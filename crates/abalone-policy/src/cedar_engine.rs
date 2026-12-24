@@ -661,6 +661,8 @@ fn build_command_context(
     let mut canonical_match_records = Vec::with_capacity(canonical_view.match_records.len());
     let mut canonical_target_records =
         Vec::with_capacity(canonical_view.target_match_records.len());
+    let mut canonical_operation_target_records =
+        Vec::with_capacity(canonical_view.operation_target_records.len());
     for record in &canonical_view.match_records {
         canonical_match_records.push(
             RestrictedExpression::new_record([
@@ -703,8 +705,25 @@ fn build_command_context(
             .map_err(|e| format!("canonical target record error: {e}"))?,
         );
     }
+    for record in &canonical_view.operation_target_records {
+        canonical_operation_target_records.push(
+            RestrictedExpression::new_record([
+                (
+                    "operation".to_string(),
+                    RestrictedExpression::new_string(record.operation.to_string()),
+                ),
+                (
+                    "target".to_string(),
+                    RestrictedExpression::new_string(record.target.to_string()),
+                ),
+            ])
+            .map_err(|e| format!("canonical operation-target record error: {e}"))?,
+        );
+    }
     let canonical_matches_expr = RestrictedExpression::new_set(canonical_match_records);
     let canonical_target_matches_expr = RestrictedExpression::new_set(canonical_target_records);
+    let canonical_operation_targets_expr =
+        RestrictedExpression::new_set(canonical_operation_target_records);
     let remote_hosts_expr = RestrictedExpression::new_set(
         intent
             .remote_hosts
@@ -965,6 +984,10 @@ fn build_command_context(
         (
             "canonical_target_matches".to_string(),
             canonical_target_matches_expr,
+        ),
+        (
+            "canonical_operation_targets".to_string(),
+            canonical_operation_targets_expr,
         ),
     ];
 

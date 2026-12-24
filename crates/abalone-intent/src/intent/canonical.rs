@@ -23,6 +23,7 @@ const CANONICAL_MAX_PROVENANCE: usize = 262_144;
 const CANONICAL_MAX_EDGES: usize = 262_144;
 const CANONICAL_MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
 const CANONICAL_MAX_PROJECTION_STATES: usize = 16_384;
+const CANONICAL_MAX_PROJECTION_RETAINED_BYTES: usize = 4 * 1024 * 1024;
 const CANONICAL_MAX_VIEW_FACT_BYTES: usize = 1024 * 1024;
 const CANONICAL_MAX_VIEW_RECORD_BYTES: usize = 4 * 1024 * 1024;
 const CANONICAL_MAX_VIEW_PROVENANCE_BYTES: usize = 1024 * 1024;
@@ -346,6 +347,14 @@ pub struct CanonicalTargetMatchRecord {
     pub target: Arc<str>,
 }
 
+/// Compact operator-independent correlated operation/target record for Cedar
+/// `canonical_operation_targets`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CanonicalOperationTargetRecord {
+    pub operation: Arc<str>,
+    pub target: Arc<str>,
+}
+
 /// Per-command canonical view used by evaluation and structured reasons.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CanonicalCommandView {
@@ -355,6 +364,8 @@ pub struct CanonicalCommandView {
     pub match_records: Vec<CanonicalMatchRecord>,
     /// Deduplicated target correlated records for exact Cedar matching.
     pub target_match_records: Vec<CanonicalTargetMatchRecord>,
+    /// Deduplicated operator-independent operation/target records.
+    pub operation_target_records: Vec<CanonicalOperationTargetRecord>,
     pub operations: Vec<String>,
     pub operators: Vec<String>,
     pub provenance: Vec<ProvenanceFact>,
@@ -1007,6 +1018,15 @@ fn canonical_view_retained_bytes(view: &CanonicalCommandView) -> usize {
                 .saturating_add(view_string_bytes(&record.delegated_program)),
         )
     });
+    let operation_target_records =
+        view.operation_target_records
+            .iter()
+            .fold(0usize, |total, record| {
+                total.saturating_add(VIEW_OVERHEAD).saturating_add(
+                    view_string_bytes(&record.operation)
+                        .saturating_add(view_string_bytes(&record.target)),
+                )
+            });
     let target_records = view
         .target_match_records
         .iter()
@@ -1033,6 +1053,7 @@ fn canonical_view_retained_bytes(view: &CanonicalCommandView) -> usize {
         .saturating_add(edges)
         .saturating_add(match_records)
         .saturating_add(target_records)
+        .saturating_add(operation_target_records)
         .saturating_add(provenance)
         .saturating_add(operations)
         .saturating_add(operators)
@@ -1262,10 +1283,10 @@ impl<'a> CommandMembership<'a> {
                     continue;
                 };
                 if endpoint.kind == CanonicalEndpointKind::Stream {
-                    if endpoint.value == "1" || endpoint.value == "2" {
-                        stdout_starts.push(id);
-                    } else if endpoint.value == "0" {
+                    if endpoint.value == "0" {
                         stdin_starts.push(id);
+                    } else {
+                        stdout_starts.push(id);
                     }
                 }
             }
@@ -1803,6 +1824,8 @@ impl CanonicalGraph {
         let empty_detail_hash = occurrence_provenance_detail_hash(None);
         let mut seen_match_records: HashSet<CanonicalMatchRecord> = HashSet::new();
         let mut seen_target_match_records: HashSet<CanonicalTargetMatchRecord> = HashSet::new();
+        let mut seen_operation_target_records: HashSet<CanonicalOperationTargetRecord> =
+            HashSet::new();
         let mut seen_operations: HashSet<String> = HashSet::new();
         let mut seen_operators: HashSet<String> = HashSet::new();
         let mut seen_provenance_hashes: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -2000,7 +2023,7 @@ impl CanonicalGraph {
                     }
                     if !records_exhausted && !target_identity_cached {
                         let target_record = CanonicalTargetMatchRecord {
-                            operation,
+                            operation: Arc::clone(&operation),
                             operator: Arc::clone(&operator_arc),
                             target: Arc::clone(&raw_target_arc),
                         };
@@ -2017,6 +2040,27 @@ impl CanonicalGraph {
                                 records_exhausted = true;
                                 view.match_records_incomplete = true;
                                 view.incomplete = true;
+                            }
+                        }
+                        if !records_exhausted && relation == "write" {
+                            let operation_target_record = CanonicalOperationTargetRecord {
+                                operation: Arc::clone(&operation),
+                                target: Arc::clone(&raw_target_arc),
+                            };
+                            if !seen_operation_target_records.contains(&operation_target_record) {
+                                let record_bytes = operation
+                                    .len()
+                                    .saturating_add(raw_target.len())
+                                    .saturating_add(96);
+                                if charge_view_budget(&mut record_budget, record_bytes) {
+                                    seen_operation_target_records
+                                        .insert(operation_target_record.clone());
+                                    view.operation_target_records.push(operation_target_record);
+                                } else {
+                                    records_exhausted = true;
+                                    view.match_records_incomplete = true;
+                                    view.incomplete = true;
+                                }
                             }
                         }
                     }
@@ -2257,6 +2301,7 @@ impl CanonicalGraph {
         let mut seen_projections: HashSet<CanonicalProjection> = HashSet::new();
         let mut explored_states = 0usize;
         let mut explored_edges = 0usize;
+        let mut retained_projection_bytes = 0usize;
         let mut search_incomplete = false;
         'reads: for (start_index, start) in self.edges.iter().enumerate() {
             if start.operation != CanonicalOperation::Read {
@@ -2312,6 +2357,15 @@ impl CanonicalGraph {
                             else {
                                 continue;
                             };
+                            let projection_bytes = input
+                                .len()
+                                .saturating_add(
+                                    transforms
+                                        .len()
+                                        .saturating_mul(std::mem::size_of::<CanonicalOperation>()),
+                                )
+                                .saturating_mul(2)
+                                .saturating_add(128);
                             let projection = CanonicalProjection {
                                 input: input.clone(),
                                 transformations: transforms.clone(),
@@ -2319,9 +2373,19 @@ impl CanonicalGraph {
                                 append,
                                 complete: next_complete,
                             };
-                            if seen_projections.insert(projection.clone()) {
-                                report.projections.push(projection);
+                            if seen_projections.contains(&projection) {
+                                continue;
                             }
+                            if retained_projection_bytes.saturating_add(projection_bytes)
+                                > CANONICAL_MAX_PROJECTION_RETAINED_BYTES
+                            {
+                                search_incomplete = true;
+                                break 'reads;
+                            }
+                            retained_projection_bytes =
+                                retained_projection_bytes.saturating_add(projection_bytes);
+                            seen_projections.insert(projection.clone());
+                            report.projections.push(projection);
                         }
                         CanonicalOperation::StreamTransfer => {
                             let next = (edge.target, transforms.clone(), next_complete);

@@ -58,7 +58,6 @@ struct CanonicalStreams {
     stdin: EndpointId,
     stdout: EndpointId,
     stderr: EndpointId,
-    combined: Option<EndpointId>,
     fds: HashMap<u32, EndpointId>,
     bindings: HashMap<u32, Option<EndpointId>>,
     /// Descriptor fds explicitly redirected by this occurrence; default 0-2
@@ -86,7 +85,6 @@ struct CanonicalStreams {
     command_fds: HashMap<u32, EndpointId>,
     pipeline_first: bool,
     pipeline_last: bool,
-    combined_connected: bool,
 }
 
 fn canonical_file_target_unresolved(target: &str) -> bool {
@@ -993,7 +991,6 @@ impl LowerCtx {
                 stdin,
                 stdout,
                 stderr,
-                combined: None,
                 fds,
                 bindings,
                 explicit_bindings,
@@ -1005,7 +1002,6 @@ impl LowerCtx {
                 command_fds: HashMap::new(),
                 pipeline_first: true,
                 pipeline_last: true,
-                combined_connected: false,
             },
         );
         Some(occurrence)
@@ -1049,24 +1045,6 @@ impl LowerCtx {
         )?;
         streams.fds.insert(fd, endpoint);
         streams.bindings.entry(fd).or_insert(Some(endpoint));
-        Some(endpoint)
-    }
-
-    fn canonical_ensure_combined_endpoint(
-        &mut self,
-        occurrence: OccurrenceId,
-        streams: &mut CanonicalStreams,
-    ) -> Option<EndpointId> {
-        if let Some(endpoint) = streams.combined {
-            return Some(endpoint);
-        }
-        let endpoint = self.canonical.add_endpoint(
-            CanonicalEndpointKind::Stream,
-            Some(occurrence),
-            "1&2",
-            false,
-        )?;
-        streams.combined = Some(endpoint);
         Some(endpoint)
     }
 
@@ -1125,6 +1103,50 @@ impl LowerCtx {
         if let Some(streams) = self.canonical_streams.get_mut(&occurrence) {
             streams.pipeline_first = first;
             streams.pipeline_last = last;
+        }
+    }
+
+    fn canonical_apply_pipeline_both(
+        &mut self,
+        occurrence: OccurrenceId,
+        stored: &mut CanonicalStreams,
+    ) {
+        if stored.pipeline_stderr_overridden.is_none() {
+            stored.pipeline_stderr_overridden =
+                Some(stored.bindings.get(&2).copied().flatten() != Some(stored.stderr));
+        }
+        let stdout_binding = stored.bindings.get(&1).copied().flatten();
+        let stdout_route = stored.stream_routes.get(&1).copied();
+        let external_stdout = stdout_binding.is_some_and(|endpoint| {
+            self.canonical
+                .graph()
+                .endpoints()
+                .get(endpoint)
+                .and_then(|endpoint| endpoint.owner)
+                != Some(occurrence)
+        });
+        stored.bindings.insert(2, stdout_binding);
+        stored.explicit_bindings.insert(2);
+        stored.deferred_descriptor_sources.remove(&2);
+        if let Some(route) = stdout_route {
+            stored.stream_routes.insert(2, route);
+        } else {
+            stored.stream_routes.remove(&2);
+        }
+        if external_stdout {
+            if let std::collections::hash_map::Entry::Vacant(entry) = stored.rebound_slots.entry(2)
+            {
+                if let Some(slot) = self.canonical.add_endpoint(
+                    CanonicalEndpointKind::Stream,
+                    Some(occurrence),
+                    "2",
+                    false,
+                ) {
+                    entry.insert(slot);
+                }
+            }
+        } else {
+            stored.rebound_slots.remove(&2);
         }
     }
 
@@ -1287,6 +1309,16 @@ impl LowerCtx {
                         streams.stream_routes.insert(target_fd, route);
                         stream_ep = route;
                         route_binding = Some(route);
+                        if target_fd <= 2 {
+                            if let Some(slot) = self.canonical.add_endpoint(
+                                CanonicalEndpointKind::Stream,
+                                Some(occurrence),
+                                &value,
+                                false,
+                            ) {
+                                streams.rebound_slots.insert(target_fd, slot);
+                            }
+                        }
                     }
                     let Some(source_ep) = self.canonical.add_endpoint(
                         if is_network {
@@ -1359,6 +1391,16 @@ impl LowerCtx {
                         streams.stream_routes.insert(target_fd, route);
                         stream_ep = route;
                         route_binding = Some(route);
+                        if target_fd <= 2 {
+                            if let Some(slot) = self.canonical.add_endpoint(
+                                CanonicalEndpointKind::Stream,
+                                Some(occurrence),
+                                &value,
+                                false,
+                            ) {
+                                streams.rebound_slots.insert(target_fd, slot);
+                            }
+                        }
                     }
                     let Some(target_ep) = self.canonical.add_endpoint(
                         if is_network {
@@ -1407,17 +1449,12 @@ impl LowerCtx {
                     } else {
                         CanonicalAccessMode::Clobber
                     };
-                    let combined = if group_boundary {
-                        self.canonical.add_endpoint(
-                            CanonicalEndpointKind::Stream,
-                            Some(occurrence),
-                            "1&2",
-                            false,
-                        )
-                    } else {
-                        self.canonical_ensure_combined_endpoint(occurrence, &mut streams)
-                    };
-                    let Some(combined) = combined else {
+                    let Some(combined) = self.canonical.add_endpoint(
+                        CanonicalEndpointKind::Stream,
+                        Some(occurrence),
+                        "1&2",
+                        false,
+                    ) else {
                         continue;
                     };
                     self.canonical_weaken_active_redirect_edges(&mut streams, &[1, 2]);
@@ -1437,6 +1474,14 @@ impl LowerCtx {
                                 continue;
                             };
                             streams.stream_routes.insert(fd, route);
+                            if let Some(rebound) = self.canonical.add_endpoint(
+                                CanonicalEndpointKind::Stream,
+                                Some(occurrence),
+                                &value,
+                                false,
+                            ) {
+                                streams.rebound_slots.insert(fd, rebound);
+                            }
                             *slot = Some(route);
                         }
                         for source in [route_one, route_two].into_iter().flatten() {
@@ -1453,8 +1498,7 @@ impl LowerCtx {
                                 remote,
                             );
                         }
-                        streams.combined_connected = true;
-                    } else if !streams.combined_connected {
+                    } else {
                         for source in [streams.stdout, streams.stderr] {
                             let _ = self.canonical_add_edge(
                                 occurrence,
@@ -1469,7 +1513,6 @@ impl LowerCtx {
                                 remote,
                             );
                         }
-                        streams.combined_connected = true;
                     }
                     let Some(target_ep) = self.canonical.add_endpoint(
                         if is_network {
@@ -1540,6 +1583,16 @@ impl LowerCtx {
                         streams.stream_routes.insert(target_fd, route);
                         stream_ep = route;
                         route_binding = Some(route);
+                        if target_fd <= 2 {
+                            if let Some(slot) = self.canonical.add_endpoint(
+                                CanonicalEndpointKind::Stream,
+                                Some(occurrence),
+                                &value,
+                                false,
+                            ) {
+                                streams.rebound_slots.insert(target_fd, slot);
+                            }
+                        }
                     }
                     let Some(target_ep) = self.canonical.add_endpoint(
                         if is_network {
@@ -1643,6 +1696,16 @@ impl LowerCtx {
                         streams.stream_routes.insert(target_fd, route);
                         stream_ep = route;
                         route_binding = Some(route);
+                        if target_fd <= 2 {
+                            if let Some(slot) = self.canonical.add_endpoint(
+                                CanonicalEndpointKind::Stream,
+                                Some(occurrence),
+                                &value,
+                                false,
+                            ) {
+                                streams.rebound_slots.insert(target_fd, slot);
+                            }
+                        }
                     }
                     let kind = match effective.kind {
                         RedirectKind::HereString => CanonicalEndpointKind::HereString,
@@ -2312,20 +2375,23 @@ impl LowerCtx {
                     );
                 }
             }
-            for (target_fd, child_endpoint) in [
-                (0, child_streams.stdin),
-                (1, child_streams.stdout),
-                (2, child_streams.stderr),
-            ] {
-                let Some(binding) = child_streams.bindings.get(&target_fd).copied().flatten()
-                else {
+            for (&target_fd, &binding) in &child_streams.bindings {
+                let Some(binding) = binding else {
                     continue;
                 };
                 let child_endpoint = child_streams
                     .rebound_slots
                     .get(&target_fd)
                     .copied()
-                    .unwrap_or(child_endpoint);
+                    .or_else(|| match target_fd {
+                        0 => Some(child_streams.stdin),
+                        1 => Some(child_streams.stdout),
+                        2 => Some(child_streams.stderr),
+                        _ => child_streams.fds.get(&target_fd).copied(),
+                    });
+                let Some(child_endpoint) = child_endpoint else {
+                    continue;
+                };
                 let local_child_stream = binding == child_streams.stdin
                     || binding == child_streams.stdout
                     || binding == child_streams.stderr
@@ -3297,20 +3363,11 @@ impl LowerCtx {
                             }
                         }
                         if pl.pipes.get(element_index) == Some(&IrPipelineOp::PipeBoth) {
-                            if let Some(stored) = self.canonical_streams.get_mut(&occurrence) {
-                                let stderr_overridden = stored.bindings.get(&2).copied().flatten()
-                                    != Some(stored.stderr);
-                                stored.pipeline_stderr_overridden = Some(stderr_overridden);
-                                let stdout_binding = stored.bindings.get(&1).copied().flatten();
-                                let stdout_route = stored.stream_routes.get(&1).copied();
-                                stored.bindings.insert(2, stdout_binding);
-                                stored.explicit_bindings.insert(2);
-                                stored.deferred_descriptor_sources.remove(&2);
-                                if let Some(route) = stdout_route {
-                                    stored.stream_routes.insert(2, route);
-                                } else {
-                                    stored.stream_routes.remove(&2);
-                                }
+                            if let Some(mut stored) =
+                                self.canonical_streams.get(&occurrence).cloned()
+                            {
+                                self.canonical_apply_pipeline_both(occurrence, &mut stored);
+                                self.canonical_streams.insert(occurrence, stored);
                             }
                         }
                     }
@@ -3430,16 +3487,10 @@ impl LowerCtx {
                 let stdout_binding = streams.bindings.get(&1).copied().flatten();
                 streams.bindings.insert(2, stdout_binding);
                 let occurrence = *occurrence;
-                if let Some(stored) = self.canonical_streams.get_mut(&occurrence) {
-                    let stdout_route = stored.stream_routes.get(&1).copied();
-                    stored.bindings.insert(2, stdout_binding);
-                    stored.explicit_bindings.insert(2);
-                    stored.deferred_descriptor_sources.remove(&2);
-                    if let Some(route) = stdout_route {
-                        stored.stream_routes.insert(2, route);
-                    } else {
-                        stored.stream_routes.remove(&2);
-                    }
+                if let Some(mut stored) = self.canonical_streams.get(&occurrence).cloned() {
+                    let _ = stdout_binding;
+                    self.canonical_apply_pipeline_both(occurrence, &mut stored);
+                    self.canonical_streams.insert(occurrence, stored);
                 }
             }
         }
@@ -3533,10 +3584,10 @@ impl LowerCtx {
                             .owner
                             .is_some_and(|owner| exposure_owners.contains(&owner))
                     {
-                        if endpoint.value == "1" || endpoint.value == "2" {
-                            stdout_starts.push(id);
-                        } else if endpoint.value == "0" {
+                        if endpoint.value == "0" {
                             stdin_starts.push(id);
+                        } else {
+                            stdout_starts.push(id);
                         }
                     }
                 }

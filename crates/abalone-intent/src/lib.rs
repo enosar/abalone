@@ -17,10 +17,10 @@ pub use intent::{
     lower_to_intent, lower_to_intent_with_hints, CanonicalAccessMode, CanonicalCertainty,
     CanonicalCommandView, CanonicalEdge, CanonicalEdgeFact, CanonicalEndpoint,
     CanonicalEndpointKind, CanonicalGraph, CanonicalMatchRecord, CanonicalOccurrence,
-    CanonicalOccurrenceKind, CanonicalOperation, CanonicalOutputAccess, CanonicalProjection,
-    CanonicalProjectionReport, CanonicalProvenance, CanonicalTargetMatchRecord,
-    CanonicalViewBudget, CommandIntent, Effect, EndpointId, IntentKind, IntentProgram,
-    OccurrenceId, ProvenanceFact, ProvenanceId, RedirectIntent,
+    CanonicalOccurrenceKind, CanonicalOperation, CanonicalOperationTargetRecord,
+    CanonicalOutputAccess, CanonicalProjection, CanonicalProjectionReport, CanonicalProvenance,
+    CanonicalTargetMatchRecord, CanonicalViewBudget, CommandIntent, Effect, EndpointId, IntentKind,
+    IntentProgram, OccurrenceId, ProvenanceFact, ProvenanceId, RedirectIntent,
 };
 pub use network::classify_network_target;
 pub use vocab::{

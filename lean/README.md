@@ -615,9 +615,10 @@ and structured syntax facts) remain as noted below.
   indexed-compound shared pipe visibility, provenance-scoped group redirects,
   pipe/capture-restricted exposure-edge indexing separate from descriptor
   scans, endpoint-level stderr capture exposure, normalized numbered redirect
-  prefixes and file-open-gated Lean network classification with combined `>&`
-  descriptor eligibility/resolution and typed here-string/TCP/UDP witnesses
-  while preserving provenance spelling), cached
+  prefixes, operator-independent canonical operation/target records, retained
+  projection-byte bounds, and file-open-gated Lean network classification with
+  combined `>&` descriptor eligibility/resolution and typed
+  here-string/TCP/UDP witnesses while preserving provenance spelling), cached
   occurrence/provenance/match identity hashing, projection edge-visit bounds,
   builtin-risk synthetic carriers, combined-output stream links and `|&`
   superseded active opens) under compound boundaries, canonical

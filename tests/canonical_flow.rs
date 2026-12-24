@@ -2275,6 +2275,121 @@ fn review_descriptor_semantics_network_validation_and_overwritten_routes() {
             .any(|fact| fact.relation == "stream_transfer" && fact.operator == "<<<"),
         "here-input route must retain here-string connectivity: {here_input_view:?}"
     );
+    let implicit_rebind = lower(
+        "echo \"$( { { printf hi 1>&4 2>&-; } 4>&2 1>&3 |& cat >/dev/null; } 3>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let implicit_rebind_printf = implicit_rebind
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("implicit rebind printf");
+    let implicit_rebind_view = implicit_rebind
+        .canonical
+        .command_view(implicit_rebind_printf);
+    assert!(
+        !implicit_rebind_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "implicit |& rebinding must use a separate descriptor slot: {implicit_rebind_view:?}"
+    );
+    let inherited_nonstandard = lower(
+        "echo \"$( { printf hi 3>&1 >/dev/null; } 1>&1 )\"",
+        ShellDialect::Bash,
+    );
+    let inherited_nonstandard_printf = inherited_nonstandard
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("inherited nonstandard printf");
+    let inherited_nonstandard_view = inherited_nonstandard
+        .canonical
+        .command_view(inherited_nonstandard_printf);
+    assert!(
+        inherited_nonstandard_view
+            .operators
+            .contains(&"$(...)".to_string()),
+        "saved nonstandard inherited stdout alias must preserve capture: {inherited_nonstandard_view:?}"
+    );
+    let local_route_separation = lower(
+        "echo \"$( { { printf hi 1>&3 2>&-; } 3>&1 &>b; } )\"",
+        ShellDialect::Bash,
+    );
+    let local_route_printf = local_route_separation
+        .intents
+        .iter()
+        .position(|intent| intent.program == "printf")
+        .expect("local route separation printf");
+    let local_route_occurrence = local_route_separation
+        .canonical
+        .occurrences()
+        .iter()
+        .find(|occurrence| {
+            occurrence.command_index == Some(local_route_printf) && occurrence.program == "printf"
+        })
+        .expect("local route printf occurrence");
+    let mut reachable = vec![local_route_separation
+        .canonical
+        .endpoints()
+        .iter()
+        .position(|endpoint| {
+            endpoint.kind == CanonicalEndpointKind::Stream
+                && endpoint.owner == Some(local_route_occurrence.id)
+                && endpoint.value == "1"
+        })
+        .expect("local route stdout endpoint")];
+    let mut seen = Vec::new();
+    while let Some(endpoint) = reachable.pop() {
+        if seen.contains(&endpoint) {
+            continue;
+        }
+        seen.push(endpoint);
+        for edge in local_route_separation.canonical.edges() {
+            if edge.source == endpoint {
+                reachable.push(edge.target);
+            }
+        }
+    }
+    let reachable_files: Vec<String> = seen
+        .into_iter()
+        .filter_map(|endpoint| {
+            local_route_separation
+                .canonical
+                .endpoints()
+                .get(endpoint)
+                .filter(|endpoint| endpoint.kind == CanonicalEndpointKind::File)
+                .map(|endpoint| endpoint.label())
+        })
+        .collect();
+    assert!(
+        !reachable_files.iter().any(|file| file == "file:b"),
+        "saved original stdout must not reconnect to replacement combined route: {reachable_files:?}"
+    );
+    let simple_combined = lower("printf hi &>a &>>b", ShellDialect::Bash);
+    let combined_writes: Vec<(String, String)> = simple_combined
+        .canonical
+        .edges()
+        .iter()
+        .filter(|edge| edge.operation == CanonicalOperation::Write)
+        .filter_map(|edge| {
+            let target = simple_combined.canonical.endpoints().get(edge.target)?;
+            if target.kind != CanonicalEndpointKind::File {
+                return None;
+            }
+            let operator = simple_combined
+                .canonical
+                .provenance()
+                .get(edge.provenance)
+                .map(|provenance| provenance.operator.clone())?;
+            Some((operator, target.value.clone()))
+        })
+        .collect();
+    assert!(combined_writes
+        .iter()
+        .any(|(operator, target)| operator == "&>" && target == "a"));
+    assert!(combined_writes
+        .iter()
+        .any(|(operator, target)| operator == "&>>" && target == "b"));
     let rebound_snapshot = lower(
         "echo \"$( { { printf hi 2>&-; } 1>&2 2>&3; } 3>&1 )\"",
         ShellDialect::Bash,
@@ -2808,6 +2923,65 @@ fn review_projection_dedup_exhaustion_and_view_materialization_bounds() {
         let command_view = outer_candidate_program.canonical.command_view(command);
         assert!(!command_view.edges.iter().any(|fact| fact.operator == "2>&"));
     }
+
+    let mut projection_bytes_graph = CanonicalGraph::new();
+    let projection_occ =
+        projection_bytes_graph.push_occurrence(manual_occurrence(Some(0), "projection"));
+    let large_input = format!("in-{}", "x".repeat(128 * 1024));
+    let projection_input = manual_endpoint(
+        &mut projection_bytes_graph,
+        CanonicalEndpointKind::File,
+        projection_occ,
+        &large_input,
+    );
+    let projection_stream = manual_endpoint(
+        &mut projection_bytes_graph,
+        CanonicalEndpointKind::Stream,
+        projection_occ,
+        "s0",
+    );
+    let projection_output = manual_endpoint(
+        &mut projection_bytes_graph,
+        CanonicalEndpointKind::File,
+        projection_occ,
+        "out",
+    );
+    manual_edge(
+        &mut projection_bytes_graph,
+        projection_occ,
+        CanonicalOperation::Read,
+        projection_input,
+        projection_stream,
+        CanonicalAccessMode::Read,
+        CanonicalCertainty::Known,
+        "<",
+        &large_input,
+    );
+    manual_edge(
+        &mut projection_bytes_graph,
+        projection_occ,
+        CanonicalOperation::Decode,
+        projection_stream,
+        projection_stream,
+        CanonicalAccessMode::Read,
+        CanonicalCertainty::Known,
+        "decode",
+        "",
+    );
+    manual_edge(
+        &mut projection_bytes_graph,
+        projection_occ,
+        CanonicalOperation::Write,
+        projection_stream,
+        projection_output,
+        CanonicalAccessMode::Write,
+        CanonicalCertainty::Known,
+        ">",
+        "out",
+    );
+    let retained_report = projection_bytes_graph.project_equivalence();
+    assert!(retained_report.incomplete);
+    assert!(retained_report.projections.len() < 100);
 }
 
 #[test]

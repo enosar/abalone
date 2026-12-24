@@ -383,12 +383,14 @@ file-open route stream bindings, duplication chains, closed standard
 descriptors, and nested compounds while stopping at trap/function/substitution
 boundaries and omitting connectors for closed bindings, group input/here,
 file-open, read-write, and combined redirects bound to separate stream route
-endpoints (combined opens allocate a distinct destination per open) so file
-connectivity (including nonstandard descriptors and bidirectional opens) is
-preserved without exposing the original captured stream, standard descriptors
-rebound to external destinations use distinct descriptor-slot endpoints so
-original snapshots and rebound routes stay separate, trap redirects recorded
-before implicit `|&` bindings, implicit `|&` bindings installed before
+endpoints (every combined open, including simple commands, allocates a distinct
+destination) so file connectivity (including nonstandard descriptors and
+bidirectional opens) is preserved without exposing the original captured
+stream, standard and nonstandard descriptors rebound explicitly or by implicit
+`|&` to external destinations use distinct descriptor-slot endpoints so
+original snapshots and rebound routes stay separate, all surviving inherited
+descriptor aliases participate in external-binding connectors, trap redirects
+recorded before implicit `|&` bindings, implicit `|&` bindings installed before
 compound-body lowering and connectors, pipeline-installed stdin/stdout stage
 descriptors honored during inherited lookup, pre-implicit stderr override
 state preserved for pipeline certainty, stderr-alias survival rather than
@@ -421,12 +423,17 @@ here-string payloads) become the fail-closed truncated marker and unresolved
 endpoint/edge rather than crowding structural facts. Per-command fact and
 provenance materialization have separate bounded budgets (`incomplete = true`
 on overflow) so shared occurrence flags/args and repeated metadata are never
-multiplied without bound.
+multiplied without bound. Semantic equivalence projection also has a retained
+byte budget across distinct input/transformation histories, reporting
+`incomplete` instead of retaining unbounded copies.
 
 `CanonicalGraph::command_view(command_index)` returns a command's
 `CanonicalCommandView` (`edges`, `match_records`, `target_match_records`,
-`match_records_incomplete`, `view_budget_exhausted`, `operations`, `operators`,
-`provenance`, `unresolved`, `incomplete`). Unresolved occurrences set
+`operation_target_records`, `match_records_incomplete`, `view_budget_exhausted`,
+`operations`, `operators`, `provenance`, `unresolved`, `incomplete`). Cedar
+execute context exposes `canonical_matches`, `canonical_target_matches`, and
+the operator-independent `canonical_operation_targets` projection for correlated
+operation/target rules. Unresolved occurrences set
 `unresolved` even with no edges (including edge-free remote uncertainty through
 the SSH ancestor chain), unresolved occurrence evidence propagates into edge
 facts and projection completeness, and boundary membership is explicit:

@@ -3727,6 +3727,10 @@ namespace Abalone {
         operation: String,
         operator: String,
         target: String
+      }>,
+      canonical_operation_targets: Set<{
+        operation: String,
+        target: String
       }>
     }
   };
