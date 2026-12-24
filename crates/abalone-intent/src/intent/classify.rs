@@ -87,12 +87,16 @@ fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
     let mut roots = Vec::new();
     let mut index = 0usize;
     let mut bsd_option_phase = false;
+    let mut operands_started = false;
     while index < raw_args.len() {
         let arg = raw_args[index].as_str();
         if arg == "--" {
             bsd_option_phase = false;
             index += 1;
             continue;
+        }
+        if operands_started && arg.starts_with('-') {
+            break;
         }
         if arg == "-D" {
             index = index.saturating_add(2).min(raw_args.len());
@@ -159,6 +163,7 @@ fn find_prefix_scan(raw_args: &[String]) -> (Vec<String>, usize) {
             break;
         }
         roots.push(arg.to_string());
+        operands_started = true;
         bsd_option_phase = false;
         index += 1;
     }

@@ -114,22 +114,33 @@ model.
   traversal reads, including BSD clustered/attached `-f` or unambiguous BSD
   traversal options (`-E`, `-X`, `-d`, `-s`, `-x`) opening a BSD option phase
   where following `-f...` tokens (including `-fstype`) parse as attached roots
-  until `--`/first operand while default `-f...` predicates break, punctuation
-  roots, `-xattrname`, and exec-vs-ok terminators), dynamic
+  until `--`/first operand while default `-f...` predicates break; once a
+  traversal operand starts option scanning ends permanently so expression
+  `-d`/`-f...` tokens cannot reopen BSD roots, punctuation roots, `-xattrname`,
+  and exec-vs-ok terminators), dynamic
   descriptors are detected from original static-word metadata before truncation
   and propagate `Unknown` only to relevant pending, depth-filtered handler,
   targeted redirect and owner-scoped synthetic carriers (orphan truncation
   preserves descriptor ownership and recipient-free owners force anchors in
   occurrence order), substitution capture respects surviving descriptor
   aliases through compound connectors composed with enclosing group final
-  descriptor bindings after group redirects (including inherited nonstandard child descriptors across nested compounds and omitting connectors for closed group bindings) and implicit `|&` overwrites, and
-  endpoint-level capture exposure includes stdout/stderr/process-input
-  endpoints and indexed compound boundaries when an exposed path reaches the
-  boundary so captured stderr survives compound boundaries without fabricated
-  capture for uncaptured redirected streams; orphan detection uses the same
-  endpoint-level stderr exposure, shared-boundary edge index entries are
-  semantically deduplicated, and numbered redirect prefixes normalize for Lean
-  semantic classification while preserving provenance spelling; occurrence metadata/provenance/match/target identities are
+  descriptor bindings recorded before body lowering (including inherited
+  nonstandard child descriptors and duplication chains across nested compounds
+  and omitting connectors for closed group bindings), routes group file-open
+  redirects through separate stream route endpoints so connectivity survives
+  without original-stream capture exposure, updates stored `|&` overwrites
+  including superseding explicit inherited stderr routes, and recognizes shared
+  pipe boundaries through indexed compound ancestors; explicit nonfinal-stage
+  inherited stderr survives ordinary `|`; endpoint-level capture exposure
+  includes stdout/stderr/process-input endpoints and indexed compound boundaries
+  when an exposed path reaches the boundary so captured stderr survives
+  compound boundaries without fabricated capture for uncaptured redirected
+  streams; deferred trap/function/substitution scopes are excluded from
+  inherited capture traversal; orphan detection uses the same endpoint-level
+  stderr exposure, shared-boundary edge index entries are semantically
+  deduplicated by borrowed endpoint identities with collision-checked equality,
+  and numbered redirect prefixes normalize for Lean semantic classification
+  while preserving provenance spelling; occurrence metadata/provenance/match/target identities are
   cached with collision-checked equality, SSH dedup flags live outside the
   remote-intent loop,
   projection edge visits are bounded,

@@ -376,11 +376,13 @@ stdout→stdin; `|&` adds stderr→stdin and treats explicit stdout overrides as
 overriding both routes), creates typed heredoc/here-string/command-substitution/
 process-substitution endpoints (respecting explicit child stream overrides,
 surviving descriptor aliases to the captured stream, alias-aware compound
-connectors composed with the enclosing group's final descriptor bindings and
-built after group redirects, inherited child descriptor snapshots resolved
-against enclosing final bindings including nonstandard descriptors across
-nested compounds while closed bindings omit connectors and file-open bindings
-retain the boundary fallback, implicit `|&` binding overwrites, stderr-alias
+connectors composed with the enclosing group's final descriptor bindings
+(recorded before body lowering), inherited child descriptor snapshots resolved
+against enclosing final bindings including nonstandard descriptors and
+duplication chains across nested compounds while closed bindings omit
+connectors, group file-open redirects routed through separate stream route
+endpoints so file connectivity is preserved without exposing the original
+captured stream, implicit `|&` binding overwrites, stderr-alias
 survival rather than connector spelling, and only externally exposed pipeline
 stages), tracks capture exposure over endpoint identities starting from both
 stdout and stderr endpoints (plus process-substitution input) so captured
@@ -423,13 +425,15 @@ facts and projection completeness, and boundary membership is explicit:
 shared boundary edges (pipes, group redirects) attach to each side's command
 carrier (including indexed producer/unindexed compound consumer) and check an
 unindexed boundary owner directly even beneath an indexed outer ancestor,
-child-specific group connectors follow only the child provenance owner, and
-owner-only provenance keeps unindexed compound-producer ownership and
-endpoint-confirmed capture exposure for indexed compound boundaries only when
-an exposed compound stream path reaches that production boundary (so redirected
-children and unrelated descendant evidence are excluded), while endpoint
-fallback uses only indexed ancestor chains (not unindexed capture endpoints),
-preventing nested sibling leaks. Orphan detection starts from both stdout and
+child-specific group connectors follow only the child provenance owner,
+shared pipe boundaries recognize indexed compound ancestors of the viewing
+command, and owner-only provenance keeps unindexed compound-producer ownership
+and endpoint-confirmed capture exposure for indexed compound boundaries only
+when an exposed compound stream path reaches that production boundary (so
+redirected children and unrelated descendant evidence are excluded), while
+endpoint fallback uses only indexed ancestor chains (not unindexed capture
+endpoints), preventing nested sibling leaks. Deferred trap/function/substitution
+scopes do not participate in inherited compound capture traversal. Orphan detection starts from both stdout and
 stderr endpoints and uses endpoint-identity exposure, so captured stderr paths
 do not synthesize spurious pipeline carriers or overflow anchors. Synthetic trap carriers inherit exposed trap capture ownership
 without making trap handlers inherit their sibling capture edges, including
@@ -448,9 +452,10 @@ overflow marked incomplete/`Unknown`. Pending enclosing command occurrences
 count as future indexed owners during orphan detection. Orphan/connector scans
 use pipeline-local or post-boundary occurrence slices, and command views use
 cached occurrence, endpoint-owner and candidate-edge ownership indexes with
-semantically deduplicated shared-boundary edge lists (including stream-exposed
-owners and unindexed shared-boundary ancestors, with child-specific compound
-connectors excluded from endpoint indexing); facade
+semantically deduplicated shared-boundary edge lists keyed by borrowed endpoint
+identities and collision-free equality rather than retained rendered copies
+(including stream-exposed owners and unindexed shared-boundary ancestors, with
+child-specific compound connectors excluded from endpoint indexing); facade
 evaluation reuses the evaluated view while validating command resources before
 materializing it. Capture ownership checks output and input endpoints with OR
 so an unindexed owner owning both ends is recognized in either direction. Endpoint-less
@@ -469,8 +474,10 @@ non-file operands and delegated command arguments; `-exec`/`-execdir` end at
 `;`; BSD clustered/attached `-f` options and unambiguous BSD traversal options
 (`-E`, `-X`, `-d`, `-s`, `-x`) open the BSD option phase, in which subsequent
 `-f...` tokens including predicate-like spellings such as `-fstype` parse as
-attached BSD roots until `--` or the first operand, while default `-f...`
-predicates still break scanning; with `-xattrname`, punctuation-named
+attached BSD roots until `--` or the first operand; after a traversal operand
+starts, option scanning permanently ends so expression-level `-d`/`-f...`
+tokens cannot reopen it, while default `-f...` predicates still break scanning;
+with `-xattrname`, punctuation-named
 roots, and `-Bnewer`/`-mnewer` file forms) and emit an unresolved `<implicit>`
 read when no
 traversal root is supplied; implicit write targets

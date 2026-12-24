@@ -606,10 +606,12 @@ and structured syntax facts) remain as noted below.
   deferred handler-loop occurrences, implicit `<implicit>` delete/write
   operations, static-word/pending/owner-scoped dynamic descriptor `Unknown`,
   captured-stream alias/compound/pipe-both overwrite checks (including group
-  final-binding composition, inherited nonstandard descriptors across nested
-  compounds, closed-binding connector omission, endpoint-level stderr capture
-  exposure, normalized numbered redirect prefixes for semantic classification
-  with preserved provenance spelling), cached
+  final-binding composition recorded before bodies, inherited nonstandard
+  descriptors and duplication chains across nested compounds, closed-binding
+  connector omission, separate group file-route exposure, indexed-compound
+  shared pipe visibility and endpoint-level stderr capture exposure, normalized
+  numbered redirect prefixes for semantic classification with preserved
+  provenance spelling), cached
   occurrence/provenance/match identity hashing, projection edge-visit bounds,
   builtin-risk synthetic carriers, combined-output stream links and `|&`
   superseded active opens) under compound boundaries, canonical
