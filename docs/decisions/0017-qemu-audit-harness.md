@@ -111,11 +111,11 @@ without rebuilding/redownloading without a cache.
   audit findings, not green-lights.
 - The harness driver lockfile is an explicit tracked exception; root
   `Cargo.lock` stays ignored.
-- `tools/qemu-harness/COVERAGE.md` records the current 116-command VM coverage:
-  90 commands executed in the guest, 26 static-only, and **all partial** under
-  the strict `full` = all CLI flags tested / `partial` = selected flags
-  definition; no command is currently `full`. Update the table when generated
-  corpora change.
+- `tools/qemu-harness/COVERAGE.md` initially recorded the 116-command VM
+  coverage: 90 commands executed in the guest, 26 static-only, and **all
+  partial** under the strict `full` = all CLI flags tested / `partial` =
+  selected flags definition; no command was `full`. Decision 0018 expanded
+  this to 173 commands plus the builtin dialect matrix.
 
 ## Verification
 
@@ -164,3 +164,4 @@ without rebuilding/redownloading without a cache.
   [`tools/qemu-harness/vm/generators/`](../../tools/qemu-harness/vm/generators/),
   [`tools/qemu-harness/vm/defense.cedar`](../../tools/qemu-harness/vm/defense.cedar).
 - Existing audit guidance: [`docs/known-gaps.md`](../known-gaps.md).
+- Follow-up coverage policy: [0018](0018-vm-risk-and-builtin-coverage.md).

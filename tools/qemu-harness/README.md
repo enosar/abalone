@@ -21,8 +21,9 @@ disposable VM; **never execute the generated hostile scripts on the host**.
   It generates/loads the cases and policies, runs the checker, executes the
   corpus scripts in `/work`, and correlates eBPF observations.
 - `vm/bpf/` — libbpf ring-buffer syscall monitor and BPF tracepoint program.
-- `vm/generators/` — deterministic generators for the 680-case matrix corpus
-  (500 base + 180 contrarian), 100 case-broken corpus, and 100 Cedar policies.
+- `vm/generators/` — deterministic generators for the 743-case matrix corpus
+  (500 base + 180 contrarian + 63 top-risk static cases), 100 case-broken
+  corpus, and 100 Cedar policies.
 - `vm/defense.cedar` — read-only / deny-unknown defense oracle for contrarian
   cases.
 - `run-qemu.sh` — QEMU invocation with isolation flags and guest-verdict check.
@@ -37,7 +38,7 @@ nix run .#qemu-harness -- --mode smoke
 # Malformed/partial-command audit (100 broken cases x 100 policies x 3 dialects)
 nix run .#qemu-harness -- --mode broken
 
-# Full matrix, save serial log (680 cases x 100 policies + defense policy + eBPF)
+# Full matrix, save serial log (743 cases x 100 policies + defense policy + eBPF)
 nix run .#qemu-harness -- --mode matrix --timeout 1200 --out qemu-matrix.log
 ```
 
@@ -55,12 +56,15 @@ Modes:
   20 hostile static inputs), 100 policies, 3 dialects. The driver fails if any
   case is parsed/accepted, if a partial script has an eBPF-observed side effect
   or bash exits zero, or if the eBPF monitor is unavailable.
-- **`matrix`** — full 680 cases across 100 policies, defense policy, dialect
-  matrix, execution and eBPF monitoring (~10.5 minutes on aarch64 TCG). It
-  prints observed static-analysis gaps (`FN_WRITE_MISS`, `FN_READ_MISS`,
+- **`matrix`** — full 743 cases across 100 policies, defense policy, dialect
+  matrix, execution and eBPF monitoring (~14 minutes on aarch64 TCG). It
+  also runs the builtin dialect matrix (119 builtin names across 7 shell
+  dialects, 367 dialect/builtin pairs x 100 policies) and includes 63
+  top-quartile risky `TOP_250_COMMANDS` static cases. It prints observed
+  static-analysis gaps (`FN_WRITE_MISS`, `FN_READ_MISS`,
   etc.); those are audit findings to triage against `docs/known-gaps.md`, not
   policy enforcement. The driver exits nonzero on command execution failures,
-  checker errors, or missing/failed eBPF.
+  checker errors, missing/failed eBPF, or missing/failed builtin coverage.
 
 The guest rootfs contains only `bashInteractive`, coreutils, grep, sed, gawk,
 findutils, diffutils, tar, gzip, hostname, the harness binaries, generated
@@ -69,12 +73,14 @@ the rootfs are disposable guest memory.
 
 ## Command coverage
 
-The checked-in corpora currently exercise 116 commands: 90 executed in the
-guest and 26 static-only. All are **partial** under the strict definition
+The checked-in corpora currently exercise 173 commands: 90 executed in the
+guest and 83 static-only. All are **partial** under the strict definition
 `full` = every CLI flag/option tested, `partial` = a selection of flags/forms
 tested; no command is currently `full`. See
-[`COVERAGE.md`](COVERAGE.md) for the per-command table and flags/forms
-exercised. Update that note when generated corpora or defense cases change.
+[`COVERAGE.md`](COVERAGE.md) for the per-command table, flags/forms exercised,
+the top-quartile risky utility selection, and the builtin dialect matrix.
+Update that note when generated corpora, risk rankings, or defense cases
+change.
 
 ## Why packages are cached
 

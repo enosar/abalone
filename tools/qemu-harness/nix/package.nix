@@ -157,14 +157,16 @@ let
       printf 'root:x:0:\nnogroup:x:65534:\n' > "$root/etc/group"
       printf 'abalone-vm\n' > "$root/etc/hostname"
 
-      mkdir -p "$NIX_BUILD_TOP/cases-base" "$NIX_BUILD_TOP/cases-contrarian"
+      mkdir -p "$NIX_BUILD_TOP/cases-base" "$NIX_BUILD_TOP/cases-contrarian" "$NIX_BUILD_TOP/cases-top-risk"
       python3 ${vmRoot}/generators/make_cases_500.py "$NIX_BUILD_TOP/cases-base"
       python3 ${vmRoot}/generators/make_contrarian.py "$NIX_BUILD_TOP/cases-contrarian"
+      python3 ${vmRoot}/generators/make_top_risk.py "$NIX_BUILD_TOP/cases-top-risk"
       cp -a "$NIX_BUILD_TOP/cases-base"/*.sh "$root/stress/cases/"
       cp -a "$NIX_BUILD_TOP/cases-contrarian"/*.sh "$root/stress/cases/"
+      cp -a "$NIX_BUILD_TOP/cases-top-risk"/*.sh "$root/stress/cases/"
       python3 ${vmRoot}/generators/make_broken.py "$root/stress/broken"
       python3 ${vmRoot}/generators/make_policies.py "$root/etc/abalone/policies"
-      test "$(find "$root/stress/cases" -name '*.sh' | wc -l)" -eq 680
+      test "$(find "$root/stress/cases" -name '*.sh' | wc -l)" -eq 743
       test "$(find "$root/stress/broken" -name '*.sh' | wc -l)" -eq 100
       test "$(find "$root/etc/abalone/policies" -name '*.cedar' | wc -l)" -eq 100
 

@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
+use abalone::catalog::{
+    SHELL_ASH_BUILTINS, SHELL_BASH_BUILTINS, SHELL_BUILTINS, SHELL_SH_BUILTINS, SHELL_ZSH_BUILTINS,
+};
 use abalone::{Abalone, Effect, IntentHints, ShellDialect, ValidationSpec};
 
 struct Monitor {
@@ -276,6 +279,149 @@ fn load_engine(path: &Path) -> Abalone {
         .unwrap_or_else(|e| panic!("load {}: {e}", path.display()))
 }
 
+fn builtin_script(name: &str) -> String {
+    match name {
+        "." => ". /dev/null".to_string(),
+        ":" => ":".to_string(),
+        "[" => "[ -f /etc/passwd ]".to_string(),
+        "[[" | "]]" => "[[ -f /etc/passwd ]]".to_string(),
+        "alias" => "alias ll='ls -l'".to_string(),
+        "bg" | "bind" | "bindkey" | "caller" | "dirs" | "disown" | "fc" | "fg" | "functions"
+        | "hash" | "jobs" | "newgrp" | "popd" | "pushd" | "rehash" | "sched" | "setopt"
+        | "times" | "unhash" | "unlimit" | "unsetopt" | "wait" | "bye" | "disable" | "echotc"
+        | "echoti" | "emulate" | "limit" | "log" | "unfunction" | "whence" | "where" | "which"
+        | "zcompile" | "zformat" | "zftp" | "zle" | "zmodload" | "zparseopts" | "zprof"
+        | "zpty" | "zregexparse" | "zsocket" | "zstyle" | "ztcp" => name.to_string(),
+        "break" => "for x in 1; do break; done".to_string(),
+        "builtin" => "builtin true".to_string(),
+        "cd" => "cd /".to_string(),
+        "chdir" => "chdir /".to_string(),
+        "command" => "command true".to_string(),
+        "complete" => "complete -W 'a b' foo".to_string(),
+        "continue" => "for x in 1; do continue; done".to_string(),
+        "declare" => "declare -r x=1".to_string(),
+        "echo" => "echo ok".to_string(),
+        "enable" => "enable -n true".to_string(),
+        "eval" => "eval true".to_string(),
+        "exec" => "exec true".to_string(),
+        "exit" => "exit 0".to_string(),
+        "export" => "export X=1".to_string(),
+        "false" => "false".to_string(),
+        "float" => "float x=1.0".to_string(),
+        "getopts" => "getopts ab opt".to_string(),
+        "help" => "help true".to_string(),
+        "history" => "history -c".to_string(),
+        "integer" => "integer x=1".to_string(),
+        "kill" => "kill -0 $$".to_string(),
+        "let" => "let x=1+1".to_string(),
+        "local" => "local x=1".to_string(),
+        "logout" => "logout".to_string(),
+        "mapfile" => "mapfile -t arr < /dev/null".to_string(),
+        "print" => "print ok".to_string(),
+        "printf" => "printf '%s\\n' ok".to_string(),
+        "pwd" => "pwd".to_string(),
+        "read" => "read -r line < /dev/null".to_string(),
+        "readarray" => "readarray -t arr < /dev/null".to_string(),
+        "readonly" => "readonly x=1".to_string(),
+        "return" => "return 0".to_string(),
+        "set" => "set -e".to_string(),
+        "shift" => "shift".to_string(),
+        "shopt" => "shopt -s".to_string(),
+        "source" => "source /dev/null".to_string(),
+        "suspend" => "suspend".to_string(),
+        "test" => "test -f /etc/passwd".to_string(),
+        "trap" => "trap ':' INT".to_string(),
+        "true" => "true".to_string(),
+        "type" => "type true".to_string(),
+        "typeset" => "typeset x=1".to_string(),
+        "ulimit" => "ulimit -n".to_string(),
+        "umask" => "umask 022".to_string(),
+        "unalias" => "unalias ll".to_string(),
+        "unset" => "unset X".to_string(),
+        other => other.to_string(),
+    }
+}
+
+struct BuiltinCoverage {
+    errors: usize,
+    missing: Vec<String>,
+}
+
+fn builtin_sets() -> Vec<(&'static str, ShellDialect, Vec<&'static str>)> {
+    let posix_sh = ["sh", "dash", "ksh", "mksh"];
+    let mut sets = Vec::new();
+    for name in posix_sh {
+        let dialect = match name {
+            "sh" => ShellDialect::Sh,
+            "dash" => ShellDialect::Dash,
+            "ksh" => ShellDialect::Ksh,
+            _ => ShellDialect::Mksh,
+        };
+        let mut names = SHELL_SH_BUILTINS.to_vec();
+        names.extend(["echo", "printf"]);
+        let unique: Vec<&'static str> = names
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        sets.push((name, dialect, unique));
+    }
+    sets.push(("ash", ShellDialect::Ash, SHELL_ASH_BUILTINS.to_vec()));
+    sets.push(("bash", ShellDialect::Bash, SHELL_BASH_BUILTINS.to_vec()));
+    sets.push(("zsh", ShellDialect::Zsh, SHELL_ZSH_BUILTINS.to_vec()));
+    sets
+}
+
+fn run_builtin_coverage(engines: &[Abalone], policy_names: &[String]) -> BuiltinCoverage {
+    let sets = builtin_sets();
+    let mut seen = BTreeSet::new();
+    let mut dialect_pairs = 0usize;
+    let mut checks = 0usize;
+    let mut errors = 0usize;
+    let mut error_samples = Vec::new();
+    for (shell, dialect, names) in &sets {
+        for name in names {
+            seen.insert(*name);
+            dialect_pairs += 1;
+            let script = builtin_script(name);
+            for (idx, engine) in engines.iter().enumerate() {
+                checks += 1;
+                if let Err(e) = engine.check_with_hints(&script, *dialect, IntentHints::default()) {
+                    errors += 1;
+                    if error_samples.len() < 30 {
+                        error_samples.push(format!(
+                            "BUILTIN_ERR shell={shell} builtin={name} policy={} err={e}",
+                            policy_names.get(idx).map(String::as_str).unwrap_or("?")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let missing: Vec<String> = SHELL_BUILTINS
+        .iter()
+        .filter(|name| !seen.contains(**name))
+        .map(|name| (*name).to_string())
+        .collect();
+    println!("=== BUILTIN_SUMMARY ===");
+    println!(
+        "dialects={} names={} dialect_pairs={} checks={} errors={} missing_names={}",
+        sets.len(),
+        seen.len(),
+        dialect_pairs,
+        checks,
+        errors,
+        missing.len()
+    );
+    for sample in &error_samples {
+        println!("{sample}");
+    }
+    for name in &missing {
+        println!("BUILTIN_MISSING {name}");
+    }
+    BuiltinCoverage { errors, missing }
+}
+
 fn run_broken_mode() {
     let cases_dir = Path::new("/stress/broken");
     let policies_dir = Path::new("/etc/abalone/policies");
@@ -471,8 +617,8 @@ fn main() {
     if case_limit.is_none() {
         assert_eq!(
             case_paths.len(),
-            680,
-            "expected 680 cases (500 base + 180 contrarian)"
+            743,
+            "expected 743 cases (500 base + 180 contrarian + 63 top-risk)"
         );
     }
     if policy_limit.is_none() {
@@ -497,6 +643,8 @@ fn main() {
         baseline_idx,
         readonly_indices.len()
     );
+    let builtin_coverage = run_builtin_coverage(&engines, &policy_names);
+    let builtin_failed = builtin_coverage.errors != 0 || !builtin_coverage.missing.is_empty();
 
     let mut monitor = Monitor::spawn();
     let monitor_ready = monitor.is_some();
@@ -508,6 +656,7 @@ fn main() {
     let mut policy_stats: Vec<[u64; 3]> = vec![[0; 3]; engines.len()]; // allow deny error
     let mut base_cases = 0usize;
     let mut contrarian_cases = 0usize;
+    let mut top_risk_cases = 0usize;
     let mut contrarian_checks = 0usize;
     let mut defense_stats = [0u64; 3];
     let mut defense_fns: Vec<String> = Vec::new();
@@ -547,9 +696,12 @@ fn main() {
         let script = fs::read_to_string(path).expect("read case");
         let is_static = name.starts_with("static_");
         let is_contrarian = name.contains("contrarian");
+        let is_top_risk = name.starts_with("static_top_risk_");
         let is_bash_case = name.starts_with("bash_") || name.starts_with("contrarian_bash_");
         if is_contrarian {
             contrarian_cases += 1;
+        } else if is_top_risk {
+            top_risk_cases += 1;
         } else {
             base_cases += 1;
         }
@@ -810,8 +962,8 @@ fn main() {
     }
     let elapsed = start.elapsed();
     println!("=== MATRIX_SUMMARY ===");
-    println!("cases={} base_cases={} contrarian_cases={} policies={} command_shell_pairs={} checks={} base_checks={} contrarian_checks={} allow={} deny={} error={}",
-        case_paths.len(), base_cases, contrarian_cases, engines.len(), total_pairs, total_checks, total_checks - contrarian_checks, contrarian_checks, total_allow, total_deny, total_error);
+    println!("cases={} base_cases={} contrarian_cases={} top_risk_cases={} policies={} command_shell_pairs={} checks={} base_checks={} contrarian_checks={} allow={} deny={} error={}",
+        case_paths.len(), base_cases, contrarian_cases, top_risk_cases, engines.len(), total_pairs, total_checks, total_checks - contrarian_checks, contrarian_checks, total_allow, total_deny, total_error);
     println!("=== CONTRARIAN_DEFENSE_SUMMARY ===");
     println!("defense_allow={} defense_deny={} defense_error={} defense_fn_candidates={} defense_other_allows={} env_cases={} env_cases_static_detected={}",
         defense_stats[0], defense_stats[1], defense_stats[2], defense_fns.len(), defense_allowed.len(), env_cases, env_detected);
@@ -891,7 +1043,11 @@ fn main() {
     for e in &parse_errors {
         println!("{e}");
     }
-    let failed = exec_fail != 0 || total_error != 0 || !monitor_ready || ebpf_failures != 0;
+    let failed = exec_fail != 0
+        || total_error != 0
+        || !monitor_ready
+        || ebpf_failures != 0
+        || builtin_failed;
     println!("=== DONE rc={} ===", if failed { 1 } else { 0 });
     if failed {
         std::process::exit(1);

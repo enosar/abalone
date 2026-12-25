@@ -21,3 +21,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0015](0015-remaining-issues-and-fixture-contract.md) | 2026-12-24 | Accepted | Remaining issue series: builtins/streams, network/history models, and fixture contract |
 | [0016](0016-hardening-issue-fixes.md) | 2026-12-24 | Accepted | Hardening issue fixes: parser separators, indirect evidence, env keys, aliases, proxy policy coverage |
 | [0017](0017-qemu-audit-harness.md) | 2026-12-24 | Accepted | Isolated QEMU/eBPF audit harness with cached Nix packages |
+| [0018](0018-vm-risk-and-builtin-coverage.md) | 2026-12-24 | Accepted | VM top-quartile risk utility and all-shell builtin coverage |
