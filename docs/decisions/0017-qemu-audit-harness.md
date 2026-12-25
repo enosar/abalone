@@ -1,7 +1,10 @@
 # 0017 — Isolated QEMU/eBPF audit harness with cached Nix packages
 
 - **Date:** 2026-12-24
-- **Status:** Accepted
+- **Status:** Accepted; the initramfs rootfs delivery was superseded by
+  [0019](0019-vm-installed-app-probes.md) (read-only ext4 rootfs on virtio-blk,
+  tmpfs writable state, 2 GiB default guest RAM); isolation and package-caching
+  choices remain in effect.
 - **Decision source:** Erik's request to add the QEMU test harness to the
   repository and ensure NixOS packages used to build/run it can be cached.
 - **Builds on:** [0001](0001-safety-checker-only.md),

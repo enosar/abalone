@@ -646,8 +646,8 @@ fn main() {
     if case_limit.is_none() {
         assert_eq!(
             case_paths.len(),
-            743,
-            "expected 743 cases (500 base + 180 contrarian + 63 top-risk)"
+            806,
+            "expected 806 cases (500 base + 180 contrarian + 63 top-risk + 63 app probes)"
         );
     }
     if policy_limit.is_none() {
@@ -686,8 +686,10 @@ fn main() {
     let mut base_cases = 0usize;
     let mut contrarian_cases = 0usize;
     let mut top_risk_cases = 0usize;
+    let mut app_cases = 0usize;
     let mut contrarian_checks = 0usize;
     let mut top_risk_checks = 0usize;
+    let mut app_checks = 0usize;
     let mut defense_stats = [0u64; 3];
     let mut defense_fns: Vec<String> = Vec::new();
     let mut defense_allowed: Vec<String> = Vec::new();
@@ -727,11 +729,14 @@ fn main() {
         let is_static = name.starts_with("static_");
         let is_contrarian = name.contains("contrarian");
         let is_top_risk = name.starts_with("static_top_risk_");
+        let is_app = name.starts_with("apps_");
         let is_bash_case = name.starts_with("bash_") || name.starts_with("contrarian_bash_");
         if is_contrarian {
             contrarian_cases += 1;
         } else if is_top_risk {
             top_risk_cases += 1;
+        } else if is_app {
+            app_cases += 1;
         } else {
             base_cases += 1;
         }
@@ -758,8 +763,9 @@ fn main() {
                     ebpf_failures += 1;
                 }
             }
+            let case_timeout = if is_app { "20" } else { "5" };
             let output = Command::new("/bin/timeout")
-                .arg("5")
+                .arg(case_timeout)
                 .arg("/bin/bash")
                 .arg(path)
                 .current_dir(&work)
@@ -843,6 +849,9 @@ fn main() {
         }
         if is_top_risk {
             top_risk_checks += dialects.len() * engines.len();
+        }
+        if is_app {
+            app_checks += dialects.len() * engines.len();
         }
         for dialect in &dialects {
             let dname = match dialect {
@@ -995,8 +1004,8 @@ fn main() {
     }
     let elapsed = start.elapsed();
     println!("=== MATRIX_SUMMARY ===");
-    println!("cases={} base_cases={} contrarian_cases={} top_risk_cases={} policies={} command_shell_pairs={} checks={} base_checks={} contrarian_checks={} top_risk_checks={} allow={} deny={} error={}",
-        case_paths.len(), base_cases, contrarian_cases, top_risk_cases, engines.len(), total_pairs, total_checks, total_checks - contrarian_checks - top_risk_checks, contrarian_checks, top_risk_checks, total_allow, total_deny, total_error);
+    println!("cases={} base_cases={} contrarian_cases={} top_risk_cases={} app_cases={} policies={} command_shell_pairs={} checks={} base_checks={} contrarian_checks={} top_risk_checks={} app_checks={} allow={} deny={} error={}",
+        case_paths.len(), base_cases, contrarian_cases, top_risk_cases, app_cases, engines.len(), total_pairs, total_checks, total_checks - contrarian_checks - top_risk_checks - app_checks, contrarian_checks, top_risk_checks, app_checks, total_allow, total_deny, total_error);
     println!("=== CONTRARIAN_DEFENSE_SUMMARY ===");
     println!("defense_allow={} defense_deny={} defense_error={} defense_fn_candidates={} defense_other_allows={} env_cases={} env_cases_static_detected={}",
         defense_stats[0], defense_stats[1], defense_stats[2], defense_fns.len(), defense_allowed.len(), env_cases, env_detected);

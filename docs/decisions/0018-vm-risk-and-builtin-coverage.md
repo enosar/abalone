@@ -1,7 +1,9 @@
 # 0018 — VM risk-quartile and all-shell builtin coverage
 
 - **Date:** 2026-12-24
-- **Status:** Accepted
+- **Status:** Accepted; partially superseded by
+  [0019](0019-vm-installed-app-probes.md) (all 63 top-risk tools are now
+  installed and probed as real applications).
 - **Decision source:** Erik's request to cover the top 25% riskiest of the 250
   supported external utilities and ensure all builtins are testable across all
   supported shells.

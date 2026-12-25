@@ -7,7 +7,16 @@ use abalone::catalog::{
 
 const TOP_RISK_MANIFEST: &str =
     include_str!("../tools/qemu-harness/vm/generators/top_risk_commands.txt");
+const APP_TOOLS: &str = include_str!("../tools/qemu-harness/vm/generators/app_tools.txt");
 const VM_COVERAGE: &str = include_str!("../tools/qemu-harness/COVERAGE.md");
+
+fn manifest_names(manifest: &str) -> Vec<&str> {
+    manifest
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect()
+}
 
 #[test]
 fn top_risk_manifest_matches_catalog_top_quartile() {
@@ -51,6 +60,26 @@ fn top_risk_manifest_is_documented_in_vm_coverage() {
         assert!(
             VM_COVERAGE.contains(&row),
             "top-risk command `{name}` has no row in tools/qemu-harness/COVERAGE.md"
+        );
+    }
+}
+
+#[test]
+fn top_risk_tools_have_executed_app_probes() {
+    let top_risk = manifest_names(TOP_RISK_MANIFEST);
+    let apps = manifest_names(APP_TOOLS);
+    assert_eq!(apps.len(), 63);
+    let app_set: BTreeSet<&str> = apps.iter().copied().collect();
+    let top_set: BTreeSet<&str> = top_risk.iter().copied().collect();
+    assert_eq!(
+        app_set, top_set,
+        "every top-risk tool must have an installed app probe"
+    );
+    for tool in apps {
+        let row = format!("| `{tool}` | executed + static |");
+        assert!(
+            VM_COVERAGE.contains(&row),
+            "installed top-risk tool `{tool}` must be marked executed + static in COVERAGE.md"
         );
     }
 }

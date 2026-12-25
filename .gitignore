@@ -1,5 +1,6 @@
 # Rust
 /target/
+tools/qemu-harness/vm/driver/target/
 **/*.rs.bk
 Cargo.lock
 !tools/qemu-harness/vm/driver/Cargo.lock

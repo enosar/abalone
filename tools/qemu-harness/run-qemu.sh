@@ -6,8 +6,8 @@ usage() {
 Usage: run-qemu.sh [--mode matrix|smoke|broken] [--out LOG] [--timeout SECONDS]
 
 Requires the ABALONE_VM_QEMU, ABALONE_VM_MACHINE, ABALONE_VM_KERNEL,
-ABALONE_VM_INITRAMFS, and ABALONE_VM_CONSOLE environment variables from the
-Nix package (nix run .#qemu-harness).
+ABALONE_VM_ROOTFS, ABALONE_VM_BOOT_INITRAMFS, and ABALONE_VM_CONSOLE
+environment variables from the Nix package (nix run .#qemu-harness).
 EOF
     exit 2
 }
@@ -53,8 +53,14 @@ esac
 : "${ABALONE_VM_QEMU:?missing ABALONE_VM_QEMU}"
 : "${ABALONE_VM_MACHINE:?missing ABALONE_VM_MACHINE}"
 : "${ABALONE_VM_KERNEL:?missing ABALONE_VM_KERNEL}"
-: "${ABALONE_VM_INITRAMFS:?missing ABALONE_VM_INITRAMFS}"
+: "${ABALONE_VM_ROOTFS:?missing ABALONE_VM_ROOTFS}"
+: "${ABALONE_VM_BOOT_INITRAMFS:?missing ABALONE_VM_BOOT_INITRAMFS}"
 : "${ABALONE_VM_CONSOLE:?missing ABALONE_VM_CONSOLE}"
+
+case "$ABALONE_VM_MACHINE" in
+    virt*) root_device="virtio-blk-device" ;;
+    *) root_device="virtio-blk-pci" ;;
+esac
 
 log="$(mktemp "${TMPDIR:-/tmp}/abalone-qemu.XXXXXX")"
 if [ -n "$output" ]; then
@@ -67,12 +73,15 @@ fi
 
 set +e
 timeout "$timeout_secs" "$ABALONE_VM_QEMU" \
-    -machine "$ABALONE_VM_MACHINE" -cpu max -m 1024 -smp 2 \
+    -machine "$ABALONE_VM_MACHINE" -cpu max \
+    -m "${ABALONE_VM_MEMORY:-2048}" -smp 2 \
     -nodefaults -no-user-config -display none -monitor none -serial stdio \
     -no-reboot -net none -nic none \
+    -drive "if=none,id=abalone-root,file=${ABALONE_VM_ROOTFS},format=raw,readonly=on" \
+    -device "${root_device},drive=abalone-root" \
     -kernel "$ABALONE_VM_KERNEL" \
-    -initrd "$ABALONE_VM_INITRAMFS" \
-    -append "console=${ABALONE_VM_CONSOLE} rdinit=/init panic=-1 abalone_mode=${mode}" \
+    -initrd "$ABALONE_VM_BOOT_INITRAMFS" \
+    -append "console=${ABALONE_VM_CONSOLE} rdinit=/init ro root=/dev/vda rootfstype=ext4 rootwait init=/init panic=-1 abalone_mode=${mode}" \
     2>&1 | tee "$log"
 qemu_rc=${PIPESTATUS[0]}
 set -e
