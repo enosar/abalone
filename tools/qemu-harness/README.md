@@ -67,6 +67,15 @@ findutils, diffutils, tar, gzip, hostname, the harness binaries, generated
 corpora, and policies. It has no writable host mount; `/work`, `/results`, and
 the rootfs are disposable guest memory.
 
+## Command coverage
+
+The checked-in corpora currently exercise 116 commands: 90 executed in the
+guest and 26 static-only. All are **partial** under the strict definition
+`full` = every CLI flag/option tested, `partial` = a selection of flags/forms
+tested; no command is currently `full`. See
+[`COVERAGE.md`](COVERAGE.md) for the per-command table and flags/forms
+exercised. Update that note when generated corpora or defense cases change.
+
 ## Why packages are cached
 
 The guest is built from pinned Nixpkgs packages (`flake.lock`), not copies of
