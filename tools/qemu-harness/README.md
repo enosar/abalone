@@ -1,0 +1,126 @@
+# QEMU audit harness
+
+`tools/qemu-harness/` is an optional, isolated stress/audit harness for
+`abalone`. It builds a small initramfs from pinned Nixpkgs packages, boots it
+under QEMU with **no network interface and no host filesystem/device sharing**,
+and runs the static checker against generated command/policy corpora inside the
+guest. A small eBPF monitor records actual guest syscalls as an audit oracle for
+static evidence misses.
+
+The harness is test tooling only. The `abalone` library remains a static
+checker and does not gain an execution engine. All test commands run inside the
+disposable VM; **never execute the generated hostile scripts on the host**.
+
+## Layout
+
+- `flake.nix` / `tools/qemu-harness/nix/package.nix` — pinned Nix packages,
+  rootfs/initramfs build, filtered source derivations, and QEMU runner.
+- `vm/init.c`, `vm/init.sh` — minimal PID 1 mounting `/proc`, `/sys`, `/dev`,
+  selecting the requested mode from the kernel command line, and powering off.
+- `vm/driver/` — standalone Rust guest driver using the local `abalone` facade.
+  It generates/loads the cases and policies, runs the checker, executes the
+  corpus scripts in `/work`, and correlates eBPF observations.
+- `vm/bpf/` — libbpf ring-buffer syscall monitor and BPF tracepoint program.
+- `vm/generators/` — deterministic generators for the 680-case matrix corpus
+  (500 base + 180 contrarian), 100 case-broken corpus, and 100 Cedar policies.
+- `vm/defense.cedar` — read-only / deny-unknown defense oracle for contrarian
+  cases.
+- `run-qemu.sh` — QEMU invocation with isolation flags and guest-verdict check.
+- `cache.sh` — copies the complete harness closure to a Nix binary cache.
+
+## Run
+
+```sh
+# Quick check: bounded subset of the corpus/policies (60 cases x 10 policies)
+nix run .#qemu-harness -- --mode smoke
+
+# Malformed/partial-command audit (100 broken cases x 100 policies x 3 dialects)
+nix run .#qemu-harness -- --mode broken
+
+# Full matrix, save serial log (680 cases x 100 policies + defense policy + eBPF)
+nix run .#qemu-harness -- --mode matrix --timeout 1200 --out qemu-matrix.log
+```
+
+`run-qemu.sh` also accepts `--out LOG` and `--timeout SECONDS` (default 3600).
+The runner prints QEMU serial output, checks QEMU exit status, and requires the
+guest to emit `=== ABALONE_VM_DONE mode=<mode> rc=0 ===`; otherwise it exits
+nonzero. Guest boot reports `net_devices_begin` / `routes_begin` /
+`interfaces_begin` sections so isolation is visible in the log.
+
+Modes:
+
+- **`smoke`** — sorted first 60 cases and first 10 policies, with eBPF enabled.
+  Intended for quick contributor verification (~15 seconds on TCG).
+- **`broken`** — 100 malformed/partial scripts (80 executable partial inputs +
+  20 hostile static inputs), 100 policies, 3 dialects. The driver fails if any
+  case is parsed/accepted, if a partial script has an eBPF-observed side effect
+  or bash exits zero, or if the eBPF monitor is unavailable.
+- **`matrix`** — full 680 cases across 100 policies, defense policy, dialect
+  matrix, execution and eBPF monitoring (~10.5 minutes on aarch64 TCG). It
+  prints observed static-analysis gaps (`FN_WRITE_MISS`, `FN_READ_MISS`,
+  etc.); those are audit findings to triage against `docs/known-gaps.md`, not
+  policy enforcement. The driver exits nonzero on command execution failures,
+  checker errors, or missing/failed eBPF.
+
+The guest rootfs contains only `bashInteractive`, coreutils, grep, sed, gawk,
+findutils, diffutils, tar, gzip, hostname, the harness binaries, generated
+corpora, and policies. It has no writable host mount; `/work`, `/results`, and
+the rootfs are disposable guest memory.
+
+## Why packages are cached
+
+The guest is built from pinned Nixpkgs packages (`flake.lock`), not copies of
+host `/run/current-system/sw` binaries:
+
+- `pkgs.buildEnv` (`abalone-vm-tools`) contains the complete explicit guest
+  tool list. Nixpopulates/substitutes these package store paths from the normal
+  binary cache (`cache.nixos.org`) on first build, then keeps them in the local
+  Nix store.
+- The custom derivations (`abalone-vm-driver`, BPF monitor, init, initramfs,
+  runner) are ordinary Nix store outputs. Their sources are filtered to the
+  files they actually use, so documentation or unrelated repository changes do
+  not invalidate cached guest images.
+- To make the custom closure available to other machines/CI, copy the entire
+  closure to a binary cache:
+
+```sh
+# Local file binary cache example
+tools/qemu-harness/cache.sh file:///var/cache/abalone-qemu
+
+# Or use any Nix-supported destination via the environment
+ABALONE_QEMU_NIX_CACHE=s3://my-bucket/abalone-qemu tools/qemu-harness/cache.sh
+```
+
+`cache.sh` runs `nix build .#qemu-harness .#qemu-harness-image
+.#qemu-harness-vm-packages`, collects `nix path-info -r` for those roots
+(including the driver, BPF monitor, VM tools, kernel, and QEMU), and runs
+`nix copy --to <cache>`. The cache then contains all NixOS packages used to
+build and run the harness, not just an uncached local image.
+
+Consume a populated cache with normal Nix substituter options, for example:
+
+```sh
+nix build .#qemu-harness --option substituters "file:///var/cache/abalone-qemu https://cache.nixos.org"
+```
+
+`nix build .#qemu-harness-vm-packages` builds only the explicit guest tool
+closure if you want to warm the package cache without building the full image.
+
+## Notes and limits
+
+- Supported hosts: `aarch64-linux` and `x86_64-linux` (guest architecture
+  matches the host; no cross-architecture guest emulation is attempted).
+- QEMU runs with TCG (`-machine virt`/`q35`, no KVM acceleration), `-nodefaults`,
+  `-no-user-config`, `-net none`, `-nic none`, no drives, and no 9p/virtiofs
+  sharing. Do not add host shares to test hostile content.
+- The eBPF monitor requires a kernel with tracepoint/BPF support and sufficient
+  privileges in the guest (the initramfs runs as guest root). It is an
+  observational audit oracle, not an enforcement boundary; syscall visibility
+  is limited to executed commands and filtered paths.
+- The 100-policy matrix and `defense.cedar` are test fixtures, not a substitute
+  for reviewing a deployment-specific policy. See `docs/known-gaps.md`,
+  `docs/security-model.md`, and the decision log for the static checker's
+  documented limits.
+- The driver has its own checked-in `Cargo.lock` (an explicit exception to the
+  repository's root `Cargo.lock` ignore rule) so its Nix build is reproducible.
+  The root Rust workspace lock remains ignored as before.

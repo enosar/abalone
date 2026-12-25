@@ -20,3 +20,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0014](0014-contributor-precision-and-wrapper-lowering.md) | 2026-12-24 | Accepted | Contributor precision, path normalization, wrapper lowering, and dynamic parser acceptance |
 | [0015](0015-remaining-issues-and-fixture-contract.md) | 2026-12-24 | Accepted | Remaining issue series: builtins/streams, network/history models, and fixture contract |
 | [0016](0016-hardening-issue-fixes.md) | 2026-12-24 | Accepted | Hardening issue fixes: parser separators, indirect evidence, env keys, aliases, proxy policy coverage |
+| [0017](0017-qemu-audit-harness.md) | 2026-12-24 | Accepted | Isolated QEMU/eBPF audit harness with cached Nix packages |

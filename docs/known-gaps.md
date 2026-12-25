@@ -320,7 +320,9 @@ actually execute, only syscalls made by traced processes, and it can be noisy
 from libc NSS lookups or AF_UNIX sockets unless those are filtered. Run such
 monitoring only in a disposable sandbox, and continue to treat the static
 checker plus OS/network sandboxing and least privilege as the enforcement
-boundary.
+boundary. The checked-in `tools/qemu-harness/` implements this kind of
+isolated, eBPF-monitored audit with pinned Nix packages and a cached closure;
+it is test tooling, not a runtime or security boundary.
 
 ## Future CLI and tool changes
 

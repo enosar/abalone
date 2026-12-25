@@ -2,6 +2,7 @@
 /target/
 **/*.rs.bk
 Cargo.lock
+!tools/qemu-harness/vm/driver/Cargo.lock
 *.profraw
 *.profdata
 
@@ -18,6 +19,10 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# Python (QEMU harness generators)
+__pycache__/
+*.pyc
 
 # Environment & Logs
 .env

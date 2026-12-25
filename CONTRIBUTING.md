@@ -69,6 +69,19 @@ If Lean 4 is installed, also run the proofs:
 cd lean && lake build
 ```
 
+For the optional isolated QEMU/eBPF audit harness (Nix, no host command
+execution or guest network):
+
+```sh
+nix run .#qemu-harness -- --mode smoke
+nix run .#qemu-harness -- --mode broken
+```
+
+See [`tools/qemu-harness/README.md`](tools/qemu-harness/README.md) for full
+matrix mode, isolation details, and the Nix closure cache script
+(`tools/qemu-harness/cache.sh`). The generated hostile scripts must only ever
+execute inside the disposable guest.
+
 Add regression tests for behavior changes and fixtures for policy/analysis
 corpus changes. Keep malicious-command tests static (analysis/hook checks only)
 and never execute hostile command strings on a host.

@@ -23,6 +23,7 @@ This is a static-checker-only project (see `docs/decisions/0001-safety-checker-o
 - `tests/`: `pipeline.rs` (end-to-end, catalogs, dialects, risk, Cedar), `edge_cases.rs` (parser/IR/lowering/catalog/redirect/wrapper edges), `regressions.rs` (accumulated exact bug rows), `corpus_1000.rs` (deterministic 1000-command corpus + top-250 checks), `pr3_syntax.rs` and `pr5_*.rs` (syntax/review suites), `example_policies.rs`, `policy_corpus.rs`, `hook_binary.rs`, `hostile_hook.rs`.
 - `examples/policies/`: runnable Cedar examples (table in `examples/policies/README.md`).
 - `tests/fixtures/policies/`: generated/checked policy fixtures; `policy_corpus.rs` asserts exact counts (250 total, 40 per environment, 50 hostile) — update tests/docs deliberately if inventories change.
+- `tools/qemu-harness/`: optional isolated QEMU/eBPF audit harness (Nix flake, guest driver, initramfs, generated 680-case/100-policy and 100-broken corpora, cache script). It executes test commands only inside a disposable no-network guest; never run hostile corpus scripts on the host. See `tools/qemu-harness/README.md` and decision 0017.
 - `docs/`: `architecture.md`, `ir-spec.md`, `permissions-spec.md`, `security-model.md`, `tcb.md`, `known-gaps.md`, `top-250-commands.md`, `command-tags.md`; durable decisions in `docs/decisions/README.md` and numbered entries.
 - `lean/`: active Lean 4 formal models (`AbaloneProofs.lean`, `AbaloneProofs/*.lean`, including `CanonicalFlow.lean`; `lean/README.md` for model-to-Rust mapping and limitations; toolchain pinned in `lean/lean-toolchain`).
 

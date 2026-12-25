@@ -1,0 +1,11 @@
+[package]
+name = "abalone-vm-driver"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone harness workspace: it deliberately depends on the checked-out
+# abalone facade rather than shipping an execution path inside the library.
+[workspace]
+
+[dependencies]
+abalone = { path = "../../../.." }

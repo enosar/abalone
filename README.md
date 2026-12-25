@@ -309,6 +309,15 @@ If Lean 4 is installed, run the formal models:
 cd lean && lake build
 ```
 
+Optional isolated QEMU/eBPF audit harness (Nix; disposable no-network guest):
+
+```sh
+nix run .#qemu-harness -- --mode smoke
+```
+
+See [`tools/qemu-harness/README.md`](tools/qemu-harness/README.md) for matrix
+and broken-command modes, isolation details, and Nix package-closure caching.
+
 Workspace crates:
 
 - `abalone` — public facade and `abalone-hook` binary; runs the pipeline and
