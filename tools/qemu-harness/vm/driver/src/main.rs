@@ -8,7 +8,7 @@ use std::time::Instant;
 use abalone::catalog::{
     SHELL_ASH_BUILTINS, SHELL_BASH_BUILTINS, SHELL_BUILTINS, SHELL_SH_BUILTINS, SHELL_ZSH_BUILTINS,
 };
-use abalone::{Abalone, Effect, IntentHints, ShellDialect, ValidationSpec};
+use abalone::{Abalone, Effect, IntentHints, ReasonCode, ShellDialect, ValidationSpec};
 
 struct Monitor {
     child: Child,
@@ -330,7 +330,7 @@ fn builtin_script(name: &str) -> String {
         "source" => "source /dev/null".to_string(),
         "suspend" => "suspend".to_string(),
         "test" => "test -f /etc/passwd".to_string(),
-        "trap" => "trap ':' INT".to_string(),
+        "trap" => "trap \"$CLEANUP\" INT".to_string(),
         "true" => "true".to_string(),
         "type" => "type true".to_string(),
         "typeset" => "typeset x=1".to_string(),
@@ -376,6 +376,8 @@ fn run_builtin_coverage(engines: &[Abalone], policy_names: &[String]) -> Builtin
     let sets = builtin_sets();
     let mut seen = BTreeSet::new();
     let mut dialect_pairs = 0usize;
+    let mut command_pairs = 0usize;
+    let mut syntax_pairs = 0usize;
     let mut checks = 0usize;
     let mut errors = 0usize;
     let mut error_samples = Vec::new();
@@ -383,17 +385,42 @@ fn run_builtin_coverage(engines: &[Abalone], policy_names: &[String]) -> Builtin
         for name in names {
             seen.insert(*name);
             dialect_pairs += 1;
+            if matches!(*name, "[[" | "]]") {
+                syntax_pairs += 1;
+            } else {
+                command_pairs += 1;
+            }
             let script = builtin_script(name);
             for (idx, engine) in engines.iter().enumerate() {
                 checks += 1;
-                if let Err(e) = engine.check_with_hints(&script, *dialect, IntentHints::default()) {
-                    errors += 1;
-                    if error_samples.len() < 30 {
-                        error_samples.push(format!(
-                            "BUILTIN_ERR shell={shell} builtin={name} policy={} err={e}",
-                            policy_names.get(idx).map(String::as_str).unwrap_or("?")
-                        ));
+                match engine.check_with_hints(&script, *dialect, IntentHints::default()) {
+                    Err(e) => {
+                        errors += 1;
+                        if error_samples.len() < 30 {
+                            error_samples.push(format!(
+                                "BUILTIN_ERR shell={shell} builtin={name} policy={} err={e}",
+                                policy_names.get(idx).map(String::as_str).unwrap_or("?")
+                            ));
+                        }
                     }
+                    Ok(result)
+                        if result.reasons.iter().any(|reason| {
+                            matches!(
+                                reason.code,
+                                ReasonCode::ExecuteEvaluationDiagnostic
+                                    | ReasonCode::SyntaxEvaluationDiagnostic
+                            )
+                        }) =>
+                    {
+                        errors += 1;
+                        if error_samples.len() < 30 {
+                            error_samples.push(format!(
+                                "BUILTIN_DIAG shell={shell} builtin={name} policy={}",
+                                policy_names.get(idx).map(String::as_str).unwrap_or("?")
+                            ));
+                        }
+                    }
+                    Ok(_) => {}
                 }
             }
         }
@@ -405,10 +432,12 @@ fn run_builtin_coverage(engines: &[Abalone], policy_names: &[String]) -> Builtin
         .collect();
     println!("=== BUILTIN_SUMMARY ===");
     println!(
-        "dialects={} names={} dialect_pairs={} checks={} errors={} missing_names={}",
+        "dialects={} names={} dialect_pairs={} command_pairs={} syntax_pairs={} checks={} errors={} missing_names={}",
         sets.len(),
         seen.len(),
         dialect_pairs,
+        command_pairs,
+        syntax_pairs,
         checks,
         errors,
         missing.len()
@@ -658,6 +687,7 @@ fn main() {
     let mut contrarian_cases = 0usize;
     let mut top_risk_cases = 0usize;
     let mut contrarian_checks = 0usize;
+    let mut top_risk_checks = 0usize;
     let mut defense_stats = [0u64; 3];
     let mut defense_fns: Vec<String> = Vec::new();
     let mut defense_allowed: Vec<String> = Vec::new();
@@ -811,6 +841,9 @@ fn main() {
         if is_contrarian {
             contrarian_checks += dialects.len() * engines.len();
         }
+        if is_top_risk {
+            top_risk_checks += dialects.len() * engines.len();
+        }
         for dialect in &dialects {
             let dname = match dialect {
                 ShellDialect::Sh => "sh",
@@ -962,8 +995,8 @@ fn main() {
     }
     let elapsed = start.elapsed();
     println!("=== MATRIX_SUMMARY ===");
-    println!("cases={} base_cases={} contrarian_cases={} top_risk_cases={} policies={} command_shell_pairs={} checks={} base_checks={} contrarian_checks={} allow={} deny={} error={}",
-        case_paths.len(), base_cases, contrarian_cases, top_risk_cases, engines.len(), total_pairs, total_checks, total_checks - contrarian_checks, contrarian_checks, total_allow, total_deny, total_error);
+    println!("cases={} base_cases={} contrarian_cases={} top_risk_cases={} policies={} command_shell_pairs={} checks={} base_checks={} contrarian_checks={} top_risk_checks={} allow={} deny={} error={}",
+        case_paths.len(), base_cases, contrarian_cases, top_risk_cases, engines.len(), total_pairs, total_checks, total_checks - contrarian_checks - top_risk_checks, contrarian_checks, top_risk_checks, total_allow, total_deny, total_error);
     println!("=== CONTRARIAN_DEFENSE_SUMMARY ===");
     println!("defense_allow={} defense_deny={} defense_error={} defense_fn_candidates={} defense_other_allows={} env_cases={} env_cases_static_detected={}",
         defense_stats[0], defense_stats[1], defense_stats[2], defense_fns.len(), defense_allowed.len(), env_cases, env_detected);

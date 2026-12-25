@@ -59,7 +59,8 @@ Modes:
 - **`matrix`** — full 743 cases across 100 policies, defense policy, dialect
   matrix, execution and eBPF monitoring (~14 minutes on aarch64 TCG). It
   also runs the builtin dialect matrix (119 builtin names across 7 shell
-  dialects, 367 dialect/builtin pairs x 100 policies) and includes 63
+  dialects: 367 dialect/builtin pairs = 363 command-builtin probes + 4
+  syntax-only `[[`/`]]` extended-test probes, x 100 policies) and includes 63
   top-quartile risky `TOP_250_COMMANDS` static cases. It prints observed
   static-analysis gaps (`FN_WRITE_MISS`, `FN_READ_MISS`,
   etc.); those are audit findings to triage against `docs/known-gaps.md`, not

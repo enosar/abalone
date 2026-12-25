@@ -50,10 +50,17 @@ explicit VM check. The 250 external utilities also have a tied risk boundary:
   invocation scripts from `SHELL_SH_BUILTINS`, `SHELL_ASH_BUILTINS`,
   `SHELL_BASH_BUILTINS`, and `SHELL_ZSH_BUILTINS`, adding `echo`/`printf` for
   `sh`/`dash`/`ksh`/`mksh`. It checks all 367 dialect/builtin pairs (119 names
-  across 7 dialects) against every loaded policy, reports
-  `BUILTIN_SUMMARY`, and fails the matrix on any parse/check error or any
-  `SHELL_BUILTINS` name absent from the dialect sets. `tests/
-  qemu_harness_coverage.rs` also guards the set-union invariant.
+  across 7 dialects) against every loaded policy: 363 command-builtin pairs
+  exercise command lowering and Cedar execute checks, while 4 syntax-only pairs
+  (`[[`/`]]` in Bash/Zsh) exercise extended-test parsing because those tokens
+  lower to `IrStatement::ExtendedTest` without a `CommandIntent`. The `trap`
+  probe uses a dynamic handler (`trap "$CLEANUP" INT`) so lowering exercises a
+  policy-visible trap command intent rather than only its handler. It reports
+  `BUILTIN_SUMMARY` with command/syntax pair counts, fails the matrix on any
+  parse/check error, Cedar evaluation diagnostic (while treating ordinary
+  policy denials as valid decisions), or any `SHELL_BUILTINS` name absent from
+  the dialect sets. `tests/qemu_harness_coverage.rs` also guards the set-union
+  invariant.
 - **Coverage accounting:** Update `tools/qemu-harness/COVERAGE.md` to 173
   commands: 90 executed, 83 static-only; all remain `partial` under the
   existing `full`/`partial` definition (no command has every CLI flag tested).
@@ -68,8 +75,10 @@ explicit VM check. The 250 external utilities also have a tied risk boundary:
 ## Consequences
 
 - The VM matrix now covers every command in the top-quartile risk selection
-  with static cases and every catalogued builtin across sh/dash/ksh/mksh/ash/
-  bash/zsh, while retaining deterministic corpus counts.
+  with static cases and every catalogued builtin name across
+  sh/dash/ksh/mksh/ash/bash/zsh, with 363 command-builtin pairs and 4
+  syntax-only extended-test pairs reported separately, while retaining
+  deterministic corpus counts.
 - Matrix runtime grows only for static policy checks and builtin checks; the
   regular executed corpus remains 545 bash executions.
 - Top-risk external tools are static-only in the guest (most binaries are not
@@ -84,27 +93,34 @@ explicit VM check. The 250 external utilities also have a tied risk boundary:
 - `nix build .#qemu-harness .#qemu-harness-image`: passed with 743 generated
   matrix cases and 100 policies.
 - VM `--mode smoke`: `BUILTIN_SUMMARY dialects=7 names=119 dialect_pairs=367
-  checks=3670 errors=0 missing_names=0`; corpus subset (60 cases x 10
-  policies, 600 checks) rc=0.
+  command_pairs=363 syntax_pairs=4 checks=3670 errors=0 missing_names=0`;
+  corpus subset (60 cases x 10 policies, 600 checks) rc=0.
 - VM `--mode broken`: 100 broken cases, 30,000 checks, 30,000 rejected,
   `accepted=0`, `bash_nonzero=80`, `bash_zero=0`,
   `partial_effect_cases=0`, `ebpf_monitor_ready=true`, `ebpf_failures=0`;
   `ABALONE_VM_DONE mode=broken rc=0`.
 - VM `--mode matrix`: 743 cases (500 base + 180 contrarian + 63 top-risk) x 100
   policies, 2,009 command-shell pairs, 200,900 checks, 0 errors
-  (140,061 allow / 60,839 deny), 180/180 contrarian defense denials,
-  `exec_pass=545`, `exec_fail=0`, `static_only=198`; `BUILTIN_SUMMARY
-  dialects=7 names=119 dialect_pairs=367 checks=36700 errors=0
-  missing_names=0`; eBPF ready/failures=0, observed network events 0; audit
-  findings `fn_write_miss=0`, `fn_read_miss=20`, `fn_fs_mut_miss=0`,
-  `fn_net_miss=0`, `readonly_policy_fn=0`; `ABALONE_VM_DONE mode=matrix rc=0`
-  (821s driver / 825s QEMU TCG).
+  (140,061 allow / 60,839 deny), `base_checks=132000`,
+  `contrarian_checks=50000`, `top_risk_checks=18900`; 180/180 contrarian
+  defense denials, `exec_pass=545`, `exec_fail=0`, `static_only=198`;
+  `BUILTIN_SUMMARY dialects=7 names=119 dialect_pairs=367 command_pairs=363
+  syntax_pairs=4 checks=36700 errors=0 missing_names=0`; eBPF
+  ready/failures=0, observed network events 0; audit findings
+  `fn_write_miss=0`, `fn_read_miss=20`, `fn_fs_mut_miss=0`, `fn_net_miss=0`,
+  `readonly_policy_fn=0`; `ABALONE_VM_DONE mode=matrix rc=0` (765s driver /
+  769s QEMU TCG).
 - `cargo test --test qemu_harness_coverage --locked`: 3 passed (top-risk
   manifest == catalog top quartile, documented rows present, builtin sets cover
   all 119 names); repository `cargo fmt --all -- --check`, clippy, and full
-  workspace tests passed after final edits.
+  workspace tests passed.
 - Driver `cargo fmt`/`clippy` passed; `nix build --dry-run` after docs/test
   edits showed no rebuilds; no checker semantics or Lean model changed.
+- Independent reviewer (`coverage-reviewer` on
+  `openai-codex/gpt-6.3-astra:high`) found and confirmed fixes for base-check
+  accounting, syntax-only `[[`/`]]` classification, Cedar evaluation
+  diagnostics, and the dynamic `trap` probe; final verdict `correct` with no
+  remaining blockers.
 
 ## Links
 

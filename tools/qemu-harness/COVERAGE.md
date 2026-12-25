@@ -79,8 +79,15 @@ matrix if any invocation fails parsing/checking or if any name from
 | **Total** | union of the sets above | **119 names / 367 pairs** | `BUILTIN_SUMMARY` in guest log |
 
 - Full matrix: 367 dialect/builtin pairs x 100 policies = **36,700 static
-  checks**.
+  checks**. Of the 367 pairs, **363** are command-builtin probes that exercise
+  lowered command intents/Cedar execute checks and **4** are syntax-only
+  extended-test probes (`[[` and `]]` under Bash and Zsh); those four are
+  counted separately as `syntax_pairs` because the parser lowers them as
+  `ExtendedTest` statements without a `CommandIntent`.
 - Smoke mode (10 policies): 367 pairs x 10 = **3,670 static checks**.
+- `BUILTIN_SUMMARY` reports `dialect_pairs=367 command_pairs=363
+  syntax_pairs=4` and the driver fails on parse/check errors, Cedar evaluation
+  diagnostics, or any missing builtin name.
 - The builtin matrix is static analysis inside the guest; only `bash` is
   installed as the execution shell for the regular corpus. Fish is a limited
   frontend with no catalogued shell-builtin inventory
