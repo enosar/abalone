@@ -182,11 +182,52 @@ outside the selected `ShellDialect` builtin inventory as `External`.
 
 ### 3. Risk scorer
 
-`crates/abalone-scorer/src/lib.rs` scores `IntentProgram` on a `0..=99` scale.
-The highest semantic command risk (including dangerous flags, effects, variable
-presence, substitutions, and write redirects) is combined with the existing
-pipe/conditional/subshell/background presence charges and additive complexity.
-Delegated wrapper commands use the delegated program profile.
+`crates/abalone-scorer/src/lib.rs` returns five separately explained `0..=99`
+axes and one unified `0..=99` score. `RiskAxis::ALL` fixes the radar-ready order:
+damage, disclosure, uncertainty, target sensitivity, dangerous composition.
+No chart UI or model-selected trust profile is part of the checker.
+
+The headline uses **saturating accumulation**, not the maximum or an average:
+
+```text
+overall = ceil(99 * (1 - product(1 - axis / 99)))
+        = 99 - product(99 - axis) / 99^4
+```
+
+The second expression uses integer division once, after the full `u64` product.
+There is no floating point or intermediate rounding. All five axis inputs are
+bounded first; `99^5 = 9,509,900,499` fits `u64`. A single nonzero axis retains
+its score; multiple axes can raise the headline above every individual axis.
+Every axis is a lower bound for the headline, and raising an axis cannot lower
+it. Upward rounding and saturation can cause ties. This is an ordinal heuristic,
+not a probability calculation or a claim that the axes are independent.
+
+Each command contributes capped subtotals on the five axes. Take the highest
+command subtotal **on each axis**, then add program-level contributions with
+per-axis saturation. Delegated wrappers use the delegated program profile.
+Base catalog risk is attributed by primary intent: file reads/network intents
+to disclosure, arbitrary/unmodeled execution to uncertainty, other commands to
+damage (a legacy intrinsic-impact baseline, not evidence of an actual write).
+Deletion/privilege/write redirects contribute to damage; network/port exposure
+to disclosure; variables/arbitrary execution to uncertainty; substitutions and
+shell structure to dangerous composition. Existing individual weights remain.
+
+`Effect::Unknown` adds 15 uncertainty points once per command; an incomplete
+canonical graph adds 20 once per script. Known complex syntax is **not** itself
+an analysis gap. Target sensitivity takes only the highest matching file-effect
+or redirect finding once per script:
+
+| Target class | Points |
+| --- | --- |
+| Ordinary files and exact `/dev/null` | 0 |
+| Other `/dev` devices | 15 |
+| `/dev/{tcp,udp,fd,stdin,stdout,stderr}` or `.git` path components | 20 |
+| Absolute `/etc` or `/boot` paths | 25 |
+| Filesystem root; `.ssh`, `.aws`, `.kube`, `.gnupg` components; `.env`/`.env.*` basenames; `/etc/shadow` or `/etc/gshadow` | 35 |
+
+These are bounded static path classes, not exhaustive secret detection.
+Only actual file effects/redirect operands are classified, never literal output
+arguments. No filesystem/symlink lookup is performed.
 
 `IntentProgram.complexity` counts the original parsed syntax once, before
 semantic lowering can duplicate inherited evidence. Each count saturates at 99;
@@ -204,7 +245,6 @@ Active expansions inside double quotes still count.
 | Command/process substitutions | 5 each | 20 |
 | Compound constructs: conditionals, loops, groups, functions, traps, coprocesses | 4 each | 20 |
 | Maximum execution nesting beyond the first level | 4 per additional level | 16 |
-| Unusual device access | 15 for `/dev` devices; 20 for `/dev/{tcp,udp,fd,stdin,stdout,stderr}` | Highest device charge once per script |
 
 The command count is the maximum of syntax commands and lowered intents,
 preserving conservative charges for synthetic carriers and discovered embedded
@@ -215,17 +255,32 @@ targets, not literal output arguments; it ignores repeated slashes and `.`
 components and conservatively treats parent traversal under `/dev` as device
 access. It never consults the host filesystem or resolves symlinks.
 
-Every nonzero contribution has a `RiskFactor`; the overall score saturates at
-99, so increasingly complex commands eventually tie. These weights are
-deterministic heuristics, not probabilities or proof of safety. Simple commands
-retain their previous scores, and existing semantic risk is never discounted.
-Complex scripts can now cross previously configured maximum-risk thresholds.
+Every observed contribution has a `RiskFactor` with a typed axis, raw `points`,
+`applied_points`, reason, and `RiskEvidence`. Evidence identifies a command,
+effect, redirect, parsed syntax summary, or canonical graph in the retained
+`IntentProgram`; it is not runtime evidence or a fabricated source span.
+Only the winning command's factors apply on an axis (ties choose the first);
+other observations remain visible with zero applied points. Caps can also
+reduce applied points to zero. Applied points sum **exactly to each axis**,
+not to the nonlinear headline. Inspect `RiskScore::axes()`/`axis_score(...)`;
+`score()` and `RiskLevel` refer to the unified headline.
+
+Ordinary single-axis simple commands keep their scores. Cross-axis totals can
+change in either direction compared with the former scalar additive scorer;
+review existing maximum-risk thresholds. This does not change Cedar policy
+precedence, uncertainty visibility, or default-deny. Trust and authorization
+belong to externally supplied policy, not self-attestation by a proposing model.
 
 The syntax pass does not reparse raw heredoc bodies, arithmetic-expression
 internals, unstructured parameter suffixes, or interpreter payload strings.
-Existing semantic lowering and fail-closed uncertainty checks remain in force.
-See [decision 0020](decisions/0020-command-complexity-scoring.md) and the
-[Lean model](../lean/AbaloneProofs/Complexity.lean).
+Composition currently uses structural/substitution evidence, not a new detector
+for secret-to-upload or download-to-execution flows. Cross-axis evidence overlap
+is an acknowledged limitation of saturating accumulation.
+[Issue #44](https://github.com/enosar/abalone/issues/44) records the long-term
+evidence-aware aggregation goal: overlap groups, diminishing returns, calibrated
+weights, and supported dataflow interactions, while retaining all five axes.
+See [decision 0021](decisions/0021-five-axis-saturating-risk.md) and the
+[Lean mapping](../lean/README.md).
 
 `Abalone::score` and `Abalone::score_with_hints` expose this numeric assessment
 alone; hints affect lowering and scoring only, and neither Cedar policies nor

@@ -2,6 +2,8 @@
 
 - **Date:** 2026-12-30
 - **Status:** Accepted
+- **Partially superseded by:** [0021](0021-five-axis-saturating-risk.md) for
+  axis attribution and headline aggregation. Syntax count weights remain.
 - **Decision source:** Erik requested a scorer that rates complicated or bizarre
   proposed commands more highly, including redirects, multiple commands,
   substitutions, and unusual `/dev` usage, without penalizing simple commands.
@@ -49,14 +51,16 @@ precedence, default-deny, unknown effects, and bounded analysis remain unchanged
 
 ## Consequences and limits
 
-- Literal simple commands, ordinary flags/arguments, quoting, and static
-  assignments retain their old scores. Existing semantic danger is never reduced.
-- More syntax increases risk until a per-factor cap or total 99 saturation;
-  equal scores after saturation are intentional. Weights are heuristics, not
-  calibrated probabilities or a stand-alone safety boundary. Continue using
-  sandboxing, firewall rules, least privilege, and other defenses.
-- Complex commands may exceed previously configured maximum-risk thresholds.
-  `score`, `check`, and `evaluate` use the same score and inclusive threshold.
+- Ordinary simple commands, ordinary flags/arguments, quoting, and static
+  assignments gain no syntax-complexity charges. Decision 0021 attributes
+  semantic/target/uncertainty findings separately and replaces the former scalar
+  additive total; earlier numeric totals are not a compatibility guarantee.
+- More syntax increases DangerousComposition until per-factor/axis saturation.
+  Weights are heuristics, not calibrated probabilities or a stand-alone safety
+  boundary. Continue using sandboxing, firewall rules, least privilege, and other
+  defenses.
+- Existing maximum-risk thresholds should be reviewed after 0021. `score`,
+  `check`, and `evaluate` use the same unified score and inclusive threshold.
 - `IntentProgram` struct-literal consumers must supply the new field. Existing
   scorer/facade method signatures and command catalogs/inventories are unchanged.
 - Heredoc bodies, raw arithmetic internals, unstructured parameter suffixes, and
@@ -68,18 +72,18 @@ precedence, default-deny, unknown effects, and bounded analysis remain unchanged
 
 ## Proof and executable mapping
 
-The [Lean model](../../lean/AbaloneProofs/Complexity.lean) was defined before the
-Rust implementation. `charge_capped`, `score_capped`,
-`score_preserves_baseline`, `simple_command_preserves_baseline`, and
-`score_monotone` establish boundedness, no discount, unchanged simple baselines,
-and coordinatewise monotonicity. `score_at_threshold_allowed` and
-`score_above_threshold_denied` capture inclusive threshold behavior. Concrete
-`decide` witnesses cover both acceptance and rejection, growth, device classes,
-and saturation; key theorems and `consistency_witness` report their axioms.
+The [Lean component model](../../lean/AbaloneProofs/Complexity.lean) was defined
+before Rust implementation and was narrowed to DangerousComposition in 0021.
+`charge_capped`, `component_capped`, `component_preserves_presence`,
+`simple_command_preserves_presence`, and `component_countwise_monotone`
+establish boundedness and monotonicity of the count-charge component.
+Concrete `decide` witnesses cover growth and saturation; key rules report axioms.
 
-These are model-level proofs: they do not mechanically establish Rust syntax
-collection, device-path classification, or the existing semantic scoring rules.
-[Lean mapping and limitations](../../lean/README.md) describe the boundary.
+The [five-axis model](../../lean/AbaloneProofs/RiskAxes.lean) now specifies
+headline aggregation, axis accounting, inclusive thresholds, and non-vacuous
+acceptance/rejection witnesses. These are model-level proofs, not mechanical
+proofs of Rust collection, target recognition, or existing semantic weights.
+[Lean mapping and limitations](../../lean/README.md) describe that boundary.
 
 Executable coverage:
 

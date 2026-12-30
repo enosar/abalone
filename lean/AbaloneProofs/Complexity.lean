@@ -1,9 +1,10 @@
 /-!
-# Bounded shell-complexity scoring
+# DangerousComposition count-charge component
 
 Counts describe parsed syntax, not source length or punctuation in literal text.
 The Rust collector caps each count at 99, which preserves all contributions.
-Semantic command risk and existing presence penalties are supplied separately.
+All charges here belong only to DangerousComposition. Target sensitivity and
+the cross-axis headline are specified separately by RiskAxes, not added here.
 -/
 namespace AbaloneProofs.Complexity
 
@@ -21,10 +22,10 @@ structure Counts where
 /-- Multiply only after clamping in Rust, avoiding input-size overflow. -/
 def charge (count weight cap : Nat) : Nat := min (count * weight) cap
 
-/-- Replaces the old capped multi-command contribution. -/
+/-- Additional commands contribute to DangerousComposition, capped at 30. -/
 def commandCharge (c : Counts) : Nat := charge (c.commands - 1) 3 30
 
-/-- The existing first-pipe charge remains in the semantic baseline. -/
+/-- The existing first-pipe presence charge is supplied on this same axis. -/
 def syntaxCharge (c : Counts) : Nat :=
   charge (c.pipes - 1) 3 12 +
   charge c.redirects 3 15 +
@@ -34,24 +35,10 @@ def syntaxCharge (c : Counts) : Nat :=
   charge c.controlFlow 4 20 +
   charge (c.maxNesting - 1) 4 16
 
-/-- Null sink has no device surcharge; unusual devices use 15, shell network
-and descriptor pseudo-files use 20. The maximum is charged once per script. -/
-inductive Device where
-  | ordinary | unusual | indirect
-  deriving Repr, DecidableEq
-
-def deviceCharge : Device → Nat
-  | .ordinary => 0
-  | .unusual => 15
-  | .indirect => 20
-
-/-- Existing semantic/structural contributions are never discounted. -/
-def score (base : Nat) (c : Counts) (device : Device) : Nat :=
-  min (base + commandCharge c + syntaxCharge c + deviceCharge device) 99
-
-/-- The optional threshold is inclusive; a higher score is denied. -/
-def allowed (base : Nat) (c : Counts) (device : Device) (threshold : Nat) : Bool :=
-  decide (score base c device ≤ threshold)
+/-- The bounded DangerousComposition subtotal after adding supplied presence
+contributions. This is one axis component, never the overall risk score. -/
+def component (presence : Nat) (c : Counts) : Nat :=
+  min (presence + commandCharge c + syntaxCharge c) 99
 
 
 /-! ## Bounds and monotonicity -/
@@ -108,98 +95,58 @@ theorem syntaxCharge_monotone {a b : Counts} (h : Counts.Le a b) :
       (charge_monotone 4 20 h.controlFlow))
     (charge_monotone 4 16 (Nat.sub_le_sub_right h.maxNesting 1))
 
-theorem deviceCharge_capped (device : Device) : deviceCharge device ≤ 20 := by
-  cases device <;> decide
-
-/-- The abstract device classes are ordered by their surcharge, not by paths. -/
-theorem deviceCharge_order :
-    deviceCharge .ordinary ≤ deviceCharge .unusual ∧
-      deviceCharge .unusual ≤ deviceCharge .indirect := by
-  decide
-
-theorem score_capped (base : Nat) (c : Counts) (device : Device) :
-    score base c device ≤ 99 :=
+theorem component_capped (presence : Nat) (c : Counts) :
+    component presence c ≤ 99 :=
   Nat.min_le_right _ _
 
-/-- Complexity cannot discount the existing semantic/presence baseline. -/
-theorem score_preserves_baseline (base : Nat) (c : Counts) (device : Device) :
-    min base 99 ≤ score base c device := by
+/-- Count charges never discount the supplied DangerousComposition presence. -/
+theorem component_preserves_presence (presence : Nat) (c : Counts) :
+    min presence 99 ≤ component presence c := by
   apply min_mono _ (Nat.le_refl 99)
   exact Nat.le_trans
-    (Nat.le_trans (Nat.le_add_right base (commandCharge c))
-      (Nat.le_add_right (base + commandCharge c) (syntaxCharge c)))
-    (Nat.le_add_right (base + commandCharge c + syntaxCharge c) (deviceCharge device))
+    (Nat.le_add_right presence (commandCharge c))
+    (Nat.le_add_right (presence + commandCharge c) (syntaxCharge c))
 
-/-- A single literal command with no counted syntax and an ordinary (including
-null-sink) device leaves the baseline exactly unchanged. -/
-theorem simple_command_preserves_baseline (base : Nat) :
-    score base { commands := 1 } .ordinary = min base 99 := by
-  simp [score, commandCharge, syntaxCharge, charge, deviceCharge]
+theorem simple_command_preserves_presence (presence : Nat) :
+    component presence { commands := 1 } = min presence 99 := by
+  simp [component, commandCharge, syntaxCharge, charge]
 
-/-- Monotonicity allows the semantic baseline and device surcharge to increase
-alongside all eight counters. No path-classification property is assumed. -/
-theorem score_monotone {base₁ base₂ : Nat} {a b : Counts} {d e : Device}
-    (hbase : base₁ ≤ base₂) (hcounts : Counts.Le a b)
-    (hdevice : deviceCharge d ≤ deviceCharge e) :
-    score base₁ a d ≤ score base₂ b e :=
+/-- Both presence and syntax counters increase only this component. -/
+theorem component_monotone {presence₁ presence₂ : Nat} {a b : Counts}
+    (hpresence : presence₁ ≤ presence₂) (hcounts : Counts.Le a b) :
+    component presence₁ a ≤ component presence₂ b :=
   min_mono
     (Nat.add_le_add
-      (Nat.add_le_add
-        (Nat.add_le_add hbase (commandCharge_monotone hcounts))
-        (syntaxCharge_monotone hcounts))
-      hdevice)
+      (Nat.add_le_add hpresence (commandCharge_monotone hcounts))
+      (syntaxCharge_monotone hcounts))
     (Nat.le_refl 99)
 
-theorem score_countwise_monotone (base : Nat) (device : Device)
+theorem component_countwise_monotone (presence : Nat)
     {a b : Counts} (h : Counts.Le a b) :
-    score base a device ≤ score base b device :=
-  score_monotone (Nat.le_refl base) h (Nat.le_refl _)
+    component presence a ≤ component presence b :=
+  component_monotone (Nat.le_refl presence) h
 
-theorem score_device_monotone (base : Nat) (c : Counts) {d e : Device}
-    (h : deviceCharge d ≤ deviceCharge e) :
-    score base c d ≤ score base c e := by
-  apply min_mono _ (Nat.le_refl 99)
-  exact Nat.add_le_add_left h _
+/-! ## Executable count-charge witnesses (not overall command scores) -/
 
-/-! ## Inclusive threshold -/
-
-theorem allowed_iff_within_threshold
-    (base : Nat) (c : Counts) (device : Device) (threshold : Nat) :
-    allowed base c device threshold = true ↔ score base c device ≤ threshold := by
-  simp [allowed]
-
-theorem score_at_threshold_allowed
-    (base : Nat) (c : Counts) (device : Device) (threshold : Nat)
-    (h : score base c device = threshold) :
-    allowed base c device threshold = true :=
-  decide_eq_true (Nat.le_of_eq h)
-
-theorem score_above_threshold_denied
-    (base : Nat) (c : Counts) (device : Device) (threshold : Nat)
-    (h : threshold < score base c device) :
-    allowed base c device threshold = false :=
-  decide_eq_false (Nat.not_le.mpr h)
-
-/-! ## Executable, nonzero witnesses -/
-
-theorem simple_baseline_witness :
-    score 2 { commands := 1 } .ordinary = 2 := by decide
+theorem simple_component_witness :
+    component 0 { commands := 1 } = 0 ∧
+    component 2 { commands := 1 } = 2 := by decide
 
 theorem redirect_growth_witness :
-    score 2 { commands := 1, redirects := 1 } .ordinary = 5 ∧
-    score 2 { commands := 1, redirects := 2 } .ordinary = 8 ∧
-    score 2 { commands := 1, redirects := 3 } .ordinary = 11 := by decide
+    component 0 { commands := 1, redirects := 1 } = 3 ∧
+    component 0 { commands := 1, redirects := 2 } = 6 ∧
+    component 0 { commands := 1, redirects := 3 } = 9 := by decide
 
 theorem expansion_growth_witness :
-    score 2 { commands := 1, expansions := 1 } .ordinary = 4 ∧
-    score 2 { commands := 1, expansions := 3 } .ordinary = 8 ∧
-    score 2 { commands := 1, expansions := 99 } .ordinary = 14 := by decide
+    component 0 { commands := 1, expansions := 1 } = 2 ∧
+    component 0 { commands := 1, expansions := 3 } = 6 ∧
+    component 0 { commands := 1, expansions := 99 } = 12 := by decide
 
 theorem substitution_nesting_witness :
-    score 2 { commands := 1, substitutions := 1, maxNesting := 1 } .ordinary = 7 ∧
-    score 2 { commands := 1, substitutions := 2, maxNesting := 2 } .ordinary = 16 ∧
-    score 2 { commands := 1, substitutions := 3, maxNesting := 3 } .ordinary = 25 ∧
-    score 2 { commands := 1, substitutions := 99, maxNesting := 99 } .ordinary = 38 := by
+    component 0 { commands := 1, substitutions := 1, maxNesting := 1 } = 5 ∧
+    component 0 { commands := 1, substitutions := 2, maxNesting := 2 } = 14 ∧
+    component 0 { commands := 1, substitutions := 3, maxNesting := 3 } = 23 ∧
+    component 0 { commands := 1, substitutions := 99, maxNesting := 99 } = 36 := by
   decide
 
 theorem command_charge_saturation_witness :
@@ -208,63 +155,35 @@ theorem command_charge_saturation_witness :
     commandCharge { commands := 10 } = 27 ∧
     commandCharge { commands := 11 } = 30 ∧
     commandCharge { commands := 99 } = 30 ∧
-    score 2 { commands := 11 } .ordinary = 32 := by decide
+    component 0 { commands := 11 } = 30 := by decide
 
 theorem syntax_charge_witness :
-    score 2 { commands := 1, pipes := 1 } .ordinary = 2 ∧
-    score 2 { commands := 1, pipes := 2 } .ordinary = 5 ∧
-    score 2 { commands := 1, advancedRedirects := 1 } .ordinary = 7 ∧
-    score 2 { commands := 1, controlFlow := 1 } .ordinary = 6 := by decide
+    component 0 { commands := 1, pipes := 1 } = 0 ∧
+    component 0 { commands := 1, pipes := 2 } = 3 ∧
+    component 0 { commands := 1, advancedRedirects := 1 } = 5 ∧
+    component 0 { commands := 1, controlFlow := 1 } = 4 := by decide
 
-/-- Null and other ordinary destinations share the abstract ordinary class. -/
-theorem device_charge_witness :
-    deviceCharge .ordinary = 0 ∧
-    score 2 { commands := 1 } .ordinary = 2 ∧
-    score 2 { commands := 1 } .unusual = 17 ∧
-    score 2 { commands := 1 } .indirect = 22 := by decide
-
-theorem saturated_score_witness :
-    score 2
+theorem saturated_component_witness :
+    component 0
       { commands := 99, pipes := 99, redirects := 99, advancedRedirects := 99,
-        expansions := 99, substitutions := 99, controlFlow := 99, maxNesting := 99 }
-      .ordinary = 99 := by decide
-
-theorem threshold_boundary_witness :
-    allowed 2 { commands := 1, redirects := 3 } .ordinary 11 = true ∧
-    allowed 2 { commands := 1, redirects := 3 } .ordinary 10 = false := by decide
-
-/-- Under one threshold both a permitted simple command and a denied complex
-command exist, ruling out a vacuous always-allow/always-deny specification. -/
-theorem consistency_witness :
-    allowed 2 { commands := 1 } .ordinary 10 = true ∧
-    allowed 2 { commands := 1, redirects := 3 } .ordinary 10 = false ∧
-    score 2 { commands := 1 } .ordinary <
-      score 2 { commands := 1, redirects := 3 } .ordinary := by decide
+        expansions := 99, substitutions := 99, controlFlow := 99, maxNesting := 99 } =
+      99 := by decide
 
 #print axioms charge_capped
 #print axioms charge_monotone
 #print axioms commandCharge_capped
 #print axioms commandCharge_monotone
 #print axioms syntaxCharge_monotone
-#print axioms deviceCharge_capped
-#print axioms deviceCharge_order
-#print axioms score_capped
-#print axioms score_preserves_baseline
-#print axioms simple_command_preserves_baseline
-#print axioms score_monotone
-#print axioms score_countwise_monotone
-#print axioms score_device_monotone
-#print axioms allowed_iff_within_threshold
-#print axioms score_at_threshold_allowed
-#print axioms score_above_threshold_denied
-#print axioms simple_baseline_witness
+#print axioms component_capped
+#print axioms component_preserves_presence
+#print axioms simple_command_preserves_presence
+#print axioms component_monotone
+#print axioms component_countwise_monotone
+#print axioms simple_component_witness
 #print axioms redirect_growth_witness
 #print axioms expansion_growth_witness
 #print axioms substitution_nesting_witness
 #print axioms command_charge_saturation_witness
 #print axioms syntax_charge_witness
-#print axioms device_charge_witness
-#print axioms saturated_score_witness
-#print axioms threshold_boundary_witness
-#print axioms consistency_witness
+#print axioms saturated_component_witness
 end AbaloneProofs.Complexity

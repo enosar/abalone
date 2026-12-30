@@ -900,3 +900,32 @@ outside the selected `ShellDialect`'s builtin inventory as `External`.
    (`remote_hosts`, merged `intents`/`effects`/`tags`/paths/domains, and
    `has_unknown`). This also does not guarantee a separate intent for every
    shell construct; see [Security Model](security-model.md).
+
+## Derived risk assessment
+
+The scorer derives `RiskScore` from `IntentProgram`; these types do not alter
+the Syntax IR schema or `IR_VERSION`.
+
+- `RiskAxis` has five variants in fixed `ALL` order: `Damage`, `Disclosure`,
+  `Uncertainty`, `TargetSensitivity`, `DangerousComposition`. `as_str()` exposes
+  snake-case identifiers for consumers.
+- `RiskAxes::new([u8; 5])` clamps each input to 99; `get(axis)` and `iter()` expose
+  the bounded values. `overall_score()` uses the
+  [saturating accumulation rule](architecture.md#3-risk-scorer).
+- `RiskScore::score()` and `level` refer to the unified headline.
+  `axes()`/`axis_score(axis)` expose the independent dimensions.
+- `RiskFactor` retains `category`, raw `points`, and `reason`, and adds typed
+  `axis`, `applied_points`, and `evidence`. Applied points sum exactly to the
+  corresponding axis, not the nonlinear headline; zero explains a losing
+  command subtotal or exhausted axis capacity.
+- `RiskEvidence` is `Command { command_index }`,
+  `Effect { command_index, effect_index }`,
+  `Redirect { command_index, redirect_index }`, `Syntax`, or `CanonicalGraph`.
+  Indices refer to the actual supplied/retained `IntentProgram`; no runtime
+  observation or source span is implied.
+
+These types are facade re-exports. Existing scorer/facade method signatures
+remain, but `RiskFactor` struct-literal consumers must supply the new fields.
+The five-axis contract supports future radar-chart consumers without a chart UI.
+Cross-axis overlap handling and evidence-aware aggregation are the long-term
+goal in [issue #44](https://github.com/enosar/abalone/issues/44).

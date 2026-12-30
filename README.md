@@ -36,7 +36,10 @@ or reject anything the analyzer cannot confidently classify.
    analysis is uncertain. Lowering also builds a canonical read/write/stream
    dataflow graph with exact operator/program provenance for generic and
    correlated exact Cedar rules.
-3. **Scores** the result from `0` to `99` using deterministic risk factors.
+3. **Scores** damage, disclosure, uncertainty, target sensitivity, and dangerous
+   composition separately on `0..=99`, then combines them into one deterministic
+   headline score using saturating accumulation. Factors identify their axis,
+   evidence, and applied points.
 4. **Checks** the syntax and lowered intents against Cedar policies, optionally
    with a maximum risk score. Policy results include matched policy IDs,
    author-written `@reason`/`@explanation`/`@advice` annotations, and structured
@@ -111,6 +114,28 @@ assert_eq!(result.intent_ir.intents[0].flavor, EnvironmentFlavor::Bsd);
 `engine.evaluate(...)` returns per-command actions, effects, paths, ports,
 network targets, policy IDs, explanations, and per-command/overall structured
 reasons.
+
+The unified score and its five-axis breakdown are available together:
+
+```rust
+let risk = engine.score("cat input > output", ShellDialect::Bash)?;
+println!("overall: {}", risk.score());
+for (axis, value) in risk.axes().iter() {
+    println!("{}: {value}", axis.as_str());
+}
+for factor in &risk.factors {
+    println!(
+        "{}: {} ({} applied points; evidence: {:?})",
+        factor.axis.as_str(), factor.reason, factor.applied_points, factor.evidence
+    );
+}
+# Ok::<(), abalone::AbaloneError>(())
+```
+
+Axis order and scale are fixed for future radar-chart consumers; no chart UI is
+included. These are heuristic scores, not probabilities. Applied points reconcile
+each axis, not the nonlinear headline. See [scoring rules](docs/architecture.md#3-risk-scorer)
+and [the long-term evidence-aware scoring goal](https://github.com/enosar/abalone/issues/44).
 
 Each denial also carries a structured decision reason on `CheckResult.reasons`,
 `ScriptEvaluation.reasons`, `CommandEvaluation.reasons`, and
