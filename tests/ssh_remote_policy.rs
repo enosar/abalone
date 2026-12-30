@@ -1,6 +1,4 @@
-use abalone::{
-    lower_to_intent, parse_script, Abalone, CommandIntent, Effect, ShellDialect, ValidationSpec,
-};
+use abalone::{lower_to_intent, parse_script, Abalone, CommandIntent, Effect, ShellDialect};
 
 fn lower(script: &str) -> CommandIntent {
     let syntax = parse_script(script, ShellDialect::Sh).expect("script should parse");

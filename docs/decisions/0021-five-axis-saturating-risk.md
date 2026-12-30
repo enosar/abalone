@@ -130,3 +130,9 @@ versus output text, and unified Cedar/facade threshold decisions. Existing
 [`tests/complexity_scoring.rs`](../../tests/complexity_scoring.rs) preserves
 ordinary commands and exercises repetition, nesting, wrappers/flavors, devices,
 and saturation under the selected aggregation rule.
+
+The existing [SSH remote-deletion regression](../../tests/ssh_remote_policy.rs)
+now checks equal complete axis assessments across command orderings and higher
+Damage for recursive/force deletion than plain deletion. It no longer pins the
+former scalar cutoff of 90: threshold enforcement is tested against the selected
+formula's actual headline instead of repinning an incidental historical number.
