@@ -35,7 +35,10 @@ Rust.  Each definition maps to the retained source paths documented below.
   (#38), conservative indirect-execution evidence (#39), exported/declaration
   environment keys (#40), alias/unalias shell-state evidence (#41), and
   proxy/cloud environment policy coverage (#42).
-- `AbaloneProofs.lean`: library root importing all seven modules.
+- `AbaloneProofs/Complexity.lean`: bounded additive syntax-complexity and
+  abstract device surcharges, baseline preservation, monotonicity, and
+  inclusive score-threshold rules.
+- `AbaloneProofs.lean`: library root importing all eight modules.
 
 ## Model (`AbaloneProofs/Invariants.lean`)
 
@@ -645,6 +648,88 @@ while the Lean proofs remain the exhaustive statements over their abstract
 models.  Generator coverage and adapter differences (such as summary redaction
 and structured syntax facts) remain as noted below.
 
+## Model (`AbaloneProofs/Complexity.lean`)
+
+This model specifies the additive complexity layer in
+`crates/abalone-scorer/src/complexity.rs`. Its `Counts` correspond to
+`ShellComplexity` on `IntentProgram`, populated once at top-level lowering by
+the syntax-only collector in `crates/abalone-intent/src/intent/complexity.rs`.
+The modeled `commands` count is the effective maximum of syntax commands and
+lowered intents, preserving the previous conservative semantic-carrier count.
+
+Each charge is `min (count * weight) cap`. Natural subtraction saturates at
+zero. The exact modeled contributions are:
+
+| Counter | Charged count | Weight | Contribution cap |
+| --- | --- | --- | --- |
+| `commands` | `commands - 1` | 3 | 30 |
+| `pipes` | `pipes - 1` | 3 | 12 |
+| `redirects` | all redirects | 3 | 15 |
+| `advancedRedirects` | advanced redirects, additionally | 5 | 15 |
+| `expansions` | all counted expansions | 2 | 12 |
+| `substitutions` | all counted substitutions | 5 | 20 |
+| `controlFlow` | all counted control-flow constructs | 4 | 20 |
+| `maxNesting` | `maxNesting - 1` | 4 | 16 |
+
+`base` represents the existing semantic/presence contributions, including
+the existing first-pipe charge but excluding the replaced multi-command
+charge and the separately modeled device surcharge. The model does **not**
+enumerate or prove the existing command-specific semantic score weights.
+The final score is the sum of `base`, `commandCharge`, `syntaxCharge`, and
+`deviceCharge`, capped at 99.
+
+`Device.ordinary` includes `/dev/null` and ordinary destinations (surcharge
+0); `.unusual` has surcharge 15; `.indirect` has surcharge 20 for shell
+network/descriptor pseudo-files. These are abstract classes supplied to the
+model. The highest applicable class is charged once per script; path
+recognition and selecting that maximum in Rust are not mechanically proved.
+
+### Rules and witnesses
+
+- `charge_capped`, `commandCharge_capped`, `deviceCharge_capped`, and
+  `score_capped` prove their respective upper bounds.
+- `score_preserves_baseline` proves the result is at least `min base 99`.
+  `simple_command_preserves_baseline` proves exact equality for
+  `{ commands := 1 }` with other counters zero and an ordinary device.
+- `Counts.Le` requires all eight coordinate inequalities.
+  `charge_monotone`, `commandCharge_monotone`, and
+  `syntaxCharge_monotone` use elementary natural-number inequalities.
+  `score_monotone` permits the baseline, all counts, and device charge to
+  increase together; `score_countwise_monotone` and `score_device_monotone`
+  specialize it. `deviceCharge_order` checks the three class charges.
+- `allowed_iff_within_threshold`, `score_at_threshold_allowed`, and
+  `score_above_threshold_denied` specify an inclusive threshold. They concern
+  only the risk gate, not permission under Cedar command/syntax policies.
+- Named `decide` witnesses use baseline 2 and check a simple command,
+  one/two/three redirects, repeated expansions, repeated substitutions with
+  nesting, the 30-point command cap, first/extra pipes, advanced redirects,
+  control flow, all device classes, total saturation at 99, and both sides of
+  the threshold boundary. `consistency_witness` supplies both an allowed and
+  a denied example at one threshold. All rules and witnesses have
+  `#print axioms` declarations.
+
+The Rust correspondence is exercised by
+[`tests/complexity_scoring.rs`](../tests/complexity_scoring.rs) and scoring
+rows in [`tests/regressions.rs`](../tests/regressions.rs); these tests are
+adapter evidence, not a refinement proof.
+
+### Collection boundary
+
+The Rust collector traverses parsed shell syntax without executing analyzed
+strings. The formal `Counts` use unbounded naturals; Rust stores each counter
+capped at 99 before multiplication, which is beyond the saturation point of
+every modeled contribution. No source-length or literal punctuation charge
+is modeled. The mapping from the Rust syntax tree into these counters is not
+mechanically proved.
+
+Raw heredoc body text does not expose additional parsed expansion/substitution
+nodes to this pass. Likewise, shell/interpreter payload source supplied as
+arguments or other literal text is not recursively parsed by the new
+complexity collector; existing semantic lowering of embedded interpreter
+payloads is separate. These limits mean the model proves scoring properties
+of supplied counts, not exhaustive discovery of complexity in raw heredocs
+or embedded source, nor runtime shell behavior.
+
 ## Assumptions and limitations
 
 - Cedar policies are abstracted to static command/intent/tag/pipe allow-deny
@@ -657,8 +742,10 @@ and structured syntax facts) remain as noted below.
   Cedar syntax-policy denial; the safety-check model does not formalize shell
   parsing.  `ShellSyntax.lean` models only the flavor/feature support matrix,
   not grammar productions or the full syntax AST.
-- The risk score is an abstract `0..=99` value; command-specific scoring
-  heuristics are not formalized.
+- The main safety-check model keeps risk abstract as `0..=99`.
+  `Complexity.lean` separately formalizes the additive syntax/device layer;
+  command-specific semantic scoring heuristics and Rust syntax collection
+  remain outside the mechanically proved model.
 - Standardized intents are modeled as `List IntentKind`; the model assumes
   cataloged commands are lowered to well-formed nonempty intent lists and
   that candidate catalog entries carry concrete flavor metadata.  Flavor
@@ -804,5 +891,6 @@ All affected proof modules can be checked together with:
 forge-check lean -- lean/AbaloneProofs/Invariants.lean \
   lean/AbaloneProofs/ShellSyntax.lean lean/AbaloneProofs/SshRemote.lean \
   lean/AbaloneProofs/DecisionReasons.lean lean/AbaloneProofs/CanonicalFlow.lean \
-  lean/AbaloneProofs/RemainingFeatures.lean lean/AbaloneProofs/Hardening.lean
+  lean/AbaloneProofs/RemainingFeatures.lean lean/AbaloneProofs/Hardening.lean \
+  lean/AbaloneProofs/Complexity.lean
 ```

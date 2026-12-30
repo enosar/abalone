@@ -182,10 +182,50 @@ outside the selected `ShellDialect` builtin inventory as `External`.
 
 ### 3. Risk scorer
 
-`crates/abalone-scorer/src/lib.rs` scores `IntentProgram` on a `0..=99` scale
-from standardized intents, flags, effects, variables, substitutions, pipes, and
-redirections with saturating, capped accumulation. Delegated wrapper commands
-are scored using the delegated program profile.
+`crates/abalone-scorer/src/lib.rs` scores `IntentProgram` on a `0..=99` scale.
+The highest semantic command risk (including dangerous flags, effects, variable
+presence, substitutions, and write redirects) is combined with the existing
+pipe/conditional/subshell/background presence charges and additive complexity.
+Delegated wrapper commands use the delegated program profile.
+
+`IntentProgram.complexity` counts the original parsed syntax once, before
+semantic lowering can duplicate inherited evidence. Each count saturates at 99;
+the allocation-free pass does not measure source length, ordinary flags,
+argument count, static assignments, or punctuation inside literal/quoted text.
+Active expansions inside double quotes still count.
+
+| Complexity factor | Contribution | Cap |
+| --- | --- | --- |
+| Commands beyond the first | 3 per additional command | 30 |
+| Pipeline connectors beyond the first | 3 each, in addition to the existing first-pipe charge of 5 | 12 |
+| Redirections, including input redirects | 3 each | 15 |
+| Advanced redirects: descriptor duplication/close/move, explicit fd > 2, clobber override, read/write, combined streams, heredocs/here-strings | 5 each, in addition to redirection charge | 15 |
+| Parameter/arithmetic expansions | 2 each | 12 |
+| Command/process substitutions | 5 each | 20 |
+| Compound constructs: conditionals, loops, groups, functions, traps, coprocesses | 4 each | 20 |
+| Maximum execution nesting beyond the first level | 4 per additional level | 16 |
+| Unusual device access | 15 for `/dev` devices; 20 for `/dev/{tcp,udp,fd,stdin,stdout,stderr}` | Highest device charge once per script |
+
+The command count is the maximum of syntax commands and lowered intents,
+preserving conservative charges for synthetic carriers and discovered embedded
+commands. Compound/substitution scopes increase nesting; quoting and branch
+containers do not. Ordinary `/dev/null` use has no device surcharge, but its
+redirection still counts. Device detection inspects file effects and redirect
+targets, not literal output arguments; it ignores repeated slashes and `.`
+components and conservatively treats parent traversal under `/dev` as device
+access. It never consults the host filesystem or resolves symlinks.
+
+Every nonzero contribution has a `RiskFactor`; the overall score saturates at
+99, so increasingly complex commands eventually tie. These weights are
+deterministic heuristics, not probabilities or proof of safety. Simple commands
+retain their previous scores, and existing semantic risk is never discounted.
+Complex scripts can now cross previously configured maximum-risk thresholds.
+
+The syntax pass does not reparse raw heredoc bodies, arithmetic-expression
+internals, unstructured parameter suffixes, or interpreter payload strings.
+Existing semantic lowering and fail-closed uncertainty checks remain in force.
+See [decision 0020](decisions/0020-command-complexity-scoring.md) and the
+[Lean model](../lean/AbaloneProofs/Complexity.lean).
 
 `Abalone::score` and `Abalone::score_with_hints` expose this numeric assessment
 alone; hints affect lowering and scoring only, and neither Cedar policies nor

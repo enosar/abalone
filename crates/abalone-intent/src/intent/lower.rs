@@ -1282,6 +1282,7 @@ pub fn lower_to_intent_with_hints(
     dialect: ShellDialect,
     hints: IntentHints,
 ) -> IntentProgram {
+    let complexity = super::complexity::collect_shell_complexity(program);
     let _docker_port_budget = crate::network::docker_port_budget_guard();
     let _synthesis_budget = crate::budget::synthesis_budget_guard();
     let mut ctx = LowerCtx::new(dialect, hints);
@@ -1290,6 +1291,7 @@ pub fn lower_to_intent_with_hints(
     IntentProgram {
         dialect: ctx.dialect,
         hints: ctx.hints,
+        complexity,
         intents: ctx.intents,
         delegated_paths: ctx.delegated_paths,
         has_pipes: ctx.has_pipes,

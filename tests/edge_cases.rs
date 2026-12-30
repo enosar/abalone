@@ -15,6 +15,44 @@ use abalone::{
 };
 
 #[test]
+fn complexity_scoring_visits_nested_word_scopes_without_inherited_redirect_duplication() {
+    for script in [
+        "A=$B printf x",
+        "printf \"${A:-$B}\"",
+        "printf x > \"$OUTPUT\"",
+        "for item in \"$ITEMS\"; do printf x; done",
+        "case \"$VALUE\" in x) printf x;; esac",
+        "trap 'printf \"$VALUE\"' EXIT",
+        "trap \"$HANDLER\" EXIT",
+    ] {
+        let syntax = parse_script(script, ShellDialect::Bash).unwrap();
+        let program = lower_to_intent(&syntax, ShellDialect::Bash);
+        let risk = abalone::score_intent_program(&program);
+        assert!(
+            risk.factors
+                .iter()
+                .any(|factor| factor.category == "complexity_expansion" && factor.points >= 2),
+            "{script}: {risk:?}"
+        );
+    }
+    for script in [
+        "{ printf x; printf x; } < input",
+        "(printf x; printf x) < input",
+    ] {
+        let syntax = parse_script(script, ShellDialect::Bash).unwrap();
+        let program = lower_to_intent(&syntax, ShellDialect::Bash);
+        let risk = abalone::score_intent_program(&program);
+        let redirect_points: u8 = risk
+            .factors
+            .iter()
+            .filter(|factor| factor.category == "complexity_redirect")
+            .map(|factor| factor.points)
+            .sum();
+        assert_eq!(redirect_points, 3, "{script}: {risk:?}");
+    }
+}
+
+#[test]
 fn shell_dialect_and_ir_dynamic_analysis_cover_all_constructs() {
     for (text, dialect) in [
         ("sh", ShellDialect::Sh),

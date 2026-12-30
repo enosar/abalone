@@ -10,6 +10,30 @@ fn lower(script: &str, dialect: ShellDialect) -> abalone::IntentProgram {
 }
 
 #[test]
+fn risk_complexity_counts_repeated_expansions_and_device_operands_not_output() {
+    let risk = |script| score_intent_program(&lower(script, ShellDialect::Bash));
+    let one = risk("printf \"$A\"");
+    let repeated = risk("printf \"$A$A$A\"");
+    assert!(
+        repeated.score() > one.score(),
+        "repeated expansions must not collapse to one variable-presence charge"
+    );
+    assert!(
+        risk("printf x < input < other").score() > risk("printf x < input").score(),
+        "read redirects must contribute even without file-write effects"
+    );
+    assert!(
+        risk("cat /dev/'fd'/3").score() > risk("cat input").score(),
+        "quoted device path fragments still name an indirect file operand"
+    );
+    assert_eq!(
+        risk("printf '/dev/fd/3'").score(),
+        risk("printf 'ordinary text'").score(),
+        "literal output is not device access"
+    );
+}
+
+#[test]
 fn parser_hardening_and_structural_parameter_modifiers() {
     for bad in [
         "[[ -n x ; ]]",

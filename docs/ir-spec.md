@@ -219,9 +219,20 @@ valid because it lost no connector identity.
 
 ### Hints and vocabulary
 
-- `IntentProgram { dialect: ShellDialect, hints: IntentHints, intents: Vec<CommandIntent>, has_pipes: bool, has_conditionals: bool, has_subshells: bool, has_background: bool, canonical: CanonicalGraph }`.
+- `IntentProgram { dialect: ShellDialect, hints: IntentHints, intents: Vec<CommandIntent>, has_pipes: bool, has_conditionals: bool, has_subshells: bool, has_background: bool, complexity: ShellComplexity, canonical: CanonicalGraph }`.
   `hints` records the lowering hints; `canonical` is the canonical dataflow and
   effect-edge graph described below.
+- `ShellComplexity { commands, pipes, redirects, advanced_redirects, expansions,
+  substitutions, control_flow, max_nesting }` is available through
+  `abalone::intent::ShellComplexity`. Its `u16` fields count original parsed
+  syntax occurrences, saturating at 99; `max_nesting` records maximum
+  compound/substitution depth (zero for a simple command). It derives `Default`
+  for empty counts. Lowering populates it once, independent of duplicated
+  semantic evidence. Raw heredoc bodies and interpreter payload strings are not
+  reparsed by the collector; literal text, ordinary quoting, and argument length
+  do not count. See [risk scoring](architecture.md#3-risk-scorer) for weights
+  and limitations. Callers constructing `IntentProgram` literals must now
+  supply `complexity`; the public scorer/facade method signatures are unchanged.
 - `IntentHints { flavor: EnvironmentFlavor }` defaults to
   `EnvironmentFlavor::Auto`. `IntentHints::new().with_flavor(...)` sets `Auto`,
   `Gnu`, `Bsd`, or `BusyBox`. Canonical flavor names are `auto`, `gnu`, `bsd`,

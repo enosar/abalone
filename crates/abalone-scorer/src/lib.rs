@@ -3,6 +3,8 @@
 use abalone_intent::coreutils::{classify_command, unmodeled_external_profile, CoreutilFamily};
 use abalone_intent::intent::{CommandIntent, IntentKind, IntentProgram};
 
+mod complexity;
+
 /// Qualitative risk tier corresponding to a 0–99 numeric score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RiskLevel {
@@ -78,14 +80,6 @@ pub fn score_intent_program(intent_prog: &IntentProgram) -> RiskScore {
     let mut total: u16 = 0;
     let mut factors = Vec::new();
 
-    if intent_prog.intents.is_empty() {
-        return RiskScore {
-            score: 0,
-            level: RiskLevel::Low,
-            factors,
-        };
-    }
-
     // Take the highest command base risk, plus additive structural/flag risks.
     let mut max_cmd_risk: u16 = 0;
 
@@ -98,16 +92,9 @@ pub fn score_intent_program(intent_prog: &IntentProgram) -> RiskScore {
 
     total = total.saturating_add(max_cmd_risk).min(99);
 
-    // Multi-command complexity penalty
-    if intent_prog.intents.len() > 1 {
-        let extra = ((intent_prog.intents.len() - 1) * 3).min(15) as u8;
-        total = total.saturating_add(u16::from(extra)).min(99);
-        factors.push(RiskFactor {
-            category: "complexity".to_string(),
-            points: extra,
-            reason: format!("{} commands in script", intent_prog.intents.len()),
-        });
-    }
+    total = total
+        .saturating_add(complexity::score_complexity(intent_prog, &mut factors))
+        .min(99);
 
     if intent_prog.has_pipes {
         total = total.saturating_add(5).min(99);
