@@ -23,3 +23,5 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0017](0017-qemu-audit-harness.md) | 2026-12-24 | Accepted | Isolated QEMU/eBPF audit harness with cached Nix packages |
 | [0018](0018-vm-risk-and-builtin-coverage.md) | 2026-12-24 | Accepted | VM top-quartile risk utility and all-shell builtin coverage |
 | [0019](0019-vm-installed-app-probes.md) | 2026-12-24 | Accepted | Installed application probes in the QEMU harness |
+| [0020](0020-command-complexity-scoring.md) | 2026-12-30 | Accepted | Bounded command-complexity risk scoring |
+| [0021](0021-five-axis-saturating-risk.md) | 2026-12-30 | Accepted | Five-axis risk assessment with saturating accumulation |

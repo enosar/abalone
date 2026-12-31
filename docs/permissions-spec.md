@@ -64,6 +64,13 @@ Important policy semantics:
   `Abalone::score_with_hints` only compute the risk score; they do not invoke
   Cedar or enforce `max_risk_score`. Cedar authorization and risk-threshold
   enforcement happen in `Abalone::check*` and `Abalone::evaluate*`.
+- **One unified risk gate, five explained axes.** `context.risk_score` and
+  `max_risk_score` use the upward-rounded saturating accumulation of all five
+  axis scores, not their maximum. Rust results also expose `RiskScore::axes()`
+  and axis-attributed factors/evidence; this does not add new Cedar context
+  fields. Existing thresholds may need adjustment after the aggregation change.
+  See [scoring rules](architecture.md#3-risk-scorer). No score can override a
+  Cedar forbid, missing permit, parser error, or policy evaluation diagnostic.
 - **Evaluation errors fail closed.** If Cedar reports any policy evaluation
   error (`response.diagnostics().errors()`), the request is denied with
   `cedar_evaluation` (execute) or `cedar_syntax_evaluation` (syntax), even when

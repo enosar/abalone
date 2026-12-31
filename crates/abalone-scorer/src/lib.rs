@@ -1,7 +1,13 @@
 //! Deterministic risk scoring for `abalone` Intent IR.
 
 use abalone_intent::coreutils::{classify_command, unmodeled_external_profile, CoreutilFamily};
-use abalone_intent::intent::{CommandIntent, IntentKind, IntentProgram};
+use abalone_intent::intent::{CommandIntent, Effect, IntentKind, IntentProgram};
+
+mod axes;
+mod complexity;
+mod targets;
+
+pub use axes::{RiskAxes, RiskAxis};
 
 /// Qualitative risk tier corresponding to a 0–99 numeric score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,18 +34,44 @@ impl RiskLevel {
     }
 }
 
-/// Individual contribution to the overall risk score.
+/// Retained static IR evidence responsible for a risk observation.
+///
+/// Indices refer to the supplied [`IntentProgram`], never runtime events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RiskEvidence {
+    Command {
+        command_index: usize,
+    },
+    Effect {
+        command_index: usize,
+        effect_index: usize,
+    },
+    Redirect {
+        command_index: usize,
+        redirect_index: usize,
+    },
+    Syntax,
+    CanonicalGraph,
+}
+
+/// One observed contribution to an axis, not an additive headline contribution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RiskFactor {
     pub category: String,
+    /// Observed weight before command selection and axis capping.
     pub points: u8,
     pub reason: String,
+    pub axis: RiskAxis,
+    /// Applied axis points; zero for a losing command or an already capped axis.
+    pub applied_points: u8,
+    pub evidence: RiskEvidence,
 }
 
 /// Risk assessment for a shell script/command, bounded to `0..=99`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RiskScore {
     score: u8,
+    axes: RiskAxes,
     pub level: RiskLevel,
     pub factors: Vec<RiskFactor>,
 }
@@ -49,6 +81,17 @@ impl RiskScore {
     #[must_use]
     pub fn score(&self) -> u8 {
         self.score
+    }
+
+    /// Return the five independently bounded risk dimensions.
+    #[must_use]
+    pub fn axes(&self) -> &RiskAxes {
+        &self.axes
+    }
+
+    #[must_use]
+    pub fn axis_score(&self, axis: RiskAxis) -> u8 {
+        self.axes.get(axis)
     }
 }
 
@@ -75,86 +118,113 @@ impl std::fmt::Display for RiskScore {
 /// Deterministically score an [`IntentProgram`] on a `0..=99` risk scale.
 #[must_use]
 pub fn score_intent_program(intent_prog: &IntentProgram) -> RiskScore {
-    let mut total: u16 = 0;
+    let mut scores = [0u8; 5];
+    let mut winners = [None; 5];
     let mut factors = Vec::new();
 
-    if intent_prog.intents.is_empty() {
-        return RiskScore {
-            score: 0,
-            level: RiskLevel::Low,
-            factors,
-        };
+    // Commands compete independently on each axis; ties retain the first.
+    for (command_index, intent) in intent_prog.intents.iter().enumerate() {
+        let command_scores = score_command_intent(intent, command_index, &mut factors);
+        for axis in RiskAxis::ALL {
+            let index = axis.index();
+            if command_scores[index] > scores[index] {
+                scores[index] = command_scores[index];
+                winners[index] = Some(command_index);
+            }
+        }
     }
-
-    // Take the highest command base risk, plus additive structural/flag risks.
-    let mut max_cmd_risk: u16 = 0;
-
-    for intent in &intent_prog.intents {
-        let cmd_risk = score_command_intent(intent, &mut factors);
-        if cmd_risk > max_cmd_risk {
-            max_cmd_risk = cmd_risk;
+    for factor in &mut factors {
+        let command_index = match factor.evidence {
+            RiskEvidence::Command { command_index }
+            | RiskEvidence::Effect { command_index, .. }
+            | RiskEvidence::Redirect { command_index, .. } => command_index,
+            RiskEvidence::Syntax | RiskEvidence::CanonicalGraph => continue,
+        };
+        if winners[factor.axis.index()] != Some(command_index) {
+            factor.applied_points = 0;
         }
     }
 
-    total = total.saturating_add(max_cmd_risk).min(99);
-
-    // Multi-command complexity penalty
-    if intent_prog.intents.len() > 1 {
-        let extra = ((intent_prog.intents.len() - 1) * 3).min(15) as u8;
-        total = total.saturating_add(u16::from(extra)).min(99);
-        factors.push(RiskFactor {
-            category: "complexity".to_string(),
-            points: extra,
-            reason: format!("{} commands in script", intent_prog.intents.len()),
-        });
+    complexity::score_complexity(intent_prog, &mut scores, &mut factors);
+    for (present, category, points, reason) in [
+        (intent_prog.has_pipes, "pipe", 5, "uses pipeline"),
+        (
+            intent_prog.has_conditionals,
+            "conditional",
+            5,
+            "uses conditional control flow",
+        ),
+        (intent_prog.has_subshells, "subshell", 10, "spawns subshell"),
+        (
+            intent_prog.has_background,
+            "background",
+            15,
+            "runs command in background (`&`)",
+        ),
+    ] {
+        if present {
+            add_factor(
+                &mut scores,
+                &mut factors,
+                RiskAxis::DangerousComposition,
+                RiskEvidence::Syntax,
+                category,
+                points,
+                reason.to_string(),
+            );
+        }
+    }
+    targets::score_targets(intent_prog, &mut scores, &mut factors);
+    if intent_prog.canonical.incomplete {
+        add_factor(
+            &mut scores,
+            &mut factors,
+            RiskAxis::Uncertainty,
+            RiskEvidence::CanonicalGraph,
+            "incomplete_graph",
+            20,
+            "canonical analysis is incomplete".to_string(),
+        );
     }
 
-    if intent_prog.has_pipes {
-        total = total.saturating_add(5).min(99);
-        factors.push(RiskFactor {
-            category: "pipe".to_string(),
-            points: 5,
-            reason: "uses pipeline".to_string(),
-        });
-    }
-
-    if intent_prog.has_conditionals {
-        total = total.saturating_add(5).min(99);
-        factors.push(RiskFactor {
-            category: "conditional".to_string(),
-            points: 5,
-            reason: "uses conditional control flow".to_string(),
-        });
-    }
-
-    if intent_prog.has_subshells {
-        total = total.saturating_add(10).min(99);
-        factors.push(RiskFactor {
-            category: "subshell".to_string(),
-            points: 10,
-            reason: "spawns subshell".to_string(),
-        });
-    }
-
-    if intent_prog.has_background {
-        total = total.saturating_add(15).min(99);
-        factors.push(RiskFactor {
-            category: "background".to_string(),
-            points: 15,
-            reason: "runs command in background (`&`)".to_string(),
-        });
-    }
-
-    let clamped = total.min(99) as u8;
+    let axes = RiskAxes::new(scores);
+    let score = axes.overall_score();
     RiskScore {
-        score: clamped,
-        level: RiskLevel::from_score(clamped),
+        score,
+        axes,
+        level: RiskLevel::from_score(score),
         factors,
     }
 }
 
-// Compute the risk contribution (0..=99) for a single lowered command intent.
-fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -> u16 {
+fn add_factor(
+    scores: &mut [u8; 5],
+    factors: &mut Vec<RiskFactor>,
+    axis: RiskAxis,
+    evidence: RiskEvidence,
+    category: &str,
+    points: u8,
+    reason: String,
+) {
+    let score = &mut scores[axis.index()];
+    let applied_points = points.min(99 - *score);
+    *score += applied_points;
+    factors.push(RiskFactor {
+        category: category.to_string(),
+        points,
+        reason,
+        axis,
+        applied_points,
+        evidence,
+    });
+}
+
+// Compute independently capped command subtotals and retain every observation.
+fn score_command_intent(
+    intent: &CommandIntent,
+    command_index: usize,
+    factors: &mut Vec<RiskFactor>,
+) -> [u8; 5] {
     let scoring_program = intent
         .delegated_program
         .as_deref()
@@ -187,29 +257,47 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
             profile
         }
     };
-    let mut risk = u16::from(profile.base_risk);
-
-    let program_name = abalone_intent::display_program_label(&intent.program);
-    let program_label = if intent.delegated_program.is_some() {
-        format!(
-            "{} -> {}",
-            program_name,
-            abalone_intent::display_program_label(scoring_program)
-        )
-    } else {
-        program_name.to_string()
+    let base_axis = match intent.primary_intent() {
+        Some(
+            IntentKind::ReadFiles { .. }
+            | IntentKind::NetworkSend { .. }
+            | IntentKind::NetworkReceive { .. }
+            | IntentKind::DnsResolve { .. }
+            | IntentKind::NetworkListen { .. },
+        ) => RiskAxis::Disclosure,
+        Some(IntentKind::ArbitraryExec { .. } | IntentKind::ExternalCommand) | None => {
+            RiskAxis::Uncertainty
+        }
+        // Legacy intrinsic-impact baseline, not proof of concrete damage.
+        _ => RiskAxis::Damage,
     };
-    factors.push(RiskFactor {
-        category: "command".to_string(),
-        points: profile.base_risk,
-        reason: format!(
-            "`{program_label}` ({}, intent: {})",
+    let mut scores = [0u8; 5];
+    let evidence = RiskEvidence::Command { command_index };
+    let program_name = abalone_intent::display_program_label(&intent.program);
+    let reason = if intent.delegated_program.is_some() {
+        format!(
+            "`{program_name} -> {}` ({}, intent: {})",
+            abalone_intent::display_program_label(scoring_program),
             intent.family.as_str(),
             intent.primary_intent_name()
-        ),
-    });
+        )
+    } else {
+        format!(
+            "`{program_name}` ({}, intent: {})",
+            intent.family.as_str(),
+            intent.primary_intent_name()
+        )
+    };
+    add_factor(
+        &mut scores,
+        factors,
+        base_axis,
+        evidence,
+        "command",
+        profile.base_risk,
+        reason,
+    );
 
-    // Intent-specific escalations
     let mut delete_recursive_escalated = false;
     let mut delete_force_escalated = false;
     let mut exec_escalated = false;
@@ -220,110 +308,177 @@ fn score_command_intent(intent: &CommandIntent, factors: &mut Vec<RiskFactor>) -
                 recursive, force, ..
             } => {
                 if *recursive && !delete_recursive_escalated {
-                    risk = risk.saturating_add(15).min(99);
-                    factors.push(RiskFactor {
-                        category: "flag".to_string(),
-                        points: 15,
-                        reason: format!("recursive deletion in `{program_name}`"),
-                    });
+                    add_factor(
+                        &mut scores,
+                        factors,
+                        RiskAxis::Damage,
+                        evidence,
+                        "flag",
+                        15,
+                        format!("recursive deletion in `{program_name}`"),
+                    );
                     delete_recursive_escalated = true;
                 }
                 if *force && !delete_force_escalated {
-                    risk = risk.saturating_add(10).min(99);
-                    factors.push(RiskFactor {
-                        category: "flag".to_string(),
-                        points: 10,
-                        reason: format!("forced deletion in `{program_name}`"),
-                    });
+                    add_factor(
+                        &mut scores,
+                        factors,
+                        RiskAxis::Damage,
+                        evidence,
+                        "flag",
+                        10,
+                        format!("forced deletion in `{program_name}`"),
+                    );
                     delete_force_escalated = true;
                 }
             }
             IntentKind::ArbitraryExec { runner } if !exec_escalated => {
-                risk = risk.saturating_add(25).min(99);
-                factors.push(RiskFactor {
-                    category: "arbitrary_exec".to_string(),
-                    points: 25,
-                    reason: format!("arbitrary command execution via `{runner}`"),
-                });
+                add_factor(
+                    &mut scores,
+                    factors,
+                    RiskAxis::Uncertainty,
+                    evidence,
+                    "arbitrary_exec",
+                    25,
+                    format!(
+                        "arbitrary command execution via `{}`",
+                        abalone_intent::display_program_label(runner)
+                    ),
+                );
                 exec_escalated = true;
             }
             IntentKind::PrivilegeEscalation if !privilege_escalated => {
-                risk = risk.saturating_add(10).min(99);
-                factors.push(RiskFactor {
-                    category: "privilege".to_string(),
-                    points: 10,
-                    reason: format!("privilege escalation via `{program_name}`"),
-                });
+                add_factor(
+                    &mut scores,
+                    factors,
+                    RiskAxis::Damage,
+                    evidence,
+                    "privilege",
+                    10,
+                    format!("privilege escalation via `{program_name}`"),
+                );
                 privilege_escalated = true;
             }
             _ => {}
         }
     }
-
-    // Dangerous flag check from coreutils profile
     for flag in &intent.flags {
         if profile.dangerous_flags.contains(&flag.as_str()) {
-            risk = risk.saturating_add(8).min(99);
-            factors.push(RiskFactor {
-                category: "dangerous_flag".to_string(),
-                points: 8,
-                reason: format!("sensitive flag `{flag}` on `{program_name}`"),
-            });
+            add_factor(
+                &mut scores,
+                factors,
+                base_axis,
+                evidence,
+                "dangerous_flag",
+                8,
+                format!("sensitive flag `{flag}` on `{program_name}`"),
+            );
         }
     }
-
-    // Variables & command substitutions
     if intent.has_variable || !intent.variables_used.is_empty() {
-        risk = risk.saturating_add(8).min(99);
-        let reason = if intent.variables_used.is_empty() {
-            "variable expansion".to_string()
-        } else {
-            format!("variable expansion ({})", intent.variables_used.join(", "))
-        };
-        factors.push(RiskFactor {
-            category: "variable".to_string(),
-            points: 8,
+        let mut reason = "variable expansion".to_string();
+        if !intent.variables_used.is_empty() {
+            reason.push_str(" (");
+            for (index, variable) in intent.variables_used.iter().enumerate() {
+                if index != 0 {
+                    reason.push_str(", ");
+                }
+                reason.push_str(variable);
+            }
+            reason.push(')');
+        }
+        add_factor(
+            &mut scores,
+            factors,
+            RiskAxis::Uncertainty,
+            evidence,
+            "variable",
+            8,
             reason,
-        });
+        );
     }
-
     if intent.has_command_sub {
-        risk = risk.saturating_add(25).min(99);
-        factors.push(RiskFactor {
-            category: "command_substitution".to_string(),
-            points: 25,
-            reason: format!("command substitution in `{program_name}`"),
-        });
+        add_factor(
+            &mut scores,
+            factors,
+            RiskAxis::DangerousComposition,
+            evidence,
+            "command_substitution",
+            25,
+            format!("command substitution in `{program_name}`"),
+        );
     }
-
-    // Network & port-binding effects
-    if intent.has_network_effect() {
-        risk = risk.saturating_add(10).min(99);
-        factors.push(RiskFactor {
-            category: "network".to_string(),
-            points: 10,
-            reason: format!("network activity on `{program_name}`"),
-        });
+    if let Some(effect_index) = intent
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Network { .. }))
+    {
+        add_factor(
+            &mut scores,
+            factors,
+            RiskAxis::Disclosure,
+            RiskEvidence::Effect {
+                command_index,
+                effect_index,
+            },
+            "network",
+            10,
+            format!("network activity on `{program_name}`"),
+        );
     }
-
-    if intent.has_port_bind() {
-        risk = risk.saturating_add(15).min(99);
-        factors.push(RiskFactor {
-            category: "port_bind".to_string(),
-            points: 15,
-            reason: format!("binds network port(s) on `{program_name}`"),
-        });
+    if let Some(effect_index) = intent
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::PortBind { .. }))
+    {
+        add_factor(
+            &mut scores,
+            factors,
+            RiskAxis::Disclosure,
+            RiskEvidence::Effect {
+                command_index,
+                effect_index,
+            },
+            "port_bind",
+            15,
+            format!("binds network port(s) on `{program_name}`"),
+        );
     }
-
-    // Write redirects
-    if intent.redirects.iter().any(|r| r.is_write) {
-        risk = risk.saturating_add(12).min(99);
-        factors.push(RiskFactor {
-            category: "redirect_write".to_string(),
-            points: 12,
-            reason: format!("file write redirection on `{program_name}`"),
-        });
+    if let Some(redirect_index) = intent
+        .redirects
+        .iter()
+        .position(|redirect| redirect.is_write)
+    {
+        add_factor(
+            &mut scores,
+            factors,
+            RiskAxis::Damage,
+            RiskEvidence::Redirect {
+                command_index,
+                redirect_index,
+            },
+            "redirect_write",
+            12,
+            format!("file write redirection on `{program_name}`"),
+        );
     }
-
-    risk.min(99)
+    if let Some(effect_index) = intent
+        .effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Unknown { .. }))
+    {
+        add_factor(
+            &mut scores,
+            factors,
+            RiskAxis::Uncertainty,
+            RiskEvidence::Effect {
+                command_index,
+                effect_index,
+            },
+            "unknown_effect",
+            15,
+            "command has an unresolved effect".to_string(),
+        );
+    }
+    scores
 }

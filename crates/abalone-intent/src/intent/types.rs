@@ -8,6 +8,8 @@ use super::*;
 pub struct IntentProgram {
     pub dialect: ShellDialect,
     pub hints: IntentHints,
+    /// Bounded syntax counts collected once from the original parsed program.
+    pub complexity: ShellComplexity,
     pub intents: Vec<CommandIntent>,
     /// Parallel literal delegated executable paths before wrapper basename
     /// normalization, used for history execution matching.

@@ -35,7 +35,12 @@ Rust.  Each definition maps to the retained source paths documented below.
   (#38), conservative indirect-execution evidence (#39), exported/declaration
   environment keys (#40), alias/unalias shell-state evidence (#41), and
   proxy/cloud environment policy coverage (#42).
-- `AbaloneProofs.lean`: library root importing all seven modules.
+- `AbaloneProofs/Complexity.lean`: bounded syntax count-charge component of
+  DangerousComposition, presence preservation, and countwise monotonicity.
+- `AbaloneProofs/RiskAxes.lean`: five bounded axes, exact saturating union,
+  monotonicity, rounding/order/threshold rules, applied-point accounting, and
+  the added static evidence axis/weight table.
+- `AbaloneProofs.lean`: library root importing all nine modules.
 
 ## Model (`AbaloneProofs/Invariants.lean`)
 
@@ -645,6 +650,173 @@ while the Lean proofs remain the exhaustive statements over their abstract
 models.  Generator coverage and adapter differences (such as summary redaction
 and structured syntax facts) remain as noted below.
 
+## Models (`AbaloneProofs/RiskAxes.lean`, `AbaloneProofs/Complexity.lean`)
+
+### Five-axis public API and exact headline
+
+The Rust mapping is `RiskAxis`, `RiskAxes`, `RiskScore`, `RiskFactor`, and
+`RiskEvidence` in `crates/abalone-scorer/src/`, re-exported by the facade.
+`RiskAxis::ALL` and `RiskAxes::iter()` use this stable, radar-ready order:
+`Damage`, `Disclosure`, `Uncertainty`, `TargetSensitivity`,
+`DangerousComposition`. Their `as_str()` names are `damage`, `disclosure`,
+`uncertainty`, `target_sensitivity`, and `dangerous_composition`.
+Lean's `Axis`, `allAxes`, `Axis.asString`, and `Scores.get` model that order
+and lookup; each `AxisScore` is `Fin 100`. Rust `RiskAxes::new([u8; 5])`
+clamps inputs to 99; the Lean model begins with already-bounded inputs.
+
+For axes `a₁` through `a₅`, both the model and `RiskAxes::overall_score()`
+specify exactly:
+
+```text
+99 - ((99-a₁)*(99-a₂)*(99-a₃)*(99-a₄)*(99-a₅)) / 99^4
+```
+
+The division is integer floor division, performed **once** after the full
+product. Thus the result is the ceiling of the real-valued saturating union,
+with no intermediate rounding. Rust uses `u64`; `99^5 = 9,509,900,499` fits.
+The axes and headline are ordinal heuristic scores, **not probabilities**.
+There is no additive overall baseline or max-axis fallback.
+`RiskScore::score()` remains the headline; `axes()` and `axis_score(axis)`
+expose the separate dimensions. Existing level/factor access remains.
+
+Rust first caps each command's five subtotals, then takes the maximum
+command subtotal **independently per axis** (first command wins a tie).
+All observations remain visible, but only the winning command's factors
+receive applied points for that axis. Program syntax/complexity then adds
+to DangerousComposition; the highest recognized target surcharge adds once
+to TargetSensitivity. Each addition receives only the remaining capacity.
+`RiskFactor` retains category, observed `points`, and reason and adds `axis`,
+`applied_points`, and `evidence`. Applied points sum to each final axis;
+zero explicitly means an observation did not alter the winning/capped axis.
+Evidence identifies a command, effect, redirect, syntax, or canonical graph;
+command/effect/redirect indices refer to the retained `IntentProgram`.
+The accounting theorem models the cap arithmetic, not a refinement proof of
+Rust's winner selection or evidence-index construction.
+
+Base profile routing uses Disclosure for reads and network send/receive/DNS/
+listen, Uncertainty for arbitrary/external execution, and Damage for other
+primary intent kinds (an intrinsic-impact baseline, not proof of actual harm).
+Dangerous flags follow their base axis; delete/privilege/write-redirect
+contributions use Damage, variable/arbitrary-execution contributions use
+Uncertainty, command substitution uses DangerousComposition, and network/
+port binding use Disclosure. Known syntax is not itself uncertainty.
+
+### Static evidence table and recognition boundary
+
+`NewEvidence.axis` and `.points` specify the added weight table:
+
+| Evidence | Axis | Points |
+| --- | --- | --- |
+| First unknown effect per command | Uncertainty | 15 |
+| Incomplete canonical graph, once globally | Uncertainty | 20 |
+| Unusual device | TargetSensitivity | 15 |
+| Descriptor/network/stdin/stdout/stderr pseudo-device | TargetSensitivity | 20 |
+| Credential-path classification | TargetSensitivity | 35 |
+| Repository metadata | TargetSensitivity | 20 |
+| System configuration/boot path | TargetSensitivity | 25 |
+| Absolute filesystem root | TargetSensitivity | 35 |
+
+Only the highest target classification from actual file effects and redirects
+is charged. `/dev/null` is exempt. Credential classifications cover a `.ssh`,
+`.aws`, `.kube`, or `.gnupg` component, `.env`/`.env.*` basenames, and absolute
+`/etc/shadow` or `/etc/gshadow`; `.git` components identify repository metadata.
+Absolute `/etc` and `/boot` identify system locations. Components ignore
+repeated slashes and `.`; parent traversal conservatively retains sensitivity.
+No filesystem/symlink lookup or arbitrary output-argument scan is performed;
+explanations do not expose raw paths/secrets. These are bounded static
+classifications, **not arbitrary secret detection or graph exfiltration
+detection**. Device and sensitive-path recognition and maximum selection are
+Rust adapter behavior, not mechanically proved by this evidence-weight model.
+
+### DangerousComposition syntax count-charge component
+
+`Complexity.lean` specifies only the count-charge component in
+`crates/abalone-scorer/src/complexity.rs`. Its `Counts` correspond to
+`ShellComplexity` on `IntentProgram`, populated once at top-level lowering by
+the syntax-only collector in `crates/abalone-intent/src/intent/complexity.rs`.
+The modeled `commands` count is the effective maximum of syntax commands and
+lowered intents, preserving the conservative semantic-carrier count.
+
+Each charge is `min (count * weight) cap`. Natural subtraction saturates at
+zero. The exact modeled contributions are:
+
+| Counter | Charged count | Weight | Contribution cap |
+| --- | --- | --- | --- |
+| `commands` | `commands - 1` | 3 | 30 |
+| `pipes` | `pipes - 1` | 3 | 12 |
+| `redirects` | all redirects | 3 | 15 |
+| `advancedRedirects` | advanced redirects, additionally | 5 | 15 |
+| `expansions` | all counted expansions | 2 | 12 |
+| `substitutions` | all counted substitutions | 5 | 20 |
+| `controlFlow` | all counted control-flow constructs | 4 | 20 |
+| `maxNesting` | `maxNesting - 1` | 4 | 16 |
+
+`component presence counts` caps the supplied DangerousComposition presence
+contributions plus `commandCharge` and `syntaxCharge` at 99. The existing
+first-pipe presence charge belongs to that same axis; the table charges only
+additional pipes. This is **not** the overall score and takes no Damage,
+Disclosure, Uncertainty, or target/device baseline.
+
+### Theorem and witness mapping
+
+- `RiskAxes.overall_bounds`, `axis_capped`, and `axis_le_overall` establish
+  `0..=99` bounds and domination of every input axis.
+- `residualProduct_antitone` and `overall_monotone` prove axiswise
+  monotonicity. `singleton_exact` preserves any lone active axis exactly;
+  `zero_axis_neutral` cancels a zero axis without intermediate rounding, and
+  `full_axis_forces_full` proves any 99 axis forces headline 99.
+- `overall_eq_of_residualProduct_eq` expresses general residual-product
+  order independence; `swap_damage_disclosure` and `rotate_axes` prove
+  nontrivial symbolic permutations, with a nonzero `permutation_witness`.
+- `appliedContribution_accounting` and `appliedTotal_accounting` prove
+  remaining-cap accounting; `appliedTotal_from_zero` identifies the final
+  axis with the sum of its applied contributions. `capped_observations_apply_zero`
+  permits observations to remain visible without inflating a capped axis.
+- `allowed_iff_within_threshold`, `at_threshold_allowed`, and
+  `above_threshold_denied` specify the inclusive risk gate. Trust/permission
+  policy remains a separate Cedar decision; a passing risk gate never
+  overrides policy denial.
+- Executable `decide` witnesses cover `[60,40,0,0,0] → 76` (above max 60),
+  five 40s → 92, a lone 2 → 2, zero → zero, `[1,1,0,0,0] → 2`,
+  five 99s → 99, acceptance/rejection at one threshold, cap accounting, and
+  every new evidence axis/weight pair. Fixed axis order is also witnessed.
+- In `Complexity`, `charge_capped`, `commandCharge_capped`, and
+  `component_capped` prove bounds. `component_preserves_presence` and
+  `simple_command_preserves_presence` preserve this axis's supplied presence,
+  not a cross-axis scalar baseline. `Counts.Le`, `charge_monotone`,
+  `commandCharge_monotone`, `syntaxCharge_monotone`, `component_monotone`,
+  and `component_countwise_monotone` establish countwise monotonicity.
+  Count-charge witnesses retain the existing weights and saturation cases.
+- Key results and executable witnesses have `#print axioms` declarations.
+  No parser, target recognizer, base catalog routing, or Rust refinement proof
+  is claimed.
+
+The Rust correspondence is exercised by
+[`tests/five_axis_scoring.rs`](../tests/five_axis_scoring.rs),
+[`tests/complexity_scoring.rs`](../tests/complexity_scoring.rs), and scoring
+rows in [`tests/regressions.rs`](../tests/regressions.rs); these tests are
+adapter evidence, not a refinement proof. Long-term evidence-aware
+deduplication, diminishing returns, and calibrated interactions are tracked
+separately in [issue #44](https://github.com/enosar/abalone/issues/44),
+**not implemented** by this saturating model.
+
+### Collection boundary
+
+The Rust collector traverses parsed shell syntax without executing analyzed
+strings. The formal `Counts` use unbounded naturals; Rust stores each counter
+capped at 99 before multiplication, which is beyond the saturation point of
+every modeled contribution. No source-length or literal punctuation charge
+is modeled. The mapping from the Rust syntax tree into these counters is not
+mechanically proved.
+
+Raw heredoc body text does not expose additional parsed expansion/substitution
+nodes to this pass. Likewise, shell/interpreter payload source supplied as
+arguments or other literal text is not recursively parsed by the new
+complexity collector; existing semantic lowering of embedded interpreter
+payloads is separate. These limits mean the model proves scoring properties
+of supplied counts, not exhaustive discovery of complexity in raw heredocs
+or embedded source, nor runtime shell behavior.
+
 ## Assumptions and limitations
 
 - Cedar policies are abstracted to static command/intent/tag/pipe allow-deny
@@ -657,8 +829,12 @@ and structured syntax facts) remain as noted below.
   Cedar syntax-policy denial; the safety-check model does not formalize shell
   parsing.  `ShellSyntax.lean` models only the flavor/feature support matrix,
   not grammar productions or the full syntax AST.
-- The risk score is an abstract `0..=99` value; command-specific scoring
-  heuristics are not formalized.
+- The main safety-check model keeps risk abstract as `0..=99`.
+  `RiskAxes.lean` specifies five-axis arithmetic, static evidence weights,
+  and cap accounting; `Complexity.lean` specifies the DangerousComposition
+  count-charge component. Parser collection, target recognition, winner
+  selection/evidence linkage, base catalog routing, and Rust refinement
+  remain outside the mechanically proved model.
 - Standardized intents are modeled as `List IntentKind`; the model assumes
   cataloged commands are lowered to well-formed nonempty intent lists and
   that candidate catalog entries carry concrete flavor metadata.  Flavor
@@ -804,5 +980,6 @@ All affected proof modules can be checked together with:
 forge-check lean -- lean/AbaloneProofs/Invariants.lean \
   lean/AbaloneProofs/ShellSyntax.lean lean/AbaloneProofs/SshRemote.lean \
   lean/AbaloneProofs/DecisionReasons.lean lean/AbaloneProofs/CanonicalFlow.lean \
-  lean/AbaloneProofs/RemainingFeatures.lean lean/AbaloneProofs/Hardening.lean
+  lean/AbaloneProofs/RemainingFeatures.lean lean/AbaloneProofs/Hardening.lean \
+  lean/AbaloneProofs/Complexity.lean lean/AbaloneProofs/RiskAxes.lean
 ```

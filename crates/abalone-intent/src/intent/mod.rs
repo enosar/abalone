@@ -13,6 +13,7 @@ pub(crate) const UNRESOLVED_FILE_TARGET: &str = "unknown.invalid/unresolved-path
 
 mod canonical;
 mod classify;
+mod complexity;
 mod effects;
 mod git;
 mod history;
@@ -41,6 +42,7 @@ pub use canonical::{
     CanonicalProjectionReport, CanonicalProvenance, CanonicalTargetMatchRecord,
     CanonicalViewBudget, EndpointId, OccurrenceId, ProvenanceFact, ProvenanceId,
 };
+pub use complexity::ShellComplexity;
 pub use effects::Effect;
 pub use history::{
     build_history_analysis, CommandHistoryFacts, HistoryAnalysis, HistoryEdgeFact,

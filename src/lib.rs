@@ -60,7 +60,9 @@ pub use ir::{
     SourceSpan, TrapAction, VarExpansion, VarModifier, IR_VERSION,
 };
 pub use parser::parse_script;
-pub use scorer::{score_intent_program, RiskFactor, RiskLevel, RiskScore};
+pub use scorer::{
+    score_intent_program, RiskAxes, RiskAxis, RiskEvidence, RiskFactor, RiskLevel, RiskScore,
+};
 
 pub use cedar_engine::{
     normalize_reasons, AuthorAnnotations, DecisionFacts, DecisionReason, NetworkTarget,

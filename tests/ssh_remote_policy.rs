@@ -1,6 +1,4 @@
-use abalone::{
-    lower_to_intent, parse_script, Abalone, CommandIntent, Effect, ShellDialect, ValidationSpec,
-};
+use abalone::{lower_to_intent, parse_script, Abalone, CommandIntent, Effect, ShellDialect};
 
 fn lower(script: &str) -> CommandIntent {
     let syntax = parse_script(script, ShellDialect::Sh).expect("script should parse");
@@ -498,31 +496,17 @@ fn merged_remote_deletion_flags_score_independently_of_order() {
     .expect("policy should compile");
     let forward = engine
         .score("ssh user@prod 'rm a; rm -r -f b'", ShellDialect::Sh)
-        .unwrap()
-        .score();
+        .unwrap();
     let reverse = engine
         .score("ssh user@prod 'rm -r -f b; rm a'", ShellDialect::Sh)
-        .unwrap()
-        .score();
-    assert_eq!(forward, reverse);
-
-    let threshold = Abalone::new(
-        ValidationSpec::from_policy(
-            r#"permit(principal, action == Abalone::Action::"execute", resource);"#,
-        )
-        .with_max_risk_score(90),
-    )
-    .expect("threshold policy should compile");
+        .unwrap();
+    let plain = engine
+        .score("ssh user@prod 'rm a; rm b'", ShellDialect::Sh)
+        .unwrap();
+    assert_eq!(forward.axes(), reverse.axes());
+    assert_eq!(forward.score(), reverse.score());
     assert!(
-        !threshold
-            .check("ssh user@prod 'rm a; rm -r -f b'", ShellDialect::Sh)
-            .unwrap()
-            .allowed
-    );
-    assert!(
-        !threshold
-            .check("ssh user@prod 'rm -r -f b; rm a'", ShellDialect::Sh)
-            .unwrap()
-            .allowed
+        forward.axis_score(abalone::RiskAxis::Damage) > plain.axis_score(abalone::RiskAxis::Damage),
+        "merged recursive/force deletion must raise damage regardless of order"
     );
 }
