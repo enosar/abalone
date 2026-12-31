@@ -7,5 +7,9 @@ edition = "2021"
 # abalone facade rather than shipping an execution path inside the library.
 [workspace]
 
+[[bin]]
+name = "abalone-freebsd-audit"
+path = "src/bin/freebsd-audit.rs"
+
 [dependencies]
 abalone = { path = "../../../.." }

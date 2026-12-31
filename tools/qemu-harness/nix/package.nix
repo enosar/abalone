@@ -194,6 +194,8 @@ EOS
     cargoRoot = "tools/qemu-harness/vm/driver";
     buildAndTestSubdir = "tools/qemu-harness/vm/driver";
     cargoLock.lockFile = driverSrc + "/tools/qemu-harness/vm/driver/Cargo.lock";
+    cargoBuildFlags = [ "--bin" "abalone-vm-driver" ];
+    cargoInstallFlags = [ "--bin" "abalone-vm-driver" ];
     doCheck = false;
     meta = {
       description = "QEMU guest driver for the abalone static-analysis audit harness";

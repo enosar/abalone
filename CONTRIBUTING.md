@@ -82,6 +82,16 @@ matrix mode, isolation details, and the Nix closure cache script
 (`tools/qemu-harness/cache.sh`). The generated hostile scripts must only ever
 execute inside the disposable guest.
 
+For native FreeBSD policy evaluation and BSD-tool behavior under DTrace:
+
+```sh
+nix run .#freebsd-harness -- --mode smoke
+```
+
+See [`tools/freebsd-harness/README.md`](tools/freebsd-harness/README.md) for
+matrix mode, trace-return semantics, and focused companion tests. Do not run
+the FreeBSD fixture scripts on the host.
+
 Add regression tests for behavior changes and fixtures for policy/analysis
 corpus changes. Keep malicious-command tests static (analysis/hook checks only)
 and never execute hostile command strings on a host.

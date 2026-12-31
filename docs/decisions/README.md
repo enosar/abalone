@@ -23,3 +23,5 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0017](0017-qemu-audit-harness.md) | 2026-12-24 | Accepted | Isolated QEMU/eBPF audit harness with cached Nix packages |
 | [0018](0018-vm-risk-and-builtin-coverage.md) | 2026-12-24 | Accepted | VM top-quartile risk utility and all-shell builtin coverage |
 | [0019](0019-vm-installed-app-probes.md) | 2026-12-24 | Accepted | Installed application probes in the QEMU harness |
+| [0020](0020-freebsd-dtrace-audit-harness.md) | 2026-12-30 | Accepted | Native FreeBSD policy and BSD-tool syscall audit with DTrace |
+| [0021](0021-freebsd-expanded-policy-and-application-matrix.md) | 2026-12-30 | Accepted | Expanded FreeBSD policy, command and native application matrix |

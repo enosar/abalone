@@ -2057,7 +2057,9 @@ pub(super) fn classify_intents(
         "cp" | "mv" | "ln" | "link" | "scp" | "sftp" | "rsync" | "rclone"
     );
     let mut install_directory = false;
-    let (read_targets, write_targets) = if let Some(parsed) = options.install {
+    let (read_targets, write_targets) = if matches!(name, "split" | "csplit") {
+        split_file_targets(name, raw_args, positional)
+    } else if let Some(parsed) = options.install {
         if parsed.directory {
             install_directory = true;
             let mut writes = parsed.operands.clone();

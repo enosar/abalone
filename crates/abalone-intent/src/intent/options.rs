@@ -174,6 +174,151 @@ pub(super) fn parse_install_args(raw_args: &[String]) -> InstallParse {
     }
 }
 
+/// `split [options] [input [prefix]]` and `csplit [options] input pattern...`
+/// each read only the first operand. Consume option values before selecting it:
+/// a prefix, suffix format, line count or boundary pattern is not a read path.
+/// Preserve conservative positional writes, including csplit's option prefix.
+pub(super) fn split_file_targets(
+    name: &str,
+    raw_args: &[String],
+    positional: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut uncertain = false;
+    let mut end_options = false;
+    let mut index = 0;
+    let mut targets = Vec::new();
+    let mut input_seen = false;
+    let mut writes = positional.to_vec();
+    while let Some(arg) = raw_args.get(index) {
+        if !end_options && arg == "--" {
+            end_options = true;
+            index += 1;
+            continue;
+        }
+        if end_options || arg == "-" || !arg.starts_with('-') {
+            if !input_seen && arg != "-" {
+                targets.push(arg.clone());
+            }
+            input_seen = true;
+            // GNU permits options after operands; continue without treating
+            // later prefixes or csplit patterns as additional input files.
+            index += 1;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (option, attached) = long
+                .split_once('=')
+                .map_or((long, None), |(option, value)| (option, Some(value)));
+            let takes_value = if name == "split" {
+                matches!(
+                    option,
+                    "suffix-length"
+                        | "bytes"
+                        | "line-bytes"
+                        | "lines"
+                        | "number"
+                        | "separator"
+                        | "filter"
+                        | "additional-suffix"
+                )
+            } else {
+                matches!(option, "prefix" | "suffix-format" | "digits")
+            };
+            let known_flag = if name == "split" {
+                matches!(
+                    option,
+                    "numeric-suffixes"
+                        | "hex-suffixes"
+                        | "elide-empty-files"
+                        | "unbuffered"
+                        | "verbose"
+                        | "help"
+                        | "version"
+                )
+            } else {
+                matches!(
+                    option,
+                    "keep-files"
+                        | "quiet"
+                        | "silent"
+                        | "elide-empty-files"
+                        | "suppress-matched"
+                        | "help"
+                        | "version"
+                )
+            };
+            uncertain |= !takes_value && !known_flag;
+            uncertain |= takes_value && attached.is_none() && index + 1 == raw_args.len();
+            if name == "csplit" && option == "prefix" {
+                if let Some(prefix) =
+                    attached.or_else(|| raw_args.get(index + 1).map(String::as_str))
+                {
+                    if !writes.iter().any(|target| target == prefix) {
+                        writes.push(prefix.to_string());
+                    }
+                }
+            }
+            index += if takes_value && attached.is_none() {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        let cluster = &arg[1..];
+        // Historical BSD/GNU split accepts a line count as `-123`.
+        if name == "split" && cluster.chars().all(|ch| ch.is_ascii_digit()) {
+            index += 1;
+            continue;
+        }
+        let mut consumes_next = false;
+        for (offset, ch) in cluster.char_indices() {
+            let rest = &cluster[offset + ch.len_utf8()..];
+            let takes_value = if name == "split" {
+                matches!(ch, 'a' | 'b' | 'C' | 'l' | 'n' | 'p' | 't')
+            } else {
+                matches!(ch, 'b' | 'f' | 'n')
+            };
+            if takes_value {
+                consumes_next = rest.is_empty();
+                uncertain |= consumes_next && index + 1 == raw_args.len();
+                if name == "csplit" && ch == 'f' {
+                    let prefix = if rest.is_empty() {
+                        raw_args.get(index + 1).map(String::as_str)
+                    } else {
+                        Some(rest)
+                    };
+                    if let Some(prefix) = prefix {
+                        if !writes.iter().any(|target| target == prefix) {
+                            writes.push(prefix.to_string());
+                        }
+                    }
+                }
+                break;
+            }
+            let known_flag = if name == "split" {
+                matches!(ch, 'c' | 'd' | 'e' | 'u' | 'x')
+            } else {
+                matches!(ch, 'k' | 's' | 'z')
+            };
+            uncertain |= !known_flag;
+            // GNU numeric/hex suffix starts, when present, are attached.
+            if name == "split"
+                && matches!(ch, 'd' | 'x')
+                && !rest.is_empty()
+                && rest.chars().all(|ch| ch.is_ascii_hexdigit())
+            {
+                break;
+            }
+        }
+        index += if consumes_next { 2 } else { 1 };
+    }
+    if uncertain {
+        targets.push(UNRESOLVED_FILE_TARGET.to_string());
+    }
+    (targets, writes)
+}
+
 fn sort_short_option_takes_value(name: &str, ch: char) -> bool {
     match name {
         "sort" => matches!(ch, 'k' | 't' | 'S' | 'T' | 'y'),

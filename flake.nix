@@ -19,12 +19,19 @@
             inherit pkgs;
             src = ./.;
           };
+          freebsdHarness = import ./tools/freebsd-harness/nix/package.nix {
+            inherit pkgs;
+            src = ./.;
+          };
         in
         {
           default = harness.runner;
           qemu-harness = harness.runner;
           qemu-harness-image = harness.image;
           qemu-harness-vm-packages = harness.vmTools;
+          freebsd-harness = freebsdHarness.runner;
+          freebsd-harness-image = freebsdHarness.image;
+          freebsd-harness-vm-packages = freebsdHarness.nativeApps;
         });
 
       apps = forAllSystems (system: _pkgs:
@@ -39,6 +46,10 @@
           qemu-harness = {
             type = "app";
             program = "${runner}/bin/qemu-harness";
+          };
+          freebsd-harness = {
+            type = "app";
+            program = "${self.packages.${system}.freebsd-harness}/bin/freebsd-harness";
           };
         });
     };

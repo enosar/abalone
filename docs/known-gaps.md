@@ -324,6 +324,27 @@ boundary. The checked-in `tools/qemu-harness/` implements this kind of
 isolated, eBPF-monitored audit with pinned Nix packages and a cached closure;
 it is test tooling, not a runtime or security boundary.
 
+The optional [`tools/freebsd-harness/`](../tools/freebsd-harness/README.md)
+counterpart runs Abalone/Cedar natively in FreeBSD with BSD environment hints,
+then observes base tools and 25 packaged applications with DTrace. Its independent
+BSD cases reuse the 100-policy Linux corpus plus three return-audit policies,
+with authored intent/effect/path expectations and explicit unknown support.
+Paired returns distinguish mutations, capabilities, data reads/writes and failed
+attempts; successful exec evidence proves installed tools really ran. Loopback
+HTTP needs no guest NIC. This remains bounded fixture coverage, not proof of
+arbitrary BSD behavior or complete modeling of opaque application internals.
+Direct array assignment is still a fail-closed parser limitation; rejected and
+unresolved fixtures are analysis-only. See its [coverage inventory](../tools/freebsd-harness/COVERAGE.md).
+Conservative denials remain reported findings; a Cedar denial does not itself
+prevent the guest from executing an audit probe.
+
+The BSD smoke probe `sed 's/alpha/beta/' /work/cases/bsd-sed-read/input` is
+conservatively denied by
+the harness read-only policy: static lowering includes mutation evidence while
+the observed execution has no scoped mutations or failed mutation attempts.
+The harness reports `CONSERVATIVE_DENIAL bsd-sed-read`; this is a false positive,
+not a reason to relax the policy or discard conservative static evidence.
+
 ## Future CLI and tool changes
 
 The `Unknown` fallback is the extension point for future CLI/tool changes, but

@@ -8803,3 +8803,243 @@ fn review61_uv_inline_auth_checkov_npm_and_iac_scanner_writes() {
         );
     }
 }
+
+#[test]
+fn split_csplit_input_read_intents_and_effects() {
+    for name in ["split", "csplit"] {
+        let entry = lookup_catalog_entry(name).unwrap();
+        assert_eq!(
+            entry.intents[0],
+            abalone::catalog::CatalogIntent::WriteFiles
+        );
+        assert!(entry
+            .intents
+            .contains(&abalone::catalog::CatalogIntent::ReadFiles));
+    }
+
+    // The first two rows are the native FreeBSD fixtures that exposed the
+    // missing read. Remaining rows vary options without making option values,
+    // output prefixes or csplit's patterns into read paths.
+    let rows = [
+        ("split -l 1 input2 piece", "input2"),
+        ("csplit -f piece input2 2", "input2"),
+        ("split -l1 input2 piece", "input2"),
+        ("split -a 3 -b 16 input2 piece", "input2"),
+        ("split -a3 -b16 input2 piece", "input2"),
+        ("split -C16 input2 piece", "input2"),
+        ("split -n 2 input2 piece", "input2"),
+        ("split -p '^break' input2 piece", "input2"),
+        ("split -2 input2 piece", "input2"),
+        ("split --lines 1 input2 piece", "input2"),
+        ("split --lines=1 --suffix-length=3 input2 piece", "input2"),
+        ("split --numeric-suffixes=10 input2 piece", "input2"),
+        ("split -- -input piece", "-input"),
+        ("csplit -fpiece input2 2", "input2"),
+        ("csplit input2 -fpiece 2", "input2"),
+        ("csplit input2 --prefix=piece 2", "input2"),
+        ("csplit -skfpiece input2 '/break/' '{1}'", "input2"),
+        ("csplit -n 3 -f piece input2 2", "input2"),
+        ("csplit -n3 -b '%03d' -fpiece input2 2", "input2"),
+        ("csplit --prefix piece --digits 3 input2 2", "input2"),
+        ("csplit --prefix=piece --digits=3 input2 2", "input2"),
+        ("csplit --suffix-format='%03d' -fpiece input2 2", "input2"),
+        ("csplit -fpiece -- -input 2", "-input"),
+        ("env MODE=test split -l1 input2 piece", "input2"),
+        ("env MODE=test csplit -fpiece input2 2", "input2"),
+        ("busybox split -l 1 input2 piece", "input2"),
+        (
+            "env MODE=test /bin/busybox split -l1 input2 piece",
+            "input2",
+        ),
+        ("/usr/bin/split -l1 input2 piece", "input2"),
+        ("/usr/bin/csplit -fpiece input2 2", "input2"),
+        ("env /usr/bin/csplit --prefix=piece input2 2", "input2"),
+    ];
+    for flavor in [
+        abalone::EnvironmentFlavor::Auto,
+        abalone::EnvironmentFlavor::Bsd,
+    ] {
+        let hints = abalone::IntentHints { flavor };
+        for (script, input) in rows {
+            let syntax = parse_script(script, ShellDialect::Sh).unwrap();
+            let lowered = abalone::lower_to_intent_with_hints(&syntax, ShellDialect::Sh, hints);
+            let command = &lowered.intents[0];
+            assert_eq!(command.primary_intent_name(), "write_files", "{script}");
+            let expected = vec![input.to_string()];
+            assert_eq!(intent_reads(command), expected, "{flavor}: {script}");
+            assert!(
+                command.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileRead { paths } if paths == &expected
+                )),
+                "{flavor}: {script}: {:?}",
+                command.effects
+            );
+            assert!(
+                command.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileWrite { paths, .. } if paths.iter().any(|path| path == "piece")
+                )),
+                "{flavor}: {script}: {:?}",
+                command.effects
+            );
+        }
+        for script in ["split", "split -l1 - piece", "csplit -fpiece - 2"] {
+            let syntax = parse_script(script, ShellDialect::Sh).unwrap();
+            let lowered = abalone::lower_to_intent_with_hints(&syntax, ShellDialect::Sh, hints);
+            let command = &lowered.intents[0];
+            assert!(intent_reads(command).is_empty(), "{flavor}: {script}");
+            assert!(command
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::FileRead { paths } if paths.is_empty())));
+        }
+    }
+}
+
+#[test]
+fn split_csplit_dynamic_operands_remain_unknown() {
+    for flavor in [
+        abalone::EnvironmentFlavor::Auto,
+        abalone::EnvironmentFlavor::Bsd,
+    ] {
+        let hints = abalone::IntentHints { flavor };
+        for script in [
+            "split -l1 \"$INPUT\" piece",
+            "csplit -fpiece \"$INPUT\" 2",
+            "env MODE=test split -l 1 \"$INPUT\" piece",
+            "env /bin/busybox split -l1 \"$INPUT\" piece",
+            "split -l1 input2 \"$PREFIX\"",
+            "csplit -f \"$PREFIX\" input2 2",
+            "csplit -f\"$PREFIX\" input2 2",
+            "csplit --prefix=\"$PREFIX\" input2 2",
+            "csplit input2 -f\"$PREFIX\" 2",
+            "csplit input2 --prefix=\"$PREFIX\" 2",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).unwrap();
+            let lowered = abalone::lower_to_intent_with_hints(&syntax, ShellDialect::Sh, hints);
+            let command = &lowered.intents[0];
+            assert_eq!(command.primary_intent_name(), "write_files", "{script}");
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::FileRead { .. })),
+                "{flavor}: {script}: {:?}",
+                command.effects
+            );
+            assert!(
+                command
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Unknown { .. })),
+                "{flavor}: {script}: {:?}",
+                command.effects
+            );
+        }
+        for script in [
+            "split --future-mode value input2 piece",
+            "csplit --future-mode value input2 2",
+            "split -l",
+            "csplit --prefix",
+        ] {
+            let syntax = parse_script(script, ShellDialect::Sh).unwrap();
+            let lowered = abalone::lower_to_intent_with_hints(&syntax, ShellDialect::Sh, hints);
+            let command = &lowered.intents[0];
+            assert!(
+                command.effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::FileRead { paths }
+                        if paths.iter().any(|path| path == "unknown.invalid/unresolved-path")
+                )),
+                "{flavor}: {script}: {:?}",
+                command.effects
+            );
+            assert!(command
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Unknown { .. })));
+        }
+    }
+}
+
+#[test]
+fn split_csplit_file_read_policies_reach_check_and_evaluate() {
+    let permit_read = Abalone::from_cedar_policy(
+        r#"
+        permit(principal, action == Abalone::Action::"execute", resource)
+        when { context.effects.contains("file_read") };
+    "#,
+    )
+    .unwrap();
+    let forbid_read = Abalone::from_cedar_policy(
+        r#"
+        permit(principal, action == Abalone::Action::"execute", resource);
+        forbid(principal, action == Abalone::Action::"execute", resource)
+        when { context.effects.contains("file_read") };
+    "#,
+    )
+    .unwrap();
+    let rows = [
+        "split -l 1 input2 piece",
+        "csplit -f piece input2 2",
+        "split -l1 input2 piece",
+        "csplit -fpiece input2 2",
+        "csplit --prefix=piece input2 2",
+        "env MODE=test split -l1 input2 piece",
+        "env MODE=test /usr/bin/csplit -fpiece input2 2",
+        "env /bin/busybox split -l1 input2 piece",
+        "/usr/bin/split -l1 input2 piece",
+        "split -l1 \"$INPUT\" piece",
+        "csplit -f\"$PREFIX\" input2 2",
+        "csplit input2 -f\"$PREFIX\" 2",
+    ];
+    for flavor in [
+        abalone::EnvironmentFlavor::Auto,
+        abalone::EnvironmentFlavor::Bsd,
+    ] {
+        let hints = abalone::IntentHints { flavor };
+        for script in rows {
+            for (engine, allowed) in [(&permit_read, true), (&forbid_read, false)] {
+                let checked = engine
+                    .check_with_hints(script, ShellDialect::Sh, hints)
+                    .unwrap();
+                assert_eq!(checked.allowed, allowed, "{flavor}: {script}");
+                assert!(checked.intent_ir.intents[0]
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::FileRead { .. })));
+                let evaluated = engine
+                    .evaluate_with_hints(script, ShellDialect::Sh, hints)
+                    .unwrap();
+                assert_eq!(evaluated.allowed, allowed, "{flavor}: {script}");
+                assert_eq!(evaluated.commands[0].allowed, allowed, "{flavor}: {script}");
+                assert!(evaluated.commands[0]
+                    .intents
+                    .iter()
+                    .any(|intent| matches!(intent, IntentKind::ReadFiles { .. })));
+                assert!(evaluated.commands[0]
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::FileRead { .. })));
+            }
+        }
+        // Non-reading commands distinguish both policies from blanket allow/deny.
+        for (engine, allowed) in [(&permit_read, false), (&forbid_read, true)] {
+            assert_eq!(
+                engine
+                    .check_with_hints("mkdir piece", ShellDialect::Sh, hints)
+                    .unwrap()
+                    .allowed,
+                allowed
+            );
+            assert_eq!(
+                engine
+                    .evaluate_with_hints("mkdir piece", ShellDialect::Sh, hints)
+                    .unwrap()
+                    .allowed,
+                allowed
+            );
+        }
+    }
+}

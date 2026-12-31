@@ -84,14 +84,14 @@ pub(crate) const GROUPS: &[&[Spec]] = &[
         "devmem",
     ),
     entries!(30, &[CatalogIntent::WriteFiles], None, DANGER_FORCE;
-        "ar", "bunzip2", "bzcat", "bzip2", "bzip2recover", "compress", "cpio", "csplit",
+        "ar", "bunzip2", "bzcat", "bzip2", "bzip2recover", "compress", "cpio",
         "gunzip", "gzip", "lzmacat", "lzop", "lzopcat", "mkdir", "mkfifo", "mknod",
-        "mktemp", "pax", "split", "tar", "touch", "truncate", "uncompress", "unlzma",
+        "mktemp", "pax", "tar", "touch", "truncate", "uncompress", "unlzma",
         "unlzop", "unxz", "unzip", "xinstall", "xz", "xzdec", "zcat", "zip",
         "zstd",
     ),
     entries!(30, &[CatalogIntent::WriteFiles, CatalogIntent::ReadFiles], None, DANGER_FORCE;
-        "cp", "install", "link", "ln", "mv",
+        "cp", "csplit", "install", "link", "ln", "mv", "split",
     ),
     entries!(35, &[CatalogIntent::ArbitraryExec], None, DANGER_NONE;
         "setarch", "watch", "xargs",

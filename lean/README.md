@@ -35,7 +35,62 @@ Rust.  Each definition maps to the retained source paths documented below.
   (#38), conservative indirect-execution evidence (#39), exported/declaration
   environment keys (#40), alias/unalias shell-state evidence (#41), and
   proxy/cloud environment policy coverage (#42).
-- `AbaloneProofs.lean`: library root importing all seven modules.
+- `AbaloneProofs/FreebsdAudit.lean`: optional FreeBSD harness return/exec,
+  semantic-subset, static-only gating and comprehensive-coverage model.
+- `AbaloneProofs.lean`: library root importing all eight modules.
+
+## Model (`AbaloneProofs/FreebsdAudit.lean`)
+
+The optional test harness, not the product, executes bounded commands inside a
+disposable FreeBSD guest. `Event` models paired syscall-return evidence from the
+controlled process tree and fixture paths. `writeCapability` separates writable
+opens from `successfulMutation`: positive-byte data writes, successful truncate
+or exclusive-create opens, and successful metadata/namespace mutations.
+`failedAttempt` never counts as successful mutation. `Audit.passes` requires
+native FreeBSD evaluation, BSD hints, complete monitoring and positive control;
+observed mutation must match expectations, have static mutation evidence, and
+be denied by the read-only Cedar ruleset.
+
+| Named rule / witness | Executable correspondence |
+| --- | --- |
+| `errno_failure_never_mutates`, `freebsd_audit_consistency_witness` | Companion `classify`; `freebsd_open_capability_is_not_actual_mutation`, `successful_bytes_and_metadata_require_successful_returns` |
+| `unpaired_never_mutates`, `outside_scope_never_mutates` | DTrace entry/return state and `parse_serial`/`in_scope` |
+| `missing_evidence_fails`, `trace_fault_fails`, `non_native_fails` | Native `evaluate`, strict serial protocol; `missing_corrupt_dropped_or_truncated_evidence_fails_closed` |
+| `readonly_mutation_fails`, `readonly_attempt_fails` | Companion `compare_policy` compares observed mutations/attempts with native Cedar verdicts |
+| Return/control consistency witnesses | `checker_counts_static_rejection_and_execution_evidence_are_authoritative`; strict positive-control and footer validation |
+| `readonly_mutation_fails`, `readonly_attempt_fails` (conservative denial) | `conservative_denial_preserves_mutation_and_read_safety`; uncertainty is not silently relaxed |
+| `namespace_mutation_consistency_witness` | `namespace_and_length_mutations_are_not_byte_writes`; link/FIFO/truncate families map to zero-return mutations |
+| `semanticMatches`, missing expected intent/path rules, `expanded_semantics_consistency_witness` | `semantics`; `authored_semantic_expectations_do_not_repin_from_predictions` |
+| `rejected_never_executes`, `static_only_never_executes` | `executable`, guest CASE gating and strict serial parser; `checker_counts_static_rejection_and_execution_evidence_are_authoritative` |
+| `comprehensive`, missing tool/semantic coverage rules, `comprehensive_matrix_consistency_witness` | `validate_corpus`, `application_witnesses`, `policy::builtins`; exact executable witnesses and `builtin_matrix_covers_exact_catalog_without_running_shells` |
+| `network_wrapper_semantics_witness` | Authored URL/port/env requirements in `semantics`; native `check_with_hints`/`evaluate_with_hints` comparisons |
+| Read/network rules and `expanded_runtime_consistency_witness` | `classify`, `compare_policy`; `reads_and_network_failures_never_become_filesystem_mutations`, `conservative_denial_preserves_mutation_and_read_safety` |
+| Descriptor transfer/invalid/unknown/retirement rules, `descriptor_identity_consistency_witness` | DTrace bounded `filedesc` lookup, shared `struct file *` open provenance and final-reference `_fdrop`; native Capsicum head/md5 and Ruby descriptor fixtures |
+| `vnode_creation_failure_never_mutates`, `unpaired_vnode_creation_never_mutates`, `vnode_creation_consistency_witness` | Paired `tmpfs_create` callbacks and `classify`; `creation_return_proves_new_file_without_guessing_from_o_creat` |
+| `wrong_path_operand_ignored`, `captured_path_is_immutable`, `empty_path_stays_unresolved`, `kernel_path_capture_consistency_witness` | DTrace matches the saved syscall operand pointer to `cache_fplookup`'s kernel-copied name, captures once before lookup, and rejects missing provenance; `proc:::exec` supplies the copied executable name |
+| `missing_capture_never_empty`, `empty_operand_success_rejected`, `empty_operand_consistency_witness` | DTrace's positively captured `<empty-path>` marker and strict `-1/ENOENT` pathname validation; `known_empty_lookup_is_not_missing_or_successful_path_evidence` |
+| `split_missing_read_effect_rejected`, `split_missing_read_intent_rejected`, `split_missing_positive_read_rejected`, `split_primary_write_preserved`, `split_read_write_consistency_witness` | Shared split/csplit catalog and input-operand projection; `split_csplit_input_read_intents_and_effects`, `split_csplit_dynamic_operands_remain_unknown`, `split_csplit_file_read_policies_reach_check_and_evaluate` |
+
+Companion source:
+`tools/qemu-harness/vm/driver/src/bin/freebsd-audit.rs`; monitor:
+`tools/freebsd-harness/vm/audit.d`. All key model theorems print axiom dependencies;
+the concrete consistency witnesses need no axioms. These are specification-level
+proofs, not mechanically extracted proofs of Rust/DTrace, descriptor attribution,
+package provenance, kernel behavior, ISO/QEMU isolation, or shell grammar. The
+coverage model trusts summary counts/sets: Rust additionally requires at least
+806 distinct fixture-root-normalized runtime bodies and exact successful exec
+paths for all 25 applications. Required semantic subsets do not prove exact
+full-IR equality or syscall-to-command attribution. Successful mmap reads are
+not positive-byte read returns, and arbitrary mmap writes remain unmodeled.
+Descriptor identity is abstract in Lean. Native tracing trusts the pinned kernel's
+CTF layout and final-reference hook; live descriptor-table reads do not pin a
+reference and are not a proof of arbitrary concurrent close/reuse safety.
+Path capture additionally trusts the pinned kernel's namei/copy/fast-lookup
+ordering and `proc:::exec` kernel filename contract. Raw pathname pointers are
+correlation keys, not strings read from potentially nonresident user memory.
+See [decision 0020](../docs/decisions/0020-freebsd-dtrace-audit-harness.md),
+[decision 0021](../docs/decisions/0021-freebsd-expanded-policy-and-application-matrix.md)
+and the [harness README](../tools/freebsd-harness/README.md).
 
 ## Model (`AbaloneProofs/Invariants.lean`)
 

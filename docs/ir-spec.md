@@ -708,6 +708,18 @@ and the [decision log](decisions/README.md).
   primary `ArbitraryExec` and drop `ProcessControl`, so delegated credentials
   are not exposed through process actions.
 
+#### `split` and `csplit`
+
+- Both commands retain primary `WriteFiles` and additionally expose `ReadFiles`
+  and the consumer-visible `file_read` effect. The read projection selects the
+  first input operand after consuming separated or attached option values;
+  output prefixes, counts, suffix formats and csplit boundary patterns are not
+  read paths. `--` permits dash-prefixed input paths, while absent input or `-`
+  represents stdin. Unknown options retain an unresolved read target, and
+  dynamic input operands and output prefixes retain the existing `Unknown`
+  effect. Conservative positional writes are preserved and supplemented with
+  csplit's `-f`/`--prefix` output prefix, including attached values.
+
 #### `find`, `sed`, and Git
 
 - `find` scans expression predicates from raw arguments, including after `--`,

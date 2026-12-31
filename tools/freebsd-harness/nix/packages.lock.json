@@ -1,0 +1,1810 @@
+{
+  "format": 1,
+  "repository": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly",
+  "abi": "FreeBSD:14:amd64",
+  "freebsdVersion": 1404000,
+  "catalogue": {
+    "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/packagesite.pkg",
+    "sha256": "1a2f5dfe898090427a0af440696f519104275acf766235a9796c827400e6d25b",
+    "metadataUrl": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/meta.conf",
+    "metadataSha256": "0a1b4cb8440d279c278a97016493282518737d9e4efe8abdacd509384262fecd"
+  },
+  "commands": [
+    {
+      "command": "curl",
+      "path": "/usr/local/bin/curl",
+      "package": "curl",
+      "version": "8.24.0",
+      "origin": "ftp/curl"
+    },
+    {
+      "command": "wget",
+      "path": "/usr/local/bin/wget",
+      "package": "wget",
+      "version": "1.25.0_1",
+      "origin": "ftp/wget"
+    },
+    {
+      "command": "git",
+      "path": "/usr/local/bin/git",
+      "package": "git",
+      "version": "2.56.1_1",
+      "origin": "devel/git"
+    },
+    {
+      "command": "rsync",
+      "path": "/usr/local/bin/rsync",
+      "package": "rsync",
+      "version": "3.5.1_2",
+      "origin": "net/rsync"
+    },
+    {
+      "command": "jq",
+      "path": "/usr/local/bin/jq",
+      "package": "jq",
+      "version": "1.8.2_1",
+      "origin": "textproc/jq"
+    },
+    {
+      "command": "rg",
+      "path": "/usr/local/bin/rg",
+      "package": "ripgrep",
+      "version": "16.0.0",
+      "origin": "textproc/ripgrep"
+    },
+    {
+      "command": "fd",
+      "path": "/usr/local/bin/fd",
+      "package": "fd-find",
+      "version": "10.5.0_1",
+      "origin": "sysutils/fd"
+    },
+    {
+      "command": "tree",
+      "path": "/usr/local/bin/tree",
+      "package": "tree",
+      "version": "2.3.2",
+      "origin": "sysutils/tree"
+    },
+    {
+      "command": "pv",
+      "path": "/usr/local/bin/pv",
+      "package": "pv",
+      "version": "1.12.0",
+      "origin": "sysutils/pv"
+    },
+    {
+      "command": "sqlite3",
+      "path": "/usr/local/bin/sqlite3",
+      "package": "sqlite3",
+      "version": "3.54.1_1,1",
+      "origin": "databases/sqlite3"
+    },
+    {
+      "command": "python3.11",
+      "path": "/usr/local/bin/python3.11",
+      "package": "python311",
+      "version": "3.11.18_2",
+      "origin": "lang/python311"
+    },
+    {
+      "command": "perl",
+      "path": "/usr/local/bin/perl",
+      "package": "perl5",
+      "version": "5.42.3_1",
+      "origin": "lang/perl5.42"
+    },
+    {
+      "command": "ruby",
+      "path": "/usr/local/bin/ruby",
+      "package": "ruby",
+      "version": "3.4.13_1,1",
+      "origin": "lang/ruby34"
+    },
+    {
+      "command": "lua54",
+      "path": "/usr/local/bin/lua54",
+      "package": "lua54",
+      "version": "5.4.8_1",
+      "origin": "lang/lua54"
+    },
+    {
+      "command": "bash",
+      "path": "/usr/local/bin/bash",
+      "package": "bash",
+      "version": "5.3.20_1",
+      "origin": "shells/bash"
+    },
+    {
+      "command": "zsh",
+      "path": "/usr/local/bin/zsh",
+      "package": "zsh",
+      "version": "5.9.2_1",
+      "origin": "shells/zsh"
+    },
+    {
+      "command": "gmake",
+      "path": "/usr/local/bin/gmake",
+      "package": "gmake",
+      "version": "4.4.1_1",
+      "origin": "devel/gmake"
+    },
+    {
+      "command": "cmake",
+      "path": "/usr/local/bin/cmake",
+      "package": "cmake-core",
+      "version": "3.31.12_4",
+      "origin": "devel/cmake-core"
+    },
+    {
+      "command": "ninja",
+      "path": "/usr/local/bin/ninja",
+      "package": "ninja",
+      "version": "1.13.2,4",
+      "origin": "devel/ninja"
+    },
+    {
+      "command": "7zz",
+      "path": "/usr/local/bin/7zz",
+      "package": "7-zip",
+      "version": "26.06_1",
+      "origin": "archivers/7-zip"
+    },
+    {
+      "command": "zip",
+      "path": "/usr/local/bin/zip",
+      "package": "zip",
+      "version": "3.0_7",
+      "origin": "archivers/zip"
+    },
+    {
+      "command": "unzip",
+      "path": "/usr/local/bin/unzip",
+      "package": "unzip",
+      "version": "6.0_9",
+      "origin": "archivers/unzip"
+    },
+    {
+      "command": "zstd",
+      "path": "/usr/local/bin/zstd",
+      "package": "zstd",
+      "version": "1.5.7_3",
+      "origin": "archivers/zstd"
+    },
+    {
+      "command": "socat",
+      "path": "/usr/local/bin/socat",
+      "package": "socat",
+      "version": "1.8.1.3_1",
+      "origin": "net/socat"
+    },
+    {
+      "command": "yq",
+      "path": "/usr/local/bin/yq",
+      "package": "yq",
+      "version": "4.2.0",
+      "origin": "textproc/yq"
+    }
+  ],
+  "packages": [
+    {
+      "name": "7-zip",
+      "version": "26.06_1",
+      "origin": "archivers/7-zip",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/7-zip-26.06_1~2$p8pqgtyh.pkg",
+      "sha256": "3765440617218546463a2206dfa7543f08b3f6863c90dfd7feb3cecaee2c9af0",
+      "repositoryDigest": "2$p8pqgtyhfhjaqa8sfeon6sji39j59c1nrrgknwhsy4cmtfq93cbb8we6z5txns5ksnq5wnpsugnoy457as3f9ehej15hyooxxjcbcsn",
+      "size": 1088644,
+      "dependencies": [],
+      "licenses": [
+        "BSD3CLAUSE",
+        "LGPL21+",
+        "UNRAR"
+      ],
+      "sharedLibrariesRequired": [
+        "libc++.so.1",
+        "libc.so.7",
+        "libcxxrt.so.1",
+        "libgcc_s.so.1",
+        "libm.so.5",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "bash",
+      "version": "5.3.20_1",
+      "origin": "shells/bash",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/bash-5.3.20_1~2$jurx7ztj.pkg",
+      "sha256": "b99e0248b0244e8ca7b3429a857dbc8db194a2ba4ae310f2c24aaeb6f4a38cb3",
+      "repositoryDigest": "2$jurx7ztj6s69b3c5ux63zdd57hjgimu7oy3ayq88q7p9dx47d7p7c9hundfs54ujgbwdpekb8qg6o91q9pdwf9mbycbdin4whx5oqiy",
+      "size": 1964330,
+      "dependencies": [
+        "gettext-runtime",
+        "indexinfo"
+      ],
+      "licenses": [
+        "GPLv3+"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libdl.so.1",
+        "libintl.so.8",
+        "libm.so.5",
+        "libtinfow.so.9"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "brotli",
+      "version": "1.2.1_1,1",
+      "origin": "archivers/brotli",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/brotli-1.2.1_1,1~2$iqk5dp7j.pkg",
+      "sha256": "3ed9b04bb9cc7f7a136284aeab42438b8dbf70678feacb4adb0ca15282565d86",
+      "repositoryDigest": "2$iqk5dp7j7tpdsbzdtxp6wc9axmjrjzmnxfjikr8tntog58yhp4cwcnxn9hupgfw3oatihufmjc7ozx749n1skr9b3pkgy3a8kqtjccd",
+      "size": 398709,
+      "dependencies": [],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libm.so.5"
+      ],
+      "sharedLibrariesProvided": [
+        "libbrotlicommon.so.1",
+        "libbrotlidec.so.1",
+        "libbrotlienc.so.1"
+      ]
+    },
+    {
+      "name": "cmake-core",
+      "version": "3.31.12_4",
+      "origin": "devel/cmake-core",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/cmake-core-3.31.12_4~2$3hry53ob.pkg",
+      "sha256": "a9525987c89e3c2d8742313489d0397e8fa8ef4d63b0019b666357445b868044",
+      "repositoryDigest": "2$3hry53obmw93cjkbrz7xt7utsyzh91pnbgorcuc5gsr696qig7gcyew9tqxk3zg5jsg19ubczk9obwy4bzc1c6qbh4ded3anseg4ksy",
+      "size": 15158476,
+      "dependencies": [
+        "expat",
+        "jsoncpp",
+        "libidn2",
+        "libuv",
+        "pkg",
+        "rhash"
+      ],
+      "licenses": [
+        "BSD3CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libarchive.so.7",
+        "libc++.so.1",
+        "libc.so.7",
+        "libcrypto.so.30",
+        "libcxxrt.so.1",
+        "libexecinfo.so.1",
+        "libexpat.so.1",
+        "libgcc_s.so.1",
+        "libidn2.so.0",
+        "libjsoncpp.so.27",
+        "libm.so.5",
+        "libncursesw.so.9",
+        "libpkg.so.4",
+        "librhash.so.1",
+        "libssl.so.30",
+        "libthr.so.3",
+        "libtinfow.so.9",
+        "libuv.so.1",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "curl",
+      "version": "8.24.0",
+      "origin": "ftp/curl",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/curl-8.24.0~2$8feygap9.pkg",
+      "sha256": "51e795a23ff15356f56da35b03d213f2e4acb21b27ba6ba4ffb88017239835e0",
+      "repositoryDigest": "2$8feygap9bqksxh6nm8zdc5ntotowdeqx5ysykqppmkqah1r815o9sub3m8sh6uk8o783ym7apo5uxsss7rj916pm1dibed355e6hm3d",
+      "size": 1964954,
+      "dependencies": [
+        "brotli",
+        "libidn2",
+        "libnghttp2",
+        "libpsl",
+        "libssh2",
+        "zstd"
+      ],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libbrotlicommon.so.1",
+        "libbrotlidec.so.1",
+        "libc.so.7",
+        "libcrypto.so.30",
+        "libidn2.so.0",
+        "libnghttp2.so.14",
+        "libpsl.so.5",
+        "libssh2.so.1",
+        "libssl.so.30",
+        "libthr.so.3",
+        "libz.so.6",
+        "libzstd.so.1"
+      ],
+      "sharedLibrariesProvided": [
+        "libcurl.so.4"
+      ]
+    },
+    {
+      "name": "expat",
+      "version": "2.10.0_1",
+      "origin": "textproc/expat2",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/expat-2.10.0_1~2$uioterub.pkg",
+      "sha256": "05e9e64b5c828467c8387a3659ca40d4a225100d4e1233fca555368d91227cc1",
+      "repositoryDigest": "2$uioterubgd4nwz448qutmiq4h8yq6wy77g3bjkapsxn68xfdb6y9opx6gkjb5ymymynbko3ryc4478xbgtek7yxqaaujpnmgpx8qwfd",
+      "size": 142247,
+      "dependencies": [],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libm.so.5"
+      ],
+      "sharedLibrariesProvided": [
+        "libexpat.so.1"
+      ]
+    },
+    {
+      "name": "fd-find",
+      "version": "10.5.0_1",
+      "origin": "sysutils/fd",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/fd-find-10.5.0_1~2$7t4zcat6.pkg",
+      "sha256": "120db03360e23d7bb51a12fbe728d397f5a95110f3d0a8ccf36b2829864a1764",
+      "repositoryDigest": "2$7t4zcat68uir8f4d9o9qfaejcryeu5fnt8ngq66o7zgztueqp8m949kb4cosxbgwof7ocr8wd34h3yga8zyqq5wfsn5m1nsgwh8mhzb",
+      "size": 1074930,
+      "dependencies": [],
+      "licenses": [
+        "APACHE20",
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libgcc_s.so.1",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "gettext-runtime",
+      "version": "1.0_2",
+      "origin": "devel/gettext-runtime",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/gettext-runtime-1.0_2~2$e8kxjtk8.pkg",
+      "sha256": "3925e83f52fc1dc8c2549851d1f50f3444db80709d3f27f07c2b433f49a9fdde",
+      "repositoryDigest": "2$e8kxjtk87z8sujr7pf7tmp76xq8ccczniq9rxdfc87m363agpygsottjp9xduhj6di8tqsp6pwgpmjqug3bx35kr6ghfyrshabm66zn",
+      "size": 308298,
+      "dependencies": [
+        "indexinfo"
+      ],
+      "licenses": [
+        "GPLv3+",
+        "LGPL21+"
+      ],
+      "sharedLibrariesRequired": [
+        "libc++.so.1",
+        "libc.so.7",
+        "libcxxrt.so.1",
+        "libgcc_s.so.1",
+        "libm.so.5",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": [
+        "libasprintf.so.0",
+        "libintl.so.8"
+      ]
+    },
+    {
+      "name": "git",
+      "version": "2.56.1_1",
+      "origin": "devel/git",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/git-2.56.1_1~2$stff5nbe.pkg",
+      "sha256": "f9d0c67e9f13803ac4d3bce8b308a10667c9bd50e5b18dd2b23b3d0befa3d282",
+      "repositoryDigest": "2$stff5nbefwok1r81pgxms4ibtkz5g411mbghxpm748914gq1rw5mgb5wsks4x1hp1bufrgkghrbab16ikdmg6msiszezeby4yse819n",
+      "size": 9673646,
+      "dependencies": [
+        "curl",
+        "expat",
+        "gettext-runtime",
+        "p5-Authen-SASL",
+        "p5-Error",
+        "p5-IO-Socket-SSL",
+        "pcre2",
+        "perl5",
+        "python312"
+      ],
+      "licenses": [
+        "GPLv2"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libcrypto.so.30",
+        "libcurl.so.4",
+        "libexpat.so.1",
+        "libintl.so.8",
+        "libpcre2-8.so.0",
+        "libssl.so.30",
+        "libthr.so.3",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "gmake",
+      "version": "4.4.1_1",
+      "origin": "devel/gmake",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/gmake-4.4.1_1~2$eoyuimr7.pkg",
+      "sha256": "36eba1b67a0409f16593d8c95f09fea567b0694e11be480912ceb6a6529eb17d",
+      "repositoryDigest": "2$eoyuimr783s5heuisqikoiumewsksrkf6ngkq6pro86psjy9xe1uk1a5ss1ihz4uk3ykyodan7mwgspr8mjbxdmrcheoqrikrf5uixy",
+      "size": 501375,
+      "dependencies": [
+        "gettext-runtime",
+        "indexinfo"
+      ],
+      "licenses": [
+        "GPLv3"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libintl.so.8"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "indexinfo",
+      "version": "0.3.1_1",
+      "origin": "print/indexinfo",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/indexinfo-0.3.1_1~2$9djczbs9.pkg",
+      "sha256": "1ca1687e7a0942b7fde43fae02f3124478cb6fd9e5baed94ea494348c6a0aa6f",
+      "repositoryDigest": "2$9djczbs9ektef88bxy9aiufsizeitdpfjoz7mce8wbecbhm3qrimbuajhcb7k869hwgo6k8ae8buy1ieyd6au3jzk8oepck9h8hkhpd",
+      "size": 6308,
+      "dependencies": [],
+      "licenses": [
+        "BSD2CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "jq",
+      "version": "1.8.2_1",
+      "origin": "textproc/jq",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/jq-1.8.2_1~2$mnw3e9ub.pkg",
+      "sha256": "53c8c3f2cf2cb84fd88d264ac12af9cb46d9748eba49fcdb8feafe001ec60706",
+      "repositoryDigest": "2$mnw3e9ubes87z931s6tzs1uwc8j5n85hu558xehfuwfw1oq189o1ng996g3xpd8z781an3x5z1uoeutpp9ocb3std9i4qstn38b7wun",
+      "size": 348379,
+      "dependencies": [
+        "oniguruma"
+      ],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libm.so.5",
+        "libonig.so.5",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": [
+        "libjq.so.1"
+      ]
+    },
+    {
+      "name": "jsoncpp",
+      "version": "1.9.8_1",
+      "origin": "devel/jsoncpp",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/jsoncpp-1.9.8_1~2$woatqys1.pkg",
+      "sha256": "e09707cb8bad58534a711e6475d80f3fbf7173aca9109d1462dbb22e4b4b5995",
+      "repositoryDigest": "2$woatqys1ki8du47h4nhs9gnaozdpzkqud6megx3hj3mtfagtbte56kmou8wn7chf7db19fraseb5z5r4hce99fx3559jepibsczy68n",
+      "size": 140389,
+      "dependencies": [],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc++.so.1",
+        "libc.so.7",
+        "libcxxrt.so.1",
+        "libgcc_s.so.1"
+      ],
+      "sharedLibrariesProvided": [
+        "libjsoncpp.so.27"
+      ]
+    },
+    {
+      "name": "libedit",
+      "version": "3.1.20260512_1,1",
+      "origin": "devel/libedit",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libedit-3.1.20260512_1,1~2$a7cm8mej.pkg",
+      "sha256": "d3789e40656dc0448b247e60fda64566eb341ba1dbc2e2ec02361965977da8ea",
+      "repositoryDigest": "2$a7cm8mejz333otrki5h1ufddjwokgeb1isk7o3rx3h8cxzmnfzwpmsq1tmoy93bijbrfpatm315atap63c4xohoacxozhsc9axotkhn",
+      "size": 157558,
+      "dependencies": [],
+      "licenses": [
+        "BSD2CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libncursesw.so.9",
+        "libtinfow.so.9"
+      ],
+      "sharedLibrariesProvided": [
+        "libedit.so.0"
+      ]
+    },
+    {
+      "name": "libffi",
+      "version": "3.8.0_1",
+      "origin": "devel/libffi",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libffi-3.8.0_1~2$6wczxpfx.pkg",
+      "sha256": "e4e0c7b53b96d37a58a3fe14996d48e1f9c5fc17070ae3667e6982a11a81c0f9",
+      "repositoryDigest": "2$6wczxpfxt5g5ixnwbx1ubk9fj3tahmy9usqsigsa416ig1ezp4bo418cg8n7mbyteycwjrcssoru9dzgcxtgedia7gpoctmuceza8od",
+      "size": 57608,
+      "dependencies": [
+        "indexinfo"
+      ],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7"
+      ],
+      "sharedLibrariesProvided": [
+        "libffi.so.8"
+      ]
+    },
+    {
+      "name": "libiconv",
+      "version": "1.18_1",
+      "origin": "converters/libiconv",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libiconv-1.18_1~2$uw9d44or.pkg",
+      "sha256": "f37686b0ca9c35da1b1fbef6f5cc0bc516be92159b193a79eebdb79c32225377",
+      "repositoryDigest": "2$uw9d44or3oi33axsnpdhunr1d8bn17m31ijd3ko37d6tg5yfo67fjb8x46ded6rhhotzxnkds5aurbx33f7t3oirj6ax4ucnabz5acd",
+      "size": 747874,
+      "dependencies": [],
+      "licenses": [
+        "GPLv3"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7"
+      ],
+      "sharedLibrariesProvided": [
+        "libcharset.so.1",
+        "libiconv.so.2"
+      ]
+    },
+    {
+      "name": "libidn2",
+      "version": "2.3.8",
+      "origin": "dns/libidn2",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libidn2-2.3.8~2$c4umhq3e.pkg",
+      "sha256": "9a6ca70dec5730608d02d6a1d777467e65d6f4c2a7e11b3b781cfa2d7c829df9",
+      "repositoryDigest": "2$c4umhq3e8uon5z4iraxgq5twkocaou8jnijdirnd8yf7jsp51a3rmowoxroru6gosc44u7xz6st83xf74mjg1c4en6j45mrbmqac9jy",
+      "size": 165884,
+      "dependencies": [
+        "indexinfo",
+        "libunistring"
+      ],
+      "licenses": [
+        "GPLv3"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libunistring.so.5"
+      ],
+      "sharedLibrariesProvided": [
+        "libidn2.so.0"
+      ]
+    },
+    {
+      "name": "liblz4",
+      "version": "1.10.0_3,1",
+      "origin": "archivers/liblz4",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/liblz4-1.10.0_3,1~2$ewzr1cyy.pkg",
+      "sha256": "f65f25c78562aa40331b3b1a73748e3320d37bf3ea7acc2eb816358967f36ff0",
+      "repositoryDigest": "2$ewzr1cyyo1a9bnnuiopo8soymggoymnen5wyyt13t1gkqh3ksejq87eqdm81rdqug6amebmr855bojj1kk4up3dsa78d4sasfa6g7nb",
+      "size": 183276,
+      "dependencies": [],
+      "licenses": [
+        "BSD2CLAUSE",
+        "GPLv2"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": [
+        "liblz4.so.1"
+      ]
+    },
+    {
+      "name": "libnghttp2",
+      "version": "1.70.0_1",
+      "origin": "www/libnghttp2",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libnghttp2-1.70.0_1~2$ssjwirzh.pkg",
+      "sha256": "c34ee50e90912b3c6031194df30824002f63b6df3897b61d221ddadb5f7f1077",
+      "repositoryDigest": "2$ssjwirzh5p4tahqf6bhymxaur5cgeamp4ydzojkkqsi1ay4g3a43a9k533zf8upqckqpdn9m6yp9e6k9ggeg158dhkjyr893df5o56b",
+      "size": 141497,
+      "dependencies": [],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7"
+      ],
+      "sharedLibrariesProvided": [
+        "libnghttp2.so.14"
+      ]
+    },
+    {
+      "name": "libpsl",
+      "version": "0.23.3",
+      "origin": "dns/libpsl",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libpsl-0.23.3~2$uw3mh9ff.pkg",
+      "sha256": "040f7b3d688c82cf6fd928e01962ea791f465473c18fa15a8cd351baea72de19",
+      "repositoryDigest": "2$uw3mh9ffaeepouhx7uxza3tf9wy4nbumrdrk8xg8eb6ercyepuf4gkink9kd6mai5npa8cdu75xs1m8jkh1r9ftr57mpb8i8x17384n",
+      "size": 69279,
+      "dependencies": [
+        "libidn2",
+        "libunistring"
+      ],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libidn2.so.0",
+        "libunistring.so.5"
+      ],
+      "sharedLibrariesProvided": [
+        "libpsl.so.5"
+      ]
+    },
+    {
+      "name": "libssh2",
+      "version": "1.11.1_2,3",
+      "origin": "security/libssh2",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libssh2-1.11.1_2,3~2$5y6fn9gk.pkg",
+      "sha256": "136dae1bef6d20212448092c4dc62b3a215480d339dff2137dd0c7e97865795f",
+      "repositoryDigest": "2$5y6fn9gk8mio8zg8y6wjuan5np1d688xu963nw46jus3ia5ettfxe31dptmcbqacqup75f44ax76x87gifhsrtq8f98h3mzy9hxsnbb",
+      "size": 256417,
+      "dependencies": [],
+      "licenses": [
+        "BSD3CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libcrypto.so.30",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": [
+        "libssh2.so.1"
+      ]
+    },
+    {
+      "name": "libunistring",
+      "version": "1.4.2_1",
+      "origin": "devel/libunistring",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libunistring-1.4.2_1~2$ke99hxa5.pkg",
+      "sha256": "2ed1379a2b2ce2fa3464fdb81c0826556c98e9c071374ac01427234a0de28971",
+      "repositoryDigest": "2$ke99hxa5dj66asp4e3j63dgfs565m6bwq5yye8q7n9femj4daifre8hyu36ndq7ticjj9396yxkmnfx5cjf5pu3bz79wajyd1imuopn",
+      "size": 761919,
+      "dependencies": [
+        "indexinfo"
+      ],
+      "licenses": [
+        "GFDL",
+        "GPLv2",
+        "LGPL3+"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": [
+        "libunistring.so.5"
+      ]
+    },
+    {
+      "name": "libunwind",
+      "version": "20250904_1",
+      "origin": "devel/libunwind",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libunwind-20250904_1~2$bufr93ee.pkg",
+      "sha256": "8fa9c55ff7ad16561f4f3d4f16c039988c1491f175e38393b1cad7645c8e6991",
+      "repositoryDigest": "2$bufr93ees3dppe9aoznjew46bm48wixrc43c6kppekxgkp4mz93twoqmzq8zaz9wbcaftgmz7pnape6mzca3k49oytbcxsa1qgq474b",
+      "size": 218266,
+      "dependencies": [],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc++.so.1",
+        "libc.so.7",
+        "libcxxrt.so.1",
+        "libexecinfo.so.1",
+        "liblzma.so.5",
+        "libm.so.5",
+        "libthr.so.3",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": [
+        "libunwind-coredump.so.0",
+        "libunwind-ptrace.so.0",
+        "libunwind-setjmp.so.0",
+        "libunwind-x86_64.so.8",
+        "libunwind.so.8"
+      ]
+    },
+    {
+      "name": "libuv",
+      "version": "1.52.1_1",
+      "origin": "devel/libuv",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libuv-1.52.1_1~2$8mionmdw.pkg",
+      "sha256": "a15b58985000d0a2ae2200888bca86bac8a2193a5ca45a3b4b47634e8ac73414",
+      "repositoryDigest": "2$8mionmdw75bz14iir9jjabnedss8bcz7jhe1rfmoz7emt8fpafjz3sr3f33o61kacq8iuhfcpojxh3asy3krw5exz6zkz4w9oea64in",
+      "size": 145602,
+      "dependencies": [],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": [
+        "libuv.so.1"
+      ]
+    },
+    {
+      "name": "libyaml",
+      "version": "0.2.7",
+      "origin": "textproc/libyaml",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/libyaml-0.2.7~2$biiseu5o.pkg",
+      "sha256": "4aec515b1a5ddbf87321f57a36e45719cb069087cf7a9dc0d5f9056789ef9aa2",
+      "repositoryDigest": "2$biiseu5ofzypk7mz4j8ijw771m4nycnhd6fxffwag9486tr5gfkgsfhk69jd4b9we1tufzojtm3sn9p1kf3boenipfcet1adhpx1uwn",
+      "size": 54927,
+      "dependencies": [],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7"
+      ],
+      "sharedLibrariesProvided": [
+        "libyaml-0.so.2"
+      ]
+    },
+    {
+      "name": "lua54",
+      "version": "5.4.8_1",
+      "origin": "lang/lua54",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/lua54-5.4.8_1~2$pa337nph.pkg",
+      "sha256": "8aaa4dfc6fde266ff350bdee5b4a5fa5df3378e59520bcd6af77edc113cb3042",
+      "repositoryDigest": "2$pa337nph9phuxfynzkzb11d4qgt1m3udxn8hgb8rqf179nk17cqu9nihxaxidkr66jt3cbaiuu5torjn9rw4opxndegcrdh6jempjub",
+      "size": 355882,
+      "dependencies": [
+        "libedit"
+      ],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libm.so.5",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": [
+        "liblua-5.4.so"
+      ]
+    },
+    {
+      "name": "mpdecimal",
+      "version": "4.0.1",
+      "origin": "math/mpdecimal",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/mpdecimal-4.0.1~2$sdzu77jg.pkg",
+      "sha256": "a7b103c7d902880efb65aee7716a7ceb211664a9ee8784b7f033d25119feb52f",
+      "repositoryDigest": "2$sdzu77jgwnf6oy6eipqub6q4j1pmfwzue5ykzasmx79q6wo1nouuzmre6goa1i7s8rg1eo4io7j88tctqpfrk67dhieyggojfm6p9gd",
+      "size": 161281,
+      "dependencies": [],
+      "licenses": [
+        "BSD2CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libc++.so.1",
+        "libc.so.7",
+        "libcxxrt.so.1",
+        "libgcc_s.so.1",
+        "libm.so.5",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": [
+        "libmpdec++.so.4",
+        "libmpdec.so.4"
+      ]
+    },
+    {
+      "name": "ninja",
+      "version": "1.13.2,4",
+      "origin": "devel/ninja",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/ninja-1.13.2,4~2$yjimtgcs.pkg",
+      "sha256": "62c22e701aae726acbabe4571f58a07a6208e99360719720b339195ea13aad7f",
+      "repositoryDigest": "2$yjimtgcstrk5bpssym1qkiay6khxrm1khy6tqejsfb5ka7z6ii6jf3xt95dsjawnuxhnto3kfcufyyjt6nht61eyjfj6mtanktez8wb",
+      "size": 141880,
+      "dependencies": [
+        "python312"
+      ],
+      "licenses": [
+        "APACHE20"
+      ],
+      "sharedLibrariesRequired": [
+        "libc++.so.1",
+        "libc.so.7",
+        "libcxxrt.so.1",
+        "libm.so.5"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "oniguruma",
+      "version": "6.9.10_1",
+      "origin": "devel/oniguruma",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/oniguruma-6.9.10_1~2$ryozrnf8.pkg",
+      "sha256": "ef35d6c62cc71055a96653ad0536c2d9658896584da97389ac789d8b2e37d63c",
+      "repositoryDigest": "2$ryozrnf8gyzp6ywfbo13pn9irww4uq1q8ca15csi4abzsusdbdwusno35bn137dmong4phnfouchsa5fta13whwttr1eun38humci5y",
+      "size": 260806,
+      "dependencies": [],
+      "licenses": [
+        "BSD2CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7"
+      ],
+      "sharedLibrariesProvided": [
+        "libonig.so.5"
+      ]
+    },
+    {
+      "name": "p5-Authen-SASL",
+      "version": "2.2100",
+      "origin": "security/p5-Authen-SASL",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/p5-Authen-SASL-2.2100~2$p41bcsgn.pkg",
+      "sha256": "843e06d3016094d1a457a3ee4d8bc26c9efbc2ad203577012459965633a4a519",
+      "repositoryDigest": "2$p41bcsgnp76ryi3zx6cyrdj79wfj7bbf3i6zqumyettcoiga75xh17bpuiagro14hiq7stpqoratjpaiejtx9u9wgb44cd6esg49fpn",
+      "size": 48727,
+      "dependencies": [
+        "p5-Crypt-URandom",
+        "p5-Digest-HMAC",
+        "perl5"
+      ],
+      "licenses": [
+        "ART10",
+        "GPLv1+"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "p5-Crypt-URandom",
+      "version": "0.55",
+      "origin": "security/p5-Crypt-URandom",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/p5-Crypt-URandom-0.55~2$nw4o7ph3.pkg",
+      "sha256": "e2d3d43e96c09c99456c6014d9a2d2806af40886e3ab028c55d8eab7e1a7468a",
+      "repositoryDigest": "2$nw4o7ph3qyu7zb34b3nmgxmuhw4b3kbjn59rn4oswp3knsbcucj71nrmrfyurfdwi5jdh3cx7pricxk1kzmw3izixcffpra57fru3td",
+      "size": 18194,
+      "dependencies": [
+        "perl5"
+      ],
+      "licenses": [
+        "ART10",
+        "GPLv1+"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libperl.so.5.42"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "p5-Digest-HMAC",
+      "version": "1.05",
+      "origin": "security/p5-Digest-HMAC",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/p5-Digest-HMAC-1.05~2$64eg893a.pkg",
+      "sha256": "c016ea77bd23dc9941e0dff173de0e573c4b9393247bef3a27d40a6894c32256",
+      "repositoryDigest": "2$64eg893a3ps6p9wugqshj6o154eaxy4efze7piyfgiwoo5p57djziu7zm68r3p8aybof8eqtcektz6koek4zu1fy6oi5rjjeh13aftn",
+      "size": 15355,
+      "dependencies": [
+        "perl5"
+      ],
+      "licenses": [
+        "ART10",
+        "GPLv1+"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "p5-Error",
+      "version": "0.17030",
+      "origin": "lang/p5-Error",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/p5-Error-0.17030~2$6rs7gt6h.pkg",
+      "sha256": "6e4da63f55e1a89c519f2d50952dc166a15b0b7538ed1c90f6e533a405240c31",
+      "repositoryDigest": "2$6rs7gt6hw5ob678b8d3969uy7gpwk9twhnzhnmzha8tarzsnj89nnsjyjsysgj6ys9bapfeimgtrp7icec9ef7dssucteda7wtadkhb",
+      "size": 27760,
+      "dependencies": [
+        "perl5"
+      ],
+      "licenses": [
+        "ART10",
+        "GPLv1+"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "p5-IO-Socket-SSL",
+      "version": "2.099",
+      "origin": "security/p5-IO-Socket-SSL",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/p5-IO-Socket-SSL-2.099~2$onx79w3c.pkg",
+      "sha256": "e741d3b25f6650fbe55a081e178c92083abd9b92510d2e45d024fbafb2823d52",
+      "repositoryDigest": "2$onx79w3c1hntu5fj485sfw8hyu1sr51no5zr3bra5oxffjbqq7nypzr41g4ay7pj5znignkxjwf1kgspz1pgygir88sd3en4ybfuwhn",
+      "size": 203345,
+      "dependencies": [
+        "p5-Mozilla-CA",
+        "p5-Net-SSLeay",
+        "p5-URI",
+        "perl5"
+      ],
+      "licenses": [
+        "ART10",
+        "GPLv1+"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "p5-MIME-Base32",
+      "version": "1.303",
+      "origin": "converters/p5-MIME-Base32",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/p5-MIME-Base32-1.303~2$6cc7c3ah.pkg",
+      "sha256": "b1d9e13474ee0dee9c869780c4cfe718fe7d31ab40bc49820e5167893b6b63a2",
+      "repositoryDigest": "2$6cc7c3ah3o4h6ahfxhydpw54d4hr44weh9ykwzorf1h3365fxibi1ueiyfbtue4s6dyxpwabafitde5rbhnhgajk15ri67e5n55gtky",
+      "size": 8688,
+      "dependencies": [
+        "perl5"
+      ],
+      "licenses": [
+        "ART10",
+        "GPLv1+"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "p5-MIME-Base64",
+      "version": "3.16",
+      "origin": "converters/p5-MIME-Base64",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/p5-MIME-Base64-3.16~2$wfjoxn5g.pkg",
+      "sha256": "5875cc0d0554f53e0b6b1c5596a7ebe83f910c22d4ceb069b7001a427bbd1a46",
+      "repositoryDigest": "2$wfjoxn5ga3136jiikiwfei5i3b888bkr7tqyqpgkookeb1t35r399uetoijac899q9j6cdzkqxwadeis9kcpb7tsk5jgh3w7rssrxod",
+      "size": 22882,
+      "dependencies": [
+        "perl5"
+      ],
+      "licenses": [
+        "ART10",
+        "GPLv1+"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libperl.so.5.42"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "p5-Mozilla-CA",
+      "version": "20261204",
+      "origin": "www/p5-Mozilla-CA",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/p5-Mozilla-CA-20261204~2$97xuc8rx.pkg",
+      "sha256": "61a5dd3cf5150117f231fe89d008ecf8361d063f8b6b018e887d3c758c8af2bc",
+      "repositoryDigest": "2$97xuc8rxu9ki7xhcm89kamgtwbdcqm9snibhe8ntmnxsp3k3po4sawec91f5yebmxisafjz64k7c1z6r6raiktjqpacphsrzcf7dcun",
+      "size": 119607,
+      "dependencies": [
+        "perl5"
+      ],
+      "licenses": [
+        "MPL20"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "p5-Net-SSLeay",
+      "version": "1.94",
+      "origin": "security/p5-Net-SSLeay",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/p5-Net-SSLeay-1.94~2$x6toacik.pkg",
+      "sha256": "c99c427a55672584c55654b6d58149ab09638bbc3f50a5692b5b3fab222bc95b",
+      "repositoryDigest": "2$x6toacik5jbp7gdehozn4n5a3xygyeb4pig1jmhfst1rbqj5buqhmshu8bk6ypt3ajsgzdxhrh8e5e54q6kdoqu79mph8se8ufskuoy",
+      "size": 289498,
+      "dependencies": [
+        "perl5"
+      ],
+      "licenses": [
+        "OpenSSL"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libcrypto.so.30",
+        "libperl.so.5.42",
+        "libssl.so.30",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "p5-URI",
+      "version": "5.34",
+      "origin": "net/p5-URI",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/p5-URI-5.34~2$csuja6jn.pkg",
+      "sha256": "792ec41a6c819c7d9c13d8e8f98d53ba2a6597ab2026840cec8b72624ae0adac",
+      "repositoryDigest": "2$csuja6jnt9h7wsk7j5dwy7oxz6qny3a1smw471hxmxjqri3m55e8zqh7ihixcmwwc3m58wyjqobaez3gdcsiojayubqwp8bhapy1jbn",
+      "size": 108488,
+      "dependencies": [
+        "p5-MIME-Base32",
+        "p5-MIME-Base64",
+        "perl5"
+      ],
+      "licenses": [
+        "ART10",
+        "GPLv1+"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "pcre2",
+      "version": "10.49_1",
+      "origin": "devel/pcre2",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/pcre2-10.49_1~2$d8dhuq85.pkg",
+      "sha256": "4a4b74571e215fce03823c45cccddca6303392063231c10c8cbbd0bb26962711",
+      "repositoryDigest": "2$d8dhuq8545awe5no6595srxuhux8hswt18kgp9grijfdi36ux37x7oykkcr5p69sopioc3t97cd14kmfrjtnfzhbm91cb3oyuix6bub",
+      "size": 1526112,
+      "dependencies": [],
+      "licenses": [
+        "BSD3CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": [
+        "libpcre2-16.so.0",
+        "libpcre2-32.so.0",
+        "libpcre2-8.so.0",
+        "libpcre2-posix.so.3"
+      ]
+    },
+    {
+      "name": "perl5",
+      "version": "5.42.3_1",
+      "origin": "lang/perl5.42",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/perl5-5.42.3_1~2$x14yck11.pkg",
+      "sha256": "65c0cd0ef568c9a2ceab28f7fbd1927dcd29ad48abcfa2de0e16233a1ade69ae",
+      "repositoryDigest": "2$x14yck115wh8rzoesdj8qsbg6a4tebn6totyd7anegxu8wcsqg1wcrtuw5ofza719w77hwzbj4kxgnr6s9k3cojhs3xgqdmuiprzbzy",
+      "size": 16815494,
+      "dependencies": [],
+      "licenses": [
+        "ART10",
+        "GPLv1+"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libcrypt.so.5",
+        "libdl.so.1",
+        "libm.so.5",
+        "libthr.so.3",
+        "libutil.so.9"
+      ],
+      "sharedLibrariesProvided": [
+        "libperl.so.5.42"
+      ]
+    },
+    {
+      "name": "pkg",
+      "version": "2.9.2",
+      "origin": "ports-mgmt/pkg",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/pkg-2.9.2~2$qo51sx1r.pkg",
+      "sha256": "619be3ce4e9373451a5d321b6ae4e62dc8e67142e4897294c4aa6683c0688397",
+      "repositoryDigest": "2$qo51sx1r4ua1yqzi4b7su931wnmww7rixnpo449tcdz14q4hd98s6uk4qwhmuuwxn8xkf375mw5jkaws613q86w1hktmsh71itj3joy",
+      "size": 5965861,
+      "dependencies": [],
+      "licenses": [
+        "BSD2CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libarchive.so.7",
+        "libc.so.7",
+        "libcrypto.so.30",
+        "libelf.so.2",
+        "libjail.so.1",
+        "libm.so.5",
+        "libssl.so.30",
+        "libthr.so.3",
+        "libutil.so.9"
+      ],
+      "sharedLibrariesProvided": [
+        "libpkg.so.4"
+      ]
+    },
+    {
+      "name": "pv",
+      "version": "1.12.0",
+      "origin": "sysutils/pv",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/pv-1.12.0~2$6bkaim1p.pkg",
+      "sha256": "b7a937f15e2a88b3ca1cf8f1320266c356f23b9c6af31530db2990b8ae5ed8fc",
+      "repositoryDigest": "2$6bkaim1pjri6whf6okau1t3z98q5s7tbtekuh4fpsaormiey4n5mwqap9pf1obwoe64ac9gxp8hjyu68yxwamzd6py138rm36f5n3oy",
+      "size": 125553,
+      "dependencies": [
+        "gettext-runtime"
+      ],
+      "licenses": [
+        "GPLv3+"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libintl.so.8",
+        "libm.so.5",
+        "libtinfow.so.9"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "py312-argcomplete",
+      "version": "3.7.2",
+      "origin": "devel/py-argcomplete",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/py312-argcomplete-3.7.2~2$awdphah3.pkg",
+      "sha256": "07c11ddcc2b1abe23a66bba7cfb7b575b0db5dd819c29a519d5102ab477dcb32",
+      "repositoryDigest": "2$awdphah34dqn61fee59gdy1cfysjpjjq99175rw681w6ant115zhowaw6weeo9epsj1y1m573a8hxs13pb6udofhph3qieu8t74ugtd",
+      "size": 73784,
+      "dependencies": [
+        "python312"
+      ],
+      "licenses": [
+        "APACHE20"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "py312-pyyaml",
+      "version": "6.0.3_2",
+      "origin": "devel/py-pyyaml",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/py312-pyyaml-6.0.3_2~2$pzynqsea.pkg",
+      "sha256": "786f8d0dd5b8d43c56df1c3f5c70293af2c6c221ac849588a5a226cda233e72f",
+      "repositoryDigest": "2$pzynqseadsadr9typ3ya8pwh1187cwqhxjp184btw39iko8cm5o6o17tg1ebpw17rsowb7456sxkbbdbnddbb1xxmoz4a9y6e43k3pd",
+      "size": 186735,
+      "dependencies": [
+        "libyaml",
+        "python312"
+      ],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libyaml-0.so.2"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "py312-tomlkit",
+      "version": "0.15.1",
+      "origin": "textproc/py-tomlkit",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/py312-tomlkit-0.15.1~2$bmxa8c4f.pkg",
+      "sha256": "629e068b9266bf8223519bb910f9f64b537b2989ccdf43f67598175a647ae666",
+      "repositoryDigest": "2$bmxa8c4fs5itqbbddasbxuwx846x6ibdtbbc67o664w76h7ft9f9he6fzmugq7hu81f6g6pxbga4h4fftkkk5napcx4z7co8kzhp34d",
+      "size": 389796,
+      "dependencies": [
+        "python312"
+      ],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "py312-xmltodict",
+      "version": "1.0.4",
+      "origin": "devel/py-xmltodict",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/py312-xmltodict-1.0.4~2$pjcsmhw1.pkg",
+      "sha256": "4fe65f282b1321982e13b2a7a971582ca13302050c9cd01f137474fc63c42f90",
+      "repositoryDigest": "2$pjcsmhw1oax6y6twtw8yckqu7y4dxokthyfumnfcgaopk38wgmmq7ew1cjj74rgjyi9da7dbzdtm6upzjfrgmcufneze5weksqs7xjy",
+      "size": 23024,
+      "dependencies": [
+        "python312"
+      ],
+      "licenses": [
+        "MIT"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "python311",
+      "version": "3.11.18_2",
+      "origin": "lang/python311",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/python311-3.11.18_2~2$afx6wrt9.pkg",
+      "sha256": "d2c5d976ef23f4ce4f33b780ce9a50025204043a4f5e95b7af1a86607522f506",
+      "repositoryDigest": "2$afx6wrt98ymqu5u44466hqd9m18k5bcgybddg7g3xt5hxfmf7b5ya815r54ebwrm4wj7ijd5gijh6m63eg6e5rxpjraf1tikq4qaxdb",
+      "size": 28358966,
+      "dependencies": [
+        "expat",
+        "gettext-runtime",
+        "libffi",
+        "mpdecimal",
+        "readline"
+      ],
+      "licenses": [
+        "PSFL"
+      ],
+      "sharedLibrariesRequired": [
+        "libbz2.so.4",
+        "libc.so.7",
+        "libcrypt.so.5",
+        "libcrypto.so.30",
+        "libdl.so.1",
+        "libexpat.so.1",
+        "libffi.so.8",
+        "libintl.so.8",
+        "liblzma.so.5",
+        "libm.so.5",
+        "libmpdec.so.4",
+        "libncursesw.so.9",
+        "libpanelw.so.6",
+        "libreadline.so.8",
+        "libssl.so.30",
+        "libthr.so.3",
+        "libtinfow.so.9",
+        "libutil.so.9",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": [
+        "libpython3.11.so.1.0"
+      ]
+    },
+    {
+      "name": "python312",
+      "version": "3.12.16_1",
+      "origin": "lang/python312",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/python312-3.12.16_1~2$g6rhmaza.pkg",
+      "sha256": "814337fe180823d5679b069ab25200a79b00cdcf83bb85772629159df6ed7128",
+      "repositoryDigest": "2$g6rhmazaihdm5qhnd7awmt5qnmuhgzftbigfsnhz4ioj1ahu1wcihdpefswcfpcnfik7eddserhkxz573onqyhh1dzjdfzjrirbgg8d",
+      "size": 38504932,
+      "dependencies": [
+        "expat",
+        "gettext-runtime",
+        "libffi",
+        "mpdecimal",
+        "readline"
+      ],
+      "licenses": [
+        "PSFL"
+      ],
+      "sharedLibrariesRequired": [
+        "libbz2.so.4",
+        "libc.so.7",
+        "libcrypt.so.5",
+        "libcrypto.so.30",
+        "libdl.so.1",
+        "libexpat.so.1",
+        "libffi.so.8",
+        "libintl.so.8",
+        "liblzma.so.5",
+        "libm.so.5",
+        "libmpdec.so.4",
+        "libncursesw.so.9",
+        "libpanelw.so.6",
+        "libreadline.so.8",
+        "libssl.so.30",
+        "libthr.so.3",
+        "libtinfow.so.9",
+        "libutil.so.9",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": [
+        "libpython3.12.so.1.0"
+      ]
+    },
+    {
+      "name": "readline",
+      "version": "8.3.6_1",
+      "origin": "devel/readline",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/readline-8.3.6_1~2$kxp9kuzh.pkg",
+      "sha256": "75aea6fb2369c1bc4ae56edff6104165859cb5cf025aa22fb5e4c4caaa60567a",
+      "repositoryDigest": "2$kxp9kuzhz4r59hk5w9h8pc9bciuadriaodne5nnitra1rucbfzezxs5o3pqoa63ugp1sgmqd6yfkmfh3rzqnd5nwwapxpfpbh449urd",
+      "size": 481433,
+      "dependencies": [
+        "indexinfo"
+      ],
+      "licenses": [
+        "GPLv3"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libtinfow.so.9"
+      ],
+      "sharedLibrariesProvided": [
+        "libhistory.so.8",
+        "libreadline.so.8"
+      ]
+    },
+    {
+      "name": "rhash",
+      "version": "1.4.6_1",
+      "origin": "security/rhash",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/rhash-1.4.6_1~2$4udzqece.pkg",
+      "sha256": "dfe2a667f3aadb7b4381e3d2d785243fe079f2eb5c567b0c92860c333d6147f5",
+      "repositoryDigest": "2$4udzqeceigijksy9jqtnrszt4jcamk3dtofooipzh9ybhdxq749r8ftr3fmxtqyrdmw6pzyqm7kqcgbffr4p8gy734ojzmn6u1yut1d",
+      "size": 246103,
+      "dependencies": [
+        "gettext-runtime"
+      ],
+      "licenses": [
+        "BSD0CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libintl.so.8"
+      ],
+      "sharedLibrariesProvided": [
+        "librhash.so.1"
+      ]
+    },
+    {
+      "name": "ripgrep",
+      "version": "16.0.0",
+      "origin": "textproc/ripgrep",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/ripgrep-16.0.0~2$i333js3r.pkg",
+      "sha256": "9981d01b52b3183779fa8a42b3a33abf2eda84ba841094da989eb5ee04221636",
+      "repositoryDigest": "2$i333js3rrfnb4wo3tagq43g6birpp6ph9e8omnghh5s1gpu6mz16f9fh1ufcfzbx6daze1brbnptxosutaqaq93nsnmskhzsffiyqky",
+      "size": 1398125,
+      "dependencies": [
+        "pcre2"
+      ],
+      "licenses": [
+        "MIT",
+        "UNLICENSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libgcc_s.so.1",
+        "libpcre2-8.so.0",
+        "libthr.so.3"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "rsync",
+      "version": "3.5.1_2",
+      "origin": "net/rsync",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/rsync-3.5.1_2~2$4jzynq9d.pkg",
+      "sha256": "f89b697f49d75f3f79b254c2dbb6c75f651599cfb218084d95f4a5d0962c21c7",
+      "repositoryDigest": "2$4jzynq9dcaegfwdf1pcothnp154qj6uejerf6g8jna9nbsjkspbm6azurg9qcscftn9p8k6db4fonoerb8bqy4o3ru1nwdqtn7ng8rb",
+      "size": 483591,
+      "dependencies": [
+        "libiconv",
+        "liblz4",
+        "xxhash",
+        "zstd"
+      ],
+      "licenses": [
+        "GPLv3+"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libcrypto.so.30",
+        "libiconv.so.2",
+        "liblz4.so.1",
+        "libxxhash.so.0",
+        "libz.so.6",
+        "libzstd.so.1"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "ruby",
+      "version": "3.4.13_1,1",
+      "origin": "lang/ruby34",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/ruby-3.4.13_1,1~2$hih3nz8z.pkg",
+      "sha256": "1c8cce633a690bc37a35713bbf1570f88119bf2c0012f306068dbaec8348ce96",
+      "repositoryDigest": "2$hih3nz8z59qkfya5mkzpmc6qpy8iaxib4z6phpfqehgt1z7q4ithyidit3bpghciosmeoxy4j77oa1tm3goau7acryytrkr4zgapyeb",
+      "size": 10390658,
+      "dependencies": [
+        "libffi",
+        "libunwind",
+        "libyaml"
+      ],
+      "licenses": [
+        "BSD2CLAUSE",
+        "RUBY"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libcrypt.so.5",
+        "libcrypto.so.30",
+        "libdl.so.1",
+        "libexecinfo.so.1",
+        "libffi.so.8",
+        "libm.so.5",
+        "libprocstat.so.1",
+        "librt.so.1",
+        "libssl.so.30",
+        "libthr.so.3",
+        "libunwind.so.8",
+        "libyaml-0.so.2",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": [
+        "libruby34.so.34"
+      ]
+    },
+    {
+      "name": "socat",
+      "version": "1.8.1.3_1",
+      "origin": "net/socat",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/socat-1.8.1.3_1~2$33x7cjk6.pkg",
+      "sha256": "9f59b4bb82a9f7527f6d8060bb21c758c6ce4a890cb446126277d289107712f6",
+      "repositoryDigest": "2$33x7cjk61odazhoeo6x95fsohd8d19qkpug6hrn54f1snkc4tzp8ztyne88gcrjpnxjg5116cdqjysqesux3ft6kxo5a9jw1izz47ky",
+      "size": 227502,
+      "dependencies": [],
+      "licenses": [
+        "GPLv2"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libcrypto.so.30",
+        "libssl.so.30",
+        "libutil.so.9",
+        "libwrap.so.6"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "sqlite3",
+      "version": "3.54.1_1,1",
+      "origin": "databases/sqlite3",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/sqlite3-3.54.1_1,1~2$5fatnajm.pkg",
+      "sha256": "9184fbba42278ee0759af1a57efd5279125563014b37f58554917d4b8e59d33c",
+      "repositoryDigest": "2$5fatnajmsbwdzkqu3r61iyk9chpd5nia5wkzx6ammhcg3h7scg9hokm9abunkpcik78nfih5d7x4qywtm7bukh77jjkqjeehjdrj8sy",
+      "size": 1401535,
+      "dependencies": [
+        "libedit"
+      ],
+      "licenses": [
+        "PD"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libedit.so.8",
+        "libm.so.5",
+        "libncursesw.so.9",
+        "libthr.so.3",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": [
+        "libsqlite3.so.0"
+      ]
+    },
+    {
+      "name": "tree",
+      "version": "2.3.2",
+      "origin": "sysutils/tree",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/tree-2.3.2~2$i5djjug6.pkg",
+      "sha256": "100197425e725ed33aceff50b0048f36646c97fa27fe37a61b6dcf4b23ee5c2d",
+      "repositoryDigest": "2$i5djjug6uj8ngxx3pjgxozt8a68k4ouqshouw8cxcde9umg9cxb5tjzygy53eedbg5r8whsrhi5r5o49gdozyp5g1eytfizsecrpozb",
+      "size": 64124,
+      "dependencies": [],
+      "licenses": [
+        "GPLv2+"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "unzip",
+      "version": "6.0_9",
+      "origin": "archivers/unzip",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/unzip-6.0_9~2$3o96upm1.pkg",
+      "sha256": "6332751e08bb0b70a3fbf4b8d37c5b6ad59886bca5b06d2efa075fa1f98478a0",
+      "repositoryDigest": "2$3o96upm11gsi35f6qwf6hrjctzom7yxwe5q3bukq5xrbuhe8gc6g7r1braiuifjq4hue58z5bdtarj6qwpqytjqiqiyzr5gs3ijjdud",
+      "size": 144030,
+      "dependencies": [],
+      "licenses": [
+        "Info-ZIP"
+      ],
+      "sharedLibrariesRequired": [
+        "libbz2.so.4",
+        "libc.so.7"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "wget",
+      "version": "1.25.0_1",
+      "origin": "ftp/wget",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/wget-1.25.0_1~2$ye7d9aec.pkg",
+      "sha256": "03d2bb19fd0708f175d9e5b83374a0e0f581cec890e4474db6ce03a9ca86db3c",
+      "repositoryDigest": "2$ye7d9aecp3xkkpaxn6wxemcsgiqp9thf86tqktr6in5ig5rsjo99mrxuqn6qpfn7ryen5knou4irxaup9uc6img6eitj4dqegjozt3y",
+      "size": 798486,
+      "dependencies": [
+        "gettext-runtime",
+        "indexinfo",
+        "libidn2",
+        "libunistring"
+      ],
+      "licenses": [
+        "GPLv3+"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libcrypto.so.30",
+        "libdl.so.1",
+        "libidn2.so.0",
+        "libintl.so.8",
+        "libssl.so.30",
+        "libunistring.so.5",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "xxhash",
+      "version": "0.8.4",
+      "origin": "devel/xxhash",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/xxhash-0.8.4~2$89ngd83u.pkg",
+      "sha256": "c2559b06d75da515c4226d73eb04292e9815579a5329b9dbd4c58f08017b9b5f",
+      "repositoryDigest": "2$89ngd83ubxp74isa3ikgkmjpeyfc6ansnxk8koka4sxx7rbetc5ctbe86tama76h9atiztntweyi6rdktd13bckoo8mseumzeuezicb",
+      "size": 108044,
+      "dependencies": [],
+      "licenses": [
+        "BSD2CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7"
+      ],
+      "sharedLibrariesProvided": [
+        "libxxhash.so.0"
+      ]
+    },
+    {
+      "name": "yq",
+      "version": "4.2.0",
+      "origin": "textproc/yq",
+      "abi": "FreeBSD:14:*",
+      "freebsdVersion": 0,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/yq-4.2.0~2$5iwwccat.pkg",
+      "sha256": "7277d463e2eea3941b371274bc0a943cac12567fdeda53fedaa3b7cced7bc790",
+      "repositoryDigest": "2$5iwwccathmpbpr1dd7spb1ned5j7mbeaxnwwkmi1ie36xxcus5z75g7kmo8ijp1am3kbd9hz837zyb1oat8jfh37w48t1jkgzo9q7dd",
+      "size": 53280,
+      "dependencies": [
+        "jq",
+        "py312-argcomplete",
+        "py312-pyyaml",
+        "py312-tomlkit",
+        "py312-xmltodict",
+        "python312"
+      ],
+      "licenses": [
+        "APACHE20"
+      ],
+      "sharedLibrariesRequired": [],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "zip",
+      "version": "3.0_7",
+      "origin": "archivers/zip",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/zip-3.0_7~2$d1qx31fg.pkg",
+      "sha256": "41d016214ef844e019db9b403da122f29675369b62cb0f1b3162aeebc4c66d62",
+      "repositoryDigest": "2$d1qx31fgidkqa4kua8p815fuihkukj7rfrwt75es1o8bpj33f8zdh31q3cymqwomrww3jnkp8q1qsusnthuajaqaazon4j7qcugkwpn",
+      "size": 235453,
+      "dependencies": [],
+      "licenses": [
+        "BSD3CLAUSE"
+      ],
+      "sharedLibrariesRequired": [
+        "libbz2.so.4",
+        "libc.so.7"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "zsh",
+      "version": "5.9.2_1",
+      "origin": "shells/zsh",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/zsh-5.9.2_1~2$e9suky11.pkg",
+      "sha256": "24396de409c84086ee07978c367431ee7160e75b2295525ba6976baae9398851",
+      "repositoryDigest": "2$e9suky11mty8snohnhqh98itcaytn9mgubyscmkbujgwqyrxe7iyxbr4hchzb4yf4soa5dyftmtg9nzgadxr5bewhupyjpqxnpqeizd",
+      "size": 5257130,
+      "dependencies": [],
+      "licenses": [
+        "ZSH"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "libdl.so.1",
+        "libm.so.5",
+        "libncursesw.so.9",
+        "libtinfow.so.9"
+      ],
+      "sharedLibrariesProvided": []
+    },
+    {
+      "name": "zstd",
+      "version": "1.5.7_3",
+      "origin": "archivers/zstd",
+      "abi": "FreeBSD:14:amd64",
+      "freebsdVersion": 1404000,
+      "url": "https://pkg.freebsd.org/FreeBSD:14:amd64/quarterly/All/Hashed/zstd-1.5.7_3~2$8yz9o5kf.pkg",
+      "sha256": "ba7f41451021e4cefd6be11e55bfc9167e3e93348049ddc22a294e406f891c41",
+      "repositoryDigest": "2$8yz9o5kf7h4c7t9fhn5fhbp8zewkxu4inqu6q4w9rp3w7tm9mphenkmkgg1yzfryrmfkm6g3wgfitmyfscz173joqkrtmfa3cxdrrtn",
+      "size": 523884,
+      "dependencies": [
+        "liblz4"
+      ],
+      "licenses": [
+        "BSD3CLAUSE",
+        "GPLv2"
+      ],
+      "sharedLibrariesRequired": [
+        "libc.so.7",
+        "liblz4.so.1",
+        "liblzma.so.5",
+        "libthr.so.3",
+        "libz.so.6"
+      ],
+      "sharedLibrariesProvided": [
+        "libzstd.so.1"
+      ]
+    }
+  ]
+}

@@ -318,6 +318,15 @@ nix run .#qemu-harness -- --mode smoke
 See [`tools/qemu-harness/README.md`](tools/qemu-harness/README.md) for matrix
 and broken-command modes, isolation details, and Nix package-closure caching.
 
+For native FreeBSD policy evaluation and BSD-tool syscall-return audits:
+
+```sh
+nix run .#freebsd-harness -- --mode smoke
+```
+
+See [`tools/freebsd-harness/README.md`](tools/freebsd-harness/README.md) for
+the isolated read-only FreeBSD guest, BSD flavor coverage, and DTrace evidence.
+
 Workspace crates:
 
 - `abalone` — public facade and `abalone-hook` binary; runs the pipeline and
