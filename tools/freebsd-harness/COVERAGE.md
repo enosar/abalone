@@ -4,11 +4,16 @@ Coverage is partial for every command. Counts describe authored fixture bodies,
 not exhaustive options or a proof of arbitrary commands. Runtime body counts
 exclude changes that only rename fixture directories.
 
+See [command coverage by userland](../../docs/harness-coverage.md) for the shared
+per-command Partial/Full/static-only table and the macOS coverage disclaimer.
+
 ## Scale and Linux correspondence
 
 | Dimension | Linux harness | FreeBSD matrix |
 | --- | ---: | ---: |
-| Generated runtime command fixtures | 806 | 1076 |
+| Generated command fixtures (runtime + analysis-only) | 806 | 1098 |
+| Runtime fixtures | 608 | 1076 |
+| Analysis-only fixtures | 198 | 22 |
 | Generated Cedar policies | 100 | Same 100, plus 3 return-audit policies |
 | Static builtin/dialect pairs | 367 | 367 |
 | Union builtin names | 119 | 119 |

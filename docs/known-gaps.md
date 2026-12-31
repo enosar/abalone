@@ -88,6 +88,14 @@ target, it emits policy-visible `Effect::Unknown { reason }` (category
   already-modeled commands are not universally detected yet and can be added
   incrementally as catalog/option specs grow.
 
+- **macOS/Darwin userland is not natively covered:** Abalone can run on macOS,
+  but neither VM harness validates Apple-shipped tools or Darwin syscall
+  behavior. We assume many BSD-derived utilities are similar to FreeBSD's;
+  macOS-specific differences are not accounted for, so matching behavior is
+  not guaranteed. See the [per-command userland table and macOS
+  disclaimer](harness-coverage.md#macos-coverage-disclaimer), including mixed
+  Homebrew/MacPorts implementations.
+
 - **URL, curl template, transform, and display edge cases:** Beyond the
   documented semantics, uncommon URL/template/transform/display combinations may
   use conservative markers or fall back to unknown analysis; unsupported forms

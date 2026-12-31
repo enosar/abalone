@@ -5,6 +5,10 @@ Snapshot of the commands exercised by the checked-in QEMU harness corpora
 guest driver. Update this table when the generated corpora, risk rankings, or
 checked-in defense policy change.
 
+For a per-command Partial/Full/static-only comparison with FreeBSD and the
+explicit macOS coverage disclaimer, see
+[command coverage by userland](../../docs/harness-coverage.md).
+
 ## Definitions
 
 - **full** — every CLI flag/option for the command is exercised by VM tests.
