@@ -5,9 +5,13 @@ Snapshot of the commands exercised by the checked-in QEMU harness corpora
 guest driver. Update this table when the generated corpora, risk rankings, or
 checked-in defense policy change.
 
-For a per-command Partial/Full/static-only comparison with FreeBSD and the
-explicit macOS coverage disclaimer, see
-[command coverage by userland](../../docs/harness-coverage.md).
+For the per-command comparison that counts only real commands executed in the
+VMs (not static-only cases, shims or mocks), see
+[native command coverage by userland](../../docs/harness-coverage.md).
+
+The inventories below retain static-analysis and adversarial mock fixtures for
+audit maintenance. Their counts and flag lists are not the native command
+coverage comparison linked above.
 
 ## Definitions
 

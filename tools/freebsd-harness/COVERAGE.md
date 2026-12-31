@@ -4,8 +4,9 @@ Coverage is partial for every command. Counts describe authored fixture bodies,
 not exhaustive options or a proof of arbitrary commands. Runtime body counts
 exclude changes that only rename fixture directories.
 
-See [command coverage by userland](../../docs/harness-coverage.md) for the shared
-per-command Partial/Full/static-only table and the macOS coverage disclaimer.
+See [native command coverage by userland](../../docs/harness-coverage.md) for the
+per-command VM execution comparison. Static-only analysis, shims and mocks do
+not count toward that table; the macOS disclaimer remains explicit.
 
 ## Scale and Linux correspondence
 
