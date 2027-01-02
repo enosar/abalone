@@ -327,6 +327,13 @@ nix run .#freebsd-harness -- --mode smoke
 See [`tools/freebsd-harness/README.md`](tools/freebsd-harness/README.md) for
 the isolated read-only FreeBSD guest, BSD flavor coverage, and DTrace evidence.
 
+For Apple-specific BSD userland, APFS metadata/clone behavior, and Xcode CLT/full
+Xcode functional fixtures, see
+[`tools/macos-harness/README.md`](tools/macos-harness/README.md). Inventory and
+static checks run on Linux; native execution requires your explicitly
+acknowledged disposable macOS VM. The suite does not provision macOS or claim
+Linux results as native macOS coverage.
+
 Workspace crates:
 
 - `abalone` — public facade and `abalone-hook` binary; runs the pipeline and

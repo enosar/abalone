@@ -51,6 +51,8 @@ name = "abalone-vm-driver"
 version = "0.1.0"
 dependencies = [
  "abalone",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

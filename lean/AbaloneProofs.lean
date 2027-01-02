@@ -6,3 +6,4 @@ import AbaloneProofs.CanonicalFlow
 import AbaloneProofs.RemainingFeatures
 import AbaloneProofs.Hardening
 import AbaloneProofs.FreebsdAudit
+import AbaloneProofs.MacosHarness

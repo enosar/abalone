@@ -37,7 +37,9 @@ Rust.  Each definition maps to the retained source paths documented below.
   proxy/cloud environment policy coverage (#42).
 - `AbaloneProofs/FreebsdAudit.lean`: optional FreeBSD harness return/exec,
   semantic-subset, static-only gating and comprehensive-coverage model.
-- `AbaloneProofs.lean`: library root importing all eight modules.
+- `AbaloneProofs/MacosHarness.lean`: bounded native macOS functional-test
+  execution gates, non-vacuous functional assertions, and native report acceptance.
+- `AbaloneProofs.lean`: library root importing all nine modules.
 
 ## Model (`AbaloneProofs/FreebsdAudit.lean`)
 
@@ -91,6 +93,57 @@ correlation keys, not strings read from potentially nonresident user memory.
 See [decision 0020](../docs/decisions/0020-freebsd-dtrace-audit-harness.md),
 [decision 0021](../docs/decisions/0021-freebsd-expanded-policy-and-application-matrix.md)
 and the [harness README](../tools/freebsd-harness/README.md).
+
+## Model (`AbaloneProofs/MacosHarness.lean`)
+
+This **tooling-only** model specifies the standalone `abalone-macos-audit`
+binary, not Abalone product execution, a product safety specification, or a
+Darwin syscall model. The gate/pass definitions model Boolean observations
+provided by the harness. They are not mechanically extracted from Rust.
+The existing FreeBSD models and their syscall-evidence semantics are unchanged.
+
+Linux development can inspect the corpus, run static analysis and structurally
+verify report evidence; it does not execute the analyzed macOS fixtures or
+establish native success. Native runtime fixtures require Darwin, an explicit
+VM acknowledgement, a non-root user, an existing APFS scratch location, the
+CLT SDK/toolchain, the selected profile, and successful parsing. Full Xcode is
+required only by the Xcode profile. Analysis-only and rejected fixtures never
+execute, even when the native gates are satisfied. Cedar's read-only denial is
+not a native execution gate: these are explicitly authored, bounded test
+fixtures rather than permission to execute arbitrary analyzed input.
+
+| Named rule / witness | Executable correspondence |
+| --- | --- |
+| `non_darwin_never_executes`, `missing_vm_ack_never_executes`, `root_never_executes` | `macos_audit/native.rs`: native platform, explicit acknowledgement, and unprivileged-user gates before active fixture state |
+| `non_apfs_never_executes`, `missing_sdk_never_executes`, `missing_profile_never_executes` | `macos_audit/native.rs`: APFS helper observation, CLT SDK/tool resolution and selected CLT/full-Xcode prerequisites |
+| `unparsed_never_executes`, `analysis_only_never_executes`, `rejected_never_executes` | `macos_audit/model.rs`: `CaseKind`; `macos_audit/corpus.rs`: authored fixture kinds; `macos_audit/native.rs`: parse/kind execution gating |
+| `functional_pass_requirements`, `wrong_exit_fails`, `timeout_fails`, `output_cap_fails`, `empty_assertions_fail`, `failed_assertions_fail`, `false_assertion_fails` | `macos_audit/model.rs`: `CommandResult`, `AssertionResult`, `Execution`; `macos_audit/native.rs`: bounded execution and authored content/output/metadata assertion evaluation |
+| `native_pass_requirements`, `static_only_report_fails`, `incomplete_report_fails`, `fixture_identity_mismatch_fails`, `missing_static_checks_fail`, `zero_executions_fail`, `failing_functional_row_fails` | `macos-audit.rs`: offline report verifier; `macos_audit/model.rs`: report records; `macos_audit/corpus.rs`: current fixture identity and independent expectations |
+| `guarded_runtime_witness`, `safe_analysis_only_witness`, `positive_native_report_witness`, `static_report_rejection_witness` | Concrete `decide` witnesses: satisfiable guarded runtime and native pass, non-executing analysis-only/rejected cases, and static-only report rejection |
+| `wrong_result_bytes_witness`, `timeout_witness`, `missing_toolchain_witness`, `apfs_gate_witness`, `macos_harness_consistency_witness` | Concrete `decide` witnesses: false destination-byte assertion despite correct exit, timeouts, missing SDK/profile, non-APFS, incomplete/mismatched/missing-static/empty reports, and absent assertions |
+
+All executable paths in that table are under
+`tools/qemu-harness/vm/driver/src/bin/`. The model preserves three separate
+contracts: `mayExecute` is eligibility, `functionalPass` is per-execution
+evidence, and `nativePass` is report acceptance. Passing a report Boolean does
+not itself prove that the execution gates ran. The Rust structural/native
+report verifier additionally validates current corpus identity, complete rows,
+macOS metadata, and result statuses. Its evidence is **not cryptographic
+attestation**; a serialized native flag is not proof of execution or ownership.
+
+The concrete witnesses are nonempty and use authored assertion outcomes,
+including wrong result bytes represented by a false assertion. They do not
+prove shell parsing, Apple command behavior, actual byte comparisons, APFS
+physical copy-on-write sharing, syscall coverage, sandboxing, VM ownership or
+isolation, or refinement of the Rust implementation. Successful clone/copy
+functional observations are not a proof of physical storage sharing. Key rules
+and consistency witnesses include `#print axioms`; no custom axioms, `sorry`,
+or `admit` are introduced.
+
+Model mapping recorded 2027-01-01. Pinned Apple source references, research
+dates, operational boundaries, and Linux-validation/native-VM instructions
+belong to [decision 0022](../docs/decisions/0022-macos-userland-harness.md)
+and the [macOS harness README](../tools/macos-harness/README.md).
 
 ## Model (`AbaloneProofs/Invariants.lean`)
 

@@ -25,3 +25,4 @@ Chronological index of durable project decisions. Each numbered entry records co
 | [0019](0019-vm-installed-app-probes.md) | 2026-12-24 | Accepted | Installed application probes in the QEMU harness |
 | [0020](0020-freebsd-dtrace-audit-harness.md) | 2026-12-30 | Accepted | Native FreeBSD policy and BSD-tool syscall audit with DTrace |
 | [0021](0021-freebsd-expanded-policy-and-application-matrix.md) | 2026-12-30 | Accepted | Expanded FreeBSD policy, command and native application matrix |
+| [0022](0022-macos-userland-harness.md) | 2027-01-01 | Accepted | Native macOS BSD userland, APFS and Xcode functional harness |
